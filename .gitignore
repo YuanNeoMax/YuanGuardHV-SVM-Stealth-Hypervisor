@@ -1,0 +1,32 @@
+# Build outputs
+bin/
+*.obj
+*.sys
+*.pdb
+*.ilk
+*.map
+# clang-cl 编译 hv/svm_trampoline.S 时生成的中间汇编
+YuanGuardHV/svm_trampoline.asm
+
+# Debug logs and dumps
+*.log
+kd_*.log
+*.dmp
+*.gzd
+
+# KD control runtime files
+YuanGuardHV/kd_cmd.txt
+YuanGuardHV/kd_ctl_err.txt
+YuanGuardHV/kd_ctl_in.txt
+YuanGuardHV/kd_ctl_out.txt
+
+# clang-cl 在仓库根生成的中间汇编
+/svm_trampoline.asm
+
+# IDE / OS noise
+.vs/
+.idea/
+.vscode/
+*.user
+Thumbs.db
+.DS_Store
