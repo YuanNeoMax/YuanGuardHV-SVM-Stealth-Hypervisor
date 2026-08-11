@@ -11,6 +11,12 @@
 #define YGHV_R1_SKIP_NPT_TEST 0
 #define YGHV_R1_NPT_UNIT_TEST 1
 #define YGHV_RESIDENT_WORKLOAD_TEST 1
+#ifndef YGHV_BAREMETAL_NO_RESIDENT
+#define YGHV_BAREMETAL_NO_RESIDENT 0
+#endif
+#ifndef YGHV_BAREMETAL_STEP
+#define YGHV_BAREMETAL_STEP 0
+#endif
 
 npt_mgr_t g_npt;
 uint64_t g_npt_test_pa;
@@ -34,6 +40,8 @@ extern const uint8_t svm_trampoline_test_prot_write_resume[];
 extern const uint8_t svm_trampoline_test_prot_write_end[];
 extern const uint8_t svm_trampoline_test_hook_guest[];
 extern const uint8_t svm_trampoline_test_hook_guest_end[];
+extern const uint8_t svm_trampoline_test_min_guest[];
+extern const uint8_t svm_trampoline_test_min_guest_end[];
 extern const uint8_t svm_trampoline_test_cpuid_guest[];
 extern const uint8_t svm_trampoline_test_cpuid_guest_end[];
 extern const uint8_t svm_trampoline_test_resident_guest[];
@@ -58,7 +66,7 @@ static void yghv_trace_init(void) {
         LOG_ERROR("yghv_trace_init failed 0x%x", st);
 }
 
-static void yghv_trace(const char *msg) {
+void yghv_trace(const char *msg) {
     IO_STATUS_BLOCK iosb;
     size_t msg_len = 0;
     char buf[256];
@@ -69,6 +77,24 @@ static void yghv_trace(const char *msg) {
     buf[msg_len] = '\r';
     buf[msg_len + 1] = '\n';
     ZwWriteFile(g_trace_file, NULL, NULL, NULL, &iosb, buf, (ULONG)(msg_len + 2), NULL, NULL);
+}
+
+static void yghv_trace_u64(const char *label, uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[64];
+    size_t n = 0;
+    int i;
+    while (label[n] && n < sizeof(buf) - 1) {
+        buf[n] = label[n];
+        n++;
+    }
+    buf[n++] = '=';
+    buf[n++] = '0';
+    buf[n++] = 'x';
+    for (i = 15; i >= 0; i--)
+        buf[n++] = hex[(v >> (i * 4)) & 0xF];
+    buf[n] = 0;
+    yghv_trace(buf);
 }
 
 static void yghv_trace_close(void) {
@@ -167,30 +193,27 @@ static void yghv_exclude_hv_private(PDRIVER_OBJECT d) {
 
 static NTSTATUS yghv_r1_npt_unit_test(void) {
     void *buf = NULL;
-    uint64_t buf_pa, test_pa, test_pa2;
+    uint64_t test_pa, test_pa2;
     uint64_t entry, trans;
     NTSTATUS st;
 
-    buf = MmAllocateContiguousMemory(
-        HV_LARGE_PAGE_SIZE * 4, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    yghv_trace("r1 start");
+    buf = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
     if (!buf) {
         LOG_ERROR("r1 unit: alloc failed");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(buf, HV_LARGE_PAGE_SIZE * 4);
-    buf_pa = MmGetPhysicalAddress(buf).QuadPart;
-    test_pa = (buf_pa + HV_LARGE_PAGE_SIZE - 1) & ~(uint64_t)(HV_LARGE_PAGE_SIZE - 1);
+    RtlZeroMemory(buf, HV_PAGE_SIZE);
+    test_pa = MmGetPhysicalAddress(buf).QuadPart;
     test_pa2 = test_pa + HV_LARGE_PAGE_SIZE;
-    if (test_pa2 + HV_LARGE_PAGE_SIZE > buf_pa + HV_LARGE_PAGE_SIZE * 4) {
-        LOG_ERROR("r1 unit: no aligned 2MB slots buf_pa=0x%llx", buf_pa);
-        MmFreeContiguousMemory(buf);
-        return STATUS_UNSUCCESSFUL;
-    }
     LOG_ERROR("r1 unit: buf_pa=0x%llx test_pa=0x%llx test_pa2=0x%llx",
-        buf_pa, test_pa, test_pa2);
+        test_pa, test_pa, test_pa2);
+    yghv_trace("r1 alloc ok");
 
     entry = npt_read_entry(&g_npt, test_pa);
     trans = npt_translate(&g_npt, test_pa);
+    yghv_trace_u64("r1 test_pa", test_pa);
+    yghv_trace_u64("r1 trans", trans);
     LOG_ERROR("r1 unit: large entry=0x%llx trans=0x%llx", entry, trans);
     if (trans != test_pa) {
         LOG_ERROR("r1 unit: large identity FAILED");
@@ -209,6 +232,7 @@ static NTSTATUS yghv_r1_npt_unit_test(void) {
         st = STATUS_UNSUCCESSFUL;
         goto done;
     }
+    yghv_trace("r1 split ok");
 
     st = npt_set_page_perm(&g_npt, test_pa,
         NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
@@ -252,6 +276,7 @@ static NTSTATUS yghv_r1_npt_unit_test(void) {
         st = STATUS_UNSUCCESSFUL;
         goto done;
     }
+    yghv_trace("r1 range nx ok");
 
     st = npt_set_page_perm_range(&g_npt, test_pa2, HV_PAGE_SIZE * 2,
         NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
@@ -264,10 +289,11 @@ static NTSTATUS yghv_r1_npt_unit_test(void) {
     }
 
     LOG_ERROR("r1 unit: PASS");
+    yghv_trace("r1 unit pass");
     st = STATUS_SUCCESS;
 
 done:
-    MmFreeContiguousMemory(buf);
+    if (buf) ExFreePoolWithTag(buf, YGHV_TAG);
     return st;
 }
 
@@ -596,6 +622,308 @@ static NTSTATUS yghv_cpuid_stealth_test(void) {
     return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
+static NTSTATUS yghv_baremetal_step_test(int step) {
+    svm_vcpu_t *v = svm_core_get_vcpu(0);
+    void *npf_page = NULL;
+    void *prot_page = NULL;
+    uint64_t npf_pa = 0;
+    NTSTATUS st;
+
+    if (!v)
+        return STATUS_NOT_FOUND;
+    if (step > 11)
+        return STATUS_NOT_IMPLEMENTED;
+    yghv_trace_u64("bm step", (uint64_t)step);
+    yghv_trace("bm start");
+
+    if (step == 6) {
+        ULONG i;
+        for (i = 0; i < g_vcpu_count; i++) {
+            svm_vcpu_t *cv = g_vcpus[i];
+            if (!cv) continue;
+            cv->regs.rcx = g_vmmcall_auth_cookie;
+            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->vmcb->state.rax = 0;
+            cv->vmcb->control.general2_intercepts =
+                INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+        }
+        st = svm_core_start_remote_residents(g_vcpu_count);
+        if (st)
+            return st;
+        svm_core_wait_remote_ready(g_vcpu_count);
+        yghv_trace("bm multi vmrun");
+        svm_core_enter_resident_current(0);
+        svm_core_wait_all_stopped(g_vcpu_count);
+        yghv_trace("bm multi done");
+        return STATUS_SUCCESS;
+    }
+
+    if (step == 8) {
+        ULONG i;
+        yghv_trace("bm persistent start");
+        g_resident_workload_page = ExAllocatePoolWithTag(
+            NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
+        if (!g_resident_workload_page)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(g_resident_workload_page, HV_PAGE_SIZE);
+        st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+        if (!st)
+            st = yghv_protect_add_page((uint64_t)g_resident_workload_page);
+        if (!st)
+            st = yghv_protect_install_hook(0, (uint64_t)yghv_hook_test_dummy);
+        if (!st)
+            st = yghv_protect_start();
+        if (st) {
+            LOG_ERROR("bm step 8: setup failed 0x%x", st);
+            yghv_protect_cleanup();
+            if (g_resident_workload_page) ExFreePoolWithTag(g_resident_workload_page, YGHV_TAG);
+            g_resident_workload_page = NULL;
+            return st;
+        }
+        for (i = 0; i < g_vcpu_count; i++) {
+            svm_vcpu_t *cv = g_vcpus[i];
+            if (!cv) continue;
+            cv->regs.rcx = g_vmmcall_auth_cookie;
+            cv->vmcb->state.cr3 = g_protect.cr3;
+            cv->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
+            cv->vmcb->control.general2_intercepts =
+                INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+            if (i == 0) {
+                cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_resident_guest;
+                cv->regs.rdi = (uint64_t)g_resident_workload_page;
+                cv->regs.rsi = (uint64_t)yghv_hook_test_dummy;
+            } else {
+                cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+                cv->regs.rdi = 0;
+                cv->regs.rsi = 0;
+            }
+            cv->vmcb->state.rax = 0;
+        }
+        st = svm_core_start_persistent_residents(g_vcpu_count);
+        if (st) {
+            LOG_ERROR("bm step 8: persistent start failed 0x%x", st);
+            yghv_protect_cleanup();
+            if (g_resident_workload_page) ExFreePoolWithTag(g_resident_workload_page, YGHV_TAG);
+            g_resident_workload_page = NULL;
+            return st;
+        }
+        svm_core_wait_remote_ready(g_vcpu_count);
+        yghv_trace("bm persistent running");
+        return STATUS_SUCCESS;
+    }
+
+    if (step == 9) {
+        ULONG i;
+        yghv_trace("bm persistent hb start");
+        st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+        if (!st)
+            st = yghv_protect_start();  /* 0 pages: keepalive heartbeat only */
+        if (st) {
+            LOG_ERROR("bm step 9: setup failed 0x%x", st);
+            yghv_protect_cleanup();
+            return st;
+        }
+        for (i = 0; i < g_vcpu_count; i++) {
+            svm_vcpu_t *cv = g_vcpus[i];
+            if (!cv) continue;
+            cv->regs.rcx = g_vmmcall_auth_cookie;
+            cv->vmcb->state.cr3 = g_control_cr3;
+            cv->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
+            cv->vmcb->control.general2_intercepts =
+                INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->regs.rdi = 0;
+            cv->regs.rsi = 0;
+            cv->vmcb->state.rax = 0;
+        }
+        st = svm_core_start_persistent_residents(g_vcpu_count);
+        if (st) {
+            LOG_ERROR("bm step 9: persistent start failed 0x%x", st);
+            yghv_protect_cleanup();
+            return st;
+        }
+        svm_core_wait_remote_ready(g_vcpu_count);
+        yghv_trace("bm persistent hb running");
+        return STATUS_SUCCESS;
+    }
+
+    if (step == 10) {
+        ULONG i;
+        ULONG bm_cores = 2;
+        yghv_trace("bm persistent hb 2core start");
+        st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+        if (!st)
+            st = yghv_protect_start();  /* 0 pages: keepalive heartbeat only */
+        if (st) {
+            LOG_ERROR("bm step 10: setup failed 0x%x", st);
+            yghv_protect_cleanup();
+            return st;
+        }
+        for (i = 0; i < bm_cores && i < g_vcpu_count; i++) {
+            svm_vcpu_t *cv = g_vcpus[i];
+            if (!cv) continue;
+            cv->regs.rcx = g_vmmcall_auth_cookie;
+            cv->vmcb->state.cr3 = g_control_cr3;
+            cv->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
+            cv->vmcb->control.general2_intercepts =
+                INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->regs.rdi = 0;
+            cv->regs.rsi = 0;
+            cv->vmcb->state.rax = 0;
+        }
+        st = svm_core_start_persistent_residents(bm_cores);
+        if (st) {
+            LOG_ERROR("bm step 10: persistent start failed 0x%x", st);
+            yghv_protect_cleanup();
+            return st;
+        }
+        svm_core_wait_remote_ready(bm_cores);
+        yghv_trace("bm persistent hb 2core running");
+        return STATUS_SUCCESS;
+    }
+
+    if (step == 11) {
+        ULONG i;
+        ULONG bm_cores = 2;
+        yghv_trace("bm bounded hb 2core intr start");
+        for (i = 0; i < bm_cores && i < g_vcpu_count; i++) {
+            svm_vcpu_t *cv = g_vcpus[i];
+            if (!cv) continue;
+            cv->regs.rcx = g_vmmcall_auth_cookie;
+            cv->vmcb->state.cr3 = g_control_cr3;
+            cv->vmcb->control.general1_intercepts =
+                INTERCEPT_CPUID | INTR_GEN1(SVM_INTERCEPT_INTR) |
+                INTR_GEN1(SVM_INTERCEPT_NMI) |
+                INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
+            cv->vmcb->control.general2_intercepts =
+                INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->regs.rdi = 0;
+            cv->regs.rsi = 0;
+            cv->vmcb->state.rax = 0;
+        }
+        st = svm_core_start_remote_residents(bm_cores);
+        if (st)
+            return st;
+        svm_core_wait_remote_ready(bm_cores);
+        yghv_trace("bm bounded hb 2core intr vmrun");
+        svm_core_enter_resident_current(0);
+        svm_core_wait_all_stopped(bm_cores);
+        for (i = 0; i < bm_cores && i < g_vcpu_count; i++) {
+            svm_vcpu_t *cv = g_vcpus[i];
+            if (!cv) continue;
+            const char *lbl = (i == 0) ? "bm s11 c0" : "bm s11 c1";
+            yghv_trace_u64(lbl, cv->resident_interrupt_exits);
+            yghv_trace_u64("bm s11 ext", cv->resident_exits);
+        }
+        yghv_trace("bm bounded hb 2core intr done");
+        return STATUS_SUCCESS;
+    }
+
+    v->regs.rcx = g_vmmcall_auth_cookie;
+    v->regs.rax = 0;
+    v->resident_index = 0;
+    v->vmcb->control.general1_intercepts = 0;
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    v->vmcb->control.exception_intercepts = 0;
+    if (step >= 2) {
+        v->vmcb->control.np_enable = SVM_NP_ENABLE;
+        v->vmcb->control.ncr3 = g_npt.pml4_pa;
+    } else {
+        v->vmcb->control.np_enable = 0;
+        v->vmcb->control.ncr3 = 0;
+    }
+    if (step == 4 || step == 5 || step == 7)
+        v->vmcb->control.general1_intercepts = 0;
+    else if (step >= 3)
+        v->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
+    if (step == 5)
+        v->vmcb->control.exception_intercepts = (1ULL << 1);
+
+    if (step == 4) {
+        npf_page = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
+        if (!npf_page) {
+            LOG_ERROR("bm step 4: alloc failed");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlZeroMemory(npf_page, HV_PAGE_SIZE);
+        npf_pa = MmGetPhysicalAddress(npf_page).QuadPart;
+        st = npt_split_2mb_to_4kb(&g_npt, npf_pa);
+        if (!st)
+            st = npt_set_page_perm(&g_npt, npf_pa, 0);
+        if (st) {
+            LOG_ERROR("bm step 4: setup failed 0x%x", st);
+            ExFreePoolWithTag(npf_page, YGHV_TAG);
+            return st;
+        }
+        g_npt_test_pa = npf_pa;
+        g_npt_test_active = 1;
+        v->regs.rdi = (uint64_t)npf_page;
+        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_npt_guest;
+        yghv_trace_u64("bm npf pa", npf_pa);
+    } else if (step == 7) {
+        uint64_t dummy = (uint64_t)yghv_hook_test_dummy;
+        st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+        if (!st)
+            st = yghv_protect_install_hook(0, dummy);
+        if (st) {
+            LOG_ERROR("bm step 7: hook setup failed 0x%x", st);
+            return st;
+        }
+        v->regs.rsi = dummy;
+        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
+        yghv_trace_u64("bm hook va", dummy);
+    } else if (step == 5) {
+        prot_page = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
+        if (!prot_page) {
+            LOG_ERROR("bm step 5: alloc failed");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlZeroMemory(prot_page, HV_PAGE_SIZE);
+        st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+        if (!st)
+            st = yghv_protect_add_page((uint64_t)prot_page);
+        if (!st)
+            st = yghv_protect_start();
+        if (st) {
+            LOG_ERROR("bm step 5: setup failed 0x%x", st);
+            ExFreePoolWithTag(prot_page, YGHV_TAG);
+            return st;
+        }
+        v->regs.rdi = (uint64_t)prot_page;
+        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
+        yghv_trace_u64("bm prot va", (uint64_t)prot_page);
+    } else if (step == 1 || step == 2) {
+        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_min_guest;
+    } else if (step >= 3) {
+        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_cpuid_guest;
+    }
+    v->vmcb->state.rax = 0;
+
+    yghv_trace("bm vmrun");
+    svm_core_enter_resident_current(0);
+    if (step == 4) {
+        g_npt_test_active = 0;
+        npt_set_page_perm(&g_npt, npf_pa, NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+        ExFreePoolWithTag(npf_page, YGHV_TAG);
+    }
+    if (step == 5) {
+        yghv_protect_stop();
+        yghv_protect_remove_page((uint64_t)prot_page);
+        ExFreePoolWithTag(prot_page, YGHV_TAG);
+    }
+    if (step == 7) {
+        yghv_trace_u64("bm hook rdx", v->regs.rdx);
+        yghv_protect_remove_hook(0);
+    }
+    yghv_trace("bm exit");
+    yghv_trace_u64("bm rax", v->regs.rax);
+    st = STATUS_SUCCESS;
+    return st;
+}
+
 static VOID yghv_hook_rendezvous_thread(PVOID context) {
     void *page;
     uint64_t target_va;
@@ -747,6 +1075,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             svm_core_cleanup();
             if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
             g_guest_code_page = NULL;
+            yghv_trace_close();
             KeRevertToUserAffinityThread();
             return (NTSTATUS)sv;
         }
@@ -761,12 +1090,15 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         g_vcpus[i]->vmcb->state.rip = g_guest_hb_va;
     }
 
-    sv = npt_init(&g_npt, 0x400000000ULL);
+    sv = npt_init(&g_npt, 0);
+    if (!sv)
+        sv = yghv_npt_map_ram(&g_npt);
     if (sv) {
-        LOG_ERROR("npt_init failed 0x%x", sv);
+        LOG_ERROR("npt_init/map_ram failed 0x%x", sv);
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return (NTSTATUS)sv;
     }
@@ -781,6 +1113,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return sv;
     }
@@ -800,6 +1133,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             svm_core_cleanup();
             if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
             g_guest_code_page = NULL;
+            yghv_trace_close();
             KeRevertToUserAffinityThread();
             return (NTSTATUS)sv;
         }
@@ -807,16 +1141,67 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     LOG_ERROR("NPT enabled for %u cores: pml4=0x%llx", online, g_npt.pml4_pa);
     yghv_trace("npt set ok");
 
+#if YGHV_BAREMETAL_NO_RESIDENT
+    /* Bare-metal smoke: this host hard-freezes on the first VMRUN, so validate
+       only non-resident paths (r1 NPT API, hook boundary, hook install/remove)
+       and hand off to the control device. */
+    sv = yghv_r1_npt_unit_test();
+    if (!sv)
+        sv = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+    if (!sv)
+        sv = yghv_hook_boundary_test();
+    if (!sv)
+        sv = yghv_hook_test();
+    if (sv) {
+        LOG_ERROR("bare-metal smoke: non-resident tests failed 0x%x", sv);
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        yghv_trace_close();
+        KeRevertToUserAffinityThread();
+        return sv;
+    }
+    sv = yghv_control_device_init(d);
+    if (sv) {
+        LOG_ERROR("bare-metal smoke: control device init failed 0x%x", sv);
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        yghv_trace_close();
+        KeRevertToUserAffinityThread();
+        return sv;
+    }
+    LOG_ERROR("bare-metal smoke: non-resident tests PASS, control device ready");
+    KeRevertToUserAffinityThread();
+    return STATUS_SUCCESS;
+#endif
+
+#if YGHV_BAREMETAL_STEP >= 1
+    {
+        NTSTATUS st2 = yghv_baremetal_step_test(YGHV_BAREMETAL_STEP);
+        yghv_trace("bm done");
+        yghv_trace_close();
+        KeRevertToUserAffinityThread();
+        return st2;
+    }
+#endif
+
 #if !YGHV_R1_SKIP_NPT_TEST
     /* Single-core NPT permission test first. */
     npt_test_buf = MmAllocateContiguousMemory(
-        HV_LARGE_PAGE_SIZE * 2, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+        HV_LARGE_PAGE_SIZE * 2,
+        (PHYSICAL_ADDRESS){ .QuadPart = 0x1000000000ULL });
     if (!npt_test_buf) {
         LOG_ERROR("npt_test_buf allocation failed");
         npt_cleanup(&g_npt);
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -830,6 +1215,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -847,6 +1233,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return (NTSTATUS)sv;
     }
@@ -858,6 +1245,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return (NTSTATUS)sv;
     }
@@ -896,6 +1284,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_UNSUCCESSFUL;
     }
@@ -909,6 +1298,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_UNSUCCESSFUL;
     }
@@ -922,6 +1312,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_UNSUCCESSFUL;
     }
@@ -935,6 +1326,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_UNSUCCESSFUL;
     }
@@ -948,6 +1340,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_UNSUCCESSFUL;
     }
@@ -970,6 +1363,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return (NTSTATUS)sv;
     }
@@ -1000,6 +1394,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         yghv_protect_cleanup();
         npt_cleanup(&g_npt);
         svm_core_cleanup();
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1016,6 +1411,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_cleanup();
         if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
         g_resident_workload_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return sv;
     }
@@ -1034,6 +1430,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         g_npt_test_active = 0;
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return (NTSTATUS)sv;
     }
@@ -1070,6 +1467,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             g_npt_test_active = 0;
             if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
             g_guest_code_page = NULL;
+            yghv_trace_close();
             KeRevertToUserAffinityThread();
             return (NTSTATUS)sv;
         }
@@ -1093,6 +1491,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         g_npt_test_active = 0;
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
+        yghv_trace_close();
         KeRevertToUserAffinityThread();
         return (NTSTATUS)sv;
     }

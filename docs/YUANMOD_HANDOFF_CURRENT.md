@@ -114,6 +114,10 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | 2026-08-11 | `YuanGuardHV/hv/{control_device.c,vmmcall.c,main.c,common/control_plane.h}` | Phase 3 下一步 Task F：控制面安全（CPL/CR3）v39 | 构建 SUCCESS + VM 验证通过（selftest/exit-test 回归，无 unauthorized 拒绝） |
 | 2026-08-11 | `YuanGuardHV/hv/{svm_core.c,svm_trampoline.S,main.c}` | Phase 3 下一步 Task G：隐形基础（CPUID 隐身）v40 | 构建 SUCCESS + VM 验证通过（cpuid stealth PASS） |
 | 2026-08-11 | `YuanGuardHV/hv/{vmexit.c,svm_trampoline.S,main.c}` | Phase 3 下一步 Task G 扩展：resident guest 隐身矩阵（leaf1 hypervisor bit）v41 | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | 仓库整理（git mv 参考文档/lib、logs_archive、.gitignore）+ `hv/{svm_core.c,vmexit.c,svm_trampoline.S,main.c}` | Phase 3 Task G 收窄 v42：CPUID 隐身矩阵 + 仓库整理（MSR/IO 隐身留裸机/KVM） | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | `docs/NEXT_WINDOW_PROMPT.md`、`docs/SESSION_20260811.md`、`PLAN.md` | 文档同步到 v42 状态（用户指示） | 进度快照/会话记录/计划状态已更新 |
+| 2026-08-11 | `YuanGuardHV/hv/main.c` | 实机适配 v43：r1 单测与 NPT 测试缓冲上限 0xFFFFFFFF → 0x400000000ULL（16GB identity 范围） | 构建 SUCCESS；实机测试进行中 |
+| 2026-08-11 | `YuanGuardHV/hv/main.c`、`build.bat` | 实机 v48-v50：r1 小分配/hex trace、NPT 全内存映射、`YGHV_BAREMETAL_NO_RESIDENT` 冒烟开关 | 裸机非 VMRUN 冒烟通过；VMRUN 裸机冻结留待 KD/换机 |
 | 2026-08-09 | `D:\vmware\Windows 11 x64*`（38 文件） | 用户确认删除 Win11 VM；因环境策略拦截 `Remove-Item`，改用 `Move-Item` 移入 `D:\vmware\_win11_trash` | 原路径 0 个匹配文件 |
 | 2026-08-09 | `%APPDATA%\VMware\inventory.vmls` | 备份为 `.bak-20260809` 后移除 Win11 条目，仅保留 Windows 10 x64 | 清单读取核对通过 |
 | 2026-08-09 | 系统 WiFi 适配器 `WLAN` | 按用户要求禁用（`Disable-NetAdapter`） | 状态 Disabled |
@@ -558,8 +562,133 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - `main.c` 新增 `yghv_cpuid_stealth_test()`：CPU0 resident 跑该 guest，断言 r8-r11 全 0、r12 的 SVM bit 被清、r13 为 0，失败走现有回滚。
 - 范围：只覆盖合成 resident guest 的 CPUID 隐身路径；整机级隐形（内存特征/MSR 时序/真实 OS 拦截）与 R1（裸机/KVM）为后续项。
 - v41 扩展（用户确认）：`svm_emulate_cpuid` 增加 `cpuid 1` ECX 清 bit31（hypervisor present）；cpuid guest 增加 leaf 1 结果存 r14；`yghv_cpuid_stealth_test()` 断言矩阵扩展，VM 回归验证。
+- v42 尝试与收窄（2026-08-11）：曾加 MSR 隐身（MSRPM 拦截 `MSR_VM_HSAVE/CR`）+ IO 隐身（IOPM 拦截端口 `0x5658`）。首次加载 0x50 崩溃（KD：`or byte ptr [rax+10004045h],1`，rax=msrpm，MSRPM 偏移公式未按 AMD 3 段布局折算）；修正公式后加载通过，但 stealth 测试显示拦截未生效：`msr=0xbfbf7000/0`（guest 原生读到宿主 hsave PA）、`io=0xffffffff`（VMware 原生后门响应），即 VMware 嵌套 L0 不放行 L1 的 MSRPM/IOPM 拦截。结论：MSR/IO 隐身与 R1 一样留到裸机/KVM；v42 收窄为“CPUID 隐身矩阵（v40/v41）+ 仓库整理”。
+- v42 最终构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；最终 SHA256 `EDBD04C9845BC1C65897E7168163D318C782D68ECF6518182F253B02D6962214`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v42.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v42.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。待 VM 重测（CPUID 矩阵 + 仓库整理回归）。
+- v42 验证（2026-08-11，VM 双核）：`sc start` RUNNING；`selftest: PASS`；`exit-test: PASS`；KD `cpuid stealth test: leaf1_ecx=0x7ef83203 hyper=0x0/0x0/0x0/0x0 svm_ecx=0xc003f9 svm_leaf_eax=0x0` → `PASS`；boundary/rendezvous 仍 PASS；卸载回 `STOPPED`，无蓝屏。
+- 仓库整理完成：`docs/reference/` 收纳参考文档；`reference/SymbolicAccessKM.lib`；`YuanGuardHV/logs_archive/` 收纳历史日志与中间 asm（gitignore）；`.gitignore` 已补。
+
+### 9.35 文档同步（2026-08-11，用户指示）
+
+- 更新 `docs/NEXT_WINDOW_PROMPT.md`：进度快照改为 v32-v42 状态，补充 yghv_ctl.ps1、logs_archive、MSRPM/IOPM 嵌套限制与 PsSetCreateProcessNotifyRoutine 雷区，下一步改为“实机验证 → Java 层 → 整机级隐形 → tests/mod/vm”。
+- 追加 `docs/SESSION_20260811.md` 第 7 节：v32-v42 会话摘要与提交哈希。
+- `PLAN.md` 顶部新增“0. 进度更新（2026-08-11）”状态块。
+- 下一步：实机（裸机/KVM）测试，需用户确认 testsigning 与物理机环境后执行。
+
+### 9.36 实机测试（2026-08-11，用户确认）
+
+- 前置检查：管理员；`testsigning=Yes`、`nointegritychecks=Yes`；Ryzen 5 5500 SVM/NPT 可用；无 Hyper-V 服务。
+- 首次尝试（v42）：`sc start` 失败 1450；`C:\Windows\yghv_progress.log` 停在 `npt_init ok`，定位为 `yghv_r1_npt_unit_test()` 返回 `STATUS_INSUFFICIENT_RESOURCES`——`MmAllocateContiguousMemory(8MB, 上限 0xFFFFFFFF)` 强制低 4GB 连续分配，本机低 4GB 碎片化失败。
+- v43 修复（用户确认）：r1 单测 8MB 与 NPT 测试 4MB 缓冲上限改为 `0x400000000ULL`（16GB identity 范围）。SHA256 `FE26F8EC1C6CDC7012496180CEC012DCF3A33FFD2090197B4C7302A36B04DE09`，已复制宿主 `C:\yuanguard_hv.sys`。
+- 待验证：宿主 `sc start yuanguard` → RUNNING → selftest/exit-test → unload STOPPED。
+- 实机调试进展（2026-08-11）：
+  - v44：r1 单测加里程碑 + DriverEntry 失败路径补 `yghv_trace_close()`（修 trace 句柄泄漏）；仍 1450。
+  - v45：r1 缓冲改 4MB + 对齐重试；sc 报 31/1450 不一致，未通过。
+  - v46：r1 单测改为单个 4KB 池页（`test_pa`）+ `test_pa2 = test_pa + 2MB`（NPT identity 覆盖，无需分配）；裸机 r1 全 PASS（`r1 unit pass`），推进到 `before npt test` 后首次 VMRUN（NPT 测试 guest）挂起，服务 START_PENDING，无法 sc stop。
+  - v47：观测埋点（resident 循环每 10 万次退出写 `resident exit tick`、NPF 写 `npf test`、STOP 写 `stop_internal`）；构建 SUCCESS，SHA256 `ECA61110D329DEC3391E5FFBE4DE30E3A5398BD1DC81437BB5F360DEA5356FD2`。
+  - 已提交代码 `0f9db0a`。下一步：重启宿主清除卡住的 v46，加载 v47 读 `C:\Windows\yghv_progress.log` 定位 VMRUN 挂起点。
+- 实机调试续（2026-08-11，重启后）：
+  - v47：r1 在重启后失败（`r1 test_pa=0x42a38a000`、`trans=0`）——池页落在 16GB identity 覆盖外，宿主实际 RAM > 16GB。
+  - v48：加无 CRT 的 hex trace 确认上述地址；npt_translate 返回 0。
+  - v49：NPT 改为 `MmGetPhysicalMemoryRanges()` 全内存映射 + 测试缓冲上限 64GB；全量加载再次硬冻结（18:39:55 强制重启，无 dump/WHEA），确认裸机 VMRUN 路径会冻结宿主。
+  - v50：新增 `YGHV_BAREMETAL_NO_RESIDENT` 冒烟开关（跳过所有 resident/VMRUN，仅 r1 NPT API + hook 边界 + hook install/remove + 控制设备）；裸机加载 RUNNING，r1 `trans=test_pa` 全 PASS，宿主侧 `state`/`selftest` PASS，卸载回 STOPPED，无冻结。SHA256 `177B7D8C1CCCF62C68573B68041FF4FFB3F058C0C8D3AF8CB6E14D1DF568F5C7`。
+  - 结论：裸机上非 VMRUN 路径已冒烟通过；VMRUN 首次进入即冻结宿主，需内核调试器或换机定位，R1 私有页/自剔除/默认 NX 与 MSR/IO 隐身继续阻塞。
+- 逐步逼近 v51（2026-08-11，每步构建+裸机加载，均用户确认）：
+  - Step 1：最小 VMRUN（NPT 关、无拦截，STOP_INTERNAL）PASS。
+  - Step 2：+NPT 全内存映射 PASS。
+  - Step 3：+CPUID 拦截 + stealth 矩阵 PASS。
+  - Step 4：+NPF（权限清零页 guest 读）PASS。
+  - Step 5：+写保护 allow/#DB 重锁 PASS。
+  - Step 6：12 核多线程 VMRUN 心跳 PASS。
+  - Step 7：hook stub 在 guest 中执行（HOOK_QUERY allow，rdx=0）PASS。
+  - 结论：单点机制裸机全部正常，冻结点收敛到“常驻 workload 组合（CPU0 持续写受保护页 + 调 hook + 全核常驻 + rendezvous 线程）”。
+- 常驻限核测试（2026-08-11）：
+  - Step 8：全核常驻 + CPU0 workload（写保护 + hook）→ 冻结重启。
+  - Step 8a：全核常驻纯心跳 + `ZwYieldExecution`（每 32768 次退出）→ 冻结重启。
+  - Step 8b：仅 CPU0/1 常驻纯心跳 + yield → 冻结重启。
+  - 最终结论：**该宿主（Ryzen 5 5500，>16GB RAM）对“非停止常驻 VMRUN”即使 2 核也会硬冻结**；所有有界/单次 VMRUN（Step1-7、Step6 十二核 10000 次心跳）均正常。判定为平台/硬件兼容问题（与本机 VMware 虚拟化路径硬卡死史一致），非驱动逻辑问题。裸机常驻测试停止；换机/KVM/VM 继续验证。
 - v41 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；SHA256 `349C32A95528B87F8449F3759F4ECF22B1F149A596C245EF59F34E32DFD25D7A`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v41.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v41.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。
 - v41 验证（2026-08-11，VM 双核）：`sc start` RUNNING；`selftest: PASS`；`exit-test: PASS`；KD `cpuid stealth test: leaf1_ecx=0x7ef83203 hyper=0x0/0x0/0x0/0x0 svm_ecx=0xc003f9 svm_leaf_eax=0x0` → `PASS`（leaf1 bit31 已清）；boundary/rendezvous 仍 PASS；卸载回 `STOPPED`，无蓝屏。
 - 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v40 SHA256 `5578A00FDC271A77084973CA668EC5B93698E413C84DE56A48D99CEDABC03F91`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v40.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v40.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。
 - 验证（2026-08-11，VM 双核）：`sc start` RUNNING；`selftest: PASS`；`exit-test: PASS`；KD `cpuid stealth test: hyper=0x0/0x0/0x0/0x0 svm_ecx=0xc003f9 svm_leaf_eax=0x0` → `PASS`（0x40000000 段清 0、0x80000001 SVM bit 清、0x8000000A 清 0）；boundary/rendezvous 仍 PASS；卸载回 `STOPPED`，无蓝屏。
 - 结论：隐形基础完成（resident guest 的 CPUID 拦截隐身路径可用）。整机级隐形、R1（裸机/KVM）、Java 层、真实系统 hook 为后续项。
+
+### 9.34 仓库整理（2026-08-11，与 v42 一起）
+
+- 用户确认范围：
+  - `git mv`：`YuanGuardHV/reference_design.md`、`reference_tasks.md` → `docs/reference/`。
+  - `git mv`：`YuanGuardHV/hv/SymbolicAccessKM.lib` → `reference/`（未使用、未审计，保守保留）。
+  - 新建 `YuanGuardHV/logs_archive/`（加入 `.gitignore`），移入历史 `kd_stdout*/kd_stderr*/kd_test*/kd_auto/vmrun_start*` 等日志；`kd_ctl.log`/`kd_cmd.txt` 等运行文件留原位。
+  - 删除两个被忽略的 `svm_trampoline.asm`（clang 中间产物）。
+  - `.gitignore` 追加 `YuanGuardHV/logs_archive/`。
+- 不动：核心代码、docs、脚本、证书、PLAN.md/HANDOFF.md/TECHNICAL_REVIEW.md。
+- 执行：`git mv` 参考文档到 `docs/reference/`、`SymbolicAccessKM.lib` 到 `reference/`；历史日志与中间 asm 移入 `YuanGuardHV/logs_archive/`（gitignore）；`.gitignore` 追加 logs_archive。
+
+### 9.38 常驻 VMRUN 冻结研究 + INTR/NMI/SHUTDOWN 拦截修复（2026-08-11）
+
+- 用户问题与范围：解释“非停止常驻 VMRUN”是什么；网络调研是否有解；没有它时的后果；确认后实施修复并做裸机验证。
+- 研究结论：
+  - 非停止常驻 VMRUN = 每核无限 `VMRUN → VMEXIT → 处理 → VMRUN` 循环，CPU 长期停留 guest mode；当前合成 guest 是心跳循环（`mov rax,1; vmmcall; jmp`），退出率百万级/秒。有界（10000 次/STOP_INTERNAL）全 PASS；无限常驻在裸机 2 核也硬冻结。
+  - 代码缺口：`svm_prepare_vcpu()` 只开 CPUID 拦截，`INTERCEPT_INTR/NMI/SHUTDOWN` 均未开；`vmexit.c` 的 `SVM_EXIT_INTR/NMI/SHUTDOWN` 分支是死代码。guest RFLAGS.IF=1 → 物理中断在 guest mode 内用宿主 IDT/GDT/CR3 执行 Windows ISR；合成 guest 不是真 OS-as-guest，这是与 KVM/bhyve 最本质的差异。
+  - AMD APM：不拦截 SHUTDOWN 时 guest 三重故障会直接处理器 shutdown（无 dump 硬复位），与现象吻合。
+  - AMD Zen3 errata（56683，Milan 同代 19h）：1363 持续 APIC 寄存器访问流可致系统挂起/复位；1407/1415/1450 特定时序致命 IF/LS MCA 可挂起/复位，无软件绕过（靠 BIOS/microcode）。KVM 2025 STI shadow/VMRUN quirk（be45bc4）与事件注入相关，本 trampoline `CLGI→VMRUN` 大概率不中招。
+  - 结论：有可修路径，优先验证 INTR/NMI/SHUTDOWN 拦截；若仍冻结再收集 WHEA/换 BIOS/换机/KVM 对照。
+- 无常驻 VMRUN 的后果：NPT/NPF 与 hook stub vmmcall 只在 guest mode 生效，无法持续保护真实目标；真实系统 hook 在非 resident 核会 #UD（已记录）；整机隐形不可行；没有等价替代架构，只能修稳常驻或换环境。
+- 修复（用户确认，v52）：
+  - `svm_core.c` 的 `svm_core_enter_resident_current()` 入口 OR 入 `INTERCEPT_INTR | INTERCEPT_NMI | INTERCEPT_SHUTDOWN`（所有 resident 路径统一生效；退出 devirtualize 仍清零）。
+  - `main.c` 新增 step 11 = 有界 2 核心跳 + 三拦截（把每核 `resident_interrupt_exits/exits` 写入进度日志）；step 10 保持 2 核非停止常驻纯心跳作为长跑测试。
+- 构建：step11 SHA256 `987FC1637E456D154137E0ECDEA79E861130388980DCDC46CE88A6EF0C0AA4F9`（归档 `D:\aaaaaavm\yuanguard_hv_v52_step11.sys`）；step10 SHA256 `91599A1FA6C77833ED17AE99C17036DDB0A049FD50FF696082B8B2BA76299405`（归档 `D:\aaaaaavm\yuanguard_hv_v52_step10.sys`）。仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 告警。
+- 裸机验证（Ryzen 5 5500）：
+  - Step 11 有界 2 核：`sc start` RUNNING，日志 `bm step=0xb` → `bm bounded hb 2core intr done`；`bm s11 c0=0xf / ext=0x2032`、`c1=0x4 / ext=0x2710`，证明 INTR 拦截真实生效，无冻结。
+  - Step 10 非停止 2 核：RUNNING 后连续观察约 7 分钟（90s + 300s + 操作时间），主机始终响应，核 0/1 `% Processor Time` 均 100%（resident 持续运行），`bm persistent hb 2core running`；`sc stop` 干净回 `STOPPED`，无冻结/蓝屏。
+  - 结论：**INTR/NMI/SHUTDOWN 拦截是裸机常驻冻结的关键修复路径**（此前 Step8b 同配置 2 核纯心跳+yield 冻结；本版同配置 7 分钟稳定且可卸载）。
+- 残余与下一步：全核常驻/真实 workload（Step8 形态）未测；VM 回归（selftest/exit-test）待用户启动 VM；BIOS/microcode errata 风险仍在，若长跑复现再查 WHEA 日志。
+
+### 9.39 裸机常驻全矩阵验证（v53，2026-08-11）
+
+- 用户确认继续下一步：全核常驻纯心跳 + Step8 形态（全核常驻 + CPU0 workload）裸机长跑。
+- Step 9（全核常驻纯心跳 + INTR/NMI/SHUTDOWN 拦截）：构建 SHA256 `454CE0B3F1FEB507D39621238871CAB3356847EE38193A66B41A4871D0403800`；`sc start` RUNNING 后连续观察约 6.5 分钟（90s + 300s），主机始终响应，12 核均有活动，日志 `bm persistent hb running`；`sc stop` 干净回 `STOPPED`。此前 Step8a（同形态）冻结。
+- Step 8（全核常驻 + CPU0 持续写受保护页 + hook 调用 + 其余核纯心跳）：构建 SHA256 `A40B734E3E8CFED65BB935B4A553B0208E393109D3A2C257B1506901C7881319`；`sc start` RUNNING 后连续观察约 6.5 分钟，主机始终响应，日志 `bm persistent running`；`sc stop` 干净回 `STOPPED`。此前 Step8（同形态）冻结。
+- 结论：**INTR/NMI/SHUTDOWN 拦截修复覆盖全部裸机常驻场景（2 核/全核、纯心跳/workload），每项约 6.5 分钟长跑稳定且可卸载**；裸机常驻冻结问题基本关闭。
+- 归档：`D:\aaaaaavm\yuanguard_hv_v53_step9.sys`、`D:\aaaaaavm\yuanguard_hv_v53_step8.sys`（step9 归档件为重编译，SHA256 `31D3FFFCFA316D99...`，与测试件 `454CE0B3...` 同源，仅 PE 时间戳差异）。
+- 残余：VM 回归（selftest/exit-test）待用户启动 VM；小时级长跑与 BIOS/microcode errata 风险未排除；后续可选去掉 `ZwYieldExecution` 再做无 yield 常驻长跑，验证真实 OS-as-guest 形态。
+
+### 9.40 默认版 v54 本机实机完整流程验证（2026-08-11）
+
+- 用户决定跳过 VM 回归，直接实机测试（最终运行目标即本机）。
+- 默认版 v54（无 `YGHV_BAREMETAL_STEP`/`YGHV_BAREMETAL_NO_RESIDENT`）：构建 SHA256 `F531C366A8B43688C1D368F2B8769174FBC7EA069176B62B4C832AA988A3F9C2`，归档 `D:\aaaaaavm\yuanguard_hv_v54.sys`。
+- 本机加载：`sc start yuanguard` → RUNNING；进度日志完整走到 `r1 unit pass` → `npt set ok` → NPT 测试（`npf test`）→ protect/hook 各 resident 测试 → 多核 `before/after heartbeat` → `all stopped`，全程无冻结。
+- 控制面回归（宿主侧 `yghv_ctl.ps1`）：`selftest: PASS`（pid=12652，set-target/add-page/start/user write-read 全 OK）；`exit-test: PASS`（child pid=2432 退出后自动 disarm）。
+- 常驻观察：selftest/exit-test 后保持常驻约 90 秒，系统始终响应；`sc stop` 干净回 `STOPPED`。
+- 结论：**完整产品流程（常驻模式 + IOCTL 控制设备 + 目标生命周期 + 干净卸载）已在本机实机通过**，裸机不再只是冒烟/有界测试。
+- 下一步候选：小时级实机长跑；真实目标进程接入（Java/Minecraft 通过 IOCTL）；R1 私有页剔除/NPT 自剔除/默认 NX 在本机启用验证。
+
+### 9.41 真实目标进程接入：Java/JNI IOCTL 客户端（2026-08-11）
+
+- 用户选择方向 2：真实目标进程接入。本机有 JDK 21（Zulu，`D:\DevTools\zulu21`）。
+- 新增 `YuanGuardHV\tools\yghv_client\`（未改驱动内核）：
+  - `YghvCtl.java`：Java 命令行客户端，命令 `state / set-target / add-page / remove-page / start / stop / list-java / protect <pid> [maxPages]`。
+  - `native\yghv_ctl_jni.c`：JNI 桥封装 `CreateFile/DeviceIoControl`（IOCTL 与 `control_ioctl.h` 对齐），`enumeratePages` 用 `VirtualQueryEx` 枚举目标进程已提交页，优先 `MEM_IMAGE` 可执行映像页（上限 64，匹配 `YGHV_PROTECT_MAX_PAGES`）。
+  - `build_jni.bat / build.bat / run.bat / test\Sleepy.java / README.md / .gitignore`（构建产物忽略）。
+- 实机验证（v54 默认版加载，真实 Java 进程 PID=13240）：
+  - `protect 13240 64`：set-target OK，枚举 64 页，add-page 成功 37 页（`0x7FF680AF0000...` 可执行映像页），start OK，`state: active=1 pid=13240 page_count=39`。
+  - 10 秒后 state 仍 `active=1 pid=13240 page_count=39`（目标存活期保护保持）。
+  - 强杀 PID 13240 后轮询，state 自动变 `active=0 pid=0 page_count=0`（**真实 Java 目标退出自动 disarm 生效**）。
+  - `run.bat list-java` 能列出 java 进程；与 PowerShell `yghv_ctl.ps1 state` 交叉核对一致；`sc stop` 干净卸载。
+- 边界（已写入 README）：当前架构下真实进程代码仍跑 native，NPT/vmmcall 不会真正拦截它的写；本步交付的是真实目标接入的配置/页表通道与 Java 层基座。真实拦截需 OS-as-guest 里程碑。
+- 残余：Minecraft/Forge 实机接入未测；`protect` 目前按枚举页批量 add（部分页因 PTE 非 present 翻译失败属预期）；后续可加驱动侧“按目标 CR3 的合成写测试”验证 NPF 决策。
+
+### 9.42 v55：真实 Minecraft/Forge 目标接入修复（2026-08-11）
+
+- 用户选择直接用真实 Minecraft/Forge 进程测试；本机环境为 PCLN 启动的 Minecraft Forge 1.20.1（Forge 47.4.20，JDK 17 javaw.exe，PID 1788，用户名 Sejit，游戏目录 `Desktop\114514\.minecraft\versions\1.20.1-Forge_47.4.20`）。
+- 根因（实测定位）：
+  - `javaw.exe` 映像页多为 demand-paging，进程 PTE Present=0，驱动的 `yghv_protect_guest_va_to_pa()` 手工四级遍历返回 0（`STATUS_INVALID_ADDRESS` → Win32 0x3B）；`ReadProcessMemory` 能读但不保证让进程 PTE 变 Present；同一 VA 时而 PowerShell 可加、时而 Java 全失败，表现像瞬态。
+  - `set_target` 不清空上一目标页表，Sleepy 测试页占满 64 上限后 add-page 报 `STATUS_INSUFFICIENT_RESOURCES`（Win32 0x5AA）。
+- v55 修复（仅改 `YuanGuardHV/hv/protect.c`）：
+  - `add_page` 翻译改用 `KeStackAttachProcess(g_protect.process)` + `MmGetPhysicalAddress()`（内核自身页表翻译），首次失败时用 `MmCopyVirtualMemory(KernelMode)` 缺页调入 1 字节后重试；`#include <ntddk.h>` 改 `<ntifs.h>`（`KAPC_STATE/KeStackAttachProcess` 在 ntifs.h）。
+  - `set_target` 切换目标时先 disarm 已 armed 页并清零旧页表，任一 disarm 失败则返回 `STATUS_UNSUCCESSFUL` 不切换。
+  - 客户端（`YghvCtl.java`/`yghv_ctl_jni.c`）：枚举候选扩到 `maxPages*8`（512），用 `ReadProcessMemory` 预探测，add-page 只累计成功页并打印前 3 个失败错误码/地址；修复 JNI 候选缓冲区按 512 分配（曾因 64 分配堆溢出导致 JVM 崩溃）。
+- 构建：v55 默认版 SHA256 `2F94C4C467CC22715F28F49A3646E0319342D72D5D775D4D2CCF46E3868882C7`，归档 `D:\aaaaaavm\yuanguard_hv_v55.sys`。
+- 实机验证（Minecraft Forge PID=1788）：
+  - `run.bat protect 1788 64` → set-target OK、枚举 512 页、**add-page ok=64（全部 javaw 映像页）**、start OK、`state: active=1 pid=1788 page_count=64`。
+  - 60 秒常驻观察系统始终响应；`run.bat stop` disarm OK；`sc stop` 干净回 `STOPPED`；Minecraft 进程保留运行。
+- 边界不变：本步是真实目标接入/页表 arm 通道；真实写拦截仍需 OS-as-guest。
