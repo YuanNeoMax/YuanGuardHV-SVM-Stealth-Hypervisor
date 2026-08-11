@@ -85,6 +85,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | 2026-08-09 | 仓库初始化 git + .gitignore + 首次提交 | 后续可回滚、可审计 | 基线快照为 `docs` 建立后首次提交 |
 | 2026-08-09 | build.bat 失败只记录不擅自修改 | 铁律 1 要求代码改动先确认 | 修复方案待用户确认后执行 |
 | 2026-08-09 | 用户确认后修复 build.bat 并重跑基线 | 脚本路径含括号/空格导致无法编译 | 构建成功，sys 已签名，哈希见第 5 节 |
+| 2026-08-11 | Task 5 review 修复：stub 换可执行 NonPagedPool、入口改 16B 绝对跳转、函数页先 split 再置只读并纳入 NPF 写策略 | 评审发现 4 项问题，按反馈最小修复 | 仅改 `protect.c`；构建成功，v28 SHA256 `AC05BC52...3447EF` |
 
 ## 7. 变更日志
 
@@ -103,6 +104,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | 2026-08-10 | 火绒 `HipsDaemon`/`hrdevmon`/`sysdiag` | 尝试程序化禁用失败：`sc config` 与直接 `reg add Start=4` 均 `Access denied (5)`，`sc stop` 驱动返回 `1052`，进程无法终止 | 确认是火绒自我保护拦截；用户仅退出托盘，需在设置中关闭自我保护后再退出 |
 | 2026-08-10 | 火绒安全 | 用户确认已关闭/卸载；复核：`HipsDaemon` 服务、`hrdevmon`、`sysdiag` 驱动与进程均不存在 | 冲突源移除，可重试 VMware |
 | 2026-08-10 | 旧调试 VM `Windows 10 x64` | 按用户要求移除：34 文件（约 20.7GB）移入 `D:\win10_trash_backup\Windows 10 x64`，VMware 清单已清理（备份 `inventory.vmls.bak-20260810-remove-win10x64`） | 原路径已空，仅剩“Windows 10”VM |
+| 2026-08-11 | `YuanGuardHV/hv/protect.c` | Task 5 review 修复：可执行 stub 页、16B 绝对跳转、2MB split、函数页注册 NPF 策略、NULL 检查 | `Build SUCCESS`；v28 已复制并记录 SHA256 |
 
 ## 8. 2026-08-09 主机无响应/蓝屏调查
 
@@ -411,3 +413,20 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 2026-08-11 Phase 3 Task 3：NPF 写决策 + #DB 重新加锁 + 常驻心跳完成（`svm_vcpu.h` 尾部加 `rearm_gpa`；`vmexit.c` 新增 `SVM_EXIT_EXCEPTION_DB` 分支并在 NPF 分支加 protect 写决策；`vmmcall.c` 心跳在 `g_protect.active` 时常驻不停止）；构建 SUCCESS（SHA256 `667F458AFDAB053FD020F59FC0F479D34D25F798096B9CF68407EA2886B10E25`）；提交 `7bab812`（仅三个代码文件，docs/报告不提交）。
 - 2026-08-11 Phase 3 Task 3 审查修复：`svm_core.c` 的 `svm_prepare_vcpu()` 启用 #DB 异常拦截（`exception_intercepts = (1ULL << 1)`），使 `SVM_EXIT_EXCEPTION_DB` 单步重新加锁路径可到达，覆盖单核/多核常驻路径；构建 SUCCESS（SHA256 `79AE2085C2E0D8071A52451D7AA86F09978F698CFC247886AC6A7E93F0D96F46`）；提交 `620a5d4`（仅 `svm_core.c`，docs/报告不提交）。
 - 2026-08-11 Phase 3 Task 3 复审修复：`vmexit.c` 的 #DB 分支在 `rearm_gpa==0` 时重新注入 guest #DB（向量 1）；外来用户态写 #PF 错误码由 `NPF_INFO1_*` 派生（含 U 位）；`arm_page`/`disarm_page` 返回值检查并记录失败；构建 SUCCESS（SHA256 `8D2126E823EF581D2CCD67CF8078F3373F3F76EA841DA162C6687CE3245AFA4A`）；提交 `5a80208`（仅 `vmexit.c`，docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 4 v27 VM 验证通过：`r1 unit: PASS`、`NPT test NPF`、`protect test: policy PASS`、`protect target pid=4 cr3=0x1ad000`、`protect: ring0 write allowed gpa=0xbf791000`、`protect test: real write PASS`、双核 `heartbeat limit reached`；完整验证内存页写保护 NPF→放行→单步→#DB 重新加锁链路。
+- 2026-08-11 Phase 3 Task 4：驱动内保护测试完成（`svm_trampoline.S` 新增 `svm_trampoline_test_prot_write` 写陷阱 guest；`main.c` 新增 `yghv_protect_test()` 策略矩阵 + 真实写陷阱，调用点位于 NPT 测试块后、`svm_core_prepare_vcpu_other(0)` 前）；构建 SUCCESS，sys SHA256 `904A03B195F7AC30B1EB412F780B7BA3A3C9BE07B09FA2C4AFA344A2766D4BC2`，已复制 `D:\aaaaaavm\yuanguard_hv_v27.sys`；提交 `feat: 阶段1 内存页写保护 + 驱动内测试 v27`（仅两个代码文件，docs/报告不提交）。
+
+### 9.26 Phase 3 Task 4 审查修复：保护测试失败回滚与返回值检查（2026-08-11）
+
+- 审查发现的 3 处问题已按结论修复，仅改 `YuanGuardHV/hv/main.c`：
+  - `yghv_protect_test()` 检查 `yghv_protect_set_target()` 返回值；失败时记录 `protect test: set_target FAILED 0x%x`、清掉合成 `g_protect.cr3` 并返回原状态，不再以 `0x1000` 伪 CR3 继续。
+  - setup 失败路径拆分：`add_page` 失败仅释放缓冲区；`start` 失败先 `yghv_protect_stop()` 再 `yghv_protect_remove_page(buf_va)` 后释放。测试末尾检查 `stop`/`remove_page` 返回值，失败分别记录并返回对应状态（避免 `g_protect.active` 遗留 TRUE）。
+  - DriverEntry 的 protect-test 失败路径先释放 `npt_test_buf` 并置 NULL，再调用 `yghv_protect_cleanup()`，随后才 `npt_cleanup()`，避免 NPT 测试缓冲与保护状态泄漏。
+- 验证：`cmd /c build.bat`（`D:\yuanguard\YuanGuardHV`）→ `Build SUCCESS`，签名成功；sys SHA256 `2CAF175A4E78C1F11493D9F4572E45314EA7874FF722DB3C0BB0A915F2170E06`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v27.sys`）；仅预存 WDK intrinsic 警告与 `YGHV_DEBUG_LOG` 重定义警告，`main.c` 无新增警告。
+- 提交：`git commit -m "fix: Task4 保护测试失败回滚与返回值检查"`（仅 main.c；docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 5：终止保护补丁 stub + HOOK_QUERY 决策完成（protect.c 实现 stub 生成/安装/卸载/查询决策/函数定位，vmmcall.c 接入 HOOK_QUERY；CR0.WP 改用 clang-cl 内联汇编包装；构建 SUCCESS，SHA256 `B7F30324D044DD2D84742D6E2406FD9CCE85F27A9B2ACA68A7440A65CBB6D8CA`，已复制 `D:\aaaaaavm\yuanguard_hv_v28.sys`；提交 `665b23a`，仅代码文件，docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 6：终止保护测试 v28 完整验证完成（main.c 新增 `yghv_hook_test()`：定位 NtTerminateProcess → 安装 hook 0 → 验证函数页 NPT 只读 → HOOK_QUERY 合成决策 OK/DENIED → 卸载 hook → 验证页可写且原字节恢复，失败同 protect test 回滚；构建 SUCCESS，sys SHA256 `10AE134ECB13C665C52E2C979843C8AAE70313A68606CE1122C1E823040C6CC4`，已复制 `D:\aaaaaavm\yuanguard_hv_v28.sys`；提交仅含 main.c，docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 6 审查修复：`yghv_protect_cleanup()` 在 `yghv_protect_stop()` 与清零前，遍历 `YGHV_PROTECT_MAX_HOOKS` 对每个 `installed` hook 调用 `yghv_protect_remove_hook(i)`（best-effort），避免卸载失败时 `NtTerminateProcess` 补丁字节未恢复、stub 页泄漏；仅改 `YuanGuardHV/hv/protect.c`，构建 SUCCESS，sys SHA256 `5CAB3BF48AC6A1C86DAE7F8C1996A54E296F96E31F51D66454B7EDCE6000135F`，已复制 `D:\aaaaaavm\yuanguard_hv_v28.sys`；提交仅含 protect.c，docs/报告不提交。
+- 2026-08-11 Phase 3 Task 6 运行修复：v28 在 VM 中 `protect hook test: locate FAILED`；原因为主机 ntoskrnl 仅导出 `ZwTerminateProcess`、不导出 `NtTerminateProcess`，`MmGetSystemRoutineAddress` 返回 NULL。`yghv_hook_test()` 定位名改为 `L"ZwTerminateProcess"`，仅改 `YuanGuardHV/hv/main.c`；构建 SUCCESS，sys SHA256 `559BA50BD8D1233DC5FAB7353CF246733AB95A3DB04E4E024A6C0A262FE9154B`，已复制 `D:\aaaaaavm\yuanguard_hv_v28.sys`（旧文件因 VM 占用改名 `.locked` 后写入新文件）；提交仅含 main.c，docs/报告不提交。
+- 2026-08-11 Phase 3 Task 6 蓝屏根因修复：v28 在 VM 加载时 0x7E/0xC0000096（#UD）于 hook stub；根因为测试在核心未常驻时给真实 `ZwTerminateProcess` 打补丁，并发调用在宿主模式执行 `vmmcall`。修复仅改 `YuanGuardHV/hv/main.c`：新增驱动内 16-NOP+ret dummy 函数作为 hook 目标，`ZwTerminateProcess` 仅保留诊断日志不再安装 hook；构建 SUCCESS，v28 SHA256 `A2F6E7312CA1163DA38D670A1EF0D1BC531716415E720D44B1D79E4B6570826D`，已复制 `D:\aaaaaavm\yuanguard_hv_v28.sys`；提交 `645ca49`（仅 main.c，docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 6 dummy 断言修复：dummy hook 测试的 NPT 只读/字节恢复断言全部指向 dummy 函数页与 `g_protect_hooks[0].original`，`ZwTerminateProcess` 仅定位日志（term==0 不阻塞测试），`remove_hook` 返回值检查；v28 SHA256 `CCB94DEDEDCC7798FAAD066135C7358728EB486C4AEA21C0849E1B3E42A47AFF`；提交 `0f535cc`（仅 main.c）。

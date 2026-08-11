@@ -44,6 +44,11 @@ NTSTATUS yghv_protect_init(void) {
 }
 
 void yghv_protect_cleanup(void) {
+    uint32_t i;
+    for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
+        if (g_protect_hooks[i].installed)
+            yghv_protect_remove_hook(i);
+    }
     yghv_protect_stop();
     if (g_protect.process) {
         ObDereferenceObject(g_protect.process);
@@ -191,4 +196,196 @@ NTSTATUS yghv_protect_stop(void) {
         return STATUS_UNSUCCESSFUL;
     g_protect.active = FALSE;
     return STATUS_SUCCESS;
+}
+
+static uint8_t *g_hook_stub_pages[YGHV_PROTECT_MAX_HOOKS];
+
+/* clang-cl exposes no __readcr0/__writecr0 intrinsics on this toolchain. */
+static uint64_t yghv_read_cr0(void) {
+    uint64_t v;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(v));
+    return v;
+}
+static void yghv_write_cr0(uint64_t v) {
+    __asm__ volatile("mov %0, %%cr0" :: "r"(v) : "memory");
+}
+
+static void yghv_emit_u8(uint8_t *p, uint8_t v) { *p = v; }
+static void yghv_emit_u64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (i * 8));
+}
+static void yghv_emit_rel32(uint8_t *p, uint64_t from, uint64_t to) {
+    long long d = (long long)(to - (from + 5));
+    p[0] = 0xE9;
+    for (int i = 0; i < 4; i++) p[1 + i] = (uint8_t)((uint64_t)d >> (i * 8));
+}
+static void yghv_emit_abs_jmp16(uint8_t *p, uint64_t target) {
+    p[0] = 0x49; p[1] = 0xBB;                  /* movabs r11, imm64 */
+    yghv_emit_u64(p + 2, target);
+    p[10] = 0x41; p[11] = 0xFF; p[12] = 0xE3;  /* jmp r11 */
+    p[13] = 0x90; p[14] = 0x90; p[15] = 0x90;  /* nop padding to 16 bytes */
+}
+
+NTSTATUS yghv_protect_install_hook(uint8_t hook_id, uint64_t func_va) {
+    uint8_t *stub;
+    uint8_t patch[YGHV_PROTECT_PATCH_LEN];
+    uint64_t func_pa, page_va, page_pa;
+    uint8_t *orig;
+    yghv_protect_page_t *pp;
+    yghv_protect_hook_t *h;
+    NTSTATUS st;
+
+    if (hook_id >= YGHV_PROTECT_MAX_HOOKS) return STATUS_INVALID_PARAMETER;
+    h = &g_protect_hooks[hook_id];
+    if (h->installed) return STATUS_ALREADY_COMMITTED;
+
+    func_pa = MmGetPhysicalAddress((PVOID)func_va).QuadPart;
+    page_va = func_va & ~(HV_PAGE_SIZE - 1);
+    page_pa = MmGetPhysicalAddress((PVOID)page_va).QuadPart;
+    RtlCopyMemory(h->original, (void *)func_va, YGHV_PROTECT_PATCH_LEN);
+    h->func_va = func_va;
+    h->func_pa = func_pa;
+    h->hook_id = hook_id;
+
+    stub = (uint8_t *)ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE,
+        YGHV_TAG);
+    if (!stub) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(stub, HV_PAGE_SIZE);
+    g_hook_stub_pages[hook_id] = stub;
+
+    /* entry: push rax/rcx/rbx, mov rbx,hook_id, movabs rcx,cookie,
+       mov rax,HOOK_QUERY, vmmcall, test rax,rax, jnz deny */
+    uint8_t *p = stub;
+    p[0]=0x50; p[1]=0x51; p[2]=0x53;               /* push rax,rcx,rbx */
+    p[3]=0x48; p[4]=0xC7; p[5]=0xC3;               /* mov rbx, imm32 */
+    p[6]=hook_id; p[7]=0; p[8]=0; p[9]=0;
+    p[10]=0x48; p[11]=0xB9;                        /* movabs rcx, imm64 */
+    yghv_emit_u64(p+12, g_vmmcall_auth_cookie);
+    p[20]=0x48; p[21]=0xB8;                        /* movabs rax, HOOK_QUERY */
+    yghv_emit_u64(p+22, YGHV_CMD_HOOK_QUERY);
+    p[30]=0x0F; p[31]=0x01; p[32]=0xD9;            /* vmmcall */
+    p[33]=0x48; p[34]=0x85; p[35]=0xC0;            /* test rax,rax */
+    p[36]=0x75; p[37]=0x08;                        /* jnz +8 -> deny at 0x2E */
+    p[38]=0x5B; p[39]=0x59; p[40]=0x58;            /* pop rbx,rcx,rax */
+    p[41]=0xE9;                                    /* jmp rel32 -> original slot */
+    /* rel32 patched below */
+    p[46]=0x5B; p[47]=0x59; p[48]=0x58;            /* deny: pop rbx,rcx,rax */
+    p[49]=0x48; p[50]=0xB8;                        /* movabs rax, STATUS_ACCESS_DENIED */
+    yghv_emit_u64(p+51, 0xC0000022ULL);
+    p[59]=0xC3;                                    /* ret */
+
+    /* original slot at offset 0x40 */
+    orig = stub + 0x40;
+    RtlCopyMemory(orig, h->original, YGHV_PROTECT_PATCH_LEN);
+    /* jump back to func_va+16 after original bytes */
+    orig[0x10] = 0x49; orig[0x11] = 0xBB;          /* movabs r11, imm64 */
+    yghv_emit_u64(orig + 0x12, func_va + YGHV_PROTECT_PATCH_LEN);
+    orig[0x1A] = 0x41; orig[0x1B] = 0xFF; orig[0x1C] = 0xE3;  /* jmp r11 */
+
+    yghv_emit_rel32(p + 41, (uint64_t)(p + 41), (uint64_t)orig);
+
+    /* patch function entry: 16-byte absolute jump -> stub */
+    yghv_emit_abs_jmp16(patch, (uint64_t)stub);
+    uint64_t old_cr0 = yghv_read_cr0();
+    yghv_write_cr0(old_cr0 & ~(1ULL << 16));       /* clear CR0.WP */
+    RtlCopyMemory((void *)func_va, patch, YGHV_PROTECT_PATCH_LEN);
+    yghv_write_cr0(old_cr0);
+
+    /* write-protect the function's page in NPT */
+    st = npt_split_2mb_to_4kb(&g_npt, page_pa);
+    if (st) {
+        LOG_ERROR("protect hook %u: split function page failed 0x%x",
+            hook_id, st);
+        goto fail;
+    }
+    st = npt_set_page_perm(&g_npt, page_pa, NPT_PERM_PRESENT);
+    if (st) {
+        LOG_ERROR("protect hook %u: set function page perm failed 0x%x",
+            hook_id, st);
+        goto fail;
+    }
+
+    /* route writes through the Task 4 NPF policy and arm the page */
+    st = yghv_protect_add_page(h->func_va);
+    if (!NT_SUCCESS(st)) {
+        LOG_ERROR("protect hook %u: add function page failed 0x%x",
+            hook_id, st);
+        goto fail;
+    }
+    pp = yghv_protect_find_page(page_pa);
+    if (!pp) {
+        LOG_ERROR("protect hook %u: function page missing from table",
+            hook_id);
+        yghv_protect_remove_page(h->func_va);
+        st = STATUS_UNSUCCESSFUL;
+        goto fail;
+    }
+    st = yghv_protect_arm_page(pp);
+    if (st) {
+        LOG_ERROR("protect hook %u: arm function page failed 0x%x",
+            hook_id, st);
+        yghv_protect_remove_page(h->func_va);
+        goto fail;
+    }
+
+    h->installed = 1;
+    LOG_ERROR("protect hook %u installed: va=0x%llx pa=0x%llx", hook_id, func_va, func_pa);
+    return STATUS_SUCCESS;
+
+fail:
+    npt_set_page_perm(&g_npt, page_pa, NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+    old_cr0 = yghv_read_cr0();
+    yghv_write_cr0(old_cr0 & ~(1ULL << 16));
+    RtlCopyMemory((void *)func_va, h->original, YGHV_PROTECT_PATCH_LEN);
+    yghv_write_cr0(old_cr0);
+    if (g_hook_stub_pages[hook_id]) {
+        ExFreePoolWithTag(g_hook_stub_pages[hook_id], YGHV_TAG);
+        g_hook_stub_pages[hook_id] = NULL;
+    }
+    return st;
+}
+
+NTSTATUS yghv_protect_remove_hook(uint8_t hook_id) {
+    yghv_protect_hook_t *h;
+    NTSTATUS st;
+    if (hook_id >= YGHV_PROTECT_MAX_HOOKS) return STATUS_INVALID_PARAMETER;
+    h = &g_protect_hooks[hook_id];
+    if (!h->installed) return STATUS_NOT_FOUND;
+
+    /* remove the page from the NPF policy and restore NPT writable first */
+    st = yghv_protect_remove_page(h->func_va);
+    if (!NT_SUCCESS(st)) {
+        LOG_ERROR("protect remove hook %u: remove_page failed 0x%x",
+            hook_id, st);
+        return st;
+    }
+
+    uint64_t old_cr0 = yghv_read_cr0();
+    yghv_write_cr0(old_cr0 & ~(1ULL << 16));
+    RtlCopyMemory((void *)h->func_va, h->original, YGHV_PROTECT_PATCH_LEN);
+    yghv_write_cr0(old_cr0);
+    if (g_hook_stub_pages[hook_id]) {
+        ExFreePoolWithTag(g_hook_stub_pages[hook_id], YGHV_TAG);
+        g_hook_stub_pages[hook_id] = NULL;
+    }
+    h->installed = 0;
+    LOG_ERROR("protect hook %u removed", hook_id);
+    return STATUS_SUCCESS;
+}
+
+uint64_t yghv_protect_on_hook_query(uint8_t hook_id, uint64_t accessor_cr3) {
+    if (hook_id >= YGHV_PROTECT_MAX_HOOKS || !g_protect_hooks[hook_id].installed)
+        return YGHV_STATUS_INVALID;
+    if (yghv_protect_is_target_cr3(accessor_cr3))
+        return YGHV_STATUS_OK;
+    LOG_ERROR("protect hook %u denied cr3=0x%llx", hook_id, accessor_cr3);
+    return YGHV_STATUS_DENIED;
+}
+
+uint64_t yghv_protect_find_func_pattern(PCWSTR name_hint, uint8_t *pat, SIZE_T pat_len) {
+    UNICODE_STRING name;
+    (void)pat; (void)pat_len;
+    if (!name_hint) return 0;
+    RtlInitUnicodeString(&name, name_hint);
+    return (uint64_t)MmGetSystemRoutineAddress(&name);
 }
