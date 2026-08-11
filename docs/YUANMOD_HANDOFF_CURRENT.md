@@ -16,7 +16,8 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | Phase 2b NPT identity-map + NPF | 完成：16GB identity map + NPF 权限注入验证通过 |
 | Phase 2c 多核 DPC | 完成：每核系统线程，双核 10000 轮心跳稳定 |
 | Phase 2d 物理机验证 | 未完成 |
-| Phase 3+ 隐形/保护/Java 层 | 未开始 |
+| Phase 3 保护一版（v27-v31） | 完成：内存写/终止/句柄/常驻全部 VM 验证，已合并 main（`bf67ebc`） |
+| Phase 3 隐形/Java/真实目标接入 | 未开始（下一阶段） |
 | git 版本控制 | 本次初始化完成 |
 | 构建基线 | 成功，见第 5 节 |
 | VM+KD 调试通道 | 可用：官方镜像 VM + 串口命名管道 |
@@ -86,6 +87,14 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | 2026-08-09 | build.bat 失败只记录不擅自修改 | 铁律 1 要求代码改动先确认 | 修复方案待用户确认后执行 |
 | 2026-08-09 | 用户确认后修复 build.bat 并重跑基线 | 脚本路径含括号/空格导致无法编译 | 构建成功，sys 已签名，哈希见第 5 节 |
 | 2026-08-11 | Task 5 review 修复：stub 换可执行 NonPagedPool、入口改 16B 绝对跳转、函数页先 split 再置只读并纳入 NPF 写策略 | 评审发现 4 项问题，按反馈最小修复 | 仅改 `protect.c`；构建成功，v28 SHA256 `AC05BC52...3447EF` |
+| 2026-08-11 | 用户确认下一步第 1 项：内核控制设备 + IOCTL 配置通道（v32） | 常驻基架已有 VMMCALL 协议但无用户态传输通道 | 新增设备对象/IOCTL/测试工具；跨核加锁、进程生命周期、hook 加固、CPL/CR3 认证不在本次范围 |
+| 2026-08-11 | 用户确认第 2 项：常驻模式接入真实受保护页与真实 hook，stub 在 resident guest 中跑 allow/deny | 常驻基架仍为空转，hook stub 未在 guest 中执行 | 新增一次性 hook guest 测试 + CPU0 workload 常驻；仅 CPU0 访问受保护页避免跨核竞态（加锁仍留第 3 项） |
+| 2026-08-11 | 用户确认第 3 项：NPT 共享状态加锁（g_protect/g_protect_hooks 跨 VCPU 保护）v34 | `npt_split_2mb_to_4kb` 用 `MmAllocateContiguousMemory` 只能 PASSIVE，自旋锁不可用 | `protect.c` 用 `FAST_MUTEX` 串行化共享状态与 NPT 权限修改；NPF/#DB 改走 on_npf_write/rearm 定点重锁；GET_STATE/HEARTBEAT 改快照 API |
+| 2026-08-11 | 用户确认第 4 项：目标进程生命周期（EPROCESS 校验、退出自动 disarm、PID 复用防护）v35 | 当前 set_target 无退出监控，目标退出后页仍武装、CR3 可能被复用 | `PsSetCreateProcessNotifyRoutineEx` 退出回调按 EPROCESS 身份清除；`g_persistent_mode` 让 auto-disarm 不退出 resident；新增 exit-test 工具验证 |
+| 2026-08-11 | 用户确认第 4 项改用 v36 轮询方案 | VM 的 ntoskrnl 对测试签名驱动调用 `PsSetCreateProcessNotifyRoutine`/`Ex` 都返回 0xC000007A 且残留回调，两次 0xCE | 删除进程通知注册；HEARTBEAT 每 10000 次退出用 `PsGetProcessExitTime`（MmGetSystemRoutineAddress 动态解析）轮询目标退出，命中则自动 disarm |
+| 2026-08-11 | 用户确认第 5 项 hook 加固 v38：页边界/指令边界校验 + 跨核 rendezvous | 现有 install_hook 直接覆盖 16 字节，无边界校验；运行时 hook 无跨核保护 | install_hook 增加边界校验；resident 循环协作暂停（pause_requested/ack + 事件）后写入补丁；新增负向测试与运行时 rendezvous 测试线程 |
+| 2026-08-11 | 用户确认第 6 项控制面安全 v39：管理命令限制调用方 CPL/CR3 | IOCTL 设备 FILE_ANY_ACCESS、任意进程可下发；VMMCALL 仅 cookie 认证 | IOCTL 句柄级绑定打开者 EPROCESS+CR3；VMMCALL 管理命令增加 cpl==0 && cr3==g_control_cr3 |
+| 2026-08-11 | 用户确认隐形基础 v40：resident guest 的 CPUID 隐身 | `svm_emulate_cpuid` 是死代码（未开 CPUID 拦截） | svm_prepare_vcpu 开 INTERCEPT_CPUID；新增 cpuid guest 测试 0x40000000 段清 0、0x80000001 清 SVM bit、0x8000000A 清 0 |
 
 ## 7. 变更日志
 
@@ -97,6 +106,14 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | 2026-08-09 | 仓库 | git init + 首次提交 | git log |
 | 2026-08-09 | `YuanGuardHV/build.bat` | for 块改 `call :compile` 子程序；INCLUDES/LIBPATH 路径加引号 | 构建成功并签名 |
 | 2026-08-09 | `YuanGuardHV/svm_trampoline.asm` | 移除 clang 生成的中间汇编并加入 .gitignore | git 状态干净 |
+| 2026-08-11 | `YuanGuardHV/hv/{common/control_ioctl.h,common/control_device.h,control_device.c}`、`hv/main.c`、`build.bat`、`tools/yghv_ctl.ps1` | Phase 3 下一步 Task A：IOCTL 控制设备配置通道 v32 | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | `YuanGuardHV/hv/{svm_trampoline.S,main.c,vmmcall.c}` | Phase 3 下一步 Task B：常驻模式接入真实受保护页与真实 hook v33 | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | `YuanGuardHV/hv/{protect.c,vmexit.c,vmmcall.c,control_device.c,main.c,common/svm_vcpu.h,common/protect.h}`、`tools/yghv_ctl.ps1` | Phase 3 下一步 Task C：NPT 共享状态加锁 v34 | 构建 SUCCESS + VM 验证通过（含并发 selftest） |
+| 2026-08-11 | `YuanGuardHV/hv/{protect.c,main.c,vmmcall.c,common/protect.h}`、`tools/yghv_ctl.ps1` | Phase 3 下一步 Task D：目标进程生命周期（v35-v37，最终为 KeWaitForSingleObject 轮询判活） | 构建 SUCCESS + VM 验证通过（selftest + exit-test） |
+| 2026-08-11 | `YuanGuardHV/hv/{protect.c,main.c,svm_core.c,common/svm_vcpu.h,common/protect.h}` | Phase 3 下一步 Task E：hook 加固（页/指令边界校验 + 跨核 rendezvous）v38 | 构建 SUCCESS + VM 验证通过（boundary + rendezvous + selftest/exit-test） |
+| 2026-08-11 | `YuanGuardHV/hv/{control_device.c,vmmcall.c,main.c,common/control_plane.h}` | Phase 3 下一步 Task F：控制面安全（CPL/CR3）v39 | 构建 SUCCESS + VM 验证通过（selftest/exit-test 回归，无 unauthorized 拒绝） |
+| 2026-08-11 | `YuanGuardHV/hv/{svm_core.c,svm_trampoline.S,main.c}` | Phase 3 下一步 Task G：隐形基础（CPUID 隐身）v40 | 构建 SUCCESS + VM 验证通过（cpuid stealth PASS） |
+| 2026-08-11 | `YuanGuardHV/hv/{vmexit.c,svm_trampoline.S,main.c}` | Phase 3 下一步 Task G 扩展：resident guest 隐身矩阵（leaf1 hypervisor bit）v41 | 构建 SUCCESS + VM 验证通过 |
 | 2026-08-09 | `D:\vmware\Windows 11 x64*`（38 文件） | 用户确认删除 Win11 VM；因环境策略拦截 `Remove-Item`，改用 `Move-Item` 移入 `D:\vmware\_win11_trash` | 原路径 0 个匹配文件 |
 | 2026-08-09 | `%APPDATA%\VMware\inventory.vmls` | 备份为 `.bak-20260809` 后移除 Win11 条目，仅保留 Windows 10 x64 | 清单读取核对通过 |
 | 2026-08-09 | 系统 WiFi 适配器 `WLAN` | 按用户要求禁用（`Disable-NetAdapter`） | 状态 Disabled |
@@ -447,3 +464,102 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - 验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功；新 v30 SHA256 `10D07DB871130E047AFACEB700F90E18434F0D2F9ED4F5E02669874015609B87`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。残余风险：`svm_core_enter_resident_current`（svm_core.c，范围外）无条件重写 ACTIVE，若 VM 卸载测试出现挂起需保留 STOPPING 标记。
 - 2026-08-11 Phase 3 Task 8 启动/停止竞态修复：仅改 `YuanGuardHV/hv/svm_core.c`，在 `svm_core_enter_resident_current()` 的 VCPU 空检查后若 `resident_state == SVM_RESIDENT_STOPPING` 则置 `SVM_RESIDENT_STOPPED` 并直接返回，不再进入 VMRUN 循环，避免 `svm_core_wait_all_stopped()` 在卸载时挂起；验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功，新 v30 SHA256 `150FDBA1F2094B79EFC9A0ABCE332921ACD3D0C268C2F00C085036F8E2E126EF`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
 - 2026-08-11 Phase 3 Task 8 复审修复：resident 状态原子化 + IPI 重准备 + 失败路径先等 ready（`svm_core.c` 的 `svm_core_stop_all_residents()` 用 `InterlockedExchange` 对所有已分配 VCPU 置 STOPPING，`svm_core_enter_resident_current()` 与 `multi_core.c` 的 resident 线程用 CAS 完成 OFF→ACTIVE，CAS 见 STOPPING 即置 STOPPED 退出；`main.c` 常驻重准备改 `KeIpiGenericCall(svm_core_ipi_prepare_vcpu, 0)` 每核保存自己的 MSR_VM_HSAVE/EFER，失败路径先 `svm_core_wait_remote_ready(online)` 再 stop/join）；验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功，新 v30 SHA256 `F4096564DC2E6F7CEDAED5D688D10805FB9CA97D451C5C2D4ECE9851CFDA867C`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
+- 2026-08-11 Phase 3 最终修复 v31 VM 验证通过：`protect test: real write PASS` → 第二次写再次 NPF → `protect test: real write #2 PASS`（TLB 刷新生效）；hook 0/1 PASS；`persistent protect mode active: 2 cores`，常驻心跳 621 万次以上；`unload_driver.ps1` 干净卸载回 `STOPPED`；无蓝屏。v31 SHA256 `2905F527236C544F3BAD25478ED9E43BB87B9FC5E9CE4968E22D70EFD09DE64A`（提交 `c5fee91`，含 TLB 刷新 + rearm 全页重锁 + 二次写测试）。
+
+### 9.27 Phase 3 下一步 Task A：IOCTL 控制设备配置通道（2026-08-11）
+
+- 用户确认方案：新增内核控制设备 `\Device\YuanGuardHV`（符号链接 `\\.\YuanGuardHV`）+ METHOD_BUFFERED IOCTL，映射现有 protect API：SET_TARGET/ADD_PAGE/REMOVE_PAGE/START_PROTECT/STOP_PROTECT/GET_STATE；新增 PowerShell 客户端 `YuanGuardHV\tools\yghv_ctl.ps1` 做外部下发与 selftest。
+- 范围限定：本次只做配置通道；跨核加锁（下一步第 3 项）、目标进程生命周期（第 4 项）、hook 加固（第 5 项）、控制面 CPL/CR3 认证（第 6 项）不在本次范围，IOCTL 当前为 `FILE_ANY_ACCESS`，安全项留待后续。
+- 实现：
+  - 新增 `YuanGuardHV/hv/common/control_ioctl.h`：设备类型 `0x5947`，IOCTL 0x800-0x805，固定输入/输出结构体。
+  - 新增 `YuanGuardHV/hv/common/control_device.h`：设备 init/cleanup 声明。
+  - 新增 `YuanGuardHV/hv/control_device.c`：`IoCreateDevice` + `IoCreateSymbolicLink` + IRP_MJ_CREATE/CLOSE/DEVICE_CONTROL 分发，buffered IO，未知命令返回 `STATUS_INVALID_DEVICE_REQUEST`。
+  - `YuanGuardHV/hv/main.c`：常驻准备完成后、启动 persistent residents 前创建设备；persistent 启动失败路径与 DriverUnload 删除设备。
+  - `YuanGuardHV/build.bat`：`control_device` 加入编译循环与链接列表。
+- 新增 `YuanGuardHV/tools/yghv_ctl.ps1`：`state / set-target / add-page / remove-page / start / stop / selftest`；selftest 用当前进程 PID + 固定 4KB pinned 缓冲区走完整链路。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v32 SHA256 `C73AD89346055559A0C7BCA9C3B9766E90616E57383DE6A93768AC780540D8D9`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v32.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v32.sys` 与 `D:\aaaaaavm\yghv_ctl.ps1`。仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`control_device.c`/`main.c` 无新增警告。构建中修复：`control_ioctl.h` 显式 `#include <winioctl.h>` 被 clang-cl 解析到 10.0.26100 um 头导致 `DWORD` 未定义，改为自包含 `YGHV_CTL_CODE` 宏。
+- 宿主侧脚本冒烟：`yghv_ctl.ps1 state` 正确返回 `CreateFile \\.\YuanGuardHV failed, Win32 error 0x00000002`（驱动未加载时的预期路径）；期间修复客户端把 `INVALID_HANDLE_VALUE(-1)` 当成功句柄的检查，已改为同时比对 `IntPtr.Zero` 与 `IntPtr(-1)`。
+- 验证（2026-08-11，VM 双核）：`sc start yuanguard` → RUNNING；`yghv_ctl.ps1 selftest` → `pid=3456 buf_va=0x112142575C8`、`set-target/add-page/start OK`、`state active=1 page_count=1`、`user write/read OK`、`selftest: PASS`；KD 日志确认 `persistent protect mode active: 2 cores`、`protect target: pid=3456 cr3=0x186dfe000`、`protect add_page: va=0x112142575c8 gpa=0x1417fb000`、`protect start: 1 pages armed`、常驻心跳滚动至 20 万+；`unload_driver.ps1` 干净卸载回 `STOPPED`，无蓝屏。
+- 结论：IOCTL 配置通道（外部 SET_TARGET/ADD_PAGE/START/GET_STATE/STOP/REMOVE）在常驻模式下可用，真实用户页 NPT arm/disarm 生效；真实写入被 resident guest NPF 拦截的 allow/deny 路径仍属下一步（第 2 项）。
+
+### 9.28 Phase 3 下一步 Task B：常驻模式接入真实受保护页与真实 hook（2026-08-11）
+
+- 用户确认方案，实现：
+  - `YuanGuardHV/hv/svm_trampoline.S` 新增 `svm_trampoline_test_hook_guest`（`call rsi` → `mov rdx,rax` 捕获 stub 返回 → STOP_INTERNAL）与 `svm_trampoline_test_resident_guest`（`rdi!=0` 时写受保护页、`rsi!=0` 时调用已 hook 的 dummy 并把结果存 rdx、然后 HEARTBEAT 循环）。
+  - `YuanGuardHV/hv/main.c` 新增 `yghv_hook_resident_test()`：System 目标 + dummy hook，CPU0 resident guest 跑 allow（guest CR3=目标 CR3，期望 `rdx==0`）与 deny（guest CR3 保持有效，临时把 `g_protect.cr3` 偏移 0x1000 造成不匹配，期望 `rdx==0xC0000022`），跑完恢复并卸载 hook。
+  - 常驻接入用 `YGHV_RESIDENT_WORKLOAD_TEST 1` 宏包住：持久化前配置 System 目标 + 驱动内 4KB 测试页 + dummy hook，再 `yghv_protect_start()`；CPU0 用 workload guest 常驻，其余核保持心跳；`vmmcall.c` HEARTBEAT 分支按 `g_protect` 刷新 `rdi/rsi`（仅当 guest CR3==目标时给 workload 值，否则给 0，保证外来目标下安全空转），每 10000 次退出日志 workload 状态与最后结果。
+  - 清理：新增测试页在 DriverUnload 与相关失败路径释放；hook/页仍由 `yghv_protect_cleanup()` 统一清理。
+- 范围：仅 CPU0 访问受保护页，避免两核同时 disarm/rearm 同一页的跨核竞态；跨核加锁（第 3 项）与真实系统函数 hook（继续用驱动内 dummy）不在本次范围。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v33 SHA256 `17E5F0BED100C9862476F7C45F85823B25BF6B7F1C190D36ADA336692BF3FE14`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v33.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v33.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`main.c`/`vmmcall.c`/`svm_trampoline.S` 无新增告警。
+- 验证（2026-08-11，VM 双核）：`sc start yuanguard` → RUNNING；KD 日志 `hook resident test: allow rdx=0x0`、`hook resident test: deny rdx=0xc0000022`、`hook resident test: PASS`；`protect start: 2 pages armed`（workload 页 + hook 函数页）；`persistent protect mode active: 2 cores`；CPU0 workload 心跳滚动至 871 万次以上，日志 `heartbeat protect exits=... core=0 page=0xffffa4004f45c000 hook=0xfffff8049e832e00 last=0x0`，并出现 workload 页 NPF 放行 `protect: ring0 write allowed gpa=0xbf791000`；卸载时 `protect hook 0 removed`，服务回 `STOPPED`，无蓝屏。
+- 结论：常驻模式已接入真实受保护页与驱动内 dummy hook；hook stub 在 resident guest 中 allow/deny 两路径均验证通过，NPF 写保护放行→#DB 重锁在常驻 workload 中持续工作。
+
+### 9.29 Phase 3 下一步 Task C：NPT 共享状态加锁（2026-08-11）
+
+- 用户确认方案：
+  - `protect.c` 新增 `FAST_MUTEX g_protect_lock`（`ExInitializeFastMutex`），串行保护 `g_protect`、`g_protect_hooks` 及与其绑定的 NPT 权限修改（split/perm/arm/disarm）。原因是 `npt_split_2mb_to_4kb` 内部用 `MmAllocateContiguousMemory`（只能 PASSIVE_LEVEL），不能用在 DISPATCH_LEVEL 的自旋锁；现有所有访问点（resident exit handler、IOCTL、测试）均在 PASSIVE_LEVEL。
+  - protect.c 重构为“取锁 → 内部 `_locked` 实现 → 放锁”；`set_target` 的 `PsLookupProcessByProcessId` 放锁外，进程引用替换与 CR3 提交在锁内。
+  - 新增 `yghv_protect_on_npf_write(vcpu, gpa)`（锁内 find+is_target+disarm，返回 ALLOW/DENY/NONE，记录 `vcpu->rearm_gpa`）、`yghv_protect_rearm(vcpu)`（只重锁 `rearm_gpa` 页，`active==FALSE` 跳过，替代“重锁全部未武装页”）、`yghv_protect_get_state()` / `yghv_protect_get_heartbeat()` 快照 API。
+  - `vmexit.c` NPF 写决策走 `yghv_protect_on_npf_write`，#DB 重锁走 `yghv_protect_rearm`；`vmmcall.c`/`control_device.c` GET_STATE 与 HEARTBEAT 改快照 API；`svm_vcpu.h` 新增 `rearm_gpa`；`main.c` DriverEntry 早段调 `yghv_protect_init()`。
+  - 行为变化：disarm 失败时 NPF 走 DENY（注入 #PF）而不是原“不推进 RIP 直接重执行”的潜在死循环；测试中直接写 `g_protect.cr3` 的临时 hack 仍只在单线程测试期发生。
+- 范围：只做共享状态串行化与 rearm 定点化；hook 加固、进程生命周期、控制面认证不在本次范围。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v34 SHA256 `904676893913CED8A99145528A4F2D576DC931475CF691F8429E2EF84634FC84`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v34.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v34.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`protect.c`/`vmexit.c`/`vmmcall.c`/`control_device.c`/`main.c`/`svm_vcpu.h` 无新增告警。
+- 验证（2026-08-11，VM 双核）：`sc start yuanguard` → RUNNING；`hook resident test: allow rdx=0x0`、`deny rdx=0xc0000022`、`PASS`；`protect start: 2 pages armed`；CPU0 workload 心跳滚动 20 万+（`page=0xffffa400536f0000 hook=0xfffff8049e842ce0 last=0x0`）且 `protect: ring0 write allowed` 持续出现；并发运行 `yghv_ctl.ps1 selftest` 时 `set-target/add-page/start` 全部成功，加锁后状态一致（`active=1 pid=4956 page_count=3`，含基架 2 内部页 + 新增 1 页）；切换目标到 PowerShell 后 workload 安全变空转（`page=0x0 hook=0x0`，`last=0xc0000022` 为切换瞬间旧 rsi 调用的正确 DENY 结果）；卸载回 `STOPPED`，无蓝屏。
+- 发现并修复：selftest 原先断言 `page_count==1`，与常驻基架默认 2 个内部页（workload 页 + hook 函数页）冲突导致 `state mismatch after start`；已把 selftest 改为“基线页数 + 1”比较（读取起始 page_count 作为 baseline），并增加 add-page 注册校验。仅改 `tools/yghv_ctl.ps1`，驱动代码无问题；待重跑 selftest 确认 PASS。
+- 验证补完（2026-08-11）：重载 v34 后 `sc start yuanguard` → RUNNING；`yghv_ctl.ps1 selftest` → `baseline page_count=2`、`set-target/add-page/start OK`、`user write/read OK`、`selftest: PASS`；卸载回 `STOPPED`，无蓝屏。结合上一轮日志，allow/deny PASS、workload 20 万+ 心跳、IOCTL 与常驻 VCPU 并发访问共享状态加锁生效。
+- 结论：第 3 项完成。`FAST_MUTEX` 串行化 `g_protect`/`g_protect_hooks` 与 NPT 权限修改，NPF/#DB 改走 `on_npf_write`/`rearm` 定点重锁（`active==FALSE` 跳过重锁），GET_STATE/HEARTBEAT 走快照 API；残余项为目标进程生命周期（第 4 项）与 hook 加固（第 5 项）。
+
+### 9.30 Phase 3 下一步 Task D：目标进程生命周期（2026-08-11）
+
+- 用户确认方案：
+  - `protect.c` 用 `PsSetCreateProcessNotifyRoutineEx` 注册退出回调（Ex 版回调带 `EPROCESS`，按对象身份比较）；新增 `yghv_protect_on_target_exit(process)`：锁内比较 `g_protect.process == process`，命中则 `stop_locked` disarm、卸载已装 hooks、清空 `pages/target`、释放 EPROCESS 引用，日志 `protect target exited: auto disarm`；新增 register/unregister 接口。
+  - `set_target` 增加 EPROCESS 基础校验：`pid != 0`、`PsGetProcessId(proc) == pid`、`cr3 != 0`（已有）；PID 复用防护 = 持有原 EPROCESS 引用 + 退出回调按对象身份清除，复用 PID 的新进程不会被当成旧目标。
+  - 常驻保活与保护状态解耦：新增 `g_persistent_mode`，HEARTBEAT 在 `active || persistent` 时保持 resident 循环；目标退出自动 disarm 后 resident 不退出，可重新 set-target/start。
+  - `main.c` persistent 启动前注册回调（并入现有失败回滚路径），`DriverUnload` 开头注销；`vmmcall.c` 心跳判断改 `active || persistent`；`yghv_ctl.ps1` 新增 `exit-test` 命令（起短暂子进程 → set-target → 等退出 → 轮询 GET_STATE 自动清空）。
+- 范围：不含 hook 加固（第 5 项）与控制面认证（第 6 项）。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；修正版 v35 SHA256 `F91A9A3469D3F009ACBC36D5DEE8ACC60CDB34D9FAFB221BF7185279C413045E`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v35.sys`，旧占用文件已改名 `.locked`），已复制 `D:\aaaaaavm\yuanguard_hv_v35.sys` 与 `D:\aaaaaavm\yghv_ctl.ps1`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`protect.c`/`main.c`/`vmmcall.c` 无新增告警。
+- 运行修复（2026-08-11）：VM 首次加载 v35 时 `sc start` 报 127（0xC000007A），KD 定位 `yghv_protect_register_lifecycle()` 返回 `STATUS_PROCEDURE_NOT_FOUND`；根因为 `PsSetCreateProcessNotifyRoutineEx` 要求调用模块带 `IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY`，当前测试签名驱动不满足。修复：改用 `PsSetCreateProcessNotifyRoutine`（无 FORCE_INTEGRITY 限制），回调按 PID 比较；由于驱动持有目标 EPROCESS 引用，PID 在引用释放前不会被复用，身份判定仍安全。仅改 `protect.c`/`protect.h`，构建后重测。
+- 蓝屏 0xCE 根因（2026-08-11）：第一版 v35（Ex API）的 `PsSetCreateProcessNotifyRoutineEx` 虽返回 `0xC000007A`，仍在进程通知链表残留指向已卸载驱动的回调；`sc.exe` 退出时 `nt!PspCallProcessNotifyRoutines` 跳到 `<Unloaded_yuanguard_hv.sys>+0x7400` → 页故障 → `DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS (0xCE)`。KD `!analyze -v` 栈确认。处置：`vmrun stop hard` + `vmrun start gui` + 重启 `kd_ctl.ps1` + `g` 放行，VM 已恢复；修复版 legacy 回调不存在该半注册状态。
+- 二次验证失败（2026-08-11）：换 legacy `PsSetCreateProcessNotifyRoutine` 后 VM 仍报 `0xC000007A` 并再次 0xCE（同一 `+0x7400` 回调地址）。KD 确认该 build 的 legacy/Ex 共用 `PspCreateProcessNotifyRoutine` 表且测试签名驱动下注册/反注册都失败，回调残留。KD 同时确认 `PsGetProcessExitTime` 导出存在、`_KPROCESS` 无 `State` 字段。
+- v36 方案（用户确认）：彻底删除进程通知注册（register/unregister/回调）；`protect.c` 用 `MmGetSystemRoutineAddress` 动态解析 `PsGetProcessExitTime`（缺失则禁用轮询并记日志）；`vmmcall.c` HEARTBEAT 每 10000 次退出调用 `yghv_protect_check_target_exited()`，退出时间非零则走现有 `yghv_protect_on_target_exit(pid)` 自动 disarm。保留 `set_target` 校验、`g_persistent_mode`、`exit-test`。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v36 SHA256 `22D4AD058B626A963E559438A6D76289F3B78AB430DAD4BB4454E97E692EAE06`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v36.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v36.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`protect.c`/`main.c`/`vmmcall.c` 无新增告警。
+- v36 验证（2026-08-11）：`sc start` RUNNING、`selftest PASS`、卸载干净、无蓝屏；但 `exit-test` 未自动清空（`active=0 pid=916 page_count=2`）。KD 日志无 “lifecycle 禁用” 告警，说明 `PsGetProcessExitTime` 解析成功却对已退出子进程返回 0，判活未生效。
+- v37 修复（用户确认）：判活原语改用 `KeWaitForSingleObject(g_protect.process, Executive, KernelMode, FALSE, 零超时)`，进程对象退出后变为 Signaled，返回 `STATUS_SUCCESS` 即判定退出；无新增内核导出依赖，轮询节奏不变。构建 SUCCESS，v37 SHA256 `2EA38EA2FF1833DF27C4D887D675D6F357CC71A168DF2E9724527E8EB66E8B47`，已复制 `D:\aaaaaavm\yuanguard_hv_v37.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
+- 验证（2026-08-11，VM 双核）：`sc start yuanguard` → RUNNING；`selftest: PASS`；`exit-test: PASS (active=0 pid=0 page_count=0)`（child pid=1692 退出后轮询自动 disarm）；KD 日志 `protect target: pid=1692 ...` → `protect target exited: auto disarm, pid cleared` → 心跳继续（`page=0x0 hook=0x0`）；`unload_driver.ps1` 干净卸载回 `STOPPED`，无蓝屏。
+- 结论：第 4 项完成。目标进程生命周期采用“持 EPROCESS 引用 + HEARTBEAT 轮询 KeWaitForSingleObject 判活 + 退出自动 disarm/清空目标与页表”，PID 复用防护靠引用期间 PID 不复用 + 退出即清空。残余项为 hook 加固（第 5 项）与控制面认证（第 6 项）。
+
+### 9.31 Phase 3 下一步 Task E：hook 加固（2026-08-11）
+
+- 用户确认方案：
+  - 页边界：install_hook 校验 `[func_va, func_va+16)` 不跨 4KB 页边界。
+  - 指令边界：新增最小 x86-64 长度解码器（REX/0F/ModRM/SIB/disp/imm 常见形式），要求第 16 字节处为指令边界，跨边界或未知指令拒绝。
+  - 跨核 rendezvous：svm_vcpu 增加 `pause_requested/pause_ack` 与暂停/恢复事件；resident 循环 VMRUN 前检查暂停标志，协作暂停后写入 16 字节补丁（install/remove 都走 pause/resume）；带超时上限。
+  - 测试：负向边界用例（跨页、指令流跨 16）在 DriverEntry 校验；运行时测试线程（卸载时 join）在 persistent 运行期间对独立池页 install/remove hook 1，验证 pause/resume 且 workload 心跳不断。
+- 范围：不加 IOCTL hook 接口、不改真实系统 hook；VMRUN 边界暂停对无退出的长函数不保证，留作后续 stop/restart 方案。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v38 SHA256 `DD9F76E2D09DC1D1953D3848461982C260E2638A7685A8CAC208EF8B09264D26`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v38.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v38.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。
+- 验证（2026-08-11，VM 双核）：`sc start` RUNNING；`selftest: PASS`；`exit-test: PASS`；KD 日志 `hook boundary test: PASS`、`hook rendezvous test: install rc=0x0 / remove rc=0x0 / PASS`（persistent 运行期间对独立池页 install/remove hook 1，pause/resume 生效）；workload 心跳持续滚动（4.6M+）；卸载回 `STOPPED`，无蓝屏。
+- 结论：第 5 项完成。install_hook 增加页边界 + 指令边界校验；install/remove 补丁写入走协作式跨核暂停（VMRUN 边界，超时 5s）。残余项为控制面认证（第 6 项）与 R1 私有页/NX（裸机/KVM）。
+
+### 9.32 Phase 3 下一步 Task F：控制面安全（2026-08-11）
+
+- 用户确认方案：
+  - `control_device.c`：IRP_MJ_CREATE 用 `IoGetRequestorProcess` 捕获打开者 `EPROCESS` + `DirectoryTableBase`（0x028），存入 `FileObject->FsContext`；每个 DEVICE_CONTROL 校验请求进程与当前 CR3 都等于句柄所有者，否则 `STATUS_ACCESS_DENIED`；IRP_MJ_CLEANUP 释放上下文。
+  - `control_plane.h`/`vmmcall.c`/`main.c`：新增 `g_control_cr3`（`svm_core_init()` 后从 `g_vcpus[0]->vmcb->state.cr3` 捕获）；`yghv_vmmcall_authorized(vcpu)` = cookie + `cpl==0` + `cr3==g_control_cr3`，用于 SET_TARGET/ADD_PAGE/REMOVE_PAGE/START/STOP/GET_STATE/HOOK_QUERY/STOP_INTERNAL/SHUTDOWN；HEARTBEAT/VERSION/STATS 保持开放。
+- 范围：不加 token/提权校验（记入残余项）；客户端每进程开自己的句柄，无需改动。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v39 SHA256 `B2BAE80BC6F7A9519A69A053ACE65DE730C0DDC694E61627B2430604906B104F`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v39.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v39.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。构建中修复：`IoGetRequestorProcess` 在所用 WDK 头未声明，补 `NTKERNELAPI` 前向声明。
+- 验证（2026-08-11，VM 双核）：`sc start` RUNNING；KD `control cr3=0x1ad000`；`selftest: PASS`；`exit-test: PASS`；`hook boundary test: PASS`；`hook rendezvous test: install rc=0x0 / remove rc=0x0 / PASS`；全程无 `unauthorized caller` 拒绝日志（各客户端进程用自己的句柄，句柄级 CR3 绑定未误伤）；卸载回 `STOPPED`，无蓝屏。
+- 结论：第 6 项完成。IOCTL 每个句柄绑定打开者 EPROCESS+CR3；VMMCALL 管理命令要求 cookie + cpl==0 + cr3==g_control_cr3。残余：token/提权校验、R1 私有页/NX（裸机/KVM）、隐形、Java 层、真实系统 hook。
+
+### 9.33 Phase 3 下一步 Task G：隐形基础（CPUID 隐身，2026-08-11）
+
+- 用户确认方案：
+  - `svm_core.c` 的 `svm_prepare_vcpu()` 启用 `INTERCEPT_CPUID`（general1 bit 18），使 guest 的 cpuid 全部进入现有 `svm_emulate_cpuid` 隐身逻辑。
+  - `svm_trampoline.S` 新增 `svm_trampoline_test_cpuid_guest`：依次执行 `cpuid 0x40000000 / 0x80000001 / 0x8000000A`，结果存入 r8-r13（cookie 先存 r15 防 cpuid 清 rcx），最后 STOP_INTERNAL。
+  - `main.c` 新增 `yghv_cpuid_stealth_test()`：CPU0 resident 跑该 guest，断言 r8-r11 全 0、r12 的 SVM bit 被清、r13 为 0，失败走现有回滚。
+- 范围：只覆盖合成 resident guest 的 CPUID 隐身路径；整机级隐形（内存特征/MSR 时序/真实 OS 拦截）与 R1（裸机/KVM）为后续项。
+- v41 扩展（用户确认）：`svm_emulate_cpuid` 增加 `cpuid 1` ECX 清 bit31（hypervisor present）；cpuid guest 增加 leaf 1 结果存 r14；`yghv_cpuid_stealth_test()` 断言矩阵扩展，VM 回归验证。
+- v41 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；SHA256 `349C32A95528B87F8449F3759F4ECF22B1F149A596C245EF59F34E32DFD25D7A`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v41.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v41.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。
+- v41 验证（2026-08-11，VM 双核）：`sc start` RUNNING；`selftest: PASS`；`exit-test: PASS`；KD `cpuid stealth test: leaf1_ecx=0x7ef83203 hyper=0x0/0x0/0x0/0x0 svm_ecx=0xc003f9 svm_leaf_eax=0x0` → `PASS`（leaf1 bit31 已清）；boundary/rendezvous 仍 PASS；卸载回 `STOPPED`，无蓝屏。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v40 SHA256 `5578A00FDC271A77084973CA668EC5B93698E413C84DE56A48D99CEDABC03F91`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v40.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v40.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 重定义告警，无新增告警。
+- 验证（2026-08-11，VM 双核）：`sc start` RUNNING；`selftest: PASS`；`exit-test: PASS`；KD `cpuid stealth test: hyper=0x0/0x0/0x0/0x0 svm_ecx=0xc003f9 svm_leaf_eax=0x0` → `PASS`（0x40000000 段清 0、0x80000001 SVM bit 清、0x8000000A 清 0）；boundary/rendezvous 仍 PASS；卸载回 `STOPPED`，无蓝屏。
+- 结论：隐形基础完成（resident guest 的 CPUID 拦截隐身路径可用）。整机级隐形、R1（裸机/KVM）、Java 层、真实系统 hook 为后续项。

@@ -4,16 +4,21 @@
 #include "svm_vcpu.h"
 #include "npt.h"
 #include "control_plane.h"
+#include "control_device.h"
 #include "protect.h"
 #include "debug.h"
 
 #define YGHV_R1_SKIP_NPT_TEST 0
 #define YGHV_R1_NPT_UNIT_TEST 1
+#define YGHV_RESIDENT_WORKLOAD_TEST 1
 
 npt_mgr_t g_npt;
 uint64_t g_npt_test_pa;
 volatile int g_npt_test_active;
+volatile BOOLEAN g_persistent_mode = FALSE;
 void *g_guest_code_page = NULL;
+void *g_resident_workload_page = NULL;
+HANDLE g_hook_rendezvous_thread = NULL;
 uint64_t g_guest_hb_va = 0;
 uint64_t g_guest_npt_va = 0;
 HANDLE g_trace_file = NULL;
@@ -27,6 +32,12 @@ extern const uint8_t svm_trampoline_test_npt_guest_end[];
 extern const uint8_t svm_trampoline_test_prot_write[];
 extern const uint8_t svm_trampoline_test_prot_write_resume[];
 extern const uint8_t svm_trampoline_test_prot_write_end[];
+extern const uint8_t svm_trampoline_test_hook_guest[];
+extern const uint8_t svm_trampoline_test_hook_guest_end[];
+extern const uint8_t svm_trampoline_test_cpuid_guest[];
+extern const uint8_t svm_trampoline_test_cpuid_guest_end[];
+extern const uint8_t svm_trampoline_test_resident_guest[];
+extern const uint8_t svm_trampoline_test_resident_guest_end[];
 
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_UNLOAD DriverUnload;
@@ -450,6 +461,200 @@ static NTSTATUS yghv_hook_test(void) {
     return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
+static NTSTATUS yghv_hook_resident_test(void) {
+    uint64_t dummy = (uint64_t)yghv_hook_test_dummy;
+    uint64_t real_cr3;
+    svm_vcpu_t *v;
+    NTSTATUS st;
+    int ok = 1;
+
+    st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+    if (!NT_SUCCESS(st)) {
+        LOG_ERROR("hook resident test: set_target FAILED 0x%x", st);
+        return st;
+    }
+    if (yghv_protect_install_hook(0, dummy)) {
+        LOG_ERROR("hook resident test: install FAILED");
+        return STATUS_UNSUCCESSFUL;
+    }
+    real_cr3 = g_protect.cr3;
+
+    v = svm_core_get_vcpu(0);
+    v->regs.rsi = dummy;
+    v->regs.rcx = g_vmmcall_auth_cookie;
+    v->vmcb->state.cr3 = real_cr3;
+    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
+    v->vmcb->state.rax = 0;
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
+        LOG_ERROR("hook resident test: npt restore FAILED");
+        yghv_protect_remove_hook(0);
+        return STATUS_UNSUCCESSFUL;
+    }
+    svm_core_enter_resident_current(0);
+    LOG_ERROR("hook resident test: allow rdx=0x%llx", v->regs.rdx);
+    if (v->regs.rdx != 0)
+        ok = 0;
+
+    /* Deny: keep guest CR3 valid, shift g_protect.cr3 out of match. */
+    g_protect.cr3 = real_cr3 + 0x1000;
+    v->regs.rsi = dummy;
+    v->regs.rcx = g_vmmcall_auth_cookie;
+    v->vmcb->state.cr3 = real_cr3;
+    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
+    v->vmcb->state.rax = 0;
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
+        LOG_ERROR("hook resident test: npt restore #2 FAILED");
+        g_protect.cr3 = real_cr3;
+        yghv_protect_remove_hook(0);
+        return STATUS_UNSUCCESSFUL;
+    }
+    svm_core_enter_resident_current(0);
+    LOG_ERROR("hook resident test: deny rdx=0x%llx", v->regs.rdx);
+    if (v->regs.rdx != 0xC0000022ULL)
+        ok = 0;
+    g_protect.cr3 = real_cr3;
+
+    st = yghv_protect_remove_hook(0);
+    if (!NT_SUCCESS(st)) {
+        LOG_ERROR("hook resident test: remove FAILED 0x%x", st);
+        ok = 0;
+    }
+    LOG_ERROR("hook resident test: %s", ok ? "PASS" : "FAIL");
+    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS yghv_hook_boundary_test(void) {
+    void *buf;
+    uint64_t va;
+    int ok = 1;
+
+    buf = MmAllocateContiguousMemory(
+        HV_PAGE_SIZE * 2, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(buf, HV_PAGE_SIZE * 2);
+    va = ((uint64_t)buf + HV_PAGE_SIZE - 1) & ~(uint64_t)(HV_PAGE_SIZE - 1);
+
+    /* valid target: 16 NOPs then ret */
+    RtlFillMemory((void *)va, 16, 0x90);
+    *(uint8_t *)(va + 16) = 0xC3;
+    if (yghv_protect_validate_hook_target(va) != 0)
+        ok = 0;
+
+    /* patch region crossing the 4KB page boundary must be rejected */
+    if (yghv_protect_validate_hook_target(va + HV_PAGE_SIZE - 8) == 0)
+        ok = 0;
+
+    /* instruction stream crossing offset 16 (13 NOPs + E9 rel32) rejected */
+    RtlZeroMemory((void *)va, 32);
+    RtlFillMemory((void *)va, 13, 0x90);
+    *(uint8_t *)(va + 13) = 0xE9;
+    *(uint8_t *)(va + 17) = 0x01;
+    if (yghv_protect_validate_hook_target(va) == 0)
+        ok = 0;
+
+    LOG_ERROR("hook boundary test: %s", ok ? "PASS" : "FAIL");
+    MmFreeContiguousMemory(buf);
+    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS yghv_cpuid_stealth_test(void) {
+    svm_vcpu_t *v;
+    int ok = 1;
+
+    v = svm_core_get_vcpu(0);
+    v->regs.rcx = g_vmmcall_auth_cookie;
+    v->regs.rax = 0;
+    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_cpuid_guest;
+    v->vmcb->state.rax = 0;
+    v->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
+        LOG_ERROR("cpuid stealth test: npt restore FAILED");
+        return STATUS_UNSUCCESSFUL;
+    }
+    svm_core_enter_resident_current(0);
+    LOG_ERROR("cpuid stealth test: leaf1_ecx=0x%llx hyper=0x%llx/0x%llx/0x%llx/0x%llx svm_ecx=0x%llx svm_leaf_eax=0x%llx",
+        v->regs.r14,
+        v->regs.r8, v->regs.r9, v->regs.r10, v->regs.r11,
+        v->regs.r12, v->regs.r13);
+    if (v->regs.r14 & (1ULL << 31))
+        ok = 0;
+    if (v->regs.r8 != 0 || v->regs.r9 != 0 || v->regs.r10 != 0 ||
+        v->regs.r11 != 0)
+        ok = 0;
+    if (v->regs.r12 & (1ULL << 2))
+        ok = 0;
+    if (v->regs.r13 != 0)
+        ok = 0;
+    LOG_ERROR("cpuid stealth test: %s", ok ? "PASS" : "FAIL");
+    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static VOID yghv_hook_rendezvous_thread(PVOID context) {
+    void *page;
+    uint64_t target_va;
+    LARGE_INTEGER delay;
+    ULONG pid;
+    NTSTATUS st_install, st_remove;
+    (void)context;
+
+    delay.QuadPart = -8 * 10000000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+
+    page = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE * 2, YGHV_TAG);
+    if (!page) {
+        LOG_ERROR("hook rendezvous test: alloc failed");
+        PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    RtlZeroMemory(page, HV_PAGE_SIZE * 2);
+    target_va = ((uint64_t)page + HV_PAGE_SIZE - 1) &
+                ~(uint64_t)(HV_PAGE_SIZE - 1);
+    RtlFillMemory((void *)target_va, 16, 0x90);
+    *(uint8_t *)(target_va + 16) = 0xC3;
+
+    yghv_protect_get_state(NULL, &pid, NULL);
+    if (pid == 0)
+        yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+
+    st_install = yghv_protect_install_hook(1, target_va);
+    LOG_ERROR("hook rendezvous test: install rc=0x%x", st_install);
+    delay.QuadPart = -1000 * 10000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    st_remove = yghv_protect_remove_hook(1);
+    LOG_ERROR("hook rendezvous test: remove rc=0x%x", st_remove);
+    LOG_ERROR("hook rendezvous test: %s",
+        (NT_SUCCESS(st_install) && NT_SUCCESS(st_remove)) ? "PASS" : "FAIL");
+
+    ExFreePoolWithTag(page, YGHV_TAG);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static void yghv_hook_rendezvous_join(void) {
+    PETHREAD thread_obj = NULL;
+    NTSTATUS status;
+    if (!g_hook_rendezvous_thread)
+        return;
+    status = ObReferenceObjectByHandle(
+        g_hook_rendezvous_thread, THREAD_ALL_ACCESS, *PsThreadType,
+        KernelMode, (PVOID *)&thread_obj, NULL);
+    if (NT_SUCCESS(status) && thread_obj) {
+        KeWaitForSingleObject(thread_obj, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(thread_obj);
+    } else {
+        LOG_ERROR("hook rendezvous: ObReferenceObjectByHandle failed 0x%x",
+            status);
+    }
+    ZwClose(g_hook_rendezvous_thread);
+    g_hook_rendezvous_thread = NULL;
+}
+
 static NTSTATUS yghv_make_guest_code_executable(void) {
     uint64_t pa = MmGetPhysicalAddress(g_guest_code_page).QuadPart;
     NTSTATUS st = npt_split_2mb_to_4kb(&g_npt, pa);
@@ -467,15 +672,18 @@ static void yghv_init_auth_cookie(void) {
 }
 
 void DriverUnload(struct _DRIVER_OBJECT *d) {
-    (void)d;
+    yghv_hook_rendezvous_join();
     g_npt_test_active = 0;
     svm_core_stop_all_residents();
     svm_core_wait_all_stopped(g_vcpu_count);
+    yghv_control_device_cleanup(d);
     KeSetSystemAffinityThread((KAFFINITY)1);
     yghv_protect_cleanup();
     if (g_guest_code_page)
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+    if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
     g_guest_code_page = NULL;
+    if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
+    g_resident_workload_page = NULL;
     npt_cleanup(&g_npt);
     svm_core_cleanup();
     KeRevertToUserAffinityThread();
@@ -496,6 +704,13 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     KeSetSystemAffinityThread((KAFFINITY)1);
     yghv_init_auth_cookie();
     yghv_trace_init();
+    sv = yghv_protect_init();
+    if (sv) {
+        LOG_ERROR("yghv_protect_init failed 0x%x", sv);
+        yghv_trace_close();
+        KeRevertToUserAffinityThread();
+        return sv;
+    }
     yghv_trace("entry");
     LOG_ERROR("driver entry pre");
 
@@ -517,6 +732,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     }
     LOG_INFO("svm_core_init ok");
     yghv_trace("svm_core_init ok");
+    g_control_cr3 = g_vcpus[0]->vmcb->state.cr3;
+    LOG_ERROR("control cr3=0x%llx", g_control_cr3);
 
     online = KeQueryActiveProcessorCount(NULL);
     if (online > SVM_MAX_CORES) online = SVM_MAX_CORES;
@@ -696,6 +913,45 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         return STATUS_UNSUCCESSFUL;
     }
 
+    if (!NT_SUCCESS(yghv_hook_resident_test())) {
+        LOG_ERROR("protect hook resident test failed");
+        if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+        npt_test_buf = NULL;
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        KeRevertToUserAffinityThread();
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (!NT_SUCCESS(yghv_hook_boundary_test())) {
+        LOG_ERROR("protect hook boundary test failed");
+        if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+        npt_test_buf = NULL;
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        KeRevertToUserAffinityThread();
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (!NT_SUCCESS(yghv_cpuid_stealth_test())) {
+        LOG_ERROR("cpuid stealth test failed");
+        if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+        npt_test_buf = NULL;
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        KeRevertToUserAffinityThread();
+        return STATUS_UNSUCCESSFUL;
+    }
+
     /* Reset CPU0 to the heartbeat guest for the multi-core resident test. */
     svm_core_prepare_vcpu_other(0);
     yghv_trace("cpu0 reset");
@@ -736,12 +992,43 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     g_guest_code_page = NULL;
     yghv_trace_close();
 
+#if YGHV_RESIDENT_WORKLOAD_TEST
+    g_resident_workload_page = MmAllocateContiguousMemory(
+        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    if (!g_resident_workload_page) {
+        LOG_ERROR("resident workload: page alloc failed");
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        KeRevertToUserAffinityThread();
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(g_resident_workload_page, HV_PAGE_SIZE);
+    sv = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
+    if (!sv)
+        sv = yghv_protect_add_page((uint64_t)g_resident_workload_page);
+    if (!sv)
+        sv = yghv_protect_install_hook(0, (uint64_t)yghv_hook_test_dummy);
+    if (sv) {
+        LOG_ERROR("resident workload: setup failed 0x%x", sv);
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
+        g_resident_workload_page = NULL;
+        KeRevertToUserAffinityThread();
+        return sv;
+    }
+#endif
+
     sv = yghv_protect_start();
     if (sv) {
         LOG_ERROR("persistent protect start failed 0x%x", sv);
         yghv_protect_cleanup();
         npt_cleanup(&g_npt);
         svm_core_cleanup();
+        if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
+        g_resident_workload_page = NULL;
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
         g_npt_test_active = 0;
@@ -755,13 +1042,29 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     for (i = 0; i < online; i++) {
         if (!g_vcpus[i]) continue;
         g_vcpus[i]->regs.rcx = g_vmmcall_auth_cookie;
+#if YGHV_RESIDENT_WORKLOAD_TEST
+        if (i == 0) {
+            g_vcpus[i]->vmcb->state.rip =
+                (uint64_t)svm_trampoline_test_resident_guest;
+            g_vcpus[i]->regs.rdi = (uint64_t)g_resident_workload_page;
+            g_vcpus[i]->regs.rsi = (uint64_t)yghv_hook_test_dummy;
+        } else {
+            g_vcpus[i]->vmcb->state.rip = g_guest_hb_va;
+            g_vcpus[i]->regs.rdi = 0;
+            g_vcpus[i]->regs.rsi = 0;
+        }
+        g_vcpus[i]->vmcb->state.cr3 = g_protect.cr3;
+#else
         g_vcpus[i]->vmcb->state.rip = g_guest_hb_va;
+#endif
         sv = svm_core_set_npt(i, g_npt.pml4_pa);
         if (sv) {
             LOG_ERROR("persistent vcpu prepare core %u failed 0x%x", i, sv);
             yghv_protect_cleanup();
             npt_cleanup(&g_npt);
             svm_core_cleanup();
+            if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
+            g_resident_workload_page = NULL;
             if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
             npt_test_buf = NULL;
             g_npt_test_active = 0;
@@ -771,15 +1074,20 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             return (NTSTATUS)sv;
         }
     }
-    sv = svm_core_start_persistent_residents(online);
+    sv = yghv_control_device_init(d);
+    if (!sv)
+        sv = svm_core_start_persistent_residents(online);
     if (sv) {
-        LOG_ERROR("persistent residents start failed 0x%x", sv);
+        LOG_ERROR("persistent residents/control device start failed 0x%x", sv);
         svm_core_wait_remote_ready(online);
         svm_core_stop_all_residents();
         svm_core_wait_all_stopped(online);
+        yghv_control_device_cleanup(d);
         yghv_protect_cleanup();
         npt_cleanup(&g_npt);
         svm_core_cleanup();
+        if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
+        g_resident_workload_page = NULL;
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
         g_npt_test_active = 0;
@@ -789,6 +1097,16 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         return (NTSTATUS)sv;
     }
     svm_core_wait_remote_ready(online);
+    g_persistent_mode = TRUE;
+    {
+        NTSTATUS status = PsCreateSystemThread(
+            &g_hook_rendezvous_thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+            yghv_hook_rendezvous_thread, NULL);
+        if (!NT_SUCCESS(status)) {
+            LOG_ERROR("hook rendezvous: thread create failed 0x%x", status);
+            g_hook_rendezvous_thread = NULL;
+        }
+    }
     LOG_ERROR("persistent protect mode active: %u cores", online);
     KeRevertToUserAffinityThread();
     return STATUS_SUCCESS;

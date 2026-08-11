@@ -12,6 +12,18 @@
 #define YGHV_HEARTBEAT_TEST_LIMIT    10000ULL
 
 uint64_t g_vmmcall_auth_cookie;
+uint64_t g_control_cr3;
+extern volatile BOOLEAN g_persistent_mode;
+
+static int yghv_vmmcall_authorized(svm_vcpu_t *vcpu) {
+    if (vcpu->regs.rcx != g_vmmcall_auth_cookie)
+        return 0;
+    if (vcpu->vmcb->state.cpl != 0)
+        return 0;
+    if (g_control_cr3 && vcpu->vmcb->state.cr3 != g_control_cr3)
+        return 0;
+    return 1;
+}
 
 int vmmcall_dispatch(svm_vcpu_t *vcpu) {
     uint64_t cmd = vcpu->regs.rax;
@@ -19,10 +31,24 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
     switch (cmd) {
 
     case YGHV_CMD_HEARTBEAT: {
-        if (g_protect.active) {
+        ULONG active;
+        uint64_t page_va = 0, hook_va = 0;
+        yghv_protect_get_state(&active, NULL, NULL);
+        if (active || g_persistent_mode) {
+            if (yghv_protect_is_target_cr3(vcpu->vmcb->state.cr3)) {
+                yghv_protect_get_heartbeat(&page_va, &hook_va);
+                vcpu->regs.rdi = page_va;
+                vcpu->regs.rsi = hook_va;
+            } else {
+                vcpu->regs.rdi = 0;
+                vcpu->regs.rsi = 0;
+            }
             if ((vcpu->resident_exits % 10000ULL) == 0)
-                LOG_ERROR("heartbeat protect exits=%llu core=%u",
-                    vcpu->resident_exits, vcpu->resident_index);
+                yghv_protect_check_target_exited();
+            if ((vcpu->resident_exits % 10000ULL) == 0)
+                LOG_ERROR("heartbeat protect exits=%llu core=%u page=0x%llx hook=0x%llx last=0x%llx",
+                    vcpu->resident_exits, vcpu->resident_index,
+                    vcpu->regs.rdi, vcpu->regs.rsi, vcpu->regs.rdx);
             vcpu->regs.rax = YGHV_STATUS_OK;
             return 0;
         }
@@ -37,7 +63,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
     }
 
     case YGHV_CMD_STOP_INTERNAL:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             LOG_ERROR("Unauthorized STOP_INTERNAL from core %u", vcpu->resident_index);
             vcpu->regs.rax = YGHV_STATUS_ERROR;
             return 0;
@@ -48,7 +74,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 1;
 
     case YGHV_CMD_SHUTDOWN:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             LOG_ERROR("Unauthorized SHUTDOWN from core %u", vcpu->resident_index);
             vcpu->regs.rax = YGHV_STATUS_ERROR;
             return 0;
@@ -69,7 +95,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_SET_TARGET:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -77,7 +103,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_ADD_PAGE:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -85,7 +111,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_REMOVE_PAGE:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -93,7 +119,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_START_PROTECT:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -101,7 +127,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_STOP_PROTECT: {
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -111,17 +137,21 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
     }
 
     case YGHV_CMD_GET_STATE:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
-        vcpu->regs.rax = g_protect.active ? 1 : 0;
-        vcpu->regs.rbx = g_protect.page_count;
-        vcpu->regs.rcx = g_protect.pid;
+        {
+            ULONG active, pid, page_count;
+            yghv_protect_get_state(&active, &pid, &page_count);
+            vcpu->regs.rax = active ? 1 : 0;
+            vcpu->regs.rbx = page_count;
+            vcpu->regs.rcx = pid;
+        }
         return 0;
 
     case YGHV_CMD_HOOK_QUERY:
-        if (vcpu->regs.rcx != g_vmmcall_auth_cookie) {
+        if (!yghv_vmmcall_authorized(vcpu)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
