@@ -334,6 +334,28 @@ static NTSTATUS yghv_protect_test(void) {
         ok = 0;
     }
     LOG_ERROR("protect test: real write %s", ok ? "PASS" : "FAIL");
+
+    /* Second write to the same page: TLB flush + re-arm must keep trapping. */
+    v->regs.rdi = buf_va;
+    v->regs.rcx = g_vmmcall_auth_cookie;
+    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
+    v->vmcb->state.rax = 0;
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
+        LOG_ERROR("protect test: npt restore #2 FAILED");
+        yghv_protect_stop();
+        yghv_protect_remove_page(buf_va);
+        MmFreeContiguousMemory(buf);
+        return STATUS_UNSUCCESSFUL;
+    }
+    svm_core_enter_resident_current(0);
+    entry_after = npt_read_entry(&g_npt, buf_pa);
+    if (entry_after & NPT_PERM_WRITABLE) {
+        LOG_ERROR("protect test: page not re-armed after second write");
+        ok = 0;
+    }
+    LOG_ERROR("protect test: real write #2 %s", ok ? "PASS" : "FAIL");
     st = yghv_protect_stop();
     if (!NT_SUCCESS(st)) {
         LOG_ERROR("protect test: stop FAILED 0x%x", st);
@@ -358,16 +380,29 @@ __attribute__((naked, noinline)) static void yghv_hook_test_dummy(void) {
         "ret");
 }
 
+__attribute__((naked, noinline)) static void yghv_hook_test_dummy2(void) {
+    __asm__ volatile(
+        "nop; nop; nop; nop; nop; nop; nop; nop;"
+        "nop; nop; nop; nop; nop; nop; nop; nop;"
+        "ret");
+}
+
 static NTSTATUS yghv_hook_test(void) {
     uint64_t term;
+    uint64_t open;
     uint64_t dummy;
+    uint64_t dummy2;
     uint64_t dummy_page_va;
+    uint64_t dummy2_page_va;
     uint64_t gpa;
+    uint64_t gpa2;
     uint64_t entry_before, entry_after;
     int ok = 1;
 
     term = yghv_protect_find_func_pattern(L"ZwTerminateProcess", NULL, 0);
     LOG_ERROR("protect hook test: ZwTerminateProcess=0x%llx", term);
+    open = yghv_protect_find_func_pattern(L"NtOpenProcess", NULL, 0);
+    LOG_ERROR("protect hook test: NtOpenProcess=0x%llx", open);
     dummy = (uint64_t)yghv_hook_test_dummy;
     dummy_page_va = dummy & ~(HV_PAGE_SIZE - 1);
     gpa = MmGetPhysicalAddress((PVOID)dummy_page_va).QuadPart;
@@ -388,6 +423,28 @@ static NTSTATUS yghv_hook_test(void) {
     entry_after = npt_read_entry(&g_npt, gpa);
     if (!(entry_after & NPT_PERM_WRITABLE)) ok = 0;
     if (memcmp((void *)dummy, &g_protect_hooks[0].original, YGHV_PROTECT_PATCH_LEN) != 0) ok = 0;
+
+    dummy2 = (uint64_t)yghv_hook_test_dummy2;
+    dummy2_page_va = dummy2 & ~(HV_PAGE_SIZE - 1);
+    gpa2 = MmGetPhysicalAddress((PVOID)dummy2_page_va).QuadPart;
+    if (yghv_protect_install_hook(1, (uint64_t)yghv_hook_test_dummy2)) {
+        LOG_ERROR("protect hook test: install1 FAILED");
+        ok = 0;
+    } else {
+        entry_before = npt_read_entry(&g_npt, gpa2);
+        if (entry_before & NPT_PERM_WRITABLE) ok = 0;
+
+        if (yghv_protect_on_hook_query(1, g_protect.cr3) != YGHV_STATUS_OK) ok = 0;
+        if (yghv_protect_on_hook_query(1, g_protect.cr3 + 0x1000) != YGHV_STATUS_DENIED) ok = 0;
+
+        if (!NT_SUCCESS(yghv_protect_remove_hook(1))) {
+            LOG_ERROR("protect hook test: remove1 FAILED");
+            ok = 0;
+        }
+        entry_after = npt_read_entry(&g_npt, gpa2);
+        if (!(entry_after & NPT_PERM_WRITABLE)) ok = 0;
+        if (memcmp((void *)dummy2, &g_protect_hooks[1].original, YGHV_PROTECT_PATCH_LEN) != 0) ok = 0;
+    }
 
     LOG_ERROR("protect hook test: %s", ok ? "PASS" : "FAIL");
     return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
@@ -411,8 +468,11 @@ static void yghv_init_auth_cookie(void) {
 
 void DriverUnload(struct _DRIVER_OBJECT *d) {
     (void)d;
-    KeSetSystemAffinityThread((KAFFINITY)1);
     g_npt_test_active = 0;
+    svm_core_stop_all_residents();
+    svm_core_wait_all_stopped(g_vcpu_count);
+    KeSetSystemAffinityThread((KAFFINITY)1);
+    yghv_protect_cleanup();
     if (g_guest_code_page)
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
     g_guest_code_page = NULL;
@@ -670,10 +730,66 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     yghv_trace("all stopped");
 
     if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+    npt_test_buf = NULL;
     g_npt_test_active = 0;
     if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
     g_guest_code_page = NULL;
     yghv_trace_close();
+
+    sv = yghv_protect_start();
+    if (sv) {
+        LOG_ERROR("persistent protect start failed 0x%x", sv);
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+        npt_test_buf = NULL;
+        g_npt_test_active = 0;
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        KeRevertToUserAffinityThread();
+        return (NTSTATUS)sv;
+    }
+    KeIpiGenericCall(svm_core_ipi_prepare_vcpu, 0);
+    svm_core_prepare_vcpu_other(0);
+    for (i = 0; i < online; i++) {
+        if (!g_vcpus[i]) continue;
+        g_vcpus[i]->regs.rcx = g_vmmcall_auth_cookie;
+        g_vcpus[i]->vmcb->state.rip = g_guest_hb_va;
+        sv = svm_core_set_npt(i, g_npt.pml4_pa);
+        if (sv) {
+            LOG_ERROR("persistent vcpu prepare core %u failed 0x%x", i, sv);
+            yghv_protect_cleanup();
+            npt_cleanup(&g_npt);
+            svm_core_cleanup();
+            if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+            npt_test_buf = NULL;
+            g_npt_test_active = 0;
+            if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+            g_guest_code_page = NULL;
+            KeRevertToUserAffinityThread();
+            return (NTSTATUS)sv;
+        }
+    }
+    sv = svm_core_start_persistent_residents(online);
+    if (sv) {
+        LOG_ERROR("persistent residents start failed 0x%x", sv);
+        svm_core_wait_remote_ready(online);
+        svm_core_stop_all_residents();
+        svm_core_wait_all_stopped(online);
+        yghv_protect_cleanup();
+        npt_cleanup(&g_npt);
+        svm_core_cleanup();
+        if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+        npt_test_buf = NULL;
+        g_npt_test_active = 0;
+        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
+        g_guest_code_page = NULL;
+        KeRevertToUserAffinityThread();
+        return (NTSTATUS)sv;
+    }
+    svm_core_wait_remote_ready(online);
+    LOG_ERROR("persistent protect mode active: %u cores", online);
     KeRevertToUserAffinityThread();
     return STATUS_SUCCESS;
 }

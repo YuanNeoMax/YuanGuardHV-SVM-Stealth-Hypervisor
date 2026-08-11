@@ -527,15 +527,40 @@ int svm_core_prepare_resident(uint32_t count) {
     return STATUS_SUCCESS;
 }
 
+int svm_resident_try_activate(svm_vcpu_t *vcpu) {
+    LONG old;
+
+    do {
+        old = InterlockedCompareExchange(
+            (volatile LONG *)&vcpu->resident_state,
+            SVM_RESIDENT_ACTIVE, -1);   /* probe: no change */
+        if (old == SVM_RESIDENT_STOPPING) {
+            InterlockedExchange((volatile LONG *)&vcpu->resident_state,
+                                SVM_RESIDENT_STOPPED);
+            return 0;
+        }
+    } while (InterlockedCompareExchange(
+                 (volatile LONG *)&vcpu->resident_state,
+                 SVM_RESIDENT_ACTIVE, old) != old);
+    return 1;
+}
+
 int svm_core_enter_resident_current(uint32_t index) {
     svm_vcpu_t *vcpu = svm_core_get_vcpu(index);
     if (!vcpu) return STATUS_NOT_FOUND;
 
-    vcpu->resident_state = SVM_RESIDENT_ACTIVE;
+    if (!svm_resident_try_activate(vcpu))
+        return 0;
+
     LOG_INFO("Resident loop starting on core %u", (unsigned)index);
 
     while (vcpu->resident_state == SVM_RESIDENT_ACTIVE) {
+        if (vcpu->npt_flush_pending) {
+            vcpu->vmcb->control.tlb_control = SVM_TLB_CONTROL_FLUSH;
+            InterlockedExchange((volatile LONG *)&vcpu->npt_flush_pending, 0);
+        }
         uint64_t exitcode = svm_vmrun_trampoline(vcpu);
+        vcpu->vmcb->control.tlb_control = 0;
         (void)exitcode;
         int stop = svm_dispatch_exit(vcpu);
         if (stop) break;
@@ -545,7 +570,8 @@ int svm_core_enter_resident_current(uint32_t index) {
         vcpu->resident_state, vcpu->resident_exits);
 
     /* Devirtualize */
-    vcpu->resident_state = SVM_RESIDENT_STOPPED;
+    InterlockedExchange((volatile LONG *)&vcpu->resident_state,
+                        SVM_RESIDENT_STOPPED);
     vcpu->vmcb->control.general1_intercepts = 0;
     vcpu->vmcb->control.general2_intercepts = 0;
     vcpu->vmcb->control.np_enable = 0;
@@ -623,8 +649,9 @@ ULONG_PTR svm_core_ipi_set_npt(ULONG_PTR arg) {
 void svm_core_stop_all_residents(void) {
     ULONG i;
     for (i = 0; i < SVM_MAX_CORES; i++) {
-        if (g_vcpus[i] && g_vcpus[i]->resident_state == SVM_RESIDENT_ACTIVE) {
-            g_vcpus[i]->resident_state = SVM_RESIDENT_STOPPING;
+        if (g_vcpus[i]) {
+            InterlockedExchange((volatile LONG *)&g_vcpus[i]->resident_state,
+                                SVM_RESIDENT_STOPPING);
             LOG_INFO("Core %u marked STOPPING", i);
         }
     }

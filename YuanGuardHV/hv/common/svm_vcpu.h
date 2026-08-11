@@ -122,7 +122,8 @@ typedef struct {
     uint64_t resident_msr_exits;
     uint64_t resident_cr_exits;
     uint64_t resident_interrupt_exits;
-    uint64_t rearm_gpa;
+    volatile LONG npt_flush_pending;
+    volatile LONG rearm_pending;
 } svm_vcpu_t;
 
 extern svm_vcpu_t *g_vcpus[SVM_MAX_CORES];
@@ -205,6 +206,7 @@ svm_vcpu_t *svm_core_get_vcpu(uint32_t index);
 
 /* Resident lifecycle */
 int  svm_core_prepare_resident(uint32_t count);
+int  svm_resident_try_activate(svm_vcpu_t *vcpu);
 int  svm_core_enter_resident_current(uint32_t index);
 int  svm_core_stop_resident_current(uint32_t index);
 int  svm_core_resident_state(uint32_t index);
@@ -215,6 +217,7 @@ int      svm_core_prepare_vcpu_other(uint32_t core_id);
 ULONG_PTR svm_core_ipi_prepare_vcpu(ULONG_PTR arg);
 ULONG_PTR svm_core_ipi_set_npt(ULONG_PTR arg);
 NTSTATUS svm_core_start_remote_residents(ULONG online);
+NTSTATUS svm_core_start_persistent_residents(ULONG online);
 void     svm_core_stop_all_residents(void);
 void     svm_core_wait_all_stopped(ULONG online);
 void     svm_core_wait_remote_ready(ULONG online);
