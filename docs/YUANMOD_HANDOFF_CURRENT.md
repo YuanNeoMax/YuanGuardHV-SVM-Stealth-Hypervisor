@@ -692,3 +692,212 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - `run.bat protect 1788 64` → set-target OK、枚举 512 页、**add-page ok=64（全部 javaw 映像页）**、start OK、`state: active=1 pid=1788 page_count=64`。
   - 60 秒常驻观察系统始终响应；`run.bat stop` disarm OK；`sc stop` 干净回 `STOPPED`；Minecraft 进程保留运行。
 - 边界不变：本步是真实目标接入/页表 arm 通道；真实写拦截仍需 OS-as-guest。
+
+### 9.43 v56-v60：VM 回归失败与实机冻结修复（2026-08-11）
+
+- 用户要求先补 VM 回归（v52-v55 只在实机验证过）。
+- v56（CPUID leaf1 bit31 嵌套检测，嵌套时关 INTR/NMI 只留 SHUTDOWN）：VM 仍整机冻结，说明 VMware 下问题不只是 INTR/NMI 拦截。
+- v57（嵌套检测加强为 VMwareVMware/Hyper-V 字符串，嵌套时三个拦截全关，完全回到 v42 行为）：VM 仍冻结；日志定位停在 `before heartbeat`（多核心跳测试），r1/NPT/protect/hook 全过。
+- v58（诊断：trace 每次同步刷盘 + 心跳每 1000 次退出写 `hb c0/c1`）：VM 仍冻结，且**实机 v58/v59 也硬冻结重启**。根因是诊断刷盘进了常驻热路径：12 核常驻下每秒成千上万次 `ZwFlushBuffersFile`，形成 I/O 风暴/文件锁等待死锁。
+- v59（NPT 测试缓冲 `HighestAcceptableAddress` 0x1000000000 → -1，与 v49 全内存映射对齐）：实机仍冻结，且首次出现 1450；查内存只剩 2.2GB（VMware VM 占 8.3GB），关 VM 后空闲 10.7GB。
+- v60（用户确认，清理诊断副作用）：
+  - 移除 `yghv_trace` 的 `ZwFlushBuffersFile`（恢复普通缓冲写）；
+  - 移除 vmmcall 心跳每 1000 次的 `hb c0/c1` trace；
+  - 保留 v59 的分配上限 -1 修复；
+  - `yghv_ctl.ps1 selftest` 断言改为适配 v55 语义：`set_target` 会清空旧页表 → set-target 后 page_count=0、add-page 后=1、stop+remove 后=0。
+- 实机验证（Ryzen 5 5500，重启后内存充足，无 VM）：v60 默认版 SHA256 `35261AC747C8F7006DD67C19FCAE34C062296233CBEF064B5577FA314A7E0BC9`，归档 `D:\aaaaaavm\yuanguard_hv_v60.sys`；`sc start` RUNNING → `selftest: PASS` → `exit-test: PASS` → 60 秒常驻观察正常 → `sc stop` 干净回 STOPPED。
+- 结论：**实机冻结由 v58 诊断刷盘引起，已清除；v60 与 v54/v55 稳定性一致**。VM 多核心跳冻结仍未解决（用户决定暂停 VM，走实机路线）；下一步回到 OS-as-guest Phase A（实机有界试点）。
+
+### 9.44 OS-as-Guest Phase A：单核无缝有界试点（2026-08-11，待实机加载）
+
+- 用户确认进入整机（OS-as-guest）里程碑，按“直接实机测试”路线推进。
+- 设计文档：`docs/superpowers/plans/2026-08-11-os-as-guest.md`。
+- 实现（step 12，单核 core1 有界 OS guest）：
+  - `svm_trampoline.S` 新增 `svm_trampoline_os_enter`：保存当前线程上下文为 guest，
+    切专用 host 栈，trampoline 内自持 VMRUN/VMEXIT 循环；停止后跳转 C 收尾。
+  - `main.c` 新增 `yghv_os_guest_main`（guest 内执行 5000 次 CPUID/RDTSC + 共享计数，
+    结束置 stop 旗标并触发一次 CPUID）、`yghv_os_guest_host_done`（host 收尾）、
+    `yghv_os_guest_thread`（core1 线程 + OS guest VMCB profile：只开
+    CPUID/SHUTDOWN/VMMCALL，guest IF=0）、step 12 编排（60s 超时等待）。
+  - `vmexit.c`：`svm_dispatch_exit` 顶部检查 `g_os_guest_stop`，guest 请求停止即停。
+  - `svm_vcpu.h`：声明 `svm_trampoline_os_enter`/`svm_prepare_vcpu`。
+- 构建：step12 SHA256 `F154215B0D74837E27A42BCCB7664C306E9192D45B49F85B94A5B242BC18BE02`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v61_step12.sys`（复制后）。
+- 状态：已编译通过，**未在实机加载**；加载有硬冻结风险（VMRUN 不退或 guest 上下文错），
+  需用户确认后执行；判据见计划文档。
+
+### 9.45 OS-as-Guest Phase A：实机两次崩溃与根因修复（2026-08-11）
+
+- 用户确认加载 step12（v61，F154215B）。首次实机蓝屏 **0x7E / 0xC0000005**，
+  dump 定位 `yuanguard_hv+0x98c7`（`mov [rcx+0xE8],rax`）写入非法地址，调用方
+  `yuanguard_hv+0x24b3`（`yghv_os_guest_thread` → `svm_trampoline_os_enter`）。
+- 根因（反汇编实锤）：`svm_trampoline_os_enter` 入栈顺序为
+  `rax,rdx,rcx,rbx,...`，但我 pop 顺序写成了 `...,rbx,rdx,rcx,rax`，
+  **rdx/rcx 顺序颠倒** → `rcx` 拿到调用者 rdx 的垃圾值 → `mov [rcx+0xE8],rax`
+  越界写 → 0x7E。
+- 第二次（修复 host_done 栈恢复后，v61 修正版 E8C97F0D）：实机硬冻结无 dump；
+  同一 pop 顺序 bug 仍在（rcx 被破坏后 VMRUN 进入坏上下文 → 冻结）。
+- 修复：
+  - `svm_trampoline.S`：pop 顺序改为 `rcx → rdx → rax`（对应 push 逆序），
+    `movq %rcx,0xe0(%rax)` / `movq %rax,0xe8(%rcx)` 已用 objdump 确认；
+  - 保留“进入 C 收尾前恢复线程栈”（`vcpu->host_rsp`），避免内核 API 跑在专用 host 栈。
+- 构建：step12 v62 SHA256 `3975A99FDCA654136C826F9B9B938229721FC9864688CCEC065658164D8AB833`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v62_step12.sys`。
+- 状态：根因已修，未再加载；下次加载仍有进一步风险（首次真实 OS 进 guest）。
+
+### 9.46 OS-as-Guest Phase A：第三次崩溃（0x101）与 RIP 覆写修复（2026-08-11）
+
+- v62 实机再试仍蓝屏：**0x101 CLOCK_WATCHDOG_TIMEOUT**，挂起处理器 index=1
+  （测试核），bucket `CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED`。
+- 根因（代码审查 + dump 交叉确认）：`svm_prepare_vcpu()` 末尾执行
+  `yg_svm_vmsave(vcpu->vmcb_pa)`，会把**当前 RIP/RSP 覆写进 VMCB state 区**；
+  其它测试都在 prepare 后重新设置 `state.rip`，而 `yghv_os_guest_thread` 漏了，
+  导致 guest 从驱动内错误地址开始执行、无 CPUID 退出、IF=0 → 看门狗 0x101。
+- 修复（仅 `main.c`）：prepare 后显式
+  `v->vmcb->state.rip = (uint64_t)yghv_os_guest_main;`。
+- 构建：step12 v63 SHA256 `A611682000161A7778204C4976B7416C7253565BC445DC2DF9BE071530982592`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v63_step12.sys`。
+- 三次崩溃均已有 dump/代码级根因：pop 顺序（0x7E）→ 同 bug 冻结 → RIP 覆写（0x101）；
+  均未再加载验证。
+
+### 9.47 OS-as-Guest Phase A：第四次崩溃（仍 0x101）与“无拦截指令”修复（2026-08-11）
+
+- v63 实机再试仍蓝屏：**0x101 CLOCK_WATCHDOG_TIMEOUT**，处理器 1，与上次相同。
+- 根因（objdump 实锤）：`yghv_os_guest_main` 的 `__cpuidex(cpu_info,...)` 结果未使用，
+  **编译器整段删掉**，guest 循环只剩 `rdtsc + lock incl`，没有任何被拦截指令 →
+  永不 VMEXIT → guest IF=0 → core1 收不到时钟中断 → 看门狗。`volatile int cpu_info[4]`
+  仍被优化掉，无效。
+- 修复（`main.c`）：
+  - guest 循环改用内联 asm `cpuid` 并把 EAX 喂给共享计数（`InterlockedExchangeAdd`），
+    反汇编确认 `cpuid` 已保留；
+  - VMCB 拦截增加 `INTERCEPT_RDTSC` 作为兜底（vmexit 已有 RDTSC 分支推进 RIP）；
+  - 停止路径的 `cpuid` 也改内联 asm。
+- 构建：step12 v64 SHA256 `70D071622DF524FAC6603C8C9587BBB6D2195C593B74E68B5555277AE739072C`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v64_step12.sys`。
+- 现状：四次崩溃均有 dump/反汇编级根因并已修；v64 未加载。
+
+### 9.48 OS-as-Guest Phase A：第五次崩溃（0x139）与 vcpu 指针截断修复（2026-08-11）
+
+- v64 实机再试蓝屏：**0x139 KERNEL_SECURITY_CHECK_FAILURE，Arg1=4**（线程栈指针不在
+  合法栈范围），异常源 `yuanguard_hv+0x56b1` = `svm_dispatch_exit` 入口
+  `mov (%rcx),%rax` 读取 vcpu 指针时 #PF。
+- 根因（反汇编实锤）：trampoline 调用 `svm_dispatch_exit` 前用了
+  **`mov ecx, edi`（32 位）**，把 64 位 vcpu 指针截断成低 32 位 → 无效地址读 →
+  #PF；异常在专用 host 栈上分发 → Windows 安全检查 0x139。
+- 修复（`svm_trampoline.S`）：`mov ecx, edi` → `mov rcx, rdi`，
+  objdump 确认 `movq %rdi,%rcx`。
+- 构建：step12 v65 SHA256 `6C5DCA647334463D0A63FFDEEB598C824F3EA882C640465A8D875D587E1505B0`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v65_step12.sys`。
+- 现状：五次崩溃均有 dump/反汇编级根因并已修；v65 未加载。
+
+### 9.49 OS-as-Guest Phase A：实机首次通过（2026-08-11）
+
+- v66（修复计数为 `InterlockedIncrement`，cpuid 结果存 `g_os_guest_cpuid_acc`
+  保活）在实机加载：**`sc start` RUNNING**，日志完整
+  `bm os guest start → os guest thread enter → os guest host done →
+  os guest counter=0x1388(5000) → bm os guest done → bm done`；
+  `sc stop` 干净回 STOPPED，无蓝屏/冻结。
+- 意义：**真实内核线程在 guest mode 中执行 Windows 内核代码（5000 次 CPUID/RDTSC +
+  共享计数），有界跑完、host 收尾、干净卸载——OS-as-guest 无缝进入/VMEXIT 分发/
+  host 栈切换核心路径在实机验证通过**。
+- 构建：step12 v66 SHA256 `A9E6A8176BFEACC8B6611854A7FCB5305002371A3478B19B2D3538F844C13156`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v66_step12.sys`。
+- 五次崩溃复盘（全部 dump/反汇编级根因）：pop 顺序（0x7E）→ 同 bug 冻结 →
+  VMSAVE 覆写 RIP（0x101）→ cpuid 被优化删掉无拦截指令（0x101）→
+  `mov ecx,edi` 截断 vcpu 指针（0x139）。
+- 下一步 Phase B：全核 OS guest + OS profile 拦截矩阵；Phase C：真实 hook/NPF；
+  Phase D：整机隐形与 R1。
+
+### 9.50 Phase B step13：双核 OS-guest 有界试点实机通过（2026-08-11）
+
+- 机制调整：guest 停止改由 host 按每核退出次数限停（`YGHV_OS_GUEST_EXIT_LIMIT=10000`），
+  不再依赖 guest 全局 stop 旗标；`yghv_os_guest_thread` 参数化为 core，host_done
+  改为带 `vcpu` 参数、按 `resident_index` 触发每核完成事件。
+- step13（2 核，core1/2）：实机 `sc start` RUNNING，日志
+  `os guest thread enter=1/2` → `os guest host done=1/2` →
+  `os guest c1 exits=0x2710`、`c2 exits=0x2710`、`os guest counter=0x2710` →
+  `bm os guest multi done`；`sc stop` 干净回 STOPPED，无蓝屏/冻结。
+- 构建：step13 v67 SHA256 `A45850CB25B2677D05687617593856AAF82E9ADC6A59DDCE47EBC20FA0BFF971`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v67_step13.sys`。
+- 下一步：step13b 全核（12 核）OS-guest 有界试点 → step14 无缝全核 OS 常驻（真正 OS-as-guest）。
+
+### 9.51 Phase B step14：全核 12 核 OS-guest 有界试点实机通过（2026-08-11）
+
+- step14（全部 12 核，core0-11）：实机 `sc start` RUNNING，日志 12 个
+  `os guest thread enter` / `os guest host done`，每核 `os guest exits=0x2710`
+  （10000 次退出），`os guest counter=0xea60`（5000 次迭代 × 12 核），
+  `bm os guest all done`；`sc stop` 干净回 STOPPED，无蓝屏/冻结。
+- 构建：step14 v68 SHA256 `B6C716D4D167598C075684AA98C62784BB4D68D7CC45077412862D806265972A`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v68_step14.sys`。
+- 修一个构建坑：`RtlStringCchPrintfA` 在 /Zl 无 CRT 链接下引入
+  `__stdio_common_vsprintf` 未解析符号，step14 日志改为顺序 `os guest exits`。
+- 下一步：无缝全核 OS 常驻（真正把整个 Windows 放进 guest，最高风险项）需单独立项设计。
+
+### 9.52 Phase B step15：单核无缝延续有界试点（2026-08-11，待实机加载）
+
+- 新增 `svm_os_seamless_cont` 标签：guest 从该标签 `ret` 回 trampoline 调用者，
+  调用者后续代码在 guest mode 中继续（无缝延续语义）。
+- 新增 `yghv_os_guest_seamless_thread` + step15：core1 单核有界无缝版，5000 次
+  CPUID/RDTSC，host 按 10000 次退出限停。
+- 设计文档：`docs/superpowers/plans/2026-08-11-os-as-guest-step15.md`。
+- 构建：step15 v69 SHA256 `B7F18153DFE727881C85E0AB28BB8D9BD9288C21B3725FF9F8C31D518E8C7CE4`。
+- 状态：编译通过，未加载；step16 全核无缝常驻为最高风险项（卸载/devirtualize 未实现）。
+
+### 9.53 Phase B step15：单核无缝延续实机通过（2026-08-11）
+
+- v69 实机加载：`sc start` RUNNING，日志
+  `bm os seamless start → os seamless enter=1 → os guest host done=1 →
+  os guest counter=0x1388(5000) → bm os seamless done → bm done`；
+  `sc stop` 干净回 STOPPED，无蓝屏/冻结。
+- 意义：**“VMRUN 后调用者代码无缝继续”语义实机验证通过**（guest 从
+  `svm_os_seamless_cont` ret 回调用者，调用者在 guest mode 中执行 5000 次
+  CPUID/RDTSC）。
+- 归档：`D:\aaaaaavm\yuanguard_hv_v69_step15.sys`（SHA256
+  `B7F18153DFE727881C85E0AB28BB8D9BD9288C21B3725FF9F8C31D518E8C7CE4`）。
+- 下一步：step16 全核无缝有界（扩展 step15 到 12 核）→ step17 全核无缝常驻
+  （真正 OS-as-guest，最高风险，需先解决卸载/devirtualize）。
+
+### 9.54 Phase B step16：全核 12 核无缝延续实机通过（2026-08-11）
+
+- step16（全部 12 核，seamless 延续）：实机 `sc start` RUNNING，日志 12 个
+  `os seamless enter` / `os guest host done`，每核 `os seamless exits=0x2710`，
+  `os guest counter=0xea60`（5000×12），`bm os seamless all done`；
+  `sc stop` 干净回 STOPPED，无蓝屏/冻结。
+- 构建：step16 v70 SHA256 `F7EC6C5E606F4CF9B89502E09528D3785AE86B66D1AEEAEB51B5E63D3B6A4537`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v70_step16.sys`。
+- 里程碑：**单核/双核/全核的 OS-guest 有界 + 无缝延续机制全部实机通过**。
+- 下一步：step17 全核无缝常驻（真正 OS-as-guest），需先设计卸载/devirtualize，
+  全程最高风险。
+
+### 9.55 step17 设计文档（2026-08-12）
+
+- 新增 `docs/superpowers/plans/2026-08-11-os-as-guest-step17.md`：
+  - 每核真实上下文经 `svm_os_seamless_cont` 无缝进入，常驻线程 guest 内永久阻塞；
+  - OS profile 拦截矩阵：NPF/VMMCALL/CPUID/SHUTDOWN 开，INTR/NMI/RDTSC/MSR/CR 关；
+  - 未知 VMEXIT 不再停机，日志后继续；
+  - **卸载/devirtualize 未实现**：停止 VMRUN 会丢弃 guest 内线程上下文，
+    step17 验证只能“加载→观察→重启清除”；`sc stop` 会挂起，不接受；
+  - 测试顺序：17a 单核常驻（IF=1，30-60 秒观察后重启）→ 17b 全核常驻。
+- 状态：设计已定，待用户确认后实现 step17a。
+
+### 9.56 step17a：单核无缝常驻实现（2026-08-12，待实机加载）
+
+- `svm_trampoline_os_enter` 增加 `if1` 参数：if1=1 时保留 guest RFLAGS.IF
+  （OS 自己收中断）；既有 step12-16 传 0（IF=0 有界测试）。
+- 新增 `yghv_os_guest_resident_thread`：core1 常驻线程以 `svm_os_seamless_cont`
+  无缝进入 guest（IF=1、无退出上限），guest 内永久阻塞让调度器运行其它 Windows
+  线程；VMCB 只开 CPUID/SHUTDOWN/VMMCALL 拦截。
+- `vmexit.c`：`g_os_resident_mode=TRUE` 时未知 VMEXIT 日志后继续（不再停机）。
+- step17：创建常驻线程后 DriverEntry 返回 RUNNING；**不可卸载**，验证后重启清除。
+- 构建：step17 v71 SHA256 `CAC5B3ADC5F8ABBCBC200C27FB591753D3318734B1838BA3019D1601204FDD7D`。
+
+### 9.57 step17a 冻结修复：GIF 隔离 + 存活日志（2026-08-12）
+
+- 首次 step17a 实机硬冻结（无 dump，00:18 重启），无法定位现场。
+- 修复一（`svm_trampoline.S`）：host 分发期间**保持 GIF=0**（去掉分发前 `stgi`），
+  时钟中断不会落在专用 host 栈上；stop 路径才 `stgi` 再进 C 收尾。
+- 修复二（`main.c`）：新增 `yghv_resident_alive_thread`（core0 每 5 秒写并 flush
+  `resident alive Ns`），冻结后可从 `C:\Windows\yghv_progress.log` 看存活时长。
+- 构建：step17 v72 SHA256 `C67C50C5BC2DF7E61D6E79C2BCD95E1F1FF7413758D23356D5A1B4F78707110A`，
+  归档 `D:\aaaaaavm\yuanguard_hv_v72_step17.sys`。
+- 待验证：实机或 VM（建议 VM，崩了只崩 VM）。

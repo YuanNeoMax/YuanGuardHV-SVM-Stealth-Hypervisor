@@ -18,6 +18,9 @@
 #define YGHV_BAREMETAL_STEP 0
 #endif
 
+NTKERNELAPI NTSTATUS ZwFlushBuffersFile(HANDLE FileHandle,
+                                        PIO_STATUS_BLOCK IoStatusBlock);
+
 npt_mgr_t g_npt;
 uint64_t g_npt_test_pa;
 volatile int g_npt_test_active;
@@ -28,10 +31,18 @@ HANDLE g_hook_rendezvous_thread = NULL;
 uint64_t g_guest_hb_va = 0;
 uint64_t g_guest_npt_va = 0;
 HANDLE g_trace_file = NULL;
+volatile LONG g_os_guest_test_active = 0;
+volatile LONG g_os_guest_counter = 0;
+volatile ULONG64 g_os_guest_cpuid_acc = 0;
+volatile BOOLEAN g_os_resident_mode = FALSE;
+volatile ULONG64 g_os_resident_exits = 0;
+static KEVENT g_os_guest_done_events[SVM_MAX_CORES];
+static KEVENT g_os_resident_stop_event;
 
 extern const uint8_t svm_trampoline_test_guest[];
 extern const uint8_t svm_trampoline_test_guest_resume[];
 extern const uint8_t svm_trampoline_test_guest_end[];
+extern const uint8_t svm_os_seamless_cont[];
 extern const uint8_t svm_trampoline_test_npt_guest[];
 extern const uint8_t svm_trampoline_test_npt_guest_resume[];
 extern const uint8_t svm_trampoline_test_npt_guest_end[];
@@ -77,9 +88,11 @@ void yghv_trace(const char *msg) {
     buf[msg_len] = '\r';
     buf[msg_len + 1] = '\n';
     ZwWriteFile(g_trace_file, NULL, NULL, NULL, &iosb, buf, (ULONG)(msg_len + 2), NULL, NULL);
+    /* Write-through: a hard freeze must leave the last milestone on disk. */
+    ZwFlushBuffersFile(g_trace_file, &iosb);
 }
 
-static void yghv_trace_u64(const char *label, uint64_t v) {
+void yghv_trace_u64(const char *label, uint64_t v) {
     static const char hex[] = "0123456789abcdef";
     char buf[64];
     size_t n = 0;
@@ -622,6 +635,218 @@ static NTSTATUS yghv_cpuid_stealth_test(void) {
     return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
+static __declspec(noinline) void yghv_os_guest_main(void) {
+    uint32_t a, b, c, d;
+
+    for (;;) {
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                                 : "a"(1) : "memory");
+        InterlockedIncrement(&g_os_guest_counter);
+        g_os_guest_cpuid_acc += a;
+        (void)__rdtsc();
+    }
+}
+
+__declspec(noinline) __declspec(noreturn)
+void yghv_os_guest_host_done(svm_vcpu_t *vcpu) {
+    uint32_t core = vcpu ? vcpu->resident_index : 0;
+    yghv_trace_u64("os guest host done", core);
+    if (core < SVM_MAX_CORES)
+        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID yghv_os_guest_thread(PVOID ctx) {
+    uint32_t core = (uint32_t)(uintptr_t)ctx;
+    svm_vcpu_t *v;
+
+    KeSetSystemAffinityThread((KAFFINITY)(1ULL << core));
+    v = svm_core_get_vcpu(core);
+    if (!v || g_vcpu_count <= core) {
+        if (core < SVM_MAX_CORES)
+            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
+    }
+
+    svm_prepare_vcpu(v, (uint64_t)yghv_os_guest_main);
+    /* svm_prepare_vcpu's final VMSAVE overwrites RIP/RSP with the current
+       context; restore the guest entry point like the synthetic tests do. */
+    v->vmcb->state.rip = (uint64_t)yghv_os_guest_main;
+    v->vmcb->state.rsp = 0;
+    v->vmcb->control.general1_intercepts =
+        INTERCEPT_CPUID | INTERCEPT_RDTSC |
+        INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    v->vmcb->control.exception_intercepts = 0;
+    v->vmcb->control.tlb_control = 0;
+    v->vmcb->control.vmcb_clean_bits = 0;
+    v->resident_index = core;
+    svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_trace_u64("os guest thread enter", core);
+    svm_trampoline_os_enter(v, 0);
+    /* Trampoline exits via yghv_os_guest_host_done; this is a fallback. */
+    if (core < SVM_MAX_CORES)
+        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
+    uint32_t core = (uint32_t)(uintptr_t)ctx;
+    svm_vcpu_t *v;
+    volatile ULONG i;
+    uint32_t a, b, c, d;
+
+    KeSetSystemAffinityThread((KAFFINITY)(1ULL << core));
+    v = svm_core_get_vcpu(core);
+    if (!v || g_vcpu_count <= core) {
+        if (core < SVM_MAX_CORES)
+            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
+    }
+    svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
+    v->vmcb->state.rip = (uint64_t)svm_os_seamless_cont;
+    v->vmcb->state.rsp = 0;
+    v->vmcb->control.general1_intercepts =
+        INTERCEPT_CPUID | INTERCEPT_RDTSC |
+        INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    v->vmcb->control.exception_intercepts = 0;
+    v->vmcb->control.tlb_control = 0;
+    v->vmcb->control.vmcb_clean_bits = 0;
+    v->resident_index = core;
+    svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_trace_u64("os seamless enter", core);
+    svm_trampoline_os_enter(v, 0);
+    /* Seamless continuation: this caller now runs in guest mode. */
+    for (i = 0; i < 5000; i++) {
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                                 : "a"(1) : "memory");
+        InterlockedIncrement(&g_os_guest_counter);
+        (void)__rdtsc();
+    }
+    for (;;) {
+        __asm__ volatile("pause");
+    }
+}
+
+static VOID yghv_os_guest_resident_thread(PVOID ctx) {
+    uint32_t core = (uint32_t)(uintptr_t)ctx;
+    svm_vcpu_t *v;
+
+    KeSetSystemAffinityThread((KAFFINITY)(1ULL << core));
+    v = svm_core_get_vcpu(core);
+    if (!v || g_vcpu_count <= core) {
+        if (core < SVM_MAX_CORES)
+            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
+    }
+    svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
+    v->vmcb->state.rip = (uint64_t)svm_os_seamless_cont;
+    v->vmcb->state.rsp = 0;
+    v->vmcb->control.general1_intercepts =
+        INTERCEPT_CPUID | INTERCEPT_RDTSC |
+        INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    v->vmcb->control.exception_intercepts = 0;
+    v->vmcb->control.tlb_control = 0;
+    v->vmcb->control.vmcb_clean_bits = 0;
+    v->resident_index = core;
+    svm_core_set_npt(core, g_npt.pml4_pa);
+    g_os_resident_mode = TRUE;
+    yghv_trace_u64("os resident enter", core);
+    if (core < SVM_MAX_CORES)
+        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+    svm_trampoline_os_enter(v, 1);
+    /* Guest continuation: block forever so the scheduler keeps this core
+       running the rest of Windows in guest mode. */
+    KeWaitForSingleObject(&g_os_resident_stop_event, Executive,
+                          KernelMode, FALSE, NULL);
+    for (;;) {
+        __asm__ volatile("pause");
+    }
+}
+
+static VOID yghv_resident_alive_thread(PVOID ctx) {
+    LARGE_INTEGER delay;
+    ULONG seconds = 0;
+    (void)ctx;
+
+    KeSetSystemAffinityThread((KAFFINITY)1);
+    delay.QuadPart = -5LL * 10000000LL;
+    for (;;) {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        seconds += 5;
+        yghv_trace_u64("resident alive", seconds);
+    }
+}
+
+static VOID yghv_resident_watchdog_thread(PVOID ctx) {
+    LARGE_INTEGER delay;
+    ULONG64 last = 0;
+    ULONG stall = 0;
+    (void)ctx;
+
+    KeSetSystemAffinityThread((KAFFINITY)1);
+    delay.QuadPart = -1LL * 10000000LL;
+    for (;;) {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (!g_os_resident_mode)
+            continue;
+        if (g_os_resident_exits == last) {
+            if (++stall >= 3) {
+                KeBugCheckEx(0xE2, 0x59475644,
+                             (ULONG_PTR)g_os_resident_exits,
+                             (ULONG_PTR)stall, 0);
+            }
+        } else {
+            last = g_os_resident_exits;
+            stall = 0;
+        }
+    }
+}
+
+static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
+    uint32_t core = (uint32_t)(uintptr_t)ctx;
+    svm_vcpu_t *v;
+    uint32_t a, b, c, d;
+
+    KeSetSystemAffinityThread((KAFFINITY)(1ULL << core));
+    v = svm_core_get_vcpu(core);
+    if (!v || g_vcpu_count <= core) {
+        if (core < SVM_MAX_CORES)
+            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
+    }
+    svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
+    v->vmcb->state.rip = (uint64_t)svm_os_seamless_cont;
+    v->vmcb->state.rsp = 0;
+    v->vmcb->control.general1_intercepts =
+        INTERCEPT_CPUID | INTERCEPT_RDTSC |
+        INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
+    v->vmcb->control.general2_intercepts =
+        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
+    v->vmcb->control.exception_intercepts = 0;
+    v->vmcb->control.tlb_control = 0;
+    v->vmcb->control.vmcb_clean_bits = 0;
+    v->resident_index = core;
+    svm_core_set_npt(core, g_npt.pml4_pa);
+    g_os_resident_mode = TRUE;
+    yghv_trace_u64("os resident spin enter", core);
+    if (core < SVM_MAX_CORES)
+        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+    svm_trampoline_os_enter(v, 1);
+    /* Guest continuation: spin without blocking so the scheduler never
+       switches this core to another thread while in guest mode. */
+    for (;;) {
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                                 : "a"(1) : "memory");
+        (void)__rdtsc();
+    }
+}
+
 static NTSTATUS yghv_baremetal_step_test(int step) {
     svm_vcpu_t *v = svm_core_get_vcpu(0);
     void *npf_page = NULL;
@@ -631,7 +856,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
     if (!v)
         return STATUS_NOT_FOUND;
-    if (step > 11)
+    if (step > 18)
         return STATUS_NOT_IMPLEMENTED;
     yghv_trace_u64("bm step", (uint64_t)step);
     yghv_trace("bm start");
@@ -818,6 +1043,296 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             yghv_trace_u64("bm s11 ext", cv->resident_exits);
         }
         yghv_trace("bm bounded hb 2core intr done");
+        return STATUS_SUCCESS;
+    }
+
+    if (step == 12) {
+        HANDLE thread;
+        NTSTATUS st12;
+        LARGE_INTEGER timeout;
+
+        yghv_trace("bm os guest start");
+        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        g_os_guest_test_active = 1;
+        g_os_guest_counter = 0;
+        st12 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_os_guest_thread,
+                                    (PVOID)(uintptr_t)1);
+        if (!NT_SUCCESS(st12)) {
+            LOG_ERROR("bm step 12: thread create failed 0x%x", st12);
+            return st12;
+        }
+        timeout.QuadPart = -60LL * 10000000LL;
+        st12 = KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                                     KernelMode, FALSE, &timeout);
+        ZwClose(thread);
+        g_os_guest_test_active = 0;
+        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace("bm os guest done");
+        if (st12 == STATUS_TIMEOUT)
+            return st12;
+        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
+    if (step == 13) {
+        ULONG i;
+        ULONG j;
+        ULONG bm_cores = 2;
+        HANDLE threads[SVM_MAX_CORES] = { 0 };
+        LARGE_INTEGER timeout;
+        NTSTATUS st13 = STATUS_SUCCESS;
+
+        yghv_trace("bm os guest multi start");
+        g_os_guest_test_active = 1;
+        g_os_guest_counter = 0;
+        timeout.QuadPart = -60LL * 10000000LL;
+        for (i = 1; i <= bm_cores; i++) {
+            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            st13 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
+                                        NULL, NULL, yghv_os_guest_thread,
+                                        (PVOID)(uintptr_t)i);
+            if (!NT_SUCCESS(st13)) {
+                LOG_ERROR("bm step 13: thread core %u failed 0x%x", i, st13);
+                break;
+            }
+        }
+        if (!NT_SUCCESS(st13)) {
+            g_os_guest_test_active = 0;
+            for (j = 1; j <= bm_cores; j++)
+                if (threads[j]) ZwClose(threads[j]);
+            return st13;
+        }
+        for (i = 1; i <= bm_cores; i++) {
+            st13 = KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+                                         KernelMode, FALSE, &timeout);
+            if (st13 == STATUS_TIMEOUT)
+                break;
+        }
+        for (i = 1; i <= bm_cores; i++)
+            if (threads[i]) ZwClose(threads[i]);
+        g_os_guest_test_active = 0;
+        for (i = 1; i <= bm_cores; i++) {
+            if (!g_vcpus[i]) continue;
+            yghv_trace_u64(i == 1 ? "os guest c1 exits" : "os guest c2 exits",
+                           g_vcpus[i]->resident_exits);
+        }
+        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace("bm os guest multi done");
+        if (st13 == STATUS_TIMEOUT)
+            return st13;
+        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
+    if (step == 14) {
+        ULONG i;
+        ULONG j;
+        ULONG bm_cores = g_vcpu_count;
+        HANDLE threads[SVM_MAX_CORES] = { 0 };
+        LARGE_INTEGER timeout;
+        NTSTATUS st14 = STATUS_SUCCESS;
+
+        yghv_trace("bm os guest all start");
+        g_os_guest_test_active = 1;
+        g_os_guest_counter = 0;
+        timeout.QuadPart = -120LL * 10000000LL;
+        for (i = 0; i < bm_cores; i++) {
+            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            st14 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
+                                        NULL, NULL, yghv_os_guest_thread,
+                                        (PVOID)(uintptr_t)i);
+            if (!NT_SUCCESS(st14)) {
+                LOG_ERROR("bm step 14: thread core %u failed 0x%x", i, st14);
+                break;
+            }
+        }
+        if (!NT_SUCCESS(st14)) {
+            g_os_guest_test_active = 0;
+            for (j = 0; j < bm_cores; j++)
+                if (threads[j]) ZwClose(threads[j]);
+            return st14;
+        }
+        for (i = 0; i < bm_cores; i++) {
+            st14 = KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+                                         KernelMode, FALSE, &timeout);
+            if (st14 == STATUS_TIMEOUT)
+                break;
+        }
+        for (i = 0; i < bm_cores; i++)
+            if (threads[i]) ZwClose(threads[i]);
+        g_os_guest_test_active = 0;
+        for (i = 0; i < bm_cores; i++) {
+            if (!g_vcpus[i]) continue;
+            yghv_trace_u64("os guest exits", g_vcpus[i]->resident_exits);
+        }
+        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace("bm os guest all done");
+        if (st14 == STATUS_TIMEOUT)
+            return st14;
+        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
+    if (step == 15) {
+        HANDLE thread;
+        NTSTATUS st15;
+        LARGE_INTEGER timeout;
+
+        yghv_trace("bm os seamless start");
+        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        g_os_guest_test_active = 1;
+        g_os_guest_counter = 0;
+        st15 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_os_guest_seamless_thread,
+                                    (PVOID)(uintptr_t)1);
+        if (!NT_SUCCESS(st15)) {
+            LOG_ERROR("bm step 15: thread create failed 0x%x", st15);
+            return st15;
+        }
+        timeout.QuadPart = -60LL * 10000000LL;
+        st15 = KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                                     KernelMode, FALSE, &timeout);
+        ZwClose(thread);
+        g_os_guest_test_active = 0;
+        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace("bm os seamless done");
+        if (st15 == STATUS_TIMEOUT)
+            return st15;
+        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
+    if (step == 16) {
+        ULONG i;
+        ULONG j;
+        ULONG bm_cores = g_vcpu_count;
+        HANDLE threads[SVM_MAX_CORES] = { 0 };
+        LARGE_INTEGER timeout;
+        NTSTATUS st16 = STATUS_SUCCESS;
+
+        yghv_trace("bm os seamless all start");
+        g_os_guest_test_active = 1;
+        g_os_guest_counter = 0;
+        timeout.QuadPart = -120LL * 10000000LL;
+        for (i = 0; i < bm_cores; i++) {
+            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            st16 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
+                                        NULL, NULL,
+                                        yghv_os_guest_seamless_thread,
+                                        (PVOID)(uintptr_t)i);
+            if (!NT_SUCCESS(st16)) {
+                LOG_ERROR("bm step 16: thread core %u failed 0x%x", i, st16);
+                break;
+            }
+        }
+        if (!NT_SUCCESS(st16)) {
+            g_os_guest_test_active = 0;
+            for (j = 0; j < bm_cores; j++)
+                if (threads[j]) ZwClose(threads[j]);
+            return st16;
+        }
+        for (i = 0; i < bm_cores; i++) {
+            st16 = KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+                                         KernelMode, FALSE, &timeout);
+            if (st16 == STATUS_TIMEOUT)
+                break;
+        }
+        for (i = 0; i < bm_cores; i++)
+            if (threads[i]) ZwClose(threads[i]);
+        g_os_guest_test_active = 0;
+        for (i = 0; i < bm_cores; i++) {
+            if (!g_vcpus[i]) continue;
+            yghv_trace_u64("os seamless exits", g_vcpus[i]->resident_exits);
+        }
+        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace("bm os seamless all done");
+        if (st16 == STATUS_TIMEOUT)
+            return st16;
+        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
+    if (step == 17) {
+        HANDLE thread;
+        HANDLE alive;
+        HANDLE watchdog;
+        NTSTATUS st17;
+
+        yghv_trace("bm os resident start");
+        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
+        g_os_resident_mode = TRUE;
+        st17 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_os_guest_resident_thread,
+                                    (PVOID)(uintptr_t)1);
+        if (!NT_SUCCESS(st17)) {
+            LOG_ERROR("bm step 17: thread create failed 0x%x", st17);
+            g_os_resident_mode = FALSE;
+            return st17;
+        }
+        st17 = PsCreateSystemThread(&alive, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_resident_alive_thread, NULL);
+        if (!NT_SUCCESS(st17)) {
+            LOG_ERROR("bm step 17: alive thread create failed 0x%x", st17);
+            ZwClose(thread);
+            g_os_resident_mode = FALSE;
+            return st17;
+        }
+        st17 = PsCreateSystemThread(&watchdog, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_resident_watchdog_thread, NULL);
+        if (!NT_SUCCESS(st17)) {
+            LOG_ERROR("bm step 17: watchdog thread create failed 0x%x", st17);
+            ZwClose(thread);
+            ZwClose(alive);
+            g_os_resident_mode = FALSE;
+            return st17;
+        }
+        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                              KernelMode, FALSE, NULL);
+        ZwClose(thread);
+        ZwClose(alive);
+        ZwClose(watchdog);
+        yghv_trace("bm os resident running");
+        return STATUS_SUCCESS;
+    }
+
+    if (step == 18) {
+        HANDLE thread;
+        HANDLE alive;
+        HANDLE watchdog;
+        NTSTATUS st18;
+
+        yghv_trace("bm os resident spin start");
+        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
+        g_os_resident_mode = TRUE;
+        st18 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_os_guest_resident_spin_thread,
+                                    (PVOID)(uintptr_t)1);
+        if (!NT_SUCCESS(st18)) {
+            LOG_ERROR("bm step 18: thread create failed 0x%x", st18);
+            g_os_resident_mode = FALSE;
+            return st18;
+        }
+        st18 = PsCreateSystemThread(&alive, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_resident_alive_thread, NULL);
+        if (!NT_SUCCESS(st18)) {
+            LOG_ERROR("bm step 18: alive thread create failed 0x%x", st18);
+            ZwClose(thread);
+            g_os_resident_mode = FALSE;
+            return st18;
+        }
+        st18 = PsCreateSystemThread(&watchdog, THREAD_ALL_ACCESS, NULL, NULL,
+                                    NULL, yghv_resident_watchdog_thread, NULL);
+        if (!NT_SUCCESS(st18)) {
+            LOG_ERROR("bm step 18: watchdog thread create failed 0x%x", st18);
+            ZwClose(thread);
+            ZwClose(alive);
+            g_os_resident_mode = FALSE;
+            return st18;
+        }
+        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                              KernelMode, FALSE, NULL);
+        ZwClose(thread);
+        ZwClose(alive);
+        ZwClose(watchdog);
+        yghv_trace("bm os resident spin running");
         return STATUS_SUCCESS;
     }
 
@@ -1194,7 +1709,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     /* Single-core NPT permission test first. */
     npt_test_buf = MmAllocateContiguousMemory(
         HV_LARGE_PAGE_SIZE * 2,
-        (PHYSICAL_ADDRESS){ .QuadPart = 0x1000000000ULL });
+        (PHYSICAL_ADDRESS){ .QuadPart = -1 });
     if (!npt_test_buf) {
         LOG_ERROR("npt_test_buf allocation failed");
         npt_cleanup(&g_npt);
