@@ -6,6 +6,10 @@
 #include "protect.h"
 #include "debug.h"
 
+NTKERNELAPI NTSTATUS PsLookupProcessByProcessId(
+    _In_ HANDLE ProcessId,
+    _Outptr_ PEPROCESS *Process);
+
 #define YUANGUARD_VERSION 0x00010000
 
 #define YGHV_HEARTBEAT_LOG_INTERVAL  1000ULL
@@ -15,14 +19,45 @@ uint64_t g_vmmcall_auth_cookie;
 uint64_t g_control_cr3;
 extern volatile BOOLEAN g_persistent_mode;
 
-static int yghv_vmmcall_authorized(svm_vcpu_t *vcpu) {
-    if (vcpu->regs.rcx != g_vmmcall_auth_cookie)
-        return 0;
+static int yghv_vmmcall_authorized(svm_vcpu_t *vcpu, uint64_t cmd) {
+    /* Common posture: only ring-0 code running under the control CR3 (when
+       pinned) may use VMMCALL commands at all. */
     if (vcpu->vmcb->state.cpl != 0)
         return 0;
     if (g_control_cr3 && vcpu->vmcb->state.cr3 != g_control_cr3)
         return 0;
-    return 1;
+
+    switch (cmd) {
+    case YGHV_CMD_HEARTBEAT:
+    case YGHV_CMD_VERSION:
+    case YGHV_CMD_STATS:
+        return 1; /* runtime read-only commands stay open */
+
+    case YGHV_CMD_HOOK_QUERY:
+    case YGHV_CMD_STOP_INTERNAL:
+    case YGHV_CMD_SHUTDOWN:
+        return vcpu->regs.rcx == g_vmmcall_auth_cookie;
+
+    default:
+        /* Control commands additionally require the per-vcpu key. */
+        if (vcpu->regs.rcx != g_vmmcall_auth_cookie)
+            return 0;
+        if (vcpu->auth_key && vcpu->regs.r8 != vcpu->auth_key)
+            return 0;
+        return 1;
+    }
+}
+
+static BOOLEAN yghv_vmmcall_target_matches_cr3(uint32_t pid, uint64_t cr3) {
+    PEPROCESS p = NULL;
+    uint64_t base;
+
+    if (!NT_SUCCESS(PsLookupProcessByProcessId(
+            (HANDLE)(ULONG_PTR)pid, &p)))
+        return FALSE;
+    base = *(volatile uint64_t *)((uint8_t *)p + 0x028) & ~0xFFFULL;
+    ObDereferenceObject(p);
+    return base && base == (cr3 & ~0xFFFULL);
 }
 
 int vmmcall_dispatch(svm_vcpu_t *vcpu) {
@@ -63,7 +98,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
     }
 
     case YGHV_CMD_STOP_INTERNAL:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_STOP_INTERNAL)) {
             LOG_ERROR("Unauthorized STOP_INTERNAL from core %u", vcpu->resident_index);
             vcpu->regs.rax = YGHV_STATUS_ERROR;
             return 0;
@@ -75,7 +110,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 1;
 
     case YGHV_CMD_SHUTDOWN:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_SHUTDOWN)) {
             LOG_ERROR("Unauthorized SHUTDOWN from core %u", vcpu->resident_index);
             vcpu->regs.rax = YGHV_STATUS_ERROR;
             return 0;
@@ -96,15 +131,26 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_SET_TARGET:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_SET_TARGET)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
-        vcpu->regs.rax = (uint64_t)yghv_protect_set_target((uint32_t)vcpu->regs.rdx);
+        /* Only a process may install itself as the protected target. */
+        if (!yghv_vmmcall_target_matches_cr3(
+                (uint32_t)vcpu->regs.rdx, vcpu->vmcb->state.cr3)) {
+            vcpu->regs.rax = YGHV_STATUS_DENIED;
+            return 0;
+        }
+        vcpu->regs.rax =
+            (uint64_t)yghv_protect_set_target((uint32_t)vcpu->regs.rdx);
         return 0;
 
     case YGHV_CMD_ADD_PAGE:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_ADD_PAGE)) {
+            vcpu->regs.rax = YGHV_STATUS_DENIED;
+            return 0;
+        }
+        if (!yghv_protect_is_target_cr3(vcpu->vmcb->state.cr3)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -112,7 +158,11 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_REMOVE_PAGE:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_REMOVE_PAGE)) {
+            vcpu->regs.rax = YGHV_STATUS_DENIED;
+            return 0;
+        }
+        if (!yghv_protect_is_target_cr3(vcpu->vmcb->state.cr3)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -120,7 +170,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_START_PROTECT:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_START_PROTECT)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -128,7 +178,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_STOP_PROTECT: {
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_STOP_PROTECT)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -138,7 +188,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
     }
 
     case YGHV_CMD_GET_STATE:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_GET_STATE)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
@@ -152,7 +202,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
         return 0;
 
     case YGHV_CMD_HOOK_QUERY:
-        if (!yghv_vmmcall_authorized(vcpu)) {
+        if (!yghv_vmmcall_authorized(vcpu, YGHV_CMD_HOOK_QUERY)) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }

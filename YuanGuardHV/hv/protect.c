@@ -17,23 +17,64 @@ static const uint64_t YGHV_PT_ADDR_MASK = 0x000FFFFFFFFFF000ULL;
 
 yghv_protect_state_t g_protect;
 yghv_protect_hook_t g_protect_hooks[YGHV_PROTECT_MAX_HOOKS];
+uint64_t g_protect_cr3_list[YGHV_PROTECT_MAX_TARGETS];
 static FAST_MUTEX g_protect_lock;
 
 static BOOLEAN yghv_protect_is_target_cr3_locked(uint64_t cr3) {
-    return g_protect.cr3 != 0 && cr3 == g_protect.cr3;
+    uint32_t i;
+    for (i = 0; i < g_protect.target_count; i++) {
+        if (g_protect.targets[i].cr3 != 0 &&
+            g_protect.targets[i].cr3 == cr3)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 static yghv_protect_page_t *yghv_protect_find_page_locked(uint64_t gpa) {
-    uint32_t i;
+    uint32_t t, i;
     uint64_t page = gpa & ~0xFFFULL;
-    for (i = 0; i < g_protect.page_count; i++)
-        if (g_protect.pages[i].gpa == page)
-            return &g_protect.pages[i];
+    for (t = 0; t < g_protect.target_count; t++) {
+        for (i = 0; i < g_protect.targets[t].page_count; i++) {
+            if (g_protect.targets[t].pages[i].gpa == page)
+                return &g_protect.targets[t].pages[i];
+        }
+    }
     return NULL;
 }
 
-static NTSTATUS yghv_protect_add_page_locked(uint64_t target_va);
-static NTSTATUS yghv_protect_remove_page_locked(uint64_t target_va);
+static yghv_protect_target_t *yghv_protect_find_target_by_cr3_locked(
+    uint64_t cr3) {
+    uint32_t i;
+    for (i = 0; i < g_protect.target_count; i++) {
+        if (g_protect.targets[i].cr3 != 0 &&
+            g_protect.targets[i].cr3 == cr3)
+            return &g_protect.targets[i];
+    }
+    return NULL;
+}
+
+static yghv_protect_target_t *yghv_protect_find_target_by_pid_locked(
+    uint32_t pid) {
+    uint32_t i;
+    for (i = 0; i < g_protect.target_count; i++) {
+        if (g_protect.targets[i].pid == pid)
+            return &g_protect.targets[i];
+    }
+    return NULL;
+}
+
+static void yghv_protect_refresh_cr3_list_locked(void) {
+    uint32_t i;
+    for (i = 0; i < YGHV_PROTECT_MAX_TARGETS; i++) {
+        g_protect_cr3_list[i] = (i < g_protect.target_count)
+            ? g_protect.targets[i].cr3 : 0;
+    }
+}
+
+static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
+    uint64_t target_va);
+static NTSTATUS yghv_protect_remove_page_for_locked(yghv_protect_target_t *t,
+    uint64_t target_va);
 static int yghv_protect_arm_page_locked(yghv_protect_page_t *p);
 static int yghv_protect_disarm_page_locked(yghv_protect_page_t *p);
 static NTSTATUS yghv_protect_start_locked(void);
@@ -66,14 +107,15 @@ uint64_t yghv_protect_guest_va_to_pa(uint64_t cr3, uint64_t va) {
     return (pte & YGHV_PT_ADDR_MASK) | (va & 0xFFFULL);
 }
 
-static uint64_t yghv_protect_resolve_va(uint64_t target_va) {
+static uint64_t yghv_protect_resolve_va_for(yghv_protect_target_t *t,
+    uint64_t target_va) {
     KAPC_STATE apc;
     uint64_t pa;
 
-    if (!g_protect.process)
+    if (!t || !t->process)
         return 0;
 
-    KeStackAttachProcess(g_protect.process, &apc);
+    KeStackAttachProcess(t->process, &apc);
     pa = MmGetPhysicalAddress((PVOID)target_va).QuadPart;
     KeUnstackDetachProcess(&apc);
     if (pa)
@@ -83,40 +125,51 @@ static uint64_t yghv_protect_resolve_va(uint64_t target_va) {
     {
         SIZE_T copied = 0;
         UCHAR tmp;
-        NTSTATUS st = MmCopyVirtualMemory(g_protect.process, (PVOID)target_va,
+        NTSTATUS st = MmCopyVirtualMemory(t->process, (PVOID)target_va,
                                           IoGetCurrentProcess(), &tmp, 1,
                                           KernelMode, &copied);
         if (!NT_SUCCESS(st) || copied != 1)
             return 0;
     }
 
-    KeStackAttachProcess(g_protect.process, &apc);
+    KeStackAttachProcess(t->process, &apc);
     pa = MmGetPhysicalAddress((PVOID)target_va).QuadPart;
     KeUnstackDetachProcess(&apc);
     return pa;
+}
+
+static uint64_t yghv_protect_resolve_va(uint64_t target_va) {
+    return yghv_protect_resolve_va_for(&g_protect.targets[0], target_va);
 }
 
 NTSTATUS yghv_protect_init(void) {
     ExInitializeFastMutex(&g_protect_lock);
     RtlZeroMemory(&g_protect, sizeof(g_protect));
     RtlZeroMemory(g_protect_hooks, sizeof(g_protect_hooks));
+    g_protect.target_count = 1;
+    g_protect.config.auto_disarm = 1;
+    g_protect.config.deny_status = 0xC0000022;
+    yghv_protect_refresh_cr3_list_locked();
     return STATUS_SUCCESS;
 }
 
 void yghv_protect_cleanup(void) {
-    uint32_t i;
+    uint32_t i, t;
     ExAcquireFastMutex(&g_protect_lock);
     for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
         if (g_protect_hooks[i].installed)
             yghv_protect_remove_hook_locked(i);
     }
     yghv_protect_stop_locked();
-    if (g_protect.process) {
-        ObDereferenceObject(g_protect.process);
-        g_protect.process = NULL;
+    for (t = 0; t < g_protect.target_count; t++) {
+        if (g_protect.targets[t].process) {
+            ObDereferenceObject(g_protect.targets[t].process);
+            g_protect.targets[t].process = NULL;
+        }
     }
     RtlZeroMemory(&g_protect, sizeof(g_protect));
     RtlZeroMemory(g_protect_hooks, sizeof(g_protect_hooks));
+    RtlZeroMemory(g_protect_cr3_list, sizeof(g_protect_cr3_list));
     ExReleaseFastMutex(&g_protect_lock);
 }
 
@@ -124,33 +177,12 @@ NTSTATUS yghv_protect_set_target(uint32_t pid) {
     PEPROCESS proc = NULL;
     uint64_t cr3;
     NTSTATUS st;
+    uint32_t idx;
+    yghv_protect_target_t *t;
+    uint32_t i;
 
     if (pid == 0)
         return STATUS_INVALID_PARAMETER;
-
-    ExAcquireFastMutex(&g_protect_lock);
-    if (g_protect.page_count) {
-        ULONG i;
-        for (i = 0; i < g_protect.page_count; i++) {
-            if (g_protect.pages[i].armed) {
-                int ds = yghv_protect_disarm_page_locked(&g_protect.pages[i]);
-                if (ds) {
-                    LOG_ERROR("protect set_target: disarm page %u failed 0x%x",
-                        i, ds);
-                    ExReleaseFastMutex(&g_protect_lock);
-                    return STATUS_UNSUCCESSFUL;
-                }
-            }
-        }
-        g_protect.page_count = 0;
-    }
-    if (g_protect.process) {
-        ObDereferenceObject(g_protect.process);
-        g_protect.process = NULL;
-        g_protect.cr3 = 0;
-        g_protect.pid = 0;
-    }
-    ExReleaseFastMutex(&g_protect_lock);
 
     st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc);
     if (!NT_SUCCESS(st)) {
@@ -171,9 +203,42 @@ NTSTATUS yghv_protect_set_target(uint32_t pid) {
         return STATUS_INVALID_PARAMETER;
     }
     ExAcquireFastMutex(&g_protect_lock);
-    g_protect.pid = pid;
-    g_protect.process = proc;
-    g_protect.cr3 = cr3;
+    t = yghv_protect_find_target_by_pid_locked(pid);
+    if (t) {
+        idx = (uint32_t)(t - g_protect.targets);
+    } else if (g_protect.targets[0].pid == 0) {
+        idx = 0;
+    } else if (g_protect.target_count < YGHV_PROTECT_MAX_TARGETS) {
+        idx = g_protect.target_count++;
+        RtlZeroMemory(&g_protect.targets[idx], sizeof(g_protect.targets[idx]));
+    } else {
+        ExReleaseFastMutex(&g_protect_lock);
+        ObDereferenceObject(proc);
+        LOG_ERROR("protect set_target: target table full");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    t = &g_protect.targets[idx];
+    if (t->page_count) {
+        for (i = 0; i < t->page_count; i++) {
+            if (t->pages[i].armed) {
+                int ds = yghv_protect_disarm_page_locked(&t->pages[i]);
+                if (ds) {
+                    LOG_ERROR("protect set_target: disarm page %u failed 0x%x",
+                        i, ds);
+                    ExReleaseFastMutex(&g_protect_lock);
+                    ObDereferenceObject(proc);
+                    return STATUS_UNSUCCESSFUL;
+                }
+            }
+        }
+        t->page_count = 0;
+    }
+    if (t->process)
+        ObDereferenceObject(t->process);
+    t->pid = pid;
+    t->process = proc;
+    t->cr3 = cr3;
+    yghv_protect_refresh_cr3_list_locked();
     ExReleaseFastMutex(&g_protect_lock);
     LOG_ERROR("protect target: pid=%u process=0x%llx cr3=0x%llx", pid,
         (uint64_t)proc, cr3);
@@ -191,25 +256,40 @@ BOOLEAN yghv_protect_is_target_cr3(uint64_t cr3) {
 NTSTATUS yghv_protect_add_page(uint64_t target_va) {
     NTSTATUS st;
     ExAcquireFastMutex(&g_protect_lock);
-    st = yghv_protect_add_page_locked(target_va);
+    st = yghv_protect_add_page_for_locked(&g_protect.targets[0], target_va);
     ExReleaseFastMutex(&g_protect_lock);
     return st;
 }
 
-static NTSTATUS yghv_protect_add_page_locked(uint64_t target_va) {
+NTSTATUS yghv_protect_add_page_for(uint64_t cr3, uint64_t target_va) {
+    NTSTATUS st;
+    yghv_protect_target_t *t;
+    ExAcquireFastMutex(&g_protect_lock);
+    t = yghv_protect_find_target_by_cr3_locked(cr3);
+    if (!t) {
+        ExReleaseFastMutex(&g_protect_lock);
+        return STATUS_ACCESS_DENIED;
+    }
+    st = yghv_protect_add_page_for_locked(t, target_va);
+    ExReleaseFastMutex(&g_protect_lock);
+    return st;
+}
+
+static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
+    uint64_t target_va) {
     uint64_t gpa;
     yghv_protect_page_t *p;
-    if (g_protect.page_count >= YGHV_PROTECT_MAX_PAGES)
+    if (!t || t->page_count >= YGHV_PROTECT_MAX_PAGES)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (!g_protect.cr3)
+    if (!t->cr3)
         return STATUS_INVALID_PARAMETER;
-    gpa = yghv_protect_resolve_va(target_va);
+    gpa = yghv_protect_resolve_va_for(t, target_va);
     gpa &= ~(uint64_t)0xFFFULL;
     if (!gpa) {
         LOG_ERROR("protect add_page: va 0x%llx not mapped", target_va);
         return STATUS_INVALID_ADDRESS;
     }
-    p = &g_protect.pages[g_protect.page_count++];
+    p = &t->pages[t->page_count++];
     p->gpa = gpa;
     p->target_va = target_va;
     p->flags = YGHV_PROTECT_MEM;
@@ -221,22 +301,39 @@ static NTSTATUS yghv_protect_add_page_locked(uint64_t target_va) {
 NTSTATUS yghv_protect_remove_page(uint64_t target_va) {
     NTSTATUS st;
     ExAcquireFastMutex(&g_protect_lock);
-    st = yghv_protect_remove_page_locked(target_va);
+    st = yghv_protect_remove_page_for_locked(&g_protect.targets[0], target_va);
     ExReleaseFastMutex(&g_protect_lock);
     return st;
 }
 
-static NTSTATUS yghv_protect_remove_page_locked(uint64_t target_va) {
+NTSTATUS yghv_protect_remove_page_for(uint64_t cr3, uint64_t target_va) {
+    NTSTATUS st;
+    yghv_protect_target_t *t;
+    ExAcquireFastMutex(&g_protect_lock);
+    t = yghv_protect_find_target_by_cr3_locked(cr3);
+    if (!t) {
+        ExReleaseFastMutex(&g_protect_lock);
+        return STATUS_ACCESS_DENIED;
+    }
+    st = yghv_protect_remove_page_for_locked(t, target_va);
+    ExReleaseFastMutex(&g_protect_lock);
+    return st;
+}
+
+static NTSTATUS yghv_protect_remove_page_for_locked(yghv_protect_target_t *t,
+    uint64_t target_va) {
     uint32_t i;
-    for (i = 0; i < g_protect.page_count; i++) {
-        if (g_protect.pages[i].target_va == target_va) {
-            if (g_protect.pages[i].armed) {
-                int st = yghv_protect_disarm_page_locked(&g_protect.pages[i]);
+    if (!t)
+        return STATUS_NOT_FOUND;
+    for (i = 0; i < t->page_count; i++) {
+        if (t->pages[i].target_va == target_va) {
+            if (t->pages[i].armed) {
+                int st = yghv_protect_disarm_page_locked(&t->pages[i]);
                 if (st)
                     return (NTSTATUS)st;
             }
-            g_protect.pages[i] = g_protect.pages[g_protect.page_count - 1];
-            g_protect.page_count--;
+            t->pages[i] = t->pages[t->page_count - 1];
+            t->page_count--;
             return STATUS_SUCCESS;
         }
     }
@@ -306,24 +403,33 @@ NTSTATUS yghv_protect_start(void) {
 }
 
 static NTSTATUS yghv_protect_start_locked(void) {
-    uint32_t i;
-    if (!g_protect.cr3) return STATUS_INVALID_PARAMETER;
-    for (i = 0; i < g_protect.page_count; i++) {
-        int st = yghv_protect_arm_page_locked(&g_protect.pages[i]);
-        if (st) {
-            LOG_ERROR("protect start: arm page %u failed 0x%x", i, st);
-            NTSTATUS disarm_status = yghv_protect_stop_locked();
-            if (disarm_status != STATUS_SUCCESS) {
-                LOG_ERROR("protect start: rollback disarm failed 0x%x",
-                    disarm_status);
-                g_protect.active = TRUE;
-                return STATUS_UNSUCCESSFUL;
+    uint32_t t, i;
+    ULONG total = 0;
+    for (t = 0; t < g_protect.target_count; t++) {
+        if (g_protect.targets[t].cr3)
+            total += g_protect.targets[t].page_count;
+    }
+    if (!total)
+        return STATUS_INVALID_PARAMETER;
+    for (t = 0; t < g_protect.target_count; t++) {
+        for (i = 0; i < g_protect.targets[t].page_count; i++) {
+            int st = yghv_protect_arm_page_locked(&g_protect.targets[t].pages[i]);
+            if (st) {
+                LOG_ERROR("protect start: arm target %u page %u failed 0x%x",
+                    t, i, st);
+                NTSTATUS disarm_status = yghv_protect_stop_locked();
+                if (disarm_status != STATUS_SUCCESS) {
+                    LOG_ERROR("protect start: rollback disarm failed 0x%x",
+                        disarm_status);
+                    g_protect.active = TRUE;
+                    return STATUS_UNSUCCESSFUL;
+                }
+                return (NTSTATUS)st;
             }
-            return (NTSTATUS)st;
         }
     }
     g_protect.active = TRUE;
-    LOG_ERROR("protect start: %u pages armed", g_protect.page_count);
+    LOG_ERROR("protect start: %u pages armed", total);
     return STATUS_SUCCESS;
 }
 
@@ -336,14 +442,18 @@ NTSTATUS yghv_protect_stop(void) {
 }
 
 static NTSTATUS yghv_protect_stop_locked(void) {
-    uint32_t i;
+    uint32_t t, i;
     NTSTATUS first_failure = STATUS_SUCCESS;
-    for (i = 0; i < g_protect.page_count; i++) {
-        if (g_protect.pages[i].armed) {
-            int st = yghv_protect_disarm_page_locked(&g_protect.pages[i]);
-            if (st && first_failure == STATUS_SUCCESS) {
-                first_failure = (NTSTATUS)st;
-                LOG_ERROR("protect stop: disarm page %u failed 0x%x", i, st);
+    for (t = 0; t < g_protect.target_count; t++) {
+        for (i = 0; i < g_protect.targets[t].page_count; i++) {
+            if (g_protect.targets[t].pages[i].armed) {
+                int st = yghv_protect_disarm_page_locked(
+                    &g_protect.targets[t].pages[i]);
+                if (st && first_failure == STATUS_SUCCESS) {
+                    first_failure = (NTSTATUS)st;
+                    LOG_ERROR("protect stop: disarm target %u page %u failed 0x%x",
+                        t, i, st);
+                }
             }
         }
     }
@@ -363,15 +473,19 @@ yghv_npf_result_t yghv_protect_on_npf_write(svm_vcpu_t *vcpu, uint64_t gpa) {
     if (pp) {
         if (yghv_protect_is_target_cr3_locked(vcpu->vmcb->state.cr3) ||
             vcpu->vmcb->state.cpl == 0) {
-            st = yghv_protect_disarm_page_locked(pp);
-            if (st) {
-                LOG_ERROR("protect: disarm failed gpa=0x%llx st=0x%x",
-                    pp->gpa, st);
-                result = YGHV_NPF_DENY;
+            if (g_protect.config.auto_disarm) {
+                st = yghv_protect_disarm_page_locked(pp);
+                if (st) {
+                    LOG_ERROR("protect: disarm failed gpa=0x%llx st=0x%x",
+                        pp->gpa, st);
+                    result = YGHV_NPF_DENY;
+                } else {
+                    vcpu->rearm_gpa = pp->gpa;
+                    vcpu->rearm_pending = 1;
+                    result = YGHV_NPF_ALLOW;
+                }
             } else {
-                vcpu->rearm_gpa = pp->gpa;
-                vcpu->rearm_pending = 1;
-                result = YGHV_NPF_ALLOW;
+                result = YGHV_NPF_DENY;
             }
         } else {
             result = YGHV_NPF_DENY;
@@ -405,57 +519,213 @@ void yghv_protect_rearm(svm_vcpu_t *vcpu) {
 void yghv_protect_get_state(ULONG *active, ULONG *pid, ULONG *page_count) {
     ExAcquireFastMutex(&g_protect_lock);
     if (active) *active = g_protect.active ? 1 : 0;
-    if (pid) *pid = g_protect.pid;
-    if (page_count) *page_count = g_protect.page_count;
+    if (pid) *pid = g_protect.targets[0].pid;
+    if (page_count) *page_count = g_protect.targets[0].page_count;
     ExReleaseFastMutex(&g_protect_lock);
 }
 
 void yghv_protect_get_heartbeat(uint64_t *page_va, uint64_t *hook_va) {
     ExAcquireFastMutex(&g_protect_lock);
     if (page_va)
-        *page_va = g_protect.page_count ? g_protect.pages[0].target_va : 0;
+        *page_va = g_protect.targets[0].page_count ? g_protect.targets[0].pages[0].target_va : 0;
     if (hook_va)
         *hook_va = g_protect_hooks[0].installed ? g_protect_hooks[0].func_va : 0;
     ExReleaseFastMutex(&g_protect_lock);
 }
 
+void yghv_protect_get_target(ULONG *active, ULONG *pid, ULONG_PTR *cr3,
+    ULONG *page_count, ULONG *hook_count) {
+    ULONG i;
+    ExAcquireFastMutex(&g_protect_lock);
+    if (active) *active = g_protect.active ? 1 : 0;
+    if (pid) *pid = g_protect.targets[0].pid;
+    if (cr3) *cr3 = g_protect.targets[0].cr3;
+    if (page_count) *page_count = g_protect.targets[0].page_count;
+    if (hook_count) {
+        ULONG n = 0;
+        for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
+            if (g_protect_hooks[i].installed)
+                n++;
+        }
+        *hook_count = n;
+    }
+    ExReleaseFastMutex(&g_protect_lock);
+}
+
+void yghv_protect_get_pages_info(yghv_protect_pages_info_t *info) {
+    ULONG t, i, n = 0;
+    ULONG cap = info->count;
+    ULONG total = 0;
+    ExAcquireFastMutex(&g_protect_lock);
+    for (t = 0; t < g_protect.target_count; t++) {
+        total += g_protect.targets[t].page_count;
+        for (i = 0; i < g_protect.targets[t].page_count && n < cap; i++) {
+            info->pages[n].gpa = g_protect.targets[t].pages[i].gpa;
+            info->pages[n].target_va = g_protect.targets[t].pages[i].target_va;
+            info->pages[n].flags = g_protect.targets[t].pages[i].flags;
+            info->pages[n].armed = g_protect.targets[t].pages[i].armed;
+            RtlZeroMemory(info->pages[n].reserved,
+                sizeof(info->pages[n].reserved));
+            n++;
+        }
+    }
+    info->returned = total;
+    ExReleaseFastMutex(&g_protect_lock);
+}
+
+void yghv_protect_get_targets_info(yghv_protect_targets_info_t *info) {
+    ULONG i, n = 0;
+    ULONG cap = info->count;
+    ULONG total = 0;
+    ExAcquireFastMutex(&g_protect_lock);
+    for (i = 0; i < g_protect.target_count; i++) {
+        yghv_protect_target_t *t = &g_protect.targets[i];
+        total++;
+        if (n < cap) {
+            info->targets[n].pid = t->pid;
+            info->targets[n].cr3 = t->cr3;
+            info->targets[n].page_count = t->page_count;
+            info->targets[n].active = (t->cr3 != 0) ? 1 : 0;
+            info->targets[n].hook_count = 0;
+            n++;
+        }
+    }
+    info->returned = total;
+    ExReleaseFastMutex(&g_protect_lock);
+}
+
+void yghv_protect_get_hooks_info(yghv_protect_hooks_info_t *info) {
+    ULONG i;
+    ULONG n;
+    ExAcquireFastMutex(&g_protect_lock);
+    n = 0;
+    for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
+        if (!g_protect_hooks[i].installed)
+            continue;
+        if (n < info->count) {
+            info->hooks[n].func_va = g_protect_hooks[i].func_va;
+            info->hooks[n].hook_id = g_protect_hooks[i].hook_id;
+            info->hooks[n].installed = 1;
+            info->hooks[n].patch_len = g_protect_hooks[i].patch_len;
+            info->hooks[n].reserved = 0;
+        }
+        n++;
+    }
+    info->returned = n;
+    ExReleaseFastMutex(&g_protect_lock);
+}
+
+NTSTATUS yghv_protect_clear(void) {
+    uint32_t i, t;
+    ExAcquireFastMutex(&g_protect_lock);
+    if (g_protect.active)
+        yghv_protect_stop_locked();
+    for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
+        if (g_protect_hooks[i].installed)
+            yghv_protect_remove_hook_locked(i);
+    }
+    for (t = 0; t < g_protect.target_count; t++) {
+        yghv_protect_target_t *target = &g_protect.targets[t];
+        target->page_count = 0;
+        if (target->process) {
+            ObDereferenceObject(target->process);
+            target->process = NULL;
+        }
+        target->pid = 0;
+        target->cr3 = 0;
+    }
+    g_protect.target_count = 1;
+    g_protect.active = FALSE;
+    yghv_protect_refresh_cr3_list_locked();
+    LOG_ERROR("protect clear: target/pages/hooks cleared");
+    ExReleaseFastMutex(&g_protect_lock);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS yghv_protect_set_config(const yghv_protect_config_t *cfg) {
+    if (!cfg)
+        return STATUS_INVALID_PARAMETER;
+    if (cfg->auto_disarm > 1 || cfg->deny_status == 0)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&g_protect_lock);
+    /* Strict deny (auto_disarm=0) makes every write to an armed page inject
+       #PF. Persistent workload guests have no #PF handler, so reject the
+       combination while protection is active. */
+    if (cfg->auto_disarm == 0 && g_protect.active) {
+        ExReleaseFastMutex(&g_protect_lock);
+        return STATUS_ACCESS_DENIED;
+    }
+    g_protect.config.auto_disarm = cfg->auto_disarm;
+    g_protect.config.deny_status = cfg->deny_status;
+    LOG_ERROR("protect config: auto_disarm=%u deny_status=0x%x",
+        g_protect.config.auto_disarm, g_protect.config.deny_status);
+    ExReleaseFastMutex(&g_protect_lock);
+    return STATUS_SUCCESS;
+}
+
+void yghv_protect_get_config(yghv_protect_config_t *out) {
+    ExAcquireFastMutex(&g_protect_lock);
+    *out = g_protect.config;
+    ExReleaseFastMutex(&g_protect_lock);
+}
+
 BOOLEAN yghv_protect_check_target_exited(void) {
-    PEPROCESS proc;
-    uint32_t pid;
+    PEPROCESS procs[YGHV_PROTECT_MAX_TARGETS];
+    uint32_t pids[YGHV_PROTECT_MAX_TARGETS];
+    ULONG n = 0;
+    ULONG i;
     LARGE_INTEGER timeout;
     NTSTATUS st;
+    BOOLEAN handled = FALSE;
 
     ExAcquireFastMutex(&g_protect_lock);
-    proc = g_protect.process;
-    pid = g_protect.pid;
+    for (i = 0; i < g_protect.target_count && n < YGHV_PROTECT_MAX_TARGETS;
+         i++) {
+        if (g_protect.targets[i].process) {
+            procs[n] = g_protect.targets[i].process;
+            pids[n] = g_protect.targets[i].pid;
+            n++;
+        }
+    }
     ExReleaseFastMutex(&g_protect_lock);
-    if (!proc)
+    if (!n)
         return FALSE;
-    timeout.QuadPart = 0;
-    st = KeWaitForSingleObject(proc, Executive, KernelMode, FALSE, &timeout);
-    if (st != STATUS_SUCCESS)
-        return FALSE;
-    return yghv_protect_on_target_exit(pid);
+    for (i = 0; i < n; i++) {
+        timeout.QuadPart = 0;
+        st = KeWaitForSingleObject(procs[i], Executive, KernelMode, FALSE,
+                                   &timeout);
+        if (st == STATUS_SUCCESS) {
+            if (yghv_protect_on_target_exit(pids[i]))
+                handled = TRUE;
+        }
+    }
+    return handled;
 }
 
 BOOLEAN yghv_protect_on_target_exit(ULONG pid) {
     BOOLEAN handled = FALSE;
     uint32_t i;
+    yghv_protect_target_t *t;
 
     ExAcquireFastMutex(&g_protect_lock);
-    if (g_protect.process && g_protect.pid == pid) {
-        NTSTATUS st = yghv_protect_stop_locked();
-        if (st)
-            LOG_ERROR("protect target exit: stop failed 0x%x", st);
-        for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
-            if (g_protect_hooks[i].installed)
-                yghv_protect_remove_hook_locked(i);
+    t = yghv_protect_find_target_by_pid_locked(pid);
+    if (t) {
+        for (i = 0; i < t->page_count; i++) {
+            if (t->pages[i].armed) {
+                int ds = yghv_protect_disarm_page_locked(&t->pages[i]);
+                if (ds)
+                    LOG_ERROR("protect target exit: disarm page %u failed 0x%x",
+                        i, ds);
+            }
         }
-        g_protect.page_count = 0;
-        ObDereferenceObject(g_protect.process);
-        g_protect.process = NULL;
-        g_protect.pid = 0;
-        g_protect.cr3 = 0;
+        t->page_count = 0;
+        if (t->process) {
+            ObDereferenceObject(t->process);
+            t->process = NULL;
+        }
+        t->pid = 0;
+        t->cr3 = 0;
+        yghv_protect_refresh_cr3_list_locked();
         handled = TRUE;
         LOG_ERROR("protect target exited: auto disarm, pid cleared");
     }
@@ -464,6 +734,32 @@ BOOLEAN yghv_protect_on_target_exit(ULONG pid) {
 }
 
 static uint8_t *g_hook_stub_pages[YGHV_PROTECT_MAX_HOOKS];
+
+static uint8_t *yghv_protect_map_writable_page(uint64_t page_va, PMDL *out_mdl) {
+    PMDL mdl;
+    PVOID map;
+
+    *out_mdl = NULL;
+    mdl = IoAllocateMdl((PVOID)page_va, HV_PAGE_SIZE, FALSE, FALSE, NULL);
+    if (!mdl)
+        return NULL;
+    MmBuildMdlForNonPagedPool(mdl);
+    map = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL,
+        HighPagePriority, NormalPagePriority);
+    if (!map) {
+        IoFreeMdl(mdl);
+        return NULL;
+    }
+    *out_mdl = mdl;
+    return (uint8_t *)map;
+}
+
+static void yghv_protect_unmap_writable_page(PMDL mdl, uint8_t *map) {
+    if (mdl && map)
+        MmUnmapLockedPages(map, mdl);
+    if (mdl)
+        IoFreeMdl(mdl);
+}
 
 static void yghv_emit_u8(uint8_t *p, uint8_t v) { *p = v; }
 static void yghv_emit_u64(uint8_t *p, uint64_t v) {
@@ -474,11 +770,12 @@ static void yghv_emit_rel32(uint8_t *p, uint64_t from, uint64_t to) {
     p[0] = 0xE9;
     for (int i = 0; i < 4; i++) p[1 + i] = (uint8_t)((uint64_t)d >> (i * 8));
 }
-static void yghv_emit_abs_jmp16(uint8_t *p, uint64_t target) {
-    p[0] = 0x49; p[1] = 0xBB;                  /* movabs r11, imm64 */
+static void yghv_emit_abs_jmp(uint8_t *p, size_t len, uint64_t target) {
+    p[0] = 0x48; p[1] = 0xB8;                  /* movabs rax, imm64 */
     yghv_emit_u64(p + 2, target);
-    p[10] = 0x41; p[11] = 0xFF; p[12] = 0xE3;  /* jmp r11 */
-    p[13] = 0x90; p[14] = 0x90; p[15] = 0x90;  /* nop padding to 16 bytes */
+    p[10] = 0xFF; p[11] = 0xE0;                /* jmp rax */
+    for (size_t i = 12; i < len; i++)
+        p[i] = 0x90;
 }
 
 static int yghv_decode_modrm(const uint8_t *p, size_t avail, size_t *pos) {
@@ -512,11 +809,14 @@ static int yghv_decode_modrm(const uint8_t *p, size_t avail, size_t *pos) {
 
 /* Conservative x86-64 instruction length decoder. Returns 0 on any form it
    cannot classify; callers reject such targets instead of guessing. */
-static int yghv_inst_len(const uint8_t *p, size_t avail) {
+static int yghv_inst_len(const uint8_t *p, size_t avail, int *rip_rel) {
     size_t pos = 0;
     int rex = 0;
     int prefixes = 0;
     uint8_t b, op;
+
+    if (rip_rel)
+        *rip_rel = 0;
 
     for (;;) {
         if (pos >= avail) return 0;
@@ -554,10 +854,12 @@ static int yghv_inst_len(const uint8_t *p, size_t avail) {
     }
     if ((op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE3) || op == 0xEB) {
         if (pos + 1 > avail) return 0;
+        if (rip_rel) *rip_rel = 1;
         return (int)(pos + 1);
     }
     if (op == 0xE8 || op == 0xE9) {
         if (pos + 4 > avail) return 0;
+        if (rip_rel) *rip_rel = 1;
         return (int)(pos + 4);
     }
     if (op >= 0xB0 && op <= 0xB7) {
@@ -603,6 +905,7 @@ static int yghv_inst_len(const uint8_t *p, size_t avail) {
         pos++;
         if (op2 >= 0x80 && op2 <= 0x8F) {
             if (pos + 4 > avail) return 0;
+            if (rip_rel) *rip_rel = 1;
             return (int)(pos + 4);
         }
         if (op2 == 0x05 || op2 == 0x07 || op2 == 0x08 || op2 == 0x09 ||
@@ -617,6 +920,8 @@ static int yghv_inst_len(const uint8_t *p, size_t avail) {
             op3 = p[pos];
             pos++;
             (void)op3;
+            if (rip_rel && after < avail && (p[after] & 0xC7) == 0x05)
+                *rip_rel = 1;
             if (yghv_decode_modrm(p, avail, &after) < 0) return 0;
             if (op2 == 0x3A) {
                 if (after + 1 > avail) return 0;
@@ -627,12 +932,16 @@ static int yghv_inst_len(const uint8_t *p, size_t avail) {
         if (op2 == 0x0F || op2 == 0xBA || op2 == 0xC0 || op2 == 0xC1 ||
             op2 == 0xC4 || op2 == 0xC5) {
             size_t after = pos;
+            if (rip_rel && after < avail && (p[after] & 0xC7) == 0x05)
+                *rip_rel = 1;
             if (yghv_decode_modrm(p, avail, &after) < 0) return 0;
             if (after + 1 > avail) return 0;
             return (int)(after + 1);
         }
         {
             size_t after = pos;
+            if (rip_rel && after < avail && (p[after] & 0xC7) == 0x05)
+                *rip_rel = 1;
             if (yghv_decode_modrm(p, avail, &after) < 0) return 0;
             return (int)after;
         }
@@ -644,6 +953,8 @@ static int yghv_inst_len(const uint8_t *p, size_t avail) {
         size_t after = pos;
         size_t imm = (op == 0x69 || op == 0x81 || op == 0xC7 || op == 0xF7)
                          ? 4 : 1;
+        if (rip_rel && after < avail && (p[after] & 0xC7) == 0x05)
+            *rip_rel = 1;
         if (yghv_decode_modrm(p, avail, &after) < 0) return 0;
         if (after + imm > avail) return 0;
         return (int)(after + imm);
@@ -651,6 +962,8 @@ static int yghv_inst_len(const uint8_t *p, size_t avail) {
 
     {
         size_t after = pos;
+        if (rip_rel && after < avail && (p[after] & 0xC7) == 0x05)
+            *rip_rel = 1;
         if (yghv_decode_modrm(p, avail, &after) < 0) return 0;
         return (int)after;
     }
@@ -663,19 +976,25 @@ int yghv_protect_validate_hook_target(uint64_t func_va) {
 
     if (!func_va)
         return -1;
-    if ((func_va & (HV_PAGE_SIZE - 1)) > HV_PAGE_SIZE - YGHV_PROTECT_PATCH_LEN)
+    avail = HV_PAGE_SIZE - (func_va & (HV_PAGE_SIZE - 1));
+    if (avail < YGHV_PROTECT_PATCH_MIN)
         return -1;
     p = (const uint8_t *)func_va;
-    avail = HV_PAGE_SIZE - (func_va & (HV_PAGE_SIZE - 1));
     while (off < YGHV_PROTECT_PATCH_LEN) {
-        int len = yghv_inst_len(p + off, avail - off);
+        int rip_rel = 0;
+        int len = yghv_inst_len(p + off, avail - off, &rip_rel);
         if (len <= 0)
             return -1;
-        if (off + (size_t)len > YGHV_PROTECT_PATCH_LEN)
+        if (rip_rel)
             return -1;
         off += (size_t)len;
+        if (off >= YGHV_PROTECT_PATCH_MIN &&
+            off <= YGHV_PROTECT_PATCH_LEN)
+            return (int)off;
+        if (off > YGHV_PROTECT_PATCH_LEN)
+            return -1;
     }
-    return off == YGHV_PROTECT_PATCH_LEN ? 0 : -1;
+    return -1;
 }
 
 NTSTATUS yghv_protect_install_hook(uint8_t hook_id, uint64_t func_va) {
@@ -692,14 +1011,17 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
     uint64_t func_pa, page_va, page_pa;
     uint8_t *orig;
     uint8_t *wmap = NULL;
+    PMDL wmdl = NULL;
     yghv_protect_page_t *pp;
     yghv_protect_hook_t *h;
+    int patch_len;
     NTSTATUS st;
 
     if (hook_id >= YGHV_PROTECT_MAX_HOOKS) return STATUS_INVALID_PARAMETER;
     h = &g_protect_hooks[hook_id];
     if (h->installed) return STATUS_ALREADY_COMMITTED;
-    if (yghv_protect_validate_hook_target(func_va)) {
+    patch_len = yghv_protect_validate_hook_target(func_va);
+    if (patch_len < 0) {
         LOG_ERROR("protect hook %u: invalid target va=0x%llx", hook_id, func_va);
         return STATUS_INVALID_PARAMETER;
     }
@@ -707,7 +1029,8 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
     func_pa = MmGetPhysicalAddress((PVOID)func_va).QuadPart;
     page_va = func_va & ~(HV_PAGE_SIZE - 1);
     page_pa = MmGetPhysicalAddress((PVOID)page_va).QuadPart;
-    RtlCopyMemory(h->original, (void *)func_va, YGHV_PROTECT_PATCH_LEN);
+    h->patch_len = (uint8_t)patch_len;
+    RtlCopyMemory(h->original, (void *)func_va, h->patch_len);
     h->func_va = func_va;
     h->func_pa = func_pa;
     h->hook_id = hook_id;
@@ -718,43 +1041,65 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
     RtlZeroMemory(stub, HV_PAGE_SIZE);
     g_hook_stub_pages[hook_id] = stub;
 
-    /* entry: push rax/rcx/rbx, mov rbx,hook_id, movabs rcx,cookie,
-       mov rax,HOOK_QUERY, vmmcall, test rax,rax, jnz deny */
+    /* entry: push rax/rcx/rbx; compare current CR3 against every target
+       slot's CR3 (unrolled), then jump to the original slot. Native callers
+       are not in guest mode, so the decision must not depend on VMMCALL. */
     uint8_t *p = stub;
-    p[0]=0x50; p[1]=0x51; p[2]=0x53;               /* push rax,rcx,rbx */
-    p[3]=0x48; p[4]=0xC7; p[5]=0xC3;               /* mov rbx, imm32 */
-    p[6]=hook_id; p[7]=0; p[8]=0; p[9]=0;
-    p[10]=0x48; p[11]=0xB9;                        /* movabs rcx, imm64 */
-    yghv_emit_u64(p+12, g_vmmcall_auth_cookie);
-    p[20]=0x48; p[21]=0xB8;                        /* movabs rax, HOOK_QUERY */
-    yghv_emit_u64(p+22, YGHV_CMD_HOOK_QUERY);
-    p[30]=0x0F; p[31]=0x01; p[32]=0xD9;            /* vmmcall */
-    p[33]=0x48; p[34]=0x85; p[35]=0xC0;            /* test rax,rax */
-    p[36]=0x75; p[37]=0x08;                        /* jnz +8 -> deny at 0x2E */
-    p[38]=0x5B; p[39]=0x59; p[40]=0x58;            /* pop rbx,rcx,rax */
-    p[41]=0xE9;                                    /* jmp rel32 -> original slot */
-    /* rel32 patched below */
-    p[46]=0x5B; p[47]=0x59; p[48]=0x58;            /* deny: pop rbx,rcx,rax */
-    p[49]=0x48; p[50]=0xB8;                        /* movabs rax, STATUS_ACCESS_DENIED */
-    yghv_emit_u64(p+51, 0xC0000022ULL);
-    p[59]=0xC3;                                    /* ret */
+    int off = 0;
+    int i;
+    int je_pos[YGHV_PROTECT_MAX_TARGETS];
+    p[off++]=0x50; p[off++]=0x51; p[off++]=0x53;   /* push rax,rcx,rbx */
+    p[off++]=0x48; p[off++]=0x0F; p[off++]=0x20; p[off++]=0xD8; /* mov rax,cr3 */
+    p[off++]=0x48; p[off++]=0x25;                  /* and rax,~0xFFF */
+    p[off++]=0x00; p[off++]=0xF0; p[off++]=0xFF; p[off++]=0xFF;
+    p[off++]=0x48; p[off++]=0xBB;                  /* movabs rbx,&targets */
+    yghv_emit_u64(p+off, (uint64_t)&g_protect.targets[0]);
+    off += 8;
+    for (i = 0; i < YGHV_PROTECT_MAX_TARGETS; i++) {
+        uint32_t disp = (uint32_t)(i * sizeof(yghv_protect_target_t) +
+            offsetof(yghv_protect_target_t, cr3));
+        p[off++]=0x48; p[off++]=0x8B; p[off++]=0x8B; /* mov rcx,[rbx+disp32] */
+        p[off++]=(uint8_t)disp; p[off++]=(uint8_t)(disp >> 8);
+        p[off++]=(uint8_t)(disp >> 16); p[off++]=(uint8_t)(disp >> 24);
+        p[off++]=0x48; p[off++]=0x81; p[off++]=0xE1;
+        p[off++]=0x00; p[off++]=0xF0; p[off++]=0xFF; p[off++]=0xFF;
+        p[off++]=0x48; p[off++]=0x39; p[off++]=0xC1; /* cmp rax,rcx */
+        je_pos[i] = off;
+        p[off++]=0x74;                               /* je allow */
+        p[off++]=0;
+    }
+    /* deny fall-through: pop and return deny_status */
+    p[off++]=0x5B; p[off++]=0x59; p[off++]=0x58;
+    p[off++]=0x48; p[off++]=0xB8;
+    yghv_emit_u64(p+off, (uint64_t)&g_protect.config.deny_status);
+    off += 8;
+    p[off++]=0x8B; p[off++]=0x00;                   /* mov eax,[rax] */
+    p[off++]=0xC3;                                  /* ret */
+    while (off < 0x80)
+        p[off++] = 0x90;
+    for (i = 0; i < YGHV_PROTECT_MAX_TARGETS; i++) {
+        int disp = 0x80 - (je_pos[i] + 2);
+        p[je_pos[i] + 1] = (uint8_t)disp;
+    }
+    /* allow: pop and jump to original slot */
+    p[off++]=0x5B; p[off++]=0x59; p[off++]=0x58;
+    yghv_emit_rel32(p + off, (uint64_t)(p + off), (uint64_t)(stub + 0x90));
+    off += 5;
 
-    /* original slot at offset 0x40 */
-    orig = stub + 0x40;
-    RtlCopyMemory(orig, h->original, YGHV_PROTECT_PATCH_LEN);
-    /* jump back to func_va+16 after original bytes */
-    orig[0x10] = 0x49; orig[0x11] = 0xBB;          /* movabs r11, imm64 */
-    yghv_emit_u64(orig + 0x12, func_va + YGHV_PROTECT_PATCH_LEN);
-    orig[0x1A] = 0x41; orig[0x1B] = 0xFF; orig[0x1C] = 0xE3;  /* jmp r11 */
+    /* original slot at offset 0x90 */
+    orig = stub + 0x90;
+    RtlCopyMemory(orig, h->original, h->patch_len);
+    /* jump back to func_va + patch_len after the copied original bytes */
+    orig[h->patch_len] = 0x49; orig[h->patch_len+1] = 0xBB;
+    yghv_emit_u64(orig + h->patch_len + 2, func_va + h->patch_len);
+    orig[h->patch_len+10] = 0x41; orig[h->patch_len+11] = 0xFF;
+    orig[h->patch_len+12] = 0xE3;                   /* jmp r11 */
 
-    yghv_emit_rel32(p + 41, (uint64_t)(p + 41), (uint64_t)orig);
-
-    /* patch function entry: 16-byte absolute jump -> stub */
-    yghv_emit_abs_jmp16(patch, (uint64_t)stub);
-    wmap = (uint8_t *)MmGetVirtualForPhysical(
-        (PHYSICAL_ADDRESS){ .QuadPart = page_pa });
+    /* patch function entry: variable-length absolute jump -> stub */
+    yghv_emit_abs_jmp(patch, h->patch_len, (uint64_t)stub);
+    wmap = yghv_protect_map_writable_page(page_va, &wmdl);
     if (!wmap) {
-        LOG_ERROR("protect hook %u: direct map of function page 0x%llx failed",
+        LOG_ERROR("protect hook %u: writable map of function page 0x%llx failed",
             hook_id, page_pa);
         st = STATUS_UNSUCCESSFUL;
         goto fail;
@@ -765,8 +1110,8 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
         goto fail;
     }
     RtlCopyMemory(wmap + (func_va & (HV_PAGE_SIZE - 1)), patch,
-        YGHV_PROTECT_PATCH_LEN);
-    KeInvalidateRangeAllCaches((PVOID)func_va, YGHV_PROTECT_PATCH_LEN);
+        h->patch_len);
+    KeInvalidateRangeAllCaches((PVOID)func_va, h->patch_len);
     svm_core_resume_residents();
 
     /* write-protect the function's page in NPT */
@@ -784,7 +1129,7 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
     }
 
     /* route writes through the Task 4 NPF policy and arm the page */
-    st = yghv_protect_add_page_locked(h->func_va);
+    st = yghv_protect_add_page_for_locked(&g_protect.targets[0], h->func_va);
     if (!NT_SUCCESS(st)) {
         LOG_ERROR("protect hook %u: add function page failed 0x%x",
             hook_id, st);
@@ -794,7 +1139,7 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
     if (!pp) {
         LOG_ERROR("protect hook %u: function page missing from table",
             hook_id);
-        yghv_protect_remove_page_locked(h->func_va);
+        yghv_protect_remove_page_for_locked(&g_protect.targets[0], h->func_va);
         st = STATUS_UNSUCCESSFUL;
         goto fail;
     }
@@ -802,25 +1147,28 @@ static NTSTATUS yghv_protect_install_hook_locked(uint8_t hook_id, uint64_t func_
     if (st) {
         LOG_ERROR("protect hook %u: arm function page failed 0x%x",
             hook_id, st);
-        yghv_protect_remove_page_locked(h->func_va);
+        yghv_protect_remove_page_for_locked(&g_protect.targets[0], h->func_va);
         goto fail;
     }
 
     h->installed = 1;
-    LOG_ERROR("protect hook %u installed: va=0x%llx pa=0x%llx", hook_id, func_va, func_pa);
+    LOG_ERROR("protect hook %u installed: va=0x%llx pa=0x%llx len=%u",
+        hook_id, func_va, func_pa, h->patch_len);
     return STATUS_SUCCESS;
 
 fail:
     npt_set_page_perm(&g_npt, page_pa, NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
     if (wmap) {
         RtlCopyMemory(wmap + (func_va & (HV_PAGE_SIZE - 1)), h->original,
-            YGHV_PROTECT_PATCH_LEN);
-        KeInvalidateRangeAllCaches((PVOID)func_va, YGHV_PROTECT_PATCH_LEN);
+            h->patch_len);
+        KeInvalidateRangeAllCaches((PVOID)func_va, h->patch_len);
     }
+    yghv_protect_unmap_writable_page(wmdl, wmap);
     if (g_hook_stub_pages[hook_id]) {
         ExFreePoolWithTag(g_hook_stub_pages[hook_id], YGHV_TAG);
         g_hook_stub_pages[hook_id] = NULL;
     }
+    h->patch_len = 0;
     return st;
 }
 
@@ -834,7 +1182,8 @@ NTSTATUS yghv_protect_remove_hook(uint8_t hook_id) {
 
 static NTSTATUS yghv_protect_remove_hook_locked(uint8_t hook_id) {
     yghv_protect_hook_t *h;
-    uint8_t *wmap;
+    uint8_t *wmap = NULL;
+    PMDL wmdl = NULL;
     uint64_t page_pa;
     NTSTATUS st;
     if (hook_id >= YGHV_PROTECT_MAX_HOOKS) return STATUS_INVALID_PARAMETER;
@@ -843,20 +1192,21 @@ static NTSTATUS yghv_protect_remove_hook_locked(uint8_t hook_id) {
 
     page_pa = MmGetPhysicalAddress(
         (PVOID)(h->func_va & ~(HV_PAGE_SIZE - 1))).QuadPart;
-    wmap = (uint8_t *)MmGetVirtualForPhysical(
-        (PHYSICAL_ADDRESS){ .QuadPart = page_pa });
+    wmap = yghv_protect_map_writable_page(
+        h->func_va & ~(HV_PAGE_SIZE - 1), &wmdl);
     if (!wmap) {
         LOG_ERROR(
-            "protect remove hook %u: direct map of function page 0x%llx failed",
+            "protect remove hook %u: writable map of function page 0x%llx failed",
             hook_id, page_pa);
         return STATUS_UNSUCCESSFUL;
     }
 
     /* remove the page from the NPF policy and restore NPT writable first */
-    st = yghv_protect_remove_page_locked(h->func_va);
+    st = yghv_protect_remove_page_for_locked(&g_protect.targets[0], h->func_va);
     if (!NT_SUCCESS(st)) {
         LOG_ERROR("protect remove hook %u: remove_page failed 0x%x",
             hook_id, st);
+        yghv_protect_unmap_writable_page(wmdl, wmap);
         return st;
     }
 
@@ -864,17 +1214,20 @@ static NTSTATUS yghv_protect_remove_hook_locked(uint8_t hook_id) {
     if (!NT_SUCCESS(st)) {
         LOG_ERROR("protect remove hook %u: patch rendezvous failed 0x%x",
             hook_id, st);
+        yghv_protect_unmap_writable_page(wmdl, wmap);
         return st;
     }
     RtlCopyMemory(wmap + (h->func_va & (HV_PAGE_SIZE - 1)), h->original,
-        YGHV_PROTECT_PATCH_LEN);
-    KeInvalidateRangeAllCaches((PVOID)h->func_va, YGHV_PROTECT_PATCH_LEN);
+        h->patch_len);
+    KeInvalidateRangeAllCaches((PVOID)h->func_va, h->patch_len);
     svm_core_resume_residents();
+    yghv_protect_unmap_writable_page(wmdl, wmap);
     if (g_hook_stub_pages[hook_id]) {
         ExFreePoolWithTag(g_hook_stub_pages[hook_id], YGHV_TAG);
         g_hook_stub_pages[hook_id] = NULL;
     }
     h->installed = 0;
+    h->patch_len = 0;
     LOG_ERROR("protect hook %u removed", hook_id);
     return STATUS_SUCCESS;
 }

@@ -3,6 +3,16 @@
 > 状态: `[ ]` 未开始 / `[x]` 完成 / 阻塞会单独标注。
 > 原则: 先打通验证通道，再按 P0 修复；每次代码改动先经用户确认并记入 `YUANMOD_HANDOFF_CURRENT.md`。
 
+> 2026-08-13 阶段更新：OS-as-guest 常驻线（step12-102）已完成变量分离并停线。
+> 唯一 PASS 形态为 step20 自旋 + INTR/NMI 拦截 + 宿主 ISR（guest 永不阻塞）；
+> 阻塞/调度器上下文切换在 Ryzen 5 5500 上整机硬停（0x139 两次可诊断、
+> v102 全异常 + HLT 拦截阴性），判定平台级限制。非驻留保护路线保持稳定。
+> 详见 `YUANMOD_HANDOFF_CURRENT.md` 9.84-9.102。
+
+> 2026-08-13 客户端回归：CLI/Java 客户端已显式启用 SeDebugPrivilege，
+> 实机 `state/selftest/exit-test/list-java/protect` 全部 PASS（详见
+> `YUANMOD_HANDOFF_CURRENT.md` 9.114）。
+
 ## 0. 调试路径（先打通验证通道）
 
 - [x] 修复 `build.bat`（for 块改子程序、路径加引号）

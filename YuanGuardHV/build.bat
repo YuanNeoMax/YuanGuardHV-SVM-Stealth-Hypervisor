@@ -50,6 +50,10 @@ set "CFLAGS=%CFLAGS% -Wno-microsoft -Wno-unknown-pragmas -Wno-ignored-attributes
 set "CFLAGS=%CFLAGS% /D_KERNEL_MODE /D_AMD64_ /DNTDDI_VERSION=0x0A000005 /DYGHV_DEBUG_LOG"
 if "%YGHV_BAREMETAL_NO_RESIDENT%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_NO_RESIDENT=1"
 if not "%YGHV_BAREMETAL_STEP%"=="" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
+if "%YGHV_R1_EXCLUDE_PRIVATE%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_R1_EXCLUDE_PRIVATE=1"
+if "%YGHV_REAL_HOOK_TEST%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_REAL_HOOK_TEST=1"
+if "%YGHV_LOADER_STEALTH%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_LOADER_STEALTH=1"
+if "%YGHV_UNLOAD_GUARD%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_UNLOAD_GUARD=1"
 
 set "LINKS=/nologo /SUBSYSTEM:NATIVE /DRIVER:WDM /ENTRY:DriverEntry /MACHINE:X64"
 set "LINKS=%LINKS% /OPT:NOREF,NOICF"
@@ -58,7 +62,7 @@ set "LINKS=%LINKS% /LIBPATH:"%WDK_ROOT%\Lib\%WDK_VER%\km\x64""
 echo   WDK Version: %WDK_VER%
 echo   Compiling...
 
-for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device) do call :compile %%f || goto :error
+for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth) do call :compile %%f || goto :error
 
 echo   svm_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\svm_trampoline.obj" "%HV_DIR%\svm_trampoline.S"
@@ -74,6 +78,7 @@ echo   Linking (MSVC)...
     "%BIN_DIR%\multi_core.obj" ^
     "%BIN_DIR%\protect.obj" ^
     "%BIN_DIR%\control_device.obj" ^
+    "%BIN_DIR%\loader_stealth.obj" ^
     "%BIN_DIR%\svm_trampoline.obj" ^
     ntoskrnl.lib
 if errorlevel 1 goto :error

@@ -10,6 +10,11 @@ NTKERNELAPI NTSTATUS ZwYieldExecution(void);
 svm_vcpu_t *g_vcpus[SVM_MAX_CORES];
 ULONG g_vcpu_count;
 static BOOLEAN g_svm_nested;
+#ifdef YGHV_R1_EXCLUDE_PRIVATE
+extern volatile BOOLEAN g_r1_diag;
+extern volatile ULONG g_r1_diag_count;
+extern volatile ULONG g_r1_entry_seq;
+#endif
 
 /* --- MSR helpers --- */
 static uint64_t yg_read_msr(uint32_t msr) {
@@ -155,6 +160,14 @@ int svm_alloc_vcpu(uint32_t core_id, svm_vcpu_t **out) {
     RtlZeroMemory(vcpu->host_stack, SVM_HOST_STACK_PAGES * HV_PAGE_SIZE);
     vcpu->host_stack_top = (uint64_t)vcpu->host_stack + SVM_HOST_STACK_PAGES * HV_PAGE_SIZE - 8;
 
+    /* Guest stack — 1 page, stays NPT-visible so synthetic guests have a
+       valid stack even after hypervisor-private pages are excluded. */
+    vcpu->guest_stack = MmAllocateContiguousMemory(
+        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    if (!vcpu->guest_stack) goto fail_guest_stack;
+    RtlZeroMemory(vcpu->guest_stack, HV_PAGE_SIZE);
+    vcpu->guest_stack_pa = MmGetPhysicalAddress(vcpu->guest_stack).QuadPart;
+
     /* MSRPM — 2 pages, zero = allow MSR access (bit=1 means intercept) */
     vcpu->msrpm = MmAllocateContiguousMemory(SVM_MSRPM_PAGES * HV_PAGE_SIZE,
         (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
@@ -169,6 +182,18 @@ int svm_alloc_vcpu(uint32_t core_id, svm_vcpu_t **out) {
     RtlZeroMemory(vcpu->iopm, SVM_IOPM_PAGES * HV_PAGE_SIZE);
     vcpu->iopm_pa = MmGetPhysicalAddress(vcpu->iopm).QuadPart;
 
+    /* Per-vcpu control key: derived from boot time + private PA so stealing
+       the global cookie alone does not grant control commands. */
+    {
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        vcpu->auth_key = (uint64_t)now.QuadPart ^ vcpu->vmcb_pa ^
+                         vcpu->host_vmcb_pa ^ (uint64_t)core_id ^
+                         0x59475648ULL;
+        if (!vcpu->auth_key)
+            vcpu->auth_key = 0x59475648ULL ^ (uint64_t)core_id;
+    }
+
     LOG_ERROR("alloc vcpu core=%u: vmcb=0x%llx host_vmcb=0x%llx hsave=0x%llx host_stack=0x%llx msrpm=0x%llx iopm=0x%llx",
         core_id, vcpu->vmcb_pa, vcpu->host_vmcb_pa, vcpu->hsave_pa,
         MmGetPhysicalAddress(vcpu->host_stack).QuadPart,
@@ -182,6 +207,8 @@ fail_iopm:
     MmFreeContiguousMemory(vcpu->msrpm);
 fail_msrpm:
     MmFreeContiguousMemory(vcpu->host_stack);
+fail_guest_stack:
+    if (vcpu->guest_stack) MmFreeContiguousMemory(vcpu->guest_stack);
 fail_stack:
     MmFreeContiguousMemory(vcpu->hsave);
 fail_hsave:
@@ -199,6 +226,7 @@ static void svm_free_vcpu(svm_vcpu_t *vcpu) {
     if (!vcpu) return;
     if (vcpu->iopm)  MmFreeContiguousMemory(vcpu->iopm);
     if (vcpu->msrpm) MmFreeContiguousMemory(vcpu->msrpm);
+    if (vcpu->guest_stack) MmFreeContiguousMemory(vcpu->guest_stack);
     if (vcpu->host_stack) MmFreeContiguousMemory(vcpu->host_stack);
     if (vcpu->hsave) MmFreeContiguousMemory(vcpu->hsave);
     if (vcpu->host_vmcb) MmFreeContiguousMemory(vcpu->host_vmcb);
@@ -270,6 +298,16 @@ void svm_prepare_vcpu(svm_vcpu_t *vcpu, uint64_t guest_rip) {
     /* Bitmap base addresses */
     ctrl->msrpm_base_pa = vcpu->msrpm_pa;
     ctrl->iopm_base_pa = vcpu->iopm_pa;
+
+    /* v93: intercept VM_CR so the guest cannot observe SVM as enabled.
+       bhyve/illumos: Windows ignores CPUID SVM bits and reads 0xC0010114. */
+    {
+        uint8_t *msrpm = (uint8_t *)vcpu->msrpm;
+        uint32_t vmcr_delta = MSR_VM_CR - 0xC0010000u;
+        uint32_t vmcr_byte = (vmcr_delta / 4u) + 2u * 2048u;
+        uint32_t vmcr_bit = (vmcr_delta & 3u) * 2u;
+        msrpm[vmcr_byte] |= (uint8_t)(0x3u << vmcr_bit);
+    }
 
     /* NPT disabled for minimal test */
     ctrl->np_enable = 0;
@@ -572,6 +610,17 @@ int svm_core_enter_resident_current(uint32_t index) {
 
     LOG_INFO("Resident loop starting on core %u", (unsigned)index);
     yghv_trace("resident start");
+#ifdef YGHV_R1_EXCLUDE_PRIVATE
+    if (vcpu->guest_stack_pa) {
+        vcpu->vmcb->state.rsp =
+            vcpu->guest_stack_pa + HV_PAGE_SIZE - 0x10;
+    }
+#endif
+#ifdef YGHV_R1_EXCLUDE_PRIVATE
+    g_r1_entry_seq++;
+    g_r1_diag = TRUE;
+    g_r1_diag_count = 0;
+#endif
 
     /* Synthetic resident guest runs Windows code in guest mode; on bare metal
        intercept INTR/NMI/SHUTDOWN so Windows ISRs run in native host context
@@ -609,13 +658,16 @@ int svm_core_enter_resident_current(uint32_t index) {
         if ((vcpu->resident_exits % 100000ULL) == 0)
             yghv_trace("resident exit tick");
         (void)exitcode;
-        int stop = svm_dispatch_exit(vcpu);
+    int stop = svm_dispatch_exit(vcpu);
         if (stop) break;
     }
     }
 
     LOG_INFO("Resident loop exit: state=%d, exits=%llu",
         vcpu->resident_state, vcpu->resident_exits);
+#ifdef YGHV_R1_EXCLUDE_PRIVATE
+    g_r1_diag = FALSE;
+#endif
 
     /* Devirtualize */
     InterlockedExchange((volatile LONG *)&vcpu->resident_state,
