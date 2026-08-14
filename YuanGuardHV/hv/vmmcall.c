@@ -21,10 +21,12 @@ extern volatile BOOLEAN g_persistent_mode;
 
 static int yghv_vmmcall_authorized(svm_vcpu_t *vcpu, uint64_t cmd) {
     /* Common posture: only ring-0 code running under the control CR3 (when
-       pinned) may use VMMCALL commands at all. */
+       pinned) may use VMMCALL commands at all.  Compare CR3 masked (drop
+       PCID/flags bits) for consistency with the target/hook-stub matching. */
     if (vcpu->vmcb->state.cpl != 0)
         return 0;
-    if (g_control_cr3 && vcpu->vmcb->state.cr3 != g_control_cr3)
+    if (g_control_cr3 &&
+        (vcpu->vmcb->state.cr3 & ~0xFFFULL) != (g_control_cr3 & ~0xFFFULL))
         return 0;
 
     switch (cmd) {
@@ -58,6 +60,12 @@ static BOOLEAN yghv_vmmcall_target_matches_cr3(uint32_t pid, uint64_t cr3) {
     base = *(volatile uint64_t *)((uint8_t *)p + 0x028) & ~0xFFFULL;
     ObDereferenceObject(p);
     return base && base == (cr3 & ~0xFFFULL);
+}
+
+/* REV-014: normalize control-command results into the YGHV_STATUS_* space so
+   RAX is uniformly interpretable alongside auth-failure DENIED/ERROR. */
+static uint64_t yghv_vmmcall_status(NTSTATUS st) {
+    return NT_SUCCESS(st) ? YGHV_STATUS_OK : YGHV_STATUS_ERROR;
 }
 
 int vmmcall_dispatch(svm_vcpu_t *vcpu) {
@@ -142,7 +150,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
             return 0;
         }
         vcpu->regs.rax =
-            (uint64_t)yghv_protect_set_target((uint32_t)vcpu->regs.rdx);
+            yghv_vmmcall_status(yghv_protect_set_target((uint32_t)vcpu->regs.rdx));
         return 0;
 
     case YGHV_CMD_ADD_PAGE:
@@ -154,7 +162,10 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
-        vcpu->regs.rax = (uint64_t)yghv_protect_add_page(vcpu->regs.rdx);
+        /* Resolve the target slot by the caller CR3 (matches the IOCTL path)
+           instead of hardcoding targets[0]. */
+        vcpu->regs.rax = yghv_vmmcall_status(
+            yghv_protect_add_page_for(vcpu->vmcb->state.cr3, vcpu->regs.rdx));
         return 0;
 
     case YGHV_CMD_REMOVE_PAGE:
@@ -166,7 +177,8 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
-        vcpu->regs.rax = (uint64_t)yghv_protect_remove_page(vcpu->regs.rdx);
+        vcpu->regs.rax = yghv_vmmcall_status(
+            yghv_protect_remove_page_for(vcpu->vmcb->state.cr3, vcpu->regs.rdx));
         return 0;
 
     case YGHV_CMD_START_PROTECT:
@@ -174,7 +186,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
             vcpu->regs.rax = YGHV_STATUS_DENIED;
             return 0;
         }
-        vcpu->regs.rax = (uint64_t)yghv_protect_start();
+        vcpu->regs.rax = yghv_vmmcall_status(yghv_protect_start());
         return 0;
 
     case YGHV_CMD_STOP_PROTECT: {
@@ -183,7 +195,7 @@ int vmmcall_dispatch(svm_vcpu_t *vcpu) {
             return 0;
         }
         NTSTATUS st = yghv_protect_stop();
-        vcpu->regs.rax = (uint64_t)st;
+        vcpu->regs.rax = yghv_vmmcall_status(st);
         return 0;
     }
 

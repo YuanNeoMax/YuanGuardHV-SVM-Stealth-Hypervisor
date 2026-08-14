@@ -45,6 +45,8 @@ volatile BOOLEAN g_persistent_mode = FALSE;
 void *g_guest_code_page = NULL;
 void *g_resident_workload_page = NULL;
 HANDLE g_hook_rendezvous_thread = NULL;
+volatile BOOLEAN g_watchdog_stop = FALSE;
+HANDLE g_watchdog_thread = NULL;
 uint64_t g_guest_hb_va = 0;
 uint64_t g_guest_npt_va = 0;
 HANDLE g_trace_file = NULL;
@@ -161,7 +163,8 @@ void yghv_trace_u64(const char *label, uint64_t v) {
     char buf[64];
     size_t n = 0;
     int i;
-    while (label[n] && n < sizeof(buf) - 1) {
+    size_t max_label = sizeof(buf) - 20;   /* '=' + "0x" + 16 hex + NUL */
+    while (label[n] && n < max_label) {
         buf[n] = label[n];
         n++;
     }
@@ -699,6 +702,7 @@ static NTSTATUS yghv_hook_boundary_test(void) {
     void *buf;
     uint64_t va;
     int ok = 1;
+    int i;
 
     yghv_trace("hook boundary start");
     buf = MmAllocateContiguousMemory(
@@ -740,6 +744,56 @@ static NTSTATUS yghv_hook_boundary_test(void) {
     ((uint8_t *)va)[4] = 0x00; ((uint8_t *)va)[5] = 0x00;
     ((uint8_t *)va)[6] = 0x00;
     if (yghv_protect_validate_hook_target(va) != -1)
+        ok = 0;
+
+    /* REV-037 decoder regression cases (all must decode to boundary 12): */
+
+    /* B8 imm32 (no REX, mov eax,imm32, 5 bytes) + mov [rsp+8],rbx (5) +
+       ret (1) + nop -> boundaries 5,10,11,12 */
+    RtlZeroMemory((void *)va, 32);
+    ((uint8_t *)va)[0] = 0xB8;
+    ((uint8_t *)va)[1] = 0x34; ((uint8_t *)va)[2] = 0x12;
+    ((uint8_t *)va)[3] = 0x00; ((uint8_t *)va)[4] = 0x00;
+    ((uint8_t *)va)[5] = 0x48; ((uint8_t *)va)[6] = 0x89;
+    ((uint8_t *)va)[7] = 0x5C; ((uint8_t *)va)[8] = 0x24;
+    ((uint8_t *)va)[9] = 0x08;
+    ((uint8_t *)va)[10] = 0xC3;
+    ((uint8_t *)va)[11] = 0x90;
+    if (yghv_protect_validate_hook_target(va) != 12)
+        ok = 0;
+
+    /* 48 B8 imm64 (movabs rax,imm64, 10 bytes) + ret + nop -> 12 */
+    RtlZeroMemory((void *)va, 32);
+    ((uint8_t *)va)[0] = 0x48; ((uint8_t *)va)[1] = 0xB8;
+    for (i = 2; i < 10; i++)
+        ((uint8_t *)va)[i] = 0xAA;
+    ((uint8_t *)va)[10] = 0xC3;
+    ((uint8_t *)va)[11] = 0x90;
+    if (yghv_protect_validate_hook_target(va) != 12)
+        ok = 0;
+
+    /* 0F 38 F0 C0 (pshufb xmm0,xmm0, 4 bytes) + 8 NOPs -> 12 */
+    RtlZeroMemory((void *)va, 32);
+    ((uint8_t *)va)[0] = 0x0F; ((uint8_t *)va)[1] = 0x38;
+    ((uint8_t *)va)[2] = 0xF0; ((uint8_t *)va)[3] = 0xC0;
+    RtlFillMemory((void *)(va + 4), 8, 0x90);
+    if (yghv_protect_validate_hook_target(va) != 12)
+        ok = 0;
+
+    /* F6 /0 (test byte [rdi],imm8, 3 bytes) + 9 NOPs -> 12 */
+    RtlZeroMemory((void *)va, 32);
+    ((uint8_t *)va)[0] = 0xF6; ((uint8_t *)va)[1] = 0x07;
+    ((uint8_t *)va)[2] = 0x01;
+    RtlFillMemory((void *)(va + 3), 9, 0x90);
+    if (yghv_protect_validate_hook_target(va) != 12)
+        ok = 0;
+
+    /* F7 /2 (not qword ptr [rdi], no immediate, 3 bytes) + 9 NOPs -> 12 */
+    RtlZeroMemory((void *)va, 32);
+    ((uint8_t *)va)[0] = 0x48; ((uint8_t *)va)[1] = 0xF7;
+    ((uint8_t *)va)[2] = 0x17;
+    RtlFillMemory((void *)(va + 3), 9, 0x90);
+    if (yghv_protect_validate_hook_target(va) != 12)
         ok = 0;
 
     LOG_ERROR("hook boundary test: %s", ok ? "PASS" : "FAIL");
@@ -3535,6 +3589,27 @@ static void yghv_init_auth_cookie(void) {
         g_vmmcall_auth_cookie = 0x59484756ULL;
 }
 
+/* 9.141 freeze watchdog: a host-side observer that logs the per-core resident
+   VMEXIT counts every 5 s while the driver is loaded.  On a hard freeze the
+   last marker tells us whether host code was still running (markers continue
+   on the free cores) or every core was stuck in guest mode (markers stop),
+   localizing the stall.  Purely observational; it does not touch the
+   resident/NPF/VMMCALL paths. */
+static VOID yghv_freeze_watchdog_thread(PVOID ctx) {
+    LARGE_INTEGER delay;
+    (void)ctx;
+    delay.QuadPart = -5LL * 10 * 1000 * 1000;   /* 5 s */
+    while (!g_watchdog_stop) {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (g_watchdog_stop)
+            break;
+        yghv_trace_u64("wd core0 exits", g_vcpus[0] ? g_vcpus[0]->resident_exits : 0);
+        yghv_trace_u64("wd core1 exits", g_vcpus[1] ? g_vcpus[1]->resident_exits : 0);
+        yghv_trace_u64("wd core2 exits", g_vcpus[2] ? g_vcpus[2]->resident_exits : 0);
+        yghv_trace_u64("wd core3 exits", g_vcpus[3] ? g_vcpus[3]->resident_exits : 0);
+    }
+}
+
 void DriverUnload(struct _DRIVER_OBJECT *d) {
 #if YGHV_HOOK_RENDEZVOUS_TEST
     yghv_hook_rendezvous_join();
@@ -3553,6 +3628,26 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     npt_cleanup(&g_npt);
     svm_core_cleanup();
     KeRevertToUserAffinityThread();
+    g_watchdog_stop = TRUE;
+    if (g_watchdog_thread) {
+        /* Wait on the thread OBJECT (via the handle), never on the raw handle:
+           passing the HANDLE to KeWaitForSingleObject treats it as a dispatcher
+           pointer and bugchecks 0xA (seen in the 2EA24641 diagnostic build). */
+        PETHREAD thread_obj = NULL;
+        NTSTATUS jst = ObReferenceObjectByHandle(
+            g_watchdog_thread, SYNCHRONIZE, *PsThreadType, KernelMode,
+            (PVOID *)&thread_obj, NULL);
+        if (NT_SUCCESS(jst)) {
+            KeWaitForSingleObject(thread_obj, Executive, KernelMode, FALSE,
+                                  NULL);
+            ObDereferenceObject(thread_obj);
+        } else {
+            LOG_ERROR("watchdog join: ObReferenceObjectByHandle failed 0x%x",
+                      jst);
+        }
+        ZwClose(g_watchdog_thread);
+        g_watchdog_thread = NULL;
+    }
     LOG_INFO("DriverUnload");
 }
 
@@ -3638,6 +3733,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = yghv_npt_map_ram(&g_npt);
     if (sv) {
         LOG_ERROR("npt_init/map_ram failed 0x%x", sv);
+        npt_cleanup(&g_npt);
         svm_core_cleanup();
         if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
         g_guest_code_page = NULL;
@@ -4072,6 +4168,14 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         return (NTSTATUS)sv;
     }
     svm_core_wait_remote_ready(online);
+    {
+        /* 9.141: start the freeze watchdog as persistent mode begins. */
+        NTSTATUS wst = PsCreateSystemThread(
+            &g_watchdog_thread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+            yghv_freeze_watchdog_thread, NULL);
+        if (!NT_SUCCESS(wst))
+            g_watchdog_thread = NULL;
+    }
     g_persistent_mode = TRUE;
 #if YGHV_HOOK_RENDEZVOUS_TEST
     {

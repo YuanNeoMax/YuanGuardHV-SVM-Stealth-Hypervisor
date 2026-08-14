@@ -7,7 +7,7 @@
 
 AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱动，把 Minecraft/Forge 进程保护逻辑放到虚拟化层。
 
-## 2. 当前进度快照（2026-08-11，本次会话完整记录见 `docs/SESSION_20260811.md`）
+## 2. 当前进度快照（2026-08-13，详见 9.84-9.131）
 
 | 里程碑 | 状态 |
 |---|---|
@@ -15,19 +15,20 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | Phase 2a SVM init + VMRUN 单核 | 完成：10000 轮 VMMCALL 心跳稳定 |
 | Phase 2b NPT identity-map + NPF | 完成：16GB identity map + NPF 权限注入验证通过 |
 | Phase 2c 多核 DPC | 完成：每核系统线程，双核 10000 轮心跳稳定 |
-| Phase 2d 物理机验证 | 未完成 |
+| Phase 2d 物理机验证 | 完成：实机回归（9.40/9.126） |
 | Phase 3 保护一版（v27-v31） | 完成：内存写/终止/句柄/常驻全部 VM 验证，已合并 main（`bf67ebc`） |
-| Phase 3 隐形/Java/真实目标接入 | 未开始（下一阶段） |
+| Phase 3 隐形/Java/真实目标接入 | Java/真实目标接入完成（9.41/9.114/9.130）；隐形剩余 |
 | git 版本控制 | 本次初始化完成 |
 | 构建基线 | 成功，见第 5 节 |
-| VM+KD 调试通道 | 可用：官方镜像 VM + 串口命名管道 |
+| VM+KD 调试通道 | 不可用：VMware 嵌套限制，转裸机/KVM（9.6/9.7） |
 | 不重启反复测试 | 完成：`DriverUnload` + `unload_driver.ps1` 两轮验证 |
 | v22 基线复验（压缩会话后） | 完成：加载→双核心跳 10000→卸载→不重启重载→双核心跳 10000，全部通过 |
 | R1 NPT API 单测（v23） | 进行中：代码已实现并构建，待 VM 加载验证 |
 | R1 NPT API 单测（v25） | 完成：translate/perm-range/split 全部 PASS，双核心跳通过 |
 | R1 NPF 注入测试（v26） | 完成：权限剔除→NPF→恢复映射→重执行→双核心跳通过 |
 
-注意：`hv/` 代码在 2026-07-31 之后已更新（`svm_core.c` 中原来的 `#if 0` stub 已不存在，`main.c` 改为直接 `svm_core_init()` + inline NPT，新增 `test_step1..6.c` 等），7/30 的 `TECHNICAL_REVIEW.md` 结论需要逐项复核后再采用。
+注意：7/30 的 `TECHNICAL_REVIEW.md` 已于 9.132 删除，P0 复核结论以
+`TASKS.md` 第 1 节为准。
 
 ## 3. 环境清单
 
@@ -1877,3 +1878,421 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 收尾：`sc stop yuanguard`，C 盘恢复稳定默认版 `70888311...`，服务
   STOPPED；提交 6 个文件（control_ioctl.h、protect.h、control_device.c、
   protect.c、YghvCtl.java、yghv_ctl.ps1）+ 交接文档。
+
+### 9.125 2026-08-13 BUSY 诊断与 clear 硬冻结复现（本机停止 hook 路径实验）
+
+- 澄清：9.124 记录的 `g_hook_patch_active` 补丁互斥其实不存在——9.118
+  锁序实验回退时 `patch_begin/patch_end` 一并回退，当前 install/remove
+  仍是旧锁序（持 `g_protect_lock` 内全核心 pause）。`ERROR_NO_SYSTEM_RESOURCES (0x5AA)`
+  的真实来源未定位，代码中无 `STATUS_DEVICE_BUSY` 返回点。
+- 诊断加装：`protect.c` 新增 `yghv_hook_diag`，install/remove 各失败
+  stage（map/pause/split/perm/addpage/missing/arm/removepage/fail）落盘
+  `C:\Windows\yghv_hook.log`。诊断版 SHA256
+  `48824837BF11E205A92EAEF56B3D6364A88D496B8936C29DCA5AC07DDD645836`
+  （归档 `D:\aaaaaavm\yuanguard_hv_hook_diag_20260813.sys`）。
+- 重现尝试：并发 install（后台+前台）未复现 BUSY（双 hook 安装成功）；
+  随后 `clear`（含 remove_hook 的持锁全核心 pause）触发整机硬冻结
+  （21:05:39 Event 6008，无 minidump），复现 9.118 已记录的 pause/锁序
+  死锁风险。诊断日志未留下失败 stage（冻结发生在 pause 等待期间）。
+- 结论：本机不再进行 install/remove/clear 类 hook 路径实机验证，该族
+  问题留待换平台或硬件调试器；`ERROR_BUSY` 保持低频残余风险记录。
+- 收尾：`C:\yuanguard_hv.sys` 恢复稳定默认版 `70888311...`，服务
+  STOPPED；提交 protect.c 诊断代码与交接文档。
+
+### 9.126 2026-08-13 非 hook 路径综合回归（最新多目标+诊断版 PASS）
+
+- 回归版本：`48824837BF11E205A92EAEF56B3D6364A88D496B8936C29DCA5AC07DDD645836`
+  （即多目标 + hook 诊断默认构建，归档
+  `D:\aaaaaavm\yuanguard_hv_hook_diag_20260813.sys`）。
+- 实机清单全部 PASS：`state/list-targets/list-pages/config` 读取；
+  `config` stop 后 `auto-disarm 0/1` 与 `deny-status` 设置/恢复；
+  `selftest`（多目标语义，含 list-pages 校验）；`exit-test`（child 槽
+  auto cleared）；`set-auto-start/unset-auto-start`（Start 2↔3）；服务
+  RUNNING 稳定，无冻结。
+- 该轮刻意避开 hook 安装/移除与 `clear`（本机 pause 死锁已知风险，
+  见 9.118/9.125），确认查询/配置/页保护/服务命令在最新多目标代码上
+  无回归。
+- 收尾：`sc stop yuanguard`，`C:\yuanguard_hv.sys` 恢复稳定默认版
+  `70888311...`，服务 STOPPED；工作区干净，HEAD `772de94`。
+
+### 9.127 2026-08-13 进度保存 + 仓库清理 + 新窗口交接
+
+- 仓库清理（用户授权）：删除未跟踪/忽略的构建产物与临时文件
+  （YuanGuardHV/bin、logs_archive、kd_cmd/kd_ctl_*.txt/log、
+  svm_trampoline.asm、.superpowers/、YghvCtl.class、Sleepy.class、
+  native/yghv_ctl_jni.dll/exp/lib）；`.gitignore` 覆盖项不变；
+  `reference/` 等被跟踪参考代码保留；归档目录 `D:\aaaaaavm` 不受影响。
+- 文档核实：`docs/YUANMOD_HANDOFF_CURRENT.md` 主线记录到 9.126，
+  9.110-9.118 存在驱动与 Codex 桌面恢复记录编号重复（历史遗留，
+  内容有效，不重排）；工作区干净，HEAD `f833ab1`。
+- 新增 `docs/YUANMOD_NEXT_WINDOW_PROMPT.md`：完整新窗口提示词，包含
+  铁律、当前状态、关键结论、本机雷区、归档清单、下一步建议、常用命令
+  与文档编号说明。
+- 本机状态：服务 STOPPED，`C:\yuanguard_hv.sys` = 稳定默认版
+  `70888311...`；hook 路径实验已停（9.125），非 hook 路径回归已 PASS
+  （9.126/9.128）。
+
+### 9.128 2026-08-13 最新默认版非 hook 路径回归（PASS）
+
+- 基线：HEAD `02131a1`（9.127），工作区干净；`C:\yuanguard_hv.sys`
+  稳定默认版 `70888311...`，服务 STOPPED。
+- 构建最新默认版（无门控，SHA256
+  `7B19EF022B8944BB3055AF91D2C14FBA21D25145D4A2441F5862F386BEDDB5A0`），
+  复制到 C 盘，`sc start` RUNNING。
+- 只读查询 PASS：`state active=1 pid=4 page_count=2`；`target`（旧 API）
+  显示全局 hook_count=1；`list-targets` 每槽 hooks=0（hooks 全局表，
+  该差异为当前设计语义，非回归）；`list-pages` 2 页 armed=1；
+  `list-hooks` id=0 installed=1 patch_len=12；`config` 默认
+  `auto_disarm=1 deny_status=0xC0000022`。
+- config 回归 PASS：`auto-disarm 0` 在保护 active 时按设计返回
+  Access Denied（strict deny + active 拒设）；先 `stop` 后
+  `auto-disarm 0→1`、`deny-status 0xC0000005→0xC0000022` 设置/恢复，
+  最终恢复默认；`start` 后 2 页重新 armed。
+- `selftest` PASS：pid=2632，baseline page_count=2，set-target/add-page/
+  list-pages/start/user write-read/remove 全部通过；`exit-test` PASS：
+  child pid=6988，退出后槽自动清理。
+- 服务脚本 PASS：`set-auto-start`/`unset-auto-start` 注册表 Start 2↔3；
+  `sc stop/start` 后 `state active=1 page_count=2`，默认保护恢复。
+- 收尾：`sc stop yuanguard`，`C:\yuanguard_hv.sys` 恢复稳定默认版
+  `70888311...`，服务 STOPPED；本轮未执行 install-hook/remove-hook/
+  clear，无冻结。
+- 下一步不变：hook 路径（锁序/ERROR_BUSY/真实多目标语义）换平台或
+  硬件调试器；loader_stealth 的 kd `!driver` 复核待内核调试会话；
+  R1/NPT 权限收紧待裸机/KVM。
+
+### 9.129 2026-08-13 hook 静态分析与新窗口提示同步（只读）
+
+- 用户确认执行：同步 `docs/YUANMOD_NEXT_WINDOW_PROMPT.md` 到最新状态；
+  对 hook 锁序与 0x5AA 做只读静态分析，输出不改机修复方案。
+- 0x5AA 更正：实测 `RtlNtStatusToDosError(0xC000009A)` 返回 0x5AA，
+  Win32 文本为 `ERROR_NO_SYSTEM_RESOURCES`（1450），不是
+  `ERROR_BUSY`（170）；全仓库无 `STATUS_DEVICE_BUSY`/直接 0x5AA
+  返回点。
+- 候选来源：`protect.c:249` 目标表满（install 自动 set_target 时最
+  常见）、`protect.c:1071` hook stub 池分配失败、`npt_core.c:91`
+  split 页表分配失败、`control_device.c:82` CreateFile 上下文分配
+  失败、`protect.c:314` 目标页表满。
+- 死锁：install/remove 持 `g_protect_lock` 内 pause；NPF 写路径取同一
+  锁，AB-BA 窗口与 5 秒超时/硬冻结一致；clear 持锁逐个 remove_hook，
+  pause 失败不清 `h->installed`，导致 hook_count 残留 1。
+- 修复方案（仅文档，不改驱动）：patch 互斥 -> 资源准备 -> pause ->
+  取锁修改 -> resume；clear 单次 pause 后无条件清 hook 槽；预分配
+  hook stub、明确目标表满语义、扩展 yghv_hook_diag 阶段。
+- 新增
+  `docs/YGHV_HOOK_LOCK_AND_0x5AA_REDESIGN_20260813.md`；同步
+  `docs/YUANMOD_NEXT_WINDOW_PROMPT.md`（HEAD 0268a81、9.128 状态、
+  9.129 更新版）。
+- 收尾：未加载驱动、未跑 hook 路径、无代码改动；提交文档。
+
+### 9.130 2026-08-13 Java/JNI 非 hook 产品化：unprotect/scan（PASS）
+
+- 用户确认执行：给 Java 客户端补 `unprotect` 与 `scan`，全程不碰
+  install/remove-hook/clear，不改驱动与 JNI 逻辑。
+- 代码改动：`YghvCtl.java` 新增 `unprotect`（stop + 当前 JVM
+  set-target 清页，不触碰 hooks）与 `scan <pid> [maxPages]`（复用现有
+  `enumeratePages`，只打印已提交页候选）；README 同步用法。
+- 构建：`cmd /c build.bat` SUCCESS；JNI DLL 与 .class 为忽略产物，
+  本轮保留未清理。
+- 实机回归（最新默认版 `7B19EF022B8944BB3055AF91D2C14FBA21D25145D4A2441F5862F386BEDDB5A0`）：
+  Java `state` active=1 pid=4；`list-targets` returned=1（System 槽）；
+  `list-pages` returned=2；`list-hooks` returned=1（id=0 installed）；
+  `config` 默认 `auto_disarm=1 deny_status=0xC0000022`。
+- `scan` PASS：pid=10480，cap=8，enumerated=64，仅打印不保护；
+  `unprotect` PASS：set-target pid=2588 OK、state active=0、unprotect
+  OK；Java 进程退出后自身槽自动清为 pid=0/cr3=0，hooks 未变化。
+- 收尾：`sc stop yuanguard`，`C:\yuanguard_hv.sys` 恢复稳定默认版
+  `70888311...`，服务 STOPPED；本轮无 hook 路径、无冻结。
+- 下一步不变：hook 路径换平台/kd；R1 与 loader_stealth 复核分别待
+  裸机/KVM 与内核调试会话。
+
+### 9.131 2026-08-13 收尾整理：提示词/TASKS 同步 + 产物清理
+
+- 用户确认执行：同步 `docs/YUANMOD_NEXT_WINDOW_PROMPT.md` 到 HEAD
+  `a5f354e`/9.130；更新 `docs/TASKS.md` 中过期的“Java 层未开始”
+  条目；清理本轮生成的忽略产物。
+- 清理：`YuanGuardHV/bin` 与 Java/JNI 构建产物（`.class`、
+  DLL/lib/exp）已删除，`git status` 保持干净。
+- 文档：NEXT_WINDOW_PROMPT 改为 9.131 更新版；TASKS 将真实目标接入与
+  Java/JNI 客户端标记完成，并把剩余项收窄为 R1、MSR/IO/整机级隐形、
+  真实系统 hook。
+- 收尾：服务 STOPPED、C 盘稳定默认版 `70888311...` 不变；提交文档。
+
+### 9.132 2026-08-13 文档清理与任务清单勾选（用户批准）
+
+- 用户批准后执行文档清理：删除 `PLAN.md`、`YuanGuardHV/HANDOFF.md`、
+  `YuanGuardHV/TECHNICAL_REVIEW.md`、`docs/NEXT_WINDOW_PROMPT.md`、
+  `docs/SESSION_20260811.md`、`docs/reference/reference_design.md`、
+  `docs/reference/reference_tasks.md` 与 4 个 OS-as-guest 计划文档。
+- 保留：`docs/YUANMOD_HANDOFF_CURRENT.md`、
+  `docs/YUANMOD_NEXT_WINDOW_PROMPT.md`、`docs/TASKS.md`、
+  `docs/YGHV_HOOK_LOCK_AND_0x5AA_REDESIGN_20260813.md`、Phase 3
+  计划/规范与 `reference/` 参考代码。
+- `TASKS.md` 更新：YGHV-007/008 标完成；YGHV-006/009/010 保持原状态；
+  Phase 2d 标完成；代码快照更新为 2026-08-13；火绒冲突与串口管道假设
+  按已有记录勾选；v33-v42 拆为“已完成/剩余”。
+- 交接文档顶部快照与 `YUANMOD_NEXT_WINDOW_PROMPT.md` 同步到清理后的
+  文档结构。
+- 收尾：`git rm` 删除并提交；工作区保持干净。
+
+### 9.133 2026-08-13 tests/ 静态校验脚本（PASS）
+
+- 用户确认执行：建 `YuanGuardHV/tests/` 目录，做接口编号、命令清单与
+  安全红线静态校验，不加载驱动、不碰 hook 实机路径。
+- 新增：`tests/README.md`、`ioctl_parity.ps1`、`command_parity.ps1`、
+  `safety_checks.ps1`、`run_static_checks.ps1`。
+- 同步 `tools/yghv_client/README.md` 为完整命令清单（Java 18 个、
+  PowerShell 20 个）。
+- 运行结果全部 PASS：IOCTL parity C=15/PowerShell=15/Java=15；Command
+  parity PowerShell=20/Java=18；Safety checks PASS（pause-under-lock
+  限定已知两函数、无 `STATUS_DEVICE_BUSY`、0x5AA 命名正确、README
+  包含 unprotect/scan）。
+- 收尾：未加载驱动、未跑 hook 路径；提交。
+
+### 9.134 2026-08-13 build.bat 接入静态校验（PASS）
+
+- 用户确认执行：`YuanGuardHV/build.bat` 编译前调用
+  `tests\run_static_checks.ps1`，校验失败即中止构建。
+- 验证：`cmd /c build.bat` 输出先为静态校验 PASS，再编译/链接/签名
+  SUCCESS；新构建 SHA256
+  `50FC9809D69528F9135D7F0B5653A24CD9AB98CBC0CE9DFEA4D9C390FDB80555`。
+- 同步 `docs/YUANMOD_NEXT_WINDOW_PROMPT.md` 到 HEAD `d4079bc`/9.133。
+- 收尾：未加载驱动、未跑 hook 路径；`YuanGuardHV/bin` 为构建验证
+  产物（忽略文件，未清理）；提交。
+
+### 9.135 2026-08-13 全链路隐藏审计与痕迹自查（只读）
+
+- 目标确认：以“抗人工取证”优先，ACE 类反作弊尽力而为但不保证；
+  合规说明已写入审计文档。
+- 新增 `docs/YGHV_STEALTH_AUDIT_20260813.md`：六层隐藏矩阵（加载/
+  运行/处理器/交互/反卸载/自查）、当前可见痕迹清单与阶段路线。
+- 新增 `YuanGuardHV/tools/yghv_stealth_check.ps1`：只读检查服务、
+  内核驱动、注册表、文件、日志与控制设备，不加载驱动、不写日志。
+- 本机实测：可见 5 项（kernel driver、注册表服务键、
+  `C:\yuanguard_hv.sys`、`yghv_progress.log`、`yghv_ioctl.log`）；
+  服务停止时设备对象与 `yghv_hook.log` 不可见。
+- 收尾：未加载驱动、未改任何隐藏门控；提交文档与自查脚本。
+
+### 9.136 2026-08-14 全面代码审查 + 任务修复清单（只读）
+
+- 背景：接管后首次完整全面审查。只读，未改任何代码，未实机加载驱动
+  （本机硬冻结史，见 9.118/9.125）。
+- 方法：本人通读全部正式构建源码（main.c 4090 行 / protect.c 1298 行 /
+  svm_core.c / svm_trampoline.S / vmexit.c / npt_core.c / vmmcall.c /
+  control_device.c / multi_core.c / loader_stealth.c + 全部 common 头文件）；
+  5 个模块子代理（SVM 核心 / NPT+vmexit / 控制面 / 客户端+测试 / protect 层）
+  并行深审，报告逐条对照源码核实；`cmd /c build.bat` 构建验证 SUCCESS
+  （SHA256 `F411C929C1114773BEBB6B7C541B82607AA3CB0A5FB051D7C733200C3A0CC106`）。
+- 完整报告：`docs/YGHV_FULL_REVIEW_20260814.md`（验证正确清单 + 问题清单 +
+  任务修复清单，问题 ID `YGHV-REV-001..043`）。
+- 结论：默认构建路径无 CRITICAL；关键机制（VMCB 布局、trampoline、NPT 数学、
+  IOCTL 面、认证分层、结构体 ABI）验证正确。
+- 发现汇总：**9 MAJOR / 21 MINOR / 13 INFO-NIT**。MAJOR：
+  - REV-001 持 `g_protect_lock` 跨全核 pause 死锁（已知，9.118/9.125，换平台）；
+  - REV-002 `npt_set_page_perm_range` 2MB 步进语义错误；
+  - REV-003 `stop_all_residents` 不唤醒暂停 resident（卸载死锁，一行修复）；
+  - REV-004 `get_pages_info` `returned` 超上限 → 客户端越界读；
+  - REV-005 `yghv_trace_u64` 栈缓冲区溢出（潜在，当前不可达）；
+  - REV-006 `check_target_exited` EPROCESS 裸指针 UAF 竞态（多核 + 目标退出窗口）；
+  - REV-036 `yghv_hook_diag` 在 FAST_MUTEX 锁内（APC_LEVEL）调 `ZwCreateFile` IRQL 违规；
+  - REV-037 x86-64 指令解码器误解码（B8-BF imm64、0F 38/3A 差一、F6/F7 立即数）→ 错误补丁边界；
+  - REV-038 `remove_hook` pause 超时后不恢复原始字节 → hook 永久残留 + stub 泄漏。
+- 独立复核修正 2 处子代理误报：exit-test 不可用（漏看 main.c:4075
+  `g_persistent_mode=TRUE`，默认构建实际 PASS）；INTR 拦截"惰性"（与 step11
+  实测 15 次 INTR 退出矛盾，留 REV-035 待 kd）。
+- 新发现文档/工具间隙：交接文档本文件 9.125 曾把 0x5AA 误标为 ERROR_BUSY
+  （2026-08-14 已改正为 ERROR_NO_SYSTEM_RESOURCES），且
+  `tests/safety_checks.ps1` 检查清单已纳入本文件（见 REV-027）；
+  C 盘稳定默认版 `70888311...`（9.112 构建）与 HEAD 源码构建 `F411C929...` 不同源。
+- 下一步：任务清单见审查报告第 4 节（P0 低风险项可本机验证，P3 锁序/hook 路径
+  需换平台/kd）；本机继续停止 hook 路径实验。
+
+### 9.137 2026-08-14 P0 低风险修复 4 项（REV-003/004/005/006，已确认实施）
+
+- 用户确认按审查报告 P0 方案实施，仅改 5 个文件，未动 hook 路径：
+  - **REV-003** `hv/svm_core.c` `svm_core_stop_all_residents`：对 `pause_requested`
+    vcpu 补 `KeSetEvent(resume_event)`，避免卸载时 `wait_all_stopped` 死锁。
+  - **REV-004** `hv/protect.c` `get_pages_info`：`returned` 改为实际写入条数 `n`
+    （原跨目标累加可到 256 超 64 项缓冲，客户端越界读）；`tools/yghv_ctl.ps1`
+    `Read-YghvPages` 与 `tools/yghv_client/YghvCtl.java` `listPages` 循环上限
+    收敛 `min(returned,64)`（防御旧驱动）。
+  - **REV-005** `hv/main.c` `yghv_trace_u64`：label 拷贝上限收紧为
+    `sizeof(buf)-20`（固定后缀 `=`+`0x`+16hex+NUL=20B），杜绝栈溢出（潜在）。
+  - **REV-006** `hv/protect.c` `check_target_exited`：锁内对捕获 EPROCESS
+    `ObReferenceObject`，等待后 `ObDereferenceObject`；进程已退出且调
+    `on_target_exit` 前锁内复核槽的 pid+process 仍匹配（防 pid 复用误清新目标）。
+- 构建：`cmd /c build.bat` → 静态校验 PASS + 编译/链接/签名 SUCCESS，
+  新 SHA256 `57fed86a03aa5af1c48be5b72449382dcf5dc893880afd70681ead3ef2ce531d`
+  （归档 `D:\aaaaaavm\yuanguard_hv_p0fix_20260814.sys` 待复制）。
+- 验证：尚未实机加载（本机加载需用户许可）；建议按 9.128 非 hook 回归清单
+  （sc start → state/list-pages/selftest/exit-test → sc stop）。
+- 提交：本轮代码（svm_core.c、protect.c、main.c、yghv_ctl.ps1、YghvCtl.java）
+  + 审查文档勾选 + 本记录。
+
+### 9.138 2026-08-14 P0 修复版实机回归（用户授权，全部 PASS）
+
+- 部署：备份 C 盘稳定默认版（`70888311...`）到
+  `D:\aaaaaavm\yuanguard_hv_c_drive_backup_20260814.sys`，覆盖为 P0 修复版
+  `57FED86A...`，`sc start yuanguard` → RUNNING。
+- 驱动自测（`yghv_progress.log`）：NPT/protect 测试、hook test PASS、
+  hook resident allow/deny（deny=0xC0000022）、hook boundary PASS、
+  双核心跳、all stopped，全部正常。
+- 只读查询：`state`（active=1 pid=4 page_count=2）、`target`、
+  `list-targets`（returned=1）、`list-pages`（returned=2 均 armed=1，
+  同时验证 REV-004 修复）、`list-hooks`（id=0 installed patch_len=12）、
+  `config`（auto_disarm=1 deny_status=0xC0000022）全 PASS。
+- 功能回归：`selftest` PASS；`exit-test` PASS（子进程槽自动清理，覆盖
+  REV-006 心跳判活路径）；config 回归 PASS（active 下 `auto-disarm 0`
+  返回 Access Denied 0x5 不冻结、stop 后设置/恢复、deny-status 设置/恢复、
+  `start` 重武装 2 页）。
+- **REV-003 验证**：`sc stop` 干净回 STOPPED（WIN32_EXIT_CODE 0），
+  卸载路径 stop_all_residents→wait_all_stopped 无死锁。
+- 全程无冻结/蓝屏，机器响应正常；未执行 hook 路径（install/remove/clear）。
+- 收尾：C 盘已恢复稳定默认版 `70888311...`，服务 STOPPED。
+- 结论：P0 修复 4 项（REV-003/004/005/006）实机回归全部 PASS，无回归。
+  提交（可选）：本轮回归记录。
+
+### 9.139 2026-08-14 P1 语义修复 11 项 + REV-039（用户授权直接修复）
+
+- 用户指示"完成 P1 直接修复，不用给代码"。共改 4 个驱动文件，构建 + 实机非
+  hook 回归全部 PASS。
+- **REV-002** `npt_core.c` `npt_set_page_perm_range` 改 4K 迭代（每页先 split 再
+  set_perm），修正 2MB 步进对拆分区域漏改/大页过度应用。
+- **REV-010** `npt_core.c` `npt_init` pml4 分配失败 `g_cache=NULL`；`main.c`
+  npt_init/map_ram 失败路径补 `npt_cleanup(&g_npt)`（修泄漏/悬垂）。
+- **REV-011** `npt_core.c` `npt_translate` 先查 present 再查 large_page。
+- **REV-013** `vmmcall.c` auth CR3 比较统一 `~0xFFF` 掩码（与 stub 匹配一致）。
+- **REV-015** `vmmcall.c` ADD_PAGE/REMOVE_PAGE 改按调用者 CR3 解析目标槽
+  （`add_page_for`/`remove_page_for`），与 IOCTL 一致。
+- **REV-036** `protect.c` `yghv_hook_diag` IRQL 违规：锁内改 `yghv_hook_diag_mark`
+  （内存+LOG_ERROR），公共包装（install/remove/clear/cleanup）放锁后
+  `yghv_hook_diag_flush` 落盘。
+- **REV-037** `protect.c` 指令解码器 3 类修正：rex 存字节值（W 位）、B8-BF 按
+  REX.W 分 imm32/imm64、0F 38/3A modrm 从 op3 后解码、F6/F7 仅 /0 有立即数；
+  `main.c` `hook_boundary_test` 增补 5 组解码器用例（B8 imm32 / movabs / 0F38 /
+  F6 / F7）。
+- **REV-040** `protect.c` install 失败路径 `npt_set_page_perm` 后补全核
+  `npt_flush_pending`。
+- **REV-041** `protect.c` install 失败路径 re-pause 后再恢复字节 + 释放 stub
+  （消除撕裂指令与 stub UAF 窗口）。
+- **REV-044** `protect.c` `set_target` disarm 失败时 snapshot+rollback 恢复槽原
+  armed 状态。
+- **REV-045** `protect.c` `on_npf_write` 决策前检查 `g_protect.active`（非 active
+  不处理写，避免失败 stop 后一次写永久 disarm）。
+- **REV-039**（P0 清单补）`protect.c` install/remove `st` 声明即初始化
+  `STATUS_UNSUCCESSFUL`，修未初始化传 diag。
+- 构建：首轮因注释 `Zw*/Nt*` 含 `*/` 提前闭合导致编译错误，修正注释后 SUCCESS；
+  另修 `buf[n++]=stage[n]` 未定序警告。最终
+  SHA256 `fb1522651546870ab46740a965cf6abfa6a50a980a90b7ca70f12cb35be1dab4`
+  （含 REV-039；归档 `D:\aaaaaavm\yuanguard_hv_p1fix_20260814.sys` 为前一轮
+  `85b763e...`，本轮最终件见 bin/）。
+- 实机回归（85b763e，REV-039 仅 hook 错误路径变量初始化、不影响非 hook 结果）：
+  部署 → RUNNING；progress log 自测全过（**hook boundary PASS 含新解码器用例**，
+  验证 REV-037）；state/target/list-targets/list-pages/list-hooks/config 全 PASS；
+  selftest PASS；exit-test PASS；`sc stop` 干净 STOPPED；C 盘恢复稳定默认版
+  `70888311...`。（list-pages 首页 armed=0 为常驻 guest 每轮写 workload 页的
+  auto-disarm/rearm 时序快照，非回归；未执行 hook 路径。）
+- 提交：4 驱动文件（npt_core.c / main.c / vmmcall.c / protect.c）+ 审查文档 P0
+  补勾 REV-039 + P1 全部勾选 + 本记录。
+
+### 9.140 2026-08-14 P2 安全/健壮性加固 9 项（用户"继续"直接修复）
+
+- 用户指示"继续"，按 P1 同模式直接修复 P2 安全项。共改 5 驱动文件 + README，
+  构建 + 实机非 hook 回归全部 PASS。
+- **REV-008** `vmexit.c` `svm_handle_msr`：非 VM_CR 的 MSR **写**直接丢弃，不再
+  把宿主 MSR 值覆写进 guest RAX/RDX（潜在路径，默认仅拦截 VM_CR）。
+- **REV-009** `vmexit.c` `svm_handle_cr`：改为 fail-closed（`return 1` 停常驻
+  循环 + LOG），不再静默丢弃（CR 拦截未启用，属潜在）。
+- **REV-012** `control_device.c` `SeSinglePrivilegeCheck` PreviousMode 改
+  `KernelMode`：缺权限时返回 FALSE（原 UserMode 会 raise，LOG/return FALSE
+  成死代码）；仍按当前线程 token 检查，无 SEH/clang 风险。
+- **REV-014** `vmmcall.c` 新增 `yghv_vmmcall_status`，控制命令（SET_TARGET/
+  ADD_PAGE/REMOVE_PAGE/START/STOP_PROTECT）RAX 统一映射 YGHV_STATUS_OK/ERROR，
+  与认证失败 DENIED/ERROR 一致（无当前消费方，行为兼容）。
+- **REV-016** `svm_core.c` `svm_core_init`：捕获 `svme_was_set`，vcpu 分配失败时
+  若 SVME 由本驱动设置则恢复清除（修 cleanup IPI 无法恢复该核 EFER.SVME）。
+- **REV-017** `loader_stealth.c`：注释说明 DriverEntry 在 loader lock 下执行，
+  摘链无并发竞态；完整性/启用仍待 kd（门控保持关闭）。
+- **REV-018** `control_device.c` `yghv_ioctl_log`：删除每请求 "in" 行，仅错误时
+  落盘 "out" 行——收敛取证痕迹 + 削减每 IOCTL 同步磁盘 I/O，保留错误诊断。
+- **REV-019** `tools/yghv_client/README.md`：增注 `protect <pid>` 仅当 pid==自身
+  PID 才生效（ADD_PAGE 按调用者 CR3），指引 `list-java`/`scan`。
+- **REV-047** `vmexit.c` `SVM_EXIT_EXCEPTION_DB`：仅当 RFLAGS.TF 置位（本驱动
+  ALLOW 单步设置）时消费 rearm；guest 硬件断点 #DB（TF 未置）重注入，不再吞。
+- 延后 4 项（R1/设计族或风险项，标注于审查文档）：
+  - REV-007（auth_key 与 cpuid 测试 r8==0 断言冲突、且默认 NPT 下仍可被 guest
+    推导，并入 R1 认证重构）；
+  - REV-029（设备 SD，DACL 配置需评估后再实施）；
+  - REV-043（deny_status/stub NPT 只读，R1 私有页剔除族）；
+  - REV-046（identity NPT NX 收紧，须选择性 NX 避免 guest 代码页不可执行，R1 族）。
+- 构建：`cmd /c build.bat` SUCCESS，SHA256
+  `b337bfc6079b2586eb4c887eb3e6746c9560da8640c3b589083dfa1d4a4953ea`
+  （归档 `D:\aaaaaavm\yuanguard_hv_p2fix_20260814.sys`）。
+- 实机回归：部署 → RUNNING；自测全过；state/list-pages（双 armed=1）/config
+  PASS；selftest PASS；exit-test PASS；`sc stop` 干净 STOPPED；C 盘恢复稳定
+  默认版 `70888311...`。未执行 hook 路径。
+- 提交：5 驱动文件（vmexit.c / control_device.c / vmmcall.c / svm_core.c /
+  loader_stealth.c）+ README + 审查文档 P2 勾选（9 项完成、4 项标注延后）+
+  本记录。
+
+### 9.141 2026-08-14 P4 实机硬冻结：调查与回退决策（重要）
+
+- **事件**：P4 清理版（SHA `C014E8BB...`）实机非 hook 回归时，本机硬冻结
+  （10:44:31 意外关机，用户手动重启）。P0/P1/P2 三次同类回归均正常，此为
+  首次冻结。
+- **调查（只读，无新加载）**：
+  - 事件日志：Event 6008 记录 10:44:31 意外关机；**无新 BugCheck（1001）**、
+    **无新 minidump/MEMORY.DMP**（最近转储为 8/12-8/13 历史 0x139/0x101）→
+    判定为**硬挂起非蓝屏**，无转储可分析。
+  - `yghv_progress.log` 尾部：P4 驱动**自测完整通过**（r1 unit / NPT / hook /
+    boundary / cpu0 reset / 多核心跳 / all stopped）→ 冻结不在 DriverEntry
+    自测阶段，而在**常驻持久模式负载下**（4 核 resident guest + 客户端
+    selftest 的 MmCopyVirtualMemory）。
+  - P4 驱动 diff 逐行复查（main.c 死代码移除、svm_core/npt_core 去冗余
+    YGHV_DEBUG_LOG[build.bat 全局传 /DYGHV_DEBUG_LOG，确无行为变化]、
+    loader_stealth 注释、protect.c 解码器拒绝 0x27/2F/9A/EA + hook.log 行数
+    上限）：**无任何触碰常驻/VMEXIT/NPF/VMMCALL/NPT 路径的机制**。
+  - 结论：P4 改动与冻结无合理因果；冻结形态与本机文档记载的"hypervisor
+    负载下平台级硬冻结"（OS-as-guest 停线根因）一致，属**平台级隐患 + 时序**，
+    P4 二进制与冻结仅时间相关。
+- **回退决策（保守修复）**：
+  - 驱动改动（REV-023/024/025/026/048 的代码部分）**整体回退到 P2 已知良好态**
+    （源码 = b7aea63，重建 SHA `FCE2C2C5...`，功能等同 P2 `B337BFC...`，
+    差异仅签名时间戳）。
+  - **保留**无害的脚本/文档改进：REV-027（0x5AA 标注 + safety_checks 纳入）、
+    REV-030（部署基线）、REV-032（ioctl_parity 扩展）、REV-033（stealth_check
+    退出码）、REV-034（build_jni.bat 路径）。
+  - C 盘保持稳定默认版 `70888311...`，服务 STOPPED，机器当前安全。
+- **后续建议**：
+  - 本机 hypervisor 负载（常驻持久模式）存在硬冻结风险，回归测试控制时长；
+    hook/resident 重负载实验优先换平台。
+  - P4 驱动清理待换平台/定位平台冻结根因后再实施（审查文档 P4 已标注回退）。
+  - 冻结前最后操作：sc start C014E8BB → state/list-pages（OK）→ selftest
+    进行中；冻结未留下可分析转储。
+- 提交：脚本/文档 P4 改进（ioctl_parity / safety_checks / stealth_check /
+  build_jni / README / TASKS / 审查文档 / 本记录）+ 驱动回退说明。
+
+### 9.142 2026-08-14 蓝屏根因定位：看门狗 join 把线程句柄当对象指针（已修复）
+
+- **事件**：诊断构建（`2EA24641` = P2 + 冻结看门狗）实机阶段 0 验证后 `sc stop`
+  卸载时蓝屏 0xA，用户再次手动重启（11:03:54）。
+- **转储分析**（`C:\Windows\Minidump\081426-10250-01.dmp`，cdb !analyze）：
+  - BugCheck **0x0000000A IRQL_NOT_LESS_OR_EQUAL**，Arg1=0xffffffff800010c8
+    （访问地址）、Arg2=2（IRQL=DISPATCH）、Arg3=1（写）、Arg4=nt!KeWaitForSingleObject+0x18e。
+  - 栈：`nt!KeWaitForSingleObject+0x18e ← yuanguard_hv+0x1605`；
+    MODULE_NAME=**yuanguard_hv**，PROCESS_NAME=System（卸载路径）。
+  - 反汇编（llvm-objdump，崩溃二进制）：0x1605 恰为 **DriverUnload 内看门狗
+    join**：`mov rcx,[g_watchdog_thread]; call KeWaitForSingleObject; ...`
+    ——**把 PsCreateSystemThread 返回的线程 HANDLE 直接当 WaitObject 传给
+    KeWaitForSingleObject**（非法指针）→ 0xA。
+- **结论**：本次蓝屏 100% 由诊断构建新增的看门狗 join 代码导致（P0-P2 无此
+  代码，卸载干净 4 次）。与 9.141 的 P4 硬冻结（无看门狗、无转储）是**两个独立
+  事件**——P4 冻结仍属平台级超载/时序，蓝屏是明确的驱动 bug。
+- **修复**：join 改 `ObReferenceObjectByHandle(g_watchdog_thread, SYNCHRONIZE,
+  *PsThreadType, ...)` → 对线程**对象** `KeWaitForSingleObject` →
+  `ObDereferenceObject` → `ZwClose`（与 multi_core.c `wait_all_stopped` 已验证
+  模式一致）。重建 SHA `1C659E3C...`（归档
+  `D:\aaaaaavm\yuanguard_hv_watchdogfix_20260814.sys`）。
+- **状态**：C 盘恢复稳定默认版 `70888311...`，服务 STOPPED，机器安全。
+- **看门狗说明**：修复后为被动观察线程（每 5s 记录 4 核 VMEXIT 计数到进度日志），
+  供后续冻结定位；继续保留在 HEAD 驱动中（P2 基础上仅此一处新增）。
+- 提交：main.c 看门狗 join 修复 + 本记录。
