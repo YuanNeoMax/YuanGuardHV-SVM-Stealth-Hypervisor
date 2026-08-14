@@ -68,6 +68,21 @@ typedef struct __attribute__((packed)) {
 yghv_idtr_desc_t g_avic_eoi_idtr;
 yghv_idtr_desc_t g_avic_old_idtr;
 volatile BOOLEAN g_os_guest_delay_quiet = FALSE;
+/* 9.159: OS-as-guest ASID/TLB hygiene switch.  Default ON.  When set, every
+   OS-as-guest vcpu gets a per-core unique guest ASID (host keeps ASID 0) and
+   requests FLUSH_BY_ASID on each VMRUN, testing whether the guest/host TLB
+   aliasing behind the 9.152 shared-CR3 freeze can be avoided for OS-as-guest
+   (which cannot use a dedicated minimal guest CR3). */
+volatile BOOLEAN g_os_guest_tlb_hygiene = TRUE;
+/* 9.162: clean-unload for OS-as-guest resident (fixes 0xCE).  When
+   g_os_guest_stop_requested is set, svm_dispatch_exit returns 1 so the
+   trampoline's jnz host_done terminates the guest thread on its next VMEXIT
+   (spin guests VMEXIT on every CPUID).  The resident thread handles are owned
+   by DriverUnload so sc stop can join them before tearing down. */
+volatile BOOLEAN g_os_guest_stop_requested = FALSE;
+HANDLE g_os_guest_resident_thread = NULL;   /* spin/block OS-as-guest thread */
+HANDLE g_os_guest_alive_thread = NULL;      /* resident alive logger */
+HANDLE g_os_guest_watchdog_thread = NULL;   /* resident watchdog (0xE2 guard) */
 volatile BOOLEAN g_v96_apic_tpr_stress = FALSE;
 void *g_v96_apic_tpr_va = NULL;
 volatile BOOLEAN g_v97_hlt_intercept = FALSE;
@@ -182,47 +197,6 @@ static void yghv_trace_close(void) {
         ZwClose(g_trace_file);
         g_trace_file = NULL;
     }
-}
-
-static void yghv_patch_rel_jump(uint8_t *code, size_t resume_off, size_t start_off) {
-    uint8_t *p = code + resume_off;
-    if (p[0] == 0xE9) {
-        int32_t disp = (int32_t)((code + start_off) - (p + 5));
-        *(int32_t *)(p + 1) = disp;
-    } else if (p[0] == 0xEB) {
-        char disp = (char)((code + start_off) - (p + 2));
-        *(char *)(p + 1) = disp;
-    } else {
-        LOG_ERROR("yghv_patch_rel_jump: unexpected opcode 0x%x", p[0]);
-    }
-}
-
-static NTSTATUS yghv_prepare_guest_code(void) {
-    uint8_t *page;
-    size_t hb_size, npt_size;
-    uint8_t *npt_dst;
-
-    page = (uint8_t *)MmAllocateContiguousMemory(
-        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
-    if (!page) return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(page, HV_PAGE_SIZE);
-
-    hb_size = (size_t)(svm_trampoline_test_guest_end - svm_trampoline_test_guest);
-    npt_size = (size_t)(svm_trampoline_test_npt_guest_end - svm_trampoline_test_npt_guest);
-
-    RtlCopyMemory(page, svm_trampoline_test_guest, hb_size);
-    yghv_patch_rel_jump(page,
-        (size_t)(svm_trampoline_test_guest_resume - svm_trampoline_test_guest), 0);
-
-    npt_dst = page + 0x100;
-    RtlCopyMemory(npt_dst, svm_trampoline_test_npt_guest, npt_size);
-    yghv_patch_rel_jump(npt_dst,
-        (size_t)(svm_trampoline_test_npt_guest_resume - svm_trampoline_test_npt_guest), 0);
-
-    g_guest_code_page = page;
-    g_guest_hb_va = (uint64_t)page;
-    g_guest_npt_va = (uint64_t)npt_dst;
-    return STATUS_SUCCESS;
 }
 
 static NTSTATUS yghv_npt_map_ram(npt_mgr_t *m) {
@@ -921,6 +895,19 @@ static __declspec(noinline) void yghv_os_guest_main(void) {
     }
 }
 
+/* 9.159: OS-as-guest ASID/TLB hygiene helper.  Called right after
+   svm_core_set_npt() in every yghv_os_guest_*_thread so the guest runs under
+   a per-core unique ASID with a by-ASID TLB flush requested on every VMRUN.
+   The goal is to decouple the guest TLB (ASID != 0) from the host TLB (ASID 0)
+   that both translate the same host kernel addresses — the aliasing that the
+   9.152 shared-CR3 freeze implicated.  gated by g_os_guest_tlb_hygiene. */
+static void yghv_os_guest_tlb_hygiene_apply(svm_vcpu_t *v, uint32_t core) {
+    if (!v || !g_os_guest_tlb_hygiene)
+        return;
+    v->vmcb->control.guest_asid = core + 1;   /* per-core unique; host keeps 0 */
+    v->vmcb->control.tlb_control = SVM_TLB_CONTROL_FLUSH;  /* FLUSH_BY_ASID */
+}
+
 __declspec(noinline) __declspec(noreturn)
 void yghv_os_guest_host_done(svm_vcpu_t *vcpu) {
     uint32_t core = vcpu ? vcpu->resident_index : 0;
@@ -969,6 +956,7 @@ static VOID yghv_os_guest_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_os_guest_tlb_hygiene_apply(v, core);
     yghv_trace_u64("os guest thread enter", core);
     svm_trampoline_os_enter(v, 0);
     /* Trampoline exits via yghv_os_guest_host_done; this is a fallback. */
@@ -1004,6 +992,7 @@ static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_os_guest_tlb_hygiene_apply(v, core);
     yghv_trace_u64("os seamless enter", core);
     svm_trampoline_os_enter(v, 0);
     /* Seamless continuation: this caller now runs in guest mode. */
@@ -1054,6 +1043,7 @@ static VOID yghv_os_guest_resident_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_os_guest_tlb_hygiene_apply(v, core);
     if (g_v96_apic_tpr_stress && !g_v96_apic_tpr_va) {
         PHYSICAL_ADDRESS apic_pa;
         apic_pa.QuadPart = 0xFEE00000ULL;
@@ -1085,6 +1075,8 @@ static VOID yghv_resident_alive_thread(PVOID ctx) {
     KeSetSystemAffinityThread((KAFFINITY)1);
     delay.QuadPart = -5LL * 10000000LL;
     for (;;) {
+        if (g_os_guest_stop_requested)
+            break;
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
         seconds += 5;
         yghv_trace_u64("resident alive", seconds);
@@ -1100,6 +1092,8 @@ static VOID yghv_resident_watchdog_thread(PVOID ctx) {
     KeSetSystemAffinityThread((KAFFINITY)1);
     delay.QuadPart = -1LL * 10000000LL;
     for (;;) {
+        if (g_os_guest_stop_requested)
+            break;
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
         if (!g_os_resident_mode)
             continue;
@@ -1247,6 +1241,7 @@ static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_os_guest_tlb_hygiene_apply(v, core);
     g_os_resident_mode = TRUE;
     yghv_trace_u64("os resident spin enter", core);
     if (core < SVM_MAX_CORES)
@@ -1291,6 +1286,7 @@ static VOID yghv_os_guest_allcore_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_os_guest_tlb_hygiene_apply(v, core);
     g_os_resident_mode = TRUE;
 
     InterlockedIncrement(&g_v99_allcore_ready);
@@ -1367,6 +1363,7 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    yghv_os_guest_tlb_hygiene_apply(v, core);
     if (g_v98_apic_shadow && !g_v98_apic_shadow_va) {
         PHYSICAL_ADDRESS apic_pa;
         apic_pa.QuadPart = 0xFEE00000ULL;
@@ -2278,9 +2275,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         }
         KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
                               KernelMode, FALSE, NULL);
-        ZwClose(thread);
-        ZwClose(alive);
-        ZwClose(watchdog);
+        /* 9.162: transfer handles to globals so DriverUnload can request stop
+           and join the threads before teardown (fixes 0xCE on sc stop). */
+        g_os_guest_resident_thread = thread;
+        g_os_guest_alive_thread = alive;
+        g_os_guest_watchdog_thread = watchdog;
         yghv_trace("bm os resident spin host-isr running");
         return STATUS_SUCCESS;
     }
@@ -3573,13 +3572,6 @@ static void yghv_hook_rendezvous_join(void) {
 }
 #endif
 
-static NTSTATUS yghv_make_guest_code_executable(void) {
-    uint64_t pa = MmGetPhysicalAddress(g_guest_code_page).QuadPart;
-    NTSTATUS st = npt_split_2mb_to_4kb(&g_npt, pa);
-    if (st) return st;
-    return npt_set_page_perm(&g_npt, pa, NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
-}
-
 static void yghv_init_auth_cookie(void) {
     LARGE_INTEGER st, ticks;
     KeQuerySystemTime(&st);
@@ -3587,6 +3579,108 @@ static void yghv_init_auth_cookie(void) {
     g_vmmcall_auth_cookie = (uint64_t)st.QuadPart ^ (uint64_t)ticks.QuadPart;
     if (!g_vmmcall_auth_cookie)
         g_vmmcall_auth_cookie = 0x59484756ULL;
+}
+
+/* Write one diagnostic line to \SystemRoot\yghv_watchdog.log (append).  Uses its
+   own handle so it works after yghv_trace_close() has NULLed g_trace_file
+   (yghv_trace would silently drop the line). */
+static void yghv_watchdog_log(const char *line) {
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE h;
+    size_t len = 0;
+    char buf[1600];
+
+    RtlInitUnicodeString(&name, L"\\SystemRoot\\yghv_watchdog.log");
+    InitializeObjectAttributes(&oa, &name,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA, &oa, &iosb, NULL,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0)))
+        return;
+    if (NT_SUCCESS(RtlStringCchLengthA(line, sizeof(buf) - 2, &len))) {
+        RtlCopyMemory(buf, line, len);
+        buf[len] = '\r'; buf[len + 1] = '\n';
+        ZwWriteFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)(len + 2), NULL, NULL);
+        ZwFlushBuffersFile(h, &iosb);
+    }
+    ZwClose(h);
+}
+
+/* Append a 64-bit value as lowercase hex (0x...) to a buffer; no CRT printf
+   is available in this kernel driver link. */
+static void yghv_wd_hex(char *buf, size_t bufsz, size_t *off, uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    int i;
+    if (*off + 18 > bufsz - 1)   /* reserve 1 byte for the trailing NUL */
+        return;
+    buf[(*off)++] = '0';
+    buf[(*off)++] = 'x';
+    for (i = 15; i >= 0; i--)
+        buf[(*off)++] = hex[(v >> (i * 4)) & 0xF];
+}
+
+/* 9.152: dedicated guest CR3 — build a page table mapping a list of pages at
+   their kernel VAs (guest VA -> PA; the NPT identity map then PA -> PA).  The
+   guest runs in its OWN address space instead of sharing the host kernel CR3,
+   which is the freeze fix: every shared-CR3 configuration froze within 15-60 s,
+   while the dedicated-CR3 minimal guest ran 5+ min stable. */
+static npt_entry_t *yghv_guest_pt_alloc(void) {
+    npt_entry_t *t = (npt_entry_t *)MmAllocateContiguousMemory(
+        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    if (t) RtlZeroMemory(t, HV_PAGE_SIZE);
+    return t;
+}
+
+static uint64_t yghv_build_guest_cr3(uint64_t *vas, ULONG count) {
+    npt_entry_t *pml4 = NULL, *pdpt = NULL, *pd = NULL, *pt = NULL;
+    uint64_t pml4_pa = 0;
+    ULONG i;
+
+    for (i = 0; i < count; i++) {
+        uint64_t va = vas[i] & ~(uint64_t)0xFFF;
+        uint64_t pa = MmGetPhysicalAddress((PVOID)va).QuadPart;
+        uint32_t p4, p2, p1, p0;
+        if (!pa)
+            return 0;
+        p4 = (uint32_t)((va >> 39) & 0x1FF);
+        p2 = (uint32_t)((va >> 30) & 0x1FF);
+        p1 = (uint32_t)((va >> 21) & 0x1FF);
+        p0 = (uint32_t)((va >> 12) & 0x1FF);
+
+        if (!pml4) {
+            pml4 = yghv_guest_pt_alloc();
+            if (!pml4) return 0;
+            pml4_pa = MmGetPhysicalAddress(pml4).QuadPart;
+        }
+        if (!(pml4[p4].all & 1)) {
+            pdpt = yghv_guest_pt_alloc();
+            if (!pdpt) return 0;
+            pml4[p4].all = MmGetPhysicalAddress(pdpt).QuadPart | 0x3;
+        } else {
+            pdpt = (npt_entry_t *)MmGetVirtualForPhysical(
+                (PHYSICAL_ADDRESS){ .QuadPart = pml4[p4].all & ~0xFFFULL });
+        }
+        if (!(pdpt[p2].all & 1)) {
+            pd = yghv_guest_pt_alloc();
+            if (!pd) return 0;
+            pdpt[p2].all = MmGetPhysicalAddress(pd).QuadPart | 0x3;
+        } else {
+            pd = (npt_entry_t *)MmGetVirtualForPhysical(
+                (PHYSICAL_ADDRESS){ .QuadPart = pdpt[p2].all & ~0xFFFULL });
+        }
+        if (!(pd[p1].all & 1)) {
+            pt = yghv_guest_pt_alloc();
+            if (!pt) return 0;
+            pd[p1].all = MmGetPhysicalAddress(pt).QuadPart | 0x3;
+        } else {
+            pt = (npt_entry_t *)MmGetVirtualForPhysical(
+                (PHYSICAL_ADDRESS){ .QuadPart = pd[p1].all & ~0xFFFULL });
+        }
+        pt[p0].all = pa | 0x3;   /* present|writable, no NX (code pages runnable) */
+    }
+    return pml4_pa;
 }
 
 /* 9.141 freeze watchdog: a host-side observer that logs the per-core resident
@@ -3597,17 +3691,88 @@ static void yghv_init_auth_cookie(void) {
    resident/NPF/VMMCALL paths. */
 static VOID yghv_freeze_watchdog_thread(PVOID ctx) {
     LARGE_INTEGER delay;
+    LARGE_INTEGER tick;
+    char line[1600];
+    size_t off;
+    ULONG n, i;
     (void)ctx;
     delay.QuadPart = -5LL * 10 * 1000 * 1000;   /* 5 s */
     while (!g_watchdog_stop) {
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
         if (g_watchdog_stop)
             break;
-        yghv_trace_u64("wd core0 exits", g_vcpus[0] ? g_vcpus[0]->resident_exits : 0);
-        yghv_trace_u64("wd core1 exits", g_vcpus[1] ? g_vcpus[1]->resident_exits : 0);
-        yghv_trace_u64("wd core2 exits", g_vcpus[2] ? g_vcpus[2]->resident_exits : 0);
-        yghv_trace_u64("wd core3 exits", g_vcpus[3] ? g_vcpus[3]->resident_exits : 0);
+        KeQueryTickCount(&tick);
+        n = g_vcpu_count;
+        if (n > SVM_MAX_CORES) n = SVM_MAX_CORES;
+        off = 0;
+        line[off++] = 'w'; line[off++] = 'd';
+        line[off++] = ' '; line[off++] = 't'; line[off++] = '=';
+        yghv_wd_hex(line, sizeof(line), &off, (uint64_t)tick.QuadPart);
+        /* per-core resident exit counts, in core order */
+        line[off++] = ' '; line[off++] = 'e'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->resident_exits : 0);
+        }
+        /* per-core resident_state (ACTIVE=2 running, STOPPED=4 not running,
+           STOPPING=3 stuck teardown, 0xEE = no vcpu) */
+        line[off++] = ' '; line[off++] = 's'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? (uint64_t)(LONG)g_vcpus[i]->resident_state : 0xEE);
+        }
+        /* per-core last VMEXIT code (0x3E8 = SHUTDOWN, 0x1E0 = NPF, etc.) */
+        line[off++] = ' '; line[off++] = 'x'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->last_exitcode : 0xEE);
+        }
+        /* per-core guest RIP at the last VMEXIT (where a fault/stop occurred) */
+        line[off++] = ' '; line[off++] = 'r'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->last_rip : 0xEE);
+        }
+        /* per-core guest RSP and CR3 at the last VMEXIT (fault localization) */
+        line[off++] = ' '; line[off++] = 'p'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->last_rsp : 0xEE);
+        }
+        line[off++] = ' '; line[off++] = 'g'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->last_cr3 : 0xEE);
+        }
+        line[off] = 0;
+        yghv_watchdog_log(line);
     }
+}
+
+/* 9.162: join a system thread by its HANDLE — wait on the thread OBJECT (via
+   ObReferenceObjectByHandle), never on the raw handle (raw handle is not a
+   dispatcher object and bugchecks 0xA — the 2EA24641 diagnostic build). */
+static void yghv_join_system_thread(HANDLE h) {
+    PETHREAD thread_obj = NULL;
+    NTSTATUS jst;
+
+    if (!h)
+        return;
+    jst = ObReferenceObjectByHandle(h, SYNCHRONIZE, *PsThreadType, KernelMode,
+                                    (PVOID *)&thread_obj, NULL);
+    if (NT_SUCCESS(jst)) {
+        KeWaitForSingleObject(thread_obj, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(thread_obj);
+    } else {
+        LOG_ERROR("join thread: ObReferenceObjectByHandle failed 0x%x", jst);
+    }
+    ZwClose(h);
 }
 
 void DriverUnload(struct _DRIVER_OBJECT *d) {
@@ -3615,12 +3780,24 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     yghv_hook_rendezvous_join();
 #endif
     g_npt_test_active = 0;
+    /* 9.162: clean-unload for OS-as-guest resident.  Request guest stop first —
+       the spin/block guest exits on its next VMEXIT (svm_dispatch_exit returns 1
+       -> trampoline jnz host_done -> yghv_os_guest_host_done -> thread exits).
+       alive/watchdog threads break out on the same flag.  Join all three before
+       any teardown so no thread runs in the unloaded module (fixes 0xCE). */
+    g_os_guest_stop_requested = TRUE;
+    yghv_join_system_thread(g_os_guest_resident_thread);
+    yghv_join_system_thread(g_os_guest_alive_thread);
+    yghv_join_system_thread(g_os_guest_watchdog_thread);
+    g_os_guest_resident_thread = NULL;
+    g_os_guest_alive_thread = NULL;
+    g_os_guest_watchdog_thread = NULL;
+    g_os_guest_stop_requested = FALSE;
     svm_core_stop_all_residents();
     svm_core_wait_all_stopped(g_vcpu_count);
     yghv_control_device_cleanup(d);
     KeSetSystemAffinityThread((KAFFINITY)1);
     yghv_protect_cleanup();
-    if (g_guest_code_page)
     if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
     g_guest_code_page = NULL;
     if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
@@ -3655,6 +3832,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     (void)d;(void)r;
     int sv;
     void *npt_test_buf = NULL;
+    uint64_t guest_cr3 = 0;
     ULONG i;
     ULONG online;
 
@@ -4108,10 +4286,49 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     }
     KeIpiGenericCall(svm_core_ipi_prepare_vcpu, 0);
     svm_core_prepare_vcpu_other(0);
+    /* 9.152: dedicated guest CR3 — map every page the persistent guests touch
+       (workload code, heartbeat code, hook dummy, generated stub, g_protect,
+       workload page) so the guests run in their own address space instead of
+       sharing the host kernel CR3 (the freeze fix: shared-CR3 configs froze
+       15-60 s; dedicated-CR3 minimal guest ran 5+ min stable). */
+    {
+        /* The guest needs its FULL stack region mapped — host_stack is
+           SVM_HOST_STACK_PAGES (4) pages and guest RSP starts at
+           host_stack + 4*HV_PAGE_SIZE - 8 (the 4th page); mapping only the
+           first page made any guest CALL (stack push) NPF -> triple fault. */
+        uint64_t gv[64];
+        ULONG gvc = 0;
+        ULONG j;
+        gv[gvc++] = (uint64_t)svm_trampoline_test_resident_guest;
+        gv[gvc++] = (uint64_t)svm_trampoline_test_guest;
+        gv[gvc++] = (uint64_t)yghv_hook_test_dummy;
+        gv[gvc++] = yghv_protect_get_hook_stub_va(0);
+        /* g_protect spans ~6.3 KB (targets[4] + config) — map BOTH pages; the
+           stub reads targets[3].cr3 and config.deny_status in the 2nd page,
+           and an unmapped page would NPF -> guest #PF -> triple fault. */
+        gv[gvc++] = (uint64_t)&g_protect;
+        gv[gvc++] = (uint64_t)((uint8_t *)&g_protect + 0x1000);
+        gv[gvc++] = (uint64_t)g_resident_workload_page;
+        for (j = 0; j < online && j < SVM_MAX_CORES; j++) {
+            if (g_vcpus[j] && g_vcpus[j]->host_stack) {
+                uint64_t hs = (uint64_t)g_vcpus[j]->host_stack;
+                ULONG k;
+                for (k = 0; k < SVM_HOST_STACK_PAGES; k++)
+                    gv[gvc++] = hs + k * HV_PAGE_SIZE;
+            }
+        }
+        guest_cr3 = yghv_build_guest_cr3(gv, gvc);
+        if (!guest_cr3) {
+            LOG_ERROR("persistent: dedicated guest CR3 build failed, falling back");
+            guest_cr3 = g_protect.targets[0].cr3;
+        }
+    }
     for (i = 0; i < online; i++) {
         if (!g_vcpus[i]) continue;
         g_vcpus[i]->regs.rcx = g_vmmcall_auth_cookie;
-#if YGHV_RESIDENT_WORKLOAD_TEST
+        /* 9.154: c0 runs the FULL workload guest (write + hooked-call) under the
+           dedicated CR3 — with the full host_stack (4 pages) now mapped, the
+           guest's call+ret should work.  c1-c11 stay pure heartbeat. */
         if (i == 0) {
             g_vcpus[i]->vmcb->state.rip =
                 (uint64_t)svm_trampoline_test_resident_guest;
@@ -4122,10 +4339,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             g_vcpus[i]->regs.rdi = 0;
             g_vcpus[i]->regs.rsi = 0;
         }
-        g_vcpus[i]->vmcb->state.cr3 = g_protect.targets[0].cr3;
-#else
-        g_vcpus[i]->vmcb->state.rip = g_guest_hb_va;
-#endif
+        g_vcpus[i]->vmcb->state.cr3 = guest_cr3;   /* dedicated guest CR3 (9.152) */
         sv = svm_core_set_npt(i, g_npt.pml4_pa);
         if (sv) {
             LOG_ERROR("persistent vcpu prepare core %u failed 0x%x", i, sv);

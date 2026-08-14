@@ -19,6 +19,7 @@ static const uint64_t YGHV_PT_ADDR_MASK = 0x000FFFFFFFFFF000ULL;
 
 static void yghv_hook_diag(const char *stage, NTSTATUS st) {
     static const char hex[] = "0123456789abcdef";
+    static ULONG diag_lines = 0;
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -26,6 +27,10 @@ static void yghv_hook_diag(const char *stage, NTSTATUS st) {
     char buf[96];
     size_t n = 0;
     int i;
+
+    /* REV-048: cap the diagnostic log so it cannot grow without bound. */
+    if (++diag_lines > 4096)
+        return;
 
     RtlInitUnicodeString(&name, L"\\SystemRoot\\yghv_hook.log");
     InitializeObjectAttributes(&oa, &name,
@@ -476,6 +481,10 @@ static NTSTATUS yghv_protect_start_locked(void) {
         if (g_protect.targets[t].cr3)
             total += g_protect.targets[t].page_count;
     }
+    /* REV-042: 0 pages means nothing to arm — reject (the default persistent
+       path always has >= 1 page: workload + hook).  The gated baremetal
+       step-9 "keepalive only" flow expects a success here; that experiment
+       should add a keepalive page or be updated, it is not the default path. */
     if (!total)
         return STATUS_INVALID_PARAMETER;
     for (t = 0; t < g_protect.target_count; t++) {
@@ -936,6 +945,12 @@ static int yghv_inst_len(const uint8_t *p, size_t avail, int *rip_rel) {
     if (op == 0x62 || op == 0xC4 || op == 0xC5)
         return 0;  /* EVEX/VEX prefixes: reject unknown forms */
 
+    /* REV-048: DAA/DAS (0x27/0x2F) and far call/jmp (0x9A/0xEA) are invalid in
+       x86-64; reject them instead of falling into the generic ModRM branch and
+       mis-decoding. */
+    if (op == 0x27 || op == 0x2F || op == 0x9A || op == 0xEA)
+        return 0;
+
     if ((op >= 0x50 && op <= 0x5F) || (op >= 0x90 && op <= 0x9F) ||
         (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF) ||
         op == 0x37 || op == 0x3F || op == 0x9B || op == 0xC3 || op == 0xC9 ||
@@ -1353,7 +1368,21 @@ static NTSTATUS yghv_protect_remove_hook_locked(uint8_t hook_id) {
         LOG_ERROR("protect remove hook %u: patch rendezvous failed 0x%x",
             hook_id, st);
         yghv_hook_diag_mark("remove:pause", st);
+        /* REV-038: still restore the original bytes and clear the hook so a
+           transient pause failure cannot strand the function permanently
+           patched to a stub.  pause_residents_for_patch already resumed
+           residents on timeout; restoring under the un-paused guest is
+           best-effort (the REV-001 lock/barrier redesign removes this race). */
+        RtlCopyMemory(wmap + (h->func_va & (HV_PAGE_SIZE - 1)), h->original,
+            h->patch_len);
+        KeInvalidateRangeAllCaches((PVOID)h->func_va, h->patch_len);
         yghv_protect_unmap_writable_page(wmdl, wmap);
+        if (g_hook_stub_pages[hook_id]) {
+            ExFreePoolWithTag(g_hook_stub_pages[hook_id], YGHV_TAG);
+            g_hook_stub_pages[hook_id] = NULL;
+        }
+        h->installed = 0;
+        h->patch_len = 0;
         return st;
     }
     RtlCopyMemory(wmap + (h->func_va & (HV_PAGE_SIZE - 1)), h->original,
@@ -1392,4 +1421,12 @@ uint64_t yghv_protect_find_func_pattern(PCWSTR name_hint, uint8_t *pat, SIZE_T p
     if (!name_hint) return 0;
     RtlInitUnicodeString(&name, name_hint);
     return (uint64_t)MmGetSystemRoutineAddress(&name);
+}
+
+/* 9.152: expose the generated stub page VA so main.c can map it into the
+   dedicated guest CR3 (the guest calls the hooked dummy -> jumps to the stub). */
+uint64_t yghv_protect_get_hook_stub_va(uint8_t hook_id) {
+    if (hook_id >= YGHV_PROTECT_MAX_HOOKS)
+        return 0;
+    return (uint64_t)g_hook_stub_pages[hook_id];
 }

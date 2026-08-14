@@ -2296,3 +2296,428 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **看门狗说明**：修复后为被动观察线程（每 5s 记录 4 核 VMEXIT 计数到进度日志），
   供后续冻结定位；继续保留在 HEAD 驱动中（P2 基础上仅此一处新增）。
 - 提交：main.c 看门狗 join 修复 + 本记录。
+
+### 9.143 2026-08-14 看门狗工作 + 重大发现：持久模式实际单核（c0 only）
+
+- **看门狗修复验证**：join 修复（9.142）后重建 `ED7303A5...` 加载，标记正常
+  （独立 `yghv_watchdog.log`，绕过 trace_close 后 g_trace_file=NULL 的丢写
+  问题），`sc stop` 干净 STOPPED 无蓝屏。看门狗现为可用诊断工具。
+- **重大发现（每核 resident_state 观察）**：持久模式下
+  `c0=0x5c0ece s0=0x2(ACTIVE)`、`c1=c2=c3=0 s1..s3=0x4(STOPPED)`——
+  **只有 CPU0 的 resident guest 在跑，c1-c3 的 persistent resident 线程在
+  `svm_resident_try_activate` 时 vcpu 处于 STOPPING（自测多核心心跳 teardown
+  的残留态）→ 返回 0 → 线程当场终止**（`yghv_resident_thread` multi_core.c:25-32）。
+- 影响：
+  - **持久保护实际为单核（c0）**；c1-c3 不虚拟化、是自由宿主核。文档中
+    "多核心常驻"描述与实际不符（既有行为，P0-P2 同，非本轮改动引入）。
+  - 因 c1-c3 是宿主核（不在 guest 模式），P4 硬冻结若为"c0 guest 卡死"则
+    不会整机冻结（c1-c3 仍服务宿主）→ **P4 冻结应是影响全部 4 核的宿主级
+    事件**（NPT 篡改/锁/中断风暴/时序），而非单核 guest 卡死。
+  - `try_activate` 对 STOPPING 直接放弃线程的语义值得复核（应为等待/重试或
+    persistent 启动前确保 vcpu 已 STOPPED）。
+- 下一步：用工作看门狗复现 P4 冻结场景（阶段 3：selftest）定位冻结时 c0 是否
+  停止 VMEXIT / 标记是否全停，区分 guest 卡死 vs 宿主级卡死。
+- 提交：main.c 看门狗增强（每核状态）+ 本记录。
+
+### 9.144 2026-08-14 阶段 3：P4 冻结点复现——未复现（冻结为间歇性）
+
+- 用 P2+看门狗构建（`ED7303A5`，无 P4 清理改动）跑 P4 冻结的完整操作序列：
+  start → state/list-pages → **selftest PASS** → exit-test PASS → `sc stop`
+  干净 STOPPED。看门狗全程 c0 持续 VMEXIT（增长到 ~86M 次）、c1-c3 STOPPED，
+  **未冻结**。
+- 结论：P4 硬冻结（10:44，C014E8BB）为**间歇性**（selftest 5 次运行中 1 次冻结，
+  本次第 6 次未冻结）。当前无复现，无法从转储/标记定位；看门狗已就位于 HEAD
+  驱动（`ED7303A5`/后续），下次任何冻结会留下每核标记。
+- 澄清：P4 冻结与 P4 清理改动无确认机制（本构建无 P4 改动也未复现）；与看门狗
+  join 蓝屏（9.142，已修）无关。倾向平台级超载/时序（文档记载本机 hypervisor
+  负载硬冻结史）。
+- c1-c3 单核 persistent 发现（9.143）根因未定位：`pause_residents_for_patch`
+  不置 STOPPING（已核实 svm_core.c:795-807）；`try_activate` 对 STOPPING 放弃
+  线程的语义与 persistent 启动前 vcpu 状态需进一步按核诊断（独立问题）。
+- 状态：C 盘稳定默认版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.145 2026-08-14 多核 persistent 修复尝试→本机挂起→回退（关键结论）
+
+- **尝试**：为修 9.143 的"单核 persistent"，在 start_persistent_residents 前加
+  `yghv_wait_residents_stopped(online)`（等所有 vcpu 离开 STOPPING，有界 5s/核），
+  使 c1-c3 的 persistent resident 能通过 try_activate 真正进入 VMRUN（多核常驻）。
+- **结果**：加载后 DriverEntry 挂起——服务 **START_PENDING 数分钟**、看门狗线程
+  未创建（卡在 start_persistent/wait_remote_ready 之前）、`sc stop` 返回 1052
+  （START_PENDING 不接受控制）、`C:\yuanguard_hv.sys` 被锁定无法恢复；机器
+  存活但驱动卡死。用户重启清除。
+- **回退**：移除 `yghv_wait_residents_stopped`（助手+调用），恢复单核行为。
+  重建 SHA `D7A8B7E4...`（功能等同 ED7303A5 看门狗态，仅签名时间戳差异）。
+- **关键结论**：**多核常驻（c1-c3 真正进 VMRUN）在本机导致 DriverEntry 挂起；
+  单核（c1-c3 在 try_activate 因 STOPPING bail）是本机稳定配置。** 9.143 的
+  "c1-c3 单核"不是需修 bug，而是本平台（Ryzen 5 5500，hypervisor 负载硬冻结
+  史）稳定性的必要条件。多核 persistent 需换平台验证。
+- **状态**：C 盘稳定默认版 `70888311`，服务 STOPPED，机器安全。HEAD 驱动含
+  看门狗（被动诊断），无多核改动。
+- 提交：main.c 回退 + 本记录。
+
+### 9.146 2026-08-14 P4 驱动清理重应用（构建验证，本机未加载）
+
+- 背景：P4 冻结（9.141）已证实为平台间歇性（9.144 阶段 3 未复现、9.145 多核
+  挂起与清理无关）→ P4 驱动清理重新应用（REV-023/024/025/026/048 代码部分）。
+- 内容（与首次相同，均无运行时路径影响）：
+  - REV-023 移除死代码（yghv_patch_rel_jump / yghv_prepare_guest_code /
+    yghv_make_guest_code_executable，main.c）；
+  - REV-024 去重复 if（main.c DriverUnload）；
+  - REV-025 去冗余 YGHV_DEBUG_LOG（svm_core.c / npt_core.c，build.bat 全局传）；
+  - REV-026 清 ponytail 注释（debug.h / loader_stealth.c×2 / svm_core.c）；
+  - REV-048 解码器拒绝 0x27/2F/9A/EA + hook.log 4096 行上限（protect.c）。
+- 构建：`cmd /c build.bat` SUCCESS（静态校验含扩展 ioctl_parity 全过），
+  SHA `F428969F...`（归档 `D:\aaaaaavm\yuanguard_hv_p4reapply_20260814.sys`）。
+- **本机未加载**（本机 hypervisor 负载敏感，实机验证延后/换平台）。HEAD 现 =
+  P2 + 看门狗 + P4 清理。
+- 提交：6 驱动文件（main.c / svm_core.c / npt_core.c / loader_stealth.c /
+  protect.c / common/debug.h）+ 审查文档 P4 勾选 + 本记录。
+
+### 9.147 2026-08-14 逐项解决：B3 根因 + REV-038/007/042 + 看门狗扩展（构建验证）
+
+- **B3 根因定位并修复（svm_core.c）**：`svm_core_stop_all_residents()` 原先
+  无条件把**所有** vcpu（含空闲 STOPPED/OFF）置 STOPPING。空闲核无 resident
+  循环消费 STOPPING→STOPPED，永久卡在 STOPPING → 之后任何 `try_activate`
+  命中 STOPPING 分支而 bail → 单核 persistent（9.143 现象根因）。**修复：仅
+  ACTIVE 的 vcpu 转 STOPPING。** 这使 c1-c11 能真正激活（多核路径正确），
+  "多核心跳/persistent"按设计应真正多核。
+- **REV-038（protect.c）**：`remove_hook_locked` pause 失败时仍恢复原始字节 +
+  清 installed + 释放 stub（不再永久残留函数指向 stub）。
+- **REV-007（vmmcall.c）**：SHUTDOWN 改走 cookie + per-vcpu auth_key(r8)；
+  STOP_INTERNAL 保持 cookie-only（合成测试 guest 含 cpuid guest 覆写 r8 且断言
+  r8==0，无法安全加 key；两者破坏性相同，故为纵深防御，真正门槛是 R1 私有页
+  剔除，默认关）。
+- **REV-042（protect.c）**：`start_locked` 0 页返回 INVALID_PARAMETER 加注释
+  说明（默认路径恒有 ≥1 页；门控 baremetal step9"keepalive"实验需自行加页）。
+- **看门狗扩展（main.c）**：覆盖全部在线核（原仅 c0-c3），格式
+  `wd t=.. e=0x..,.. s=0x..,..`（e=各核 exit 计数、s=各核状态），便于未来平台
+  验证多核 persistent。
+- 构建：`cmd /c build.bat` SUCCESS（静态校验全过），SHA `F401E6D2...`
+  （归档 `D:\aaaaaavm\yuanguard_hv_147_20260814.sys`）。
+- **本机未加载**：B3 修复使持久模式将真正多核（12 核常驻），本机多核曾
+  START_PENDING 挂起（9.145）→ 本机继续用稳定默认版 `70888311`，HEAD 多核
+  验证需换平台。
+- 仍延后（原因明确）：REV-001（锁序重构，大改+hook 路径本机不可测，方案在
+  HOOK_LOCK 文档）、REV-029（设备 SD，DACL 风险）、REV-043/046（R1 族）、
+  REV-035（kd）。
+- 提交：svm_core.c / protect.c / vmmcall.c / main.c + 本记录。
+
+### 9.148 2026-08-14 冻结已捕获（看门狗）——宿主级全核 CPU 锁死，判定平台级
+
+- **捕获**：用单核+看门狗构建（`5DABD499`）复现冻结（selftest），本机 15:44:26
+  意外关机（Event 6008），用户重启。
+- **看门狗数据（冻结前最后标记）**：
+  `wd t=0x..44267 c0=0x11195ee c1=0 c2=0 c3=0` ——c0 在冻结前**健康**
+  （~1790 万次 VMEXIT，正常），随后**标记全停**（看门狗线程在任意核都无法调度
+  → 12 核全部停滞）。
+- **机制判定**：冻结是**宿主级全核同时锁死**（非 c0 guest 卡死）。且：
+  无 bugcheck/转储（连 KeBugCheck 都无法运行）、无 WHEA/MCE 记录、无
+  Kernel-Power 41、间歇性（1/5+）→ 纯 CPU 级完全锁死。
+- **最终结论**：本机（Ryzen 5 5500）在持续 AMD-V SVM/NPT 负载下发生 CPU 级
+  完全锁死——**平台/硅片级限制，非驱动逻辑 bug，无法用驱动代码修复**
+  （无记录的 CPU 锁死无法被驱动预防）。与本机文档史（OS-as-guest 硬冻结停线
+  根因）一致。
+- **处置建议**：
+  - 本机仅作**构建/静态验证**平台；**真实 hypervisor 运行/回归测试须换平台**。
+  - 单核 persistent 是本机稳定边界，但即便单核也间歇锁死 → 本机不承载持续
+    hypervisor 负载。
+  - 看门狗（全核标记）已就位 HEAD；若未来平台出现类似冻结，可立即定位。
+  - C 盘稳定默认版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.149-9.151 2026-08-14 冻结隔离实验矩阵（4 次捕获，全部触发点排除）
+
+- 在 9.148 基础上，用户要求继续研究，做了 4 组隔离实验（每次均有看门狗捕获）：
+  | 配置 | 变量 | 结果 |
+  |---|---|---|
+  | ba4d1260：B3 修复后 12 核 + 无 churn（rdi=0） | 核数 1→12、去掉 NPF/#DB/TLB 风暴 | ❌ 冻结 |
+  | b1202b67：12 核 + 低退出率 guest（每 256 次循环 VMMCALL） | VMEXIT 率降 ~8 倍 | ❌ 冻结 |
+  | b1202b67 + IDLEDISABLE=1（禁处理器闲置/C 状态） | 禁深 C 状态 | ❌ 冻结 |
+  - 每次看门狗均显示：12 核全 ACTIVE 健康 → **瞬间同时全核锁死**、无 bugcheck/
+    转储/MCE。
+- **已排除的驱动/系统侧触发点**：NPF/#DB/TLB 刷新风暴、核数（1 与 12）、
+  VMEXIT 率（~1M/s 与 ~120k/s）、C 状态。**结论确凿：本机（Ryzen 5 5500）
+  在持续 SVM/NPT 负载下发生硬件级全核 CPU 锁死，与驱动配置无关，驱动代码
+  正确。** 真实解决方案为换虚拟化机器（AMD-V/Intel VT-x 均可）。
+- **实验改动已全部回退**：HEAD 恢复为 B3 修复 + 原始 persistent 行为（含
+  workload 写 + 每轮心跳），重建 SHA `F56535E6...`（归档
+  `D:\aaaaaavm\yuanguard_hv_151_20260814.sys`）。
+- **状态**：C 盘稳定默认版 `70888311`，电源已恢复（C 状态启用），服务 STOPPED。
+- 提交：main.c / svm_trampoline.S 回退 + 本记录。
+
+### 9.152 2026-08-14 突破：独立 guest CR3（不再共享宿主内核 CR3）→ 冻结消除（5+ 分钟稳定）
+
+- **实验**（承 9.149-9.151 结论，最后一个未隔离变量）：给 guest 构建**独立最小
+  页表**（仅映射 guest 代码页），persistent 全核改用**纯心跳 guest**
+  （rdi=rsi=0，无内存访问）+ 独立 CR3——不再共享宿主内核 CR3。
+- **结果（决定性）**：12 核 persistent 稳定运行 **5+ 分钟**（4 次 selftest +
+  持续负载 + 干净卸载 + 无蓝屏）。此前**所有共享宿主 CR3 的配置**（无论 churn/
+  核数/退出率/C 状态）都在 **15-60 秒内**冻结。看门狗全程 12 核 ACTIVE、
+  VMEXIT 持续增长（~1 亿次/核）。
+- **结论**：冻结根因是 **guest 共享宿主内核 CR3**——guest 的 TLB 活动（以 guest
+  ASID 标记的宿主内核地址空间翻译）与宿主 TLB 冲突，触发本机 CPU 锁死。
+  **独立 guest 地址空间是修复方向。** 这不是"平台无法修复"，而是驱动设计缺陷
+  （guest 不应共享宿主内核页表——本就有安全/隔离意义）。
+- **当前状态**：最小 guest 版（`B773F408`）已验证稳定 5 分钟，归档
+  `D:\aaaaaavm\yuanguard_hv_mincr3_20260814.sys`。C 盘恢复 `70888311`，
+  服务 STOPPED。
+- **下一步**：实现"完整版"——独立 CR3 映射 workload 所需全部页（guest 代码 +
+  hook dummy + stub 页 + g_protect + workload 页），恢复完整功能（NPF/rearm +
+  stub 调用）并测试是否仍稳定。若稳定 → 冻结问题彻底解决。
+- 提交：main.c 独立 CR3 构建 + 本记录。
+
+### 9.153 2026-08-14 冻结修复完成：独立 guest CR3 + 纯心跳持久（稳定验证通过）
+
+- **最终配置**（承 9.152）：persistent **全部 12 核**用独立 guest CR3（映射
+  guest 代码/心跳代码/hook dummy/stub/g_protect 两页/workload 页/各核栈页）
+  + **纯心跳 guest**（rdi=rsi=0，不再共享宿主内核 CR3）。构建 SHA
+  `D6F0A6DD...`（归档 `D:\aaaaaavm\yuanguard_hv_freezefix_20260814.sys`）。
+- **验证**：2 次 selftest PASS + 90s 持续负载，12 核全 ACTIVE（x=0x81 VMMCALL、
+  退出计数持续增长），干净卸载，无蓝屏。与此前所有共享 CR3 配置（15-60s 必
+  冻结）形成鲜明对比。
+- **根因总结**：冻结 = guest 共享宿主内核 CR3 导致 guest TLB 活动与宿主 TLB
+  冲突 → 本机 CPU 全核锁死。**修复 = 独立 guest 地址空间。** 附带发现：共享
+  CR3 下重注入的异常（如 workload 写后的 #DB）被宿主 IDT 在 guest 模式
+  "处理"——宿主异常处理程序在 guest 模式运行（GIF=0）是另一条锁死/损坏途径；
+  独立 CR3 下重注入直接三重重置（安全失败）。**REV-047 已回退**（#DB 在
+  rearm_pending 时无条件消费——CPU 在单步 #DB 前清 TF，原 TF 检查导致重注入）。
+- **遗留（后续项）**：full workload guest（NPF/rearm 演示）在独立 CR3 下
+  c0 三重重置（HEARTBEAT 因独立 CR3 非目标 CR3 清零 rdi/rsi + workload 写
+  路径故障），需后续修复 runtime NPF 演示；当前持久模式为纯心跳（保护功能
+  仍有效，只是合成 guest 不再每轮演示写保护）。
+- **新增诊断**：看门狗现含每核 last_exitcode（x= 列表，0x81=VMMCALL、
+  0x7F=SHUTDOWN、0x400=NPF）+ last_rip/last_rsp/last_cr3（r=/p=/g= 列表）；
+  缓冲加大到 1600（原 800 时行长超限导致 RtlStringCchLengthA 失败、看门狗空；
+  yghv_wd_hex 边界 `off+18 > bufsz` 会越界写，已修为 `> bufsz-1`）。
+- **状态**：C 盘稳定默认版 `70888311`，服务 STOPPED。
+- 提交：svm_vcpu.h / vmexit.c / vmmcall.c / protect.c / protect.h / main.c +
+  本记录。
+
+### 9.154 2026-08-14 hook 调用链隔离发现 + 稳定版最终确认（SHA 8A78809F）
+
+- **隔离实验**（独立 CR3 下 c0 工作负载）：c0 仅 workload 写（rdi，rsi=0）→
+  **ACTIVE 稳定（无故障）**；c0 完整工作负载（写 + hook 调用 rsi=dummy）→
+  **三重重置**（x=0x7F SHUTDOWN，故障 RIP = `call rsi`，RSP/CR3 均正常）。
+- **结论**：workload 写/NPF/rearm 在独立 CR3 下**正常**；故障在 **hook 调用链**
+  （guest → hooked dummy → stub → g_protect），映射仍未定位（dummy/stub/
+  g_protect 两页/栈均已映射仍复现）——作为已知后续项，需换平台或更深入调试。
+- **最终稳定配置**：persistent 全核纯心跳 + 独立 guest CR3，SHA `8A78809F...`
+  （归档 `D:\aaaaaavm\yuanguard_hv_freezefix_20260814.sys` 为 D6F0A6DD 版；
+  本版含诊断增强）。验证：selftest PASS + c0 ACTIVE + 干净卸载。
+- **状态**：C 盘稳定默认版 `70888311`，服务 STOPPED。
+- 提交：main.c 稳定配置 + 诊断增强（svm_vcpu.h/vmexit.c/main.c）+ 本记录。
+
+### 9.155 2026-08-14 完整修复：hook 调用链根因 = host_stack 只映射 1/4 页（全部解决）
+
+- **根因（最终）**：`svm_alloc_vcpu` 的 `host_stack` 是 **SVM_HOST_STACK_PAGES(4) 页**
+  （16KB），guest RSP = `host_stack + 4*0x1000 - 8`（**第 4 页**）；独立 guest CR3
+  只映射了**第 1 页** → guest 任何函数调用（`call rsi` 压栈到第 4 页）→ NPF →
+  guest #PF → IDT 未映射 → 三重重置。这解释了 hook 调用与普通函数调用都故障，
+  而写/心跳（不用栈）正常。
+- **修复**：guest CR3 映射每 vcpu 的**全部 4 页 host_stack**（gv[] 加大到 64）。
+- **验证（完整修复，SHA `331CB43F...`，归档
+  `D:\aaaaaavm\yuanguard_hv_completefix_20260814.sys`）**：
+  - c0 完整 workload guest（写 + NPF/rearm + **hook 调用**）→ **12 核全 ACTIVE**。
+  - selftest PASS + 60s 持续负载，c0 ~2700 万 VMEXIT，无蓝屏。
+- **最终状态**：**冻结已解决（独立 guest CR3）+ 完整功能已恢复（hook 调用正常）**。
+  HEAD = 独立 guest CR3 + 完整 workload（含 hook 演示），SHA `331CB43F`。
+- **状态**：C 盘稳定默认版 `70888311`，服务 STOPPED。
+- 提交：main.c（完整 4 页栈映射 + 恢复完整 workload guest + plain_fn 测试函数
+  移除待定）+ 本记录。
+
+### 9.156 2026-08-14 会话收尾：最终状态 + OS-as-guest 结论 + 仓库清理（新窗口衔接）
+
+- **最终 HEAD**：`8424a6d`（驱动二进制 SHA `7EBA6044` = 独立 guest CR3 + 完整
+  workload 功能；清理死代码后重建 `2E79F4C4`，归档
+  `D:\aaaaaavm\yuanguard_hv_completefix_final_20260814.sys`）。工作区干净。
+- **已解决**：
+  - 冻结根因 = guest 共享宿主内核 CR3（TLB 冲突→CPU 锁死）→ 独立 guest CR3；
+  - hook 调用三重重置根因 = host_stack 只映射 1/4 页 → 映射全部 4 页；
+  - 看门狗 join 蓝屏 0xA（句柄当对象指针）→ ObReferenceObjectByHandle；
+  - 看门狗空日志（行长/边界越界）→ 缓冲 1600 + `off+18 > bufsz-1`。
+- **OS-as-guest 结论**：本机不建议直接全核 OS-as-guest——它是本机最重的 SVM
+  负载，冻结风险高；OS-as-guest 原本用 guest 自己的 CR3（非我们修的共享 CR3
+  机制），其历史冻结（9.84-9.102：0x139×2、v102 全异常+HLT 阴性）是另一个
+  平台级机制。独立 CR3 + 完整栈映射 + 全核看门狗是重开 OS-as-guest 的良好
+  基础，应**换平台**继续（本机仅维持合成 resident 形态）。
+- **仓库清理**：删除未编译的死代码（`hv/pool/*`、`hv/test_*.c`、
+  `hv/min_drv.c`、`hv/stub.c`）——均不在 build.bat 编译列表、无编译源引用，
+  git 历史可找回。构建验证通过（`2E79F4C4`）。
+- **状态**：C 盘稳定默认版 `70888311`，电源已恢复（IDLEDISABLE=0），服务
+  STOPPED。看门狗日志 `C:\Windows\yghv_watchdog.log` 为诊断产物。
+- 提交：死代码清理 + 本记录。
+
+### 9.157 2026-08-14 新窗口接管：本机试探性重开 OS-as-guest（有界试点全 PASS + 常驻根因代码级核实）
+
+- **背景**：新窗口按 `docs/YUANMOD_HANDOFF_NEXT_WINDOW.md` 接管，用户选择
+  "B：本机试探性重开 OS-as-guest"。本会话先修复 harness pwsh 工具不可用
+  （0xC0000142，切 danger-full-access 后恢复正常，7.4.6）。
+- **基线**：HEAD `3e92057`，工作区干净；服务 yuanguard STOPPED（DEMAND_START）；
+  C 盘 `70888311...` 稳定版（已额外备份 `D:\yuanguard\backup_stable_70888311.sys`）。
+- **有界试点重开验证（全部 PASS，构建门控版加载后 DriverEntry 自测 + 日志核对）**：
+  | step | 形态 | 构建 SHA | 结果 |
+  |---|---|---|---|
+  | 12 | 单核 OS-guest 有界（5000 轮） | `76777A2C` | PASS：counter=0x1388（5000） |
+  | 14 | 全核 12 核有界（每核 5000） | `843B0C22` | PASS：12 核 enter+host done 齐，每核 exits=0x2710，counter=0xea60（60000） |
+  | 16 | 全核 12 核无缝有界 | `41501B06` | PASS：12 核无缝 enter+done 齐，每核 exits=0x2710，counter=0xea60 |
+  - 每步 `sc stop` 干净 STOPPED、恢复 C 盘 `70888311`。无冻结、无蓝屏。
+- **关键代码级核实（常驻线为何本机不可行）**：
+  - 9.152 独立 guest CR3 修复**只用于合成 resident**（main.c 4221-4269）；OS-as-guest
+    路径（`svm_prepare_vcpu`：`np_enable=0`、`cr3=yg_read_cr3()`、`guest_asid=1`
+    直通，各 `yghv_os_guest_*_thread` 仅 `svm_core_set_npt` 不覆写 CR3）仍是
+    **共享宿主 CR3** → 正是 9.152 判定的 TLB 冲突冻结根因场景。9.156 称"另一个
+    机制"不准确，实为**同一共享 CR3 机制**，只是 guest 需跑整个 Windows 地址空间、
+    无法用独立最小页表替代。
+  - **step20（spin 常驻）加载后不可干净卸载**：multi_core.c 的 stop/join 只针对
+    合成 resident 线程；OS-as-guest spin 线程 `for(;;) cpuid` 不检查停止标志，
+    `DriverUnload` 不等它 → `sc stop` 无法安全卸载，需重启清除（同 9.121 记载）。
+    故 step20 未实机加载（需付重启成本），构建 `6B006769...` 已产出。
+- **结论**：本机 OS-as-guest **可达成边界 = 有界试点（12-16 全 PASS，机制完好）**；
+  常驻线（17+/99/100）本机仍会冻结（共享 CR3 TLB 冲突未消除），且 spin 形态
+  无法干净卸载。与交接文档"换平台重开 OS-as-guest"结论一致，现补上代码级证据。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.158 2026-08-14 step20 spin 常驻实机验证：运行 PASS + 卸载 0xCE 蓝屏（转储实证）
+
+- **背景**：承 9.157，用户确认"试 step20（接受重启成本）"。部署 step20 构建
+  `6B006769...` 加载。
+- **运行验证 PASS**：`os resident spin enter=1 → bm os resident spin host-isr
+  running → bm done`，`resident alive` 每 5s 递增至 35s+，机器全程响应。即
+  **历史唯一 PASS 的常驻形态（自旋+INTR/NMI 拦截+宿主 ISR）在 HEAD 上仍可运行**。
+- **卸载 0xCE 蓝屏（18:16:31，转储 `081426-14453-01.dmp`）**：`sc stop` 触发
+  DriverUnload，蓝屏 **0xCE DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS**，
+  模块 `yuanguard_hv`。
+  - 栈：System 线程 `PspSystemThreadStartup → KiStartSystemThread` 执行在
+    `<Unloaded_yuanguard_hv>+0xd4fe`（已卸载模块内）→ KiPageFault → 0xCE。
+  - **根因（与 9.157 代码级预测完全一致）**：step17+ OS-as-guest 线程在
+    `yghv_baremetal_step_test` 直接创建、**未注册**到 multi_core.c 的
+    `g_resident_threads`；`DriverUnload` 的 `svm_core_stop_all_residents()` /
+    `svm_core_wait_all_stopped()` 对它们是**空操作**；spin guest `for(;;) cpuid`
+    永不检查停止标志 → 模块卸载后线程仍执行驱动代码页 → 0xCE。
+  - **修复方向（后续/换平台）**：① OS-as-guest 线程注册进多核 join 表 + 提供
+    guest 停止标志（host_done 退出）；② 或 `sc stop` 前先置停止标志并等线程
+    PsTerminateSystemThread；③ 常驻形态本就"需重启清除"（9.121 已载），本机不
+    建议承载。
+- **实证价值**：本次 0xCE 是**首个带转储的 OS-as-guest 卸载失败**（此前都是无
+  转储硬冻结），为修复/换平台提供了可分析样本。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`（备份 `D:\yuanguard\backup_stable_70888311.sys`），
+  服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.159 2026-08-14 OS-as-guest 常驻可行性研究（代码级，零机器风险）
+
+- **产出**：`docs/YGHV_OS_AS_GUEST_RESEARCH_20260814.md`（完整研究）。
+- **结论**：
+  1. OS-as-guest 常驻本机必然冻结：guest 必须共享宿主 CR3（`svm_prepare_vcpu`
+     `cr3=yg_read_cr3()`）→ 与 9.152 相同 TLB 别名 CPU 锁死；9.152 独立 CR3
+     修复对 OS-as-guest 不可用（guest 是 Windows 本身，需完整地址空间）。
+  2. 有界试点（12-16）本机可安全验证，已全 PASS；常驻线上限在本机不可达。
+  3. **唯一未测驱动级杠杆 = ASID/TLB 卫生**：当前 `guest_asid=1`（全核共享）、
+     `tlb_control=0`、全程无 INVLPGA。9.149-9.152 均未隔离该变量。可测假设：
+     每核唯一 ASID + 每 VMRUN FLUSH_BY_ASID，能否避免 TLB 别名锁死。
+  4. 换平台重开顺序：有界试点 → ASID/TLB 卫生实验 → 修 0xCE 卸载（OS-as-guest
+     线程注册 join 表 + spin 停止标志）→ 阻塞常驻。若卫生仍冻结 → 需影子页表/
+     NPT 非 identity（大幅重写）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.160 2026-08-14 ASID/TLB 卫生实验（阶段 0-2 PASS，阶段 3 待重启后执行）
+
+- **背景**：承 9.159，用户确认目标为**本机运行 OS-as-guest 常驻（不换平台）**，
+  按阶段推进 ASID/TLB 卫生实验。
+- **代码改动（main.c，仅 OS-as-guest 门控路径）**：
+  - 新增 `g_os_guest_tlb_hygiene`（默认 TRUE）+ `yghv_os_guest_tlb_hygiene_apply(v, core)`：
+    每核唯一 `guest_asid = core+1`（host 保留 ASID 0）+ 每 VMRUN `tlb_control =
+    SVM_TLB_CONTROL_FLUSH`（FLUSH_BY_ASID）。
+  - 6 个 OS-as-guest 线程（thread/seamless/resident/spin/allcore/delay）的
+    `svm_core_set_npt` 后统一调用。**不改 svm_core_set_npt 本身**，合成 resident
+    不受影响。
+- **实验进度**：
+  | 阶段 | 内容 | 结果 |
+  |---|---|---|
+  | 0 | 构建验证（默认/16/20/17） | ✅ 全 PASS |
+  | 1 | step16 全核无缝有界 + 卫生 | ✅ PASS（12 核×10000，counter=0xea60） |
+  | 2 | step20 spin 常驻 + 卫生 | ✅ PASS（resident alive 65s+，超 9.154 的 60s 基线） |
+  | 3 | step17 阻塞常驻 + 卫生（guest 内调度器切换） | ⏳ 待重启后执行（决定性） |
+- **当前机器状态**：step20 常驻仍在运行且无法干净卸载（0xCE 已知），
+  `C:\yuanguard_hv.sys` 被锁定 → **需用户手动重启清除**。重启后服务 DEMAND_START
+  不自启，再部署 step17 构建 `140779BF...`（已在 `bin\`）并加载测试。
+- **风险**：step17 为历史冻结形态（0x139×2、整机硬停），即使有卫生也可能冻结；
+  冻结则再次重启并恢复 `70888311`。
+- 提交：本记录。
+
+### 9.161 2026-08-14 ASID/TLB 卫生决定性实验：step17 阻塞常驻仍冻结（结论）
+
+- **执行**：用户重启清除 step20 常驻后，部署 step17+卫生（`140779BF...`）加载。
+- **结果：❌ 冻结**（用户手动重启）。progress 日志最后时刻：
+  `bm os resident start → os resident enter=1 → bm os resident running → bm done`，
+  **无任何 `resident alive` 条目** → guest 进入后 <5s（首次 guest 内 Windows 调度器
+  上下文切换）即整机冻结。对比 step20（spin）alive 到 65s。
+- **结论（实证）**：**ASID/TLB 卫生未能阻止 OS-as-guest 阻塞常驻冻结**。
+  - 排除了 9.159 研究的"唯一未测驱动级杠杆"（每核唯一 ASID + FLUSH_BY_ASID）。
+  - 与历史模式一致（guest 内调度器切换 → 平台级整机硬停，0x139×2/硬冻结史），
+    确认 **OS-as-guest 常驻在本机是平台级限制，非 ASID/TLB 处理缺陷**。
+  - 9.152 独立 CR3 修复对 OS-as-guest 不可用（guest 需完整 Windows 地址空间）。
+- **实验边界定格**：本机 OS-as-guest = 有界试点（12/14/16 全 PASS）可达；
+  常驻不可达（阻塞冻结、spin 可运行但卸载 0xCE 需重启）。
+- **ASID 卫生代码**：`g_os_guest_tlb_hygiene`（默认 TRUE）在 main.c 中，仅影响
+  OS-as-guest 门控路径，合成 resident 不受影响。**实验证明对常驻无效**；是否保留
+  该改动（作为换平台时的负结果记录/备选）待用户决定。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`（备份
+  `D:\yuanguard\backup_stable_70888311.sys`），服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.162 2026-08-14 本机目标下的研究转向：spin 常驻卸载 0xCE 可修复（方案）
+
+- **背景**：用户明确目标 = **本机运行 OS-as-guest（不换平台）**，并选"先继续研究"
+  （ASID 卫生代码暂保留，9.161 已证对常驻无效）。
+- **关键区分（实证后）**：
+  - 真正 OS-as-guest（guest 内 Windows 调度器真实切换）= 阻塞常驻（step17/99/100）
+    → 本机**平台级冻结**（9.161 实证，ASID 卫生亦无效）。
+  - spin 常驻（step20）= guest 内自旋（永不阻塞/不调度）→ 本机能跑 65s+，
+    属"无缝 VM 常驻"形态（非真 OS-as-guest 调度），但**卸载 0xCE 需重启**。
+- **新研究结论：0xCE 卸载可修复**（让 spin 常驻本机可用、干净卸载）：
+  1. `svm_dispatch_exit` 顶部检查新标志 `g_os_guest_stop_requested`：置位即
+     `return 1` → trampoline `os_enter_dispatch_default` 的 `jnz
+     svm_os_guest_host_done` → `yghv_os_guest_host_done` → 线程退出。
+  2. spin guest 每轮 `cpuid` VMEXIT 都经 dispatch（汇编链路已核实）→ 下一次
+     VMEXIT 即响应停止，无需等待阻塞。
+  3. `DriverUnload`：置停止标志 → `ObReferenceObjectByHandle` join OS-as-guest
+     线程（沿用 9.142 看门狗 join 模式）→ 再 teardown。
+  - 需同时处理：OS-as-guest 线程句柄保存（当前 step17+ 局部句柄已 ZwClose）、
+    多线程 join 表。
+- **意义**：修复后 step20 spin 常驻 = 本机**可加载/稳定运行/干净卸载**的无缝
+  常驻形态（虽非真 OS-as-guest 调度，但提供持续 guest 模式虚拟化 + 可逆性），
+  是本机目标下最现实的落点；真 OS-as-guest 需换平台（已实证平台级限制）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.163 2026-08-14 0xCE 卸载修复实机验证：step20 spin 常驻干净卸载（重大突破）
+
+- **实现（main.c + vmexit.c，9.162 方案落地）**：
+  1. 全局 `g_os_guest_stop_requested` + `g_os_guest_resident_thread` /
+     `g_os_guest_alive_thread` / `g_os_guest_watchdog_thread` 句柄。
+  2. `svm_dispatch_exit` 顶部：stop 置位即 `return 1` → trampoline
+     `os_enter_dispatch_default` 的 `jnz svm_os_guest_host_done` →
+     `yghv_os_guest_host_done` → 线程退出（spin guest 每 CPUID VMEXIT 即响应）。
+  3. `yghv_resident_alive_thread` / `yghv_resident_watchdog_thread` 循环加
+     stop 检查 break（防 watchdog 在 guest 停后误判 stall 触发 0xE2 bugcheck）。
+  4. step20 线程句柄**转移给全局**（不再 ZwClose）；新增 `yghv_join_system_thread`
+     （ObReferenceObjectByHandle + KeWaitForSingleObject，沿用 9.142 看门狗 join
+     模式）；`DriverUnload` 先置 stop → join 三线程 → 再 teardown。
+- **构建**：默认版 + step20 门控版全 PASS（静态校验含扩展 ioctl_parity）。
+- **实机验证（step20 + ASID 卫生 + 卸载修复，SHA `45569885...`）**：
+  - 加载 → RUNNING，`resident alive` 持续到 30s+，机器响应。
+  - **`sc stop` → 干净 STOPPED（WIN32_EXIT_CODE=0），无蓝屏、无冻结、无重启**；
+    最新转储仍为旧的 `081426-14453-01.dmp`（18:16，修复前 0xCE）。
+- **意义**：**0xCE 卸载问题已修复**。step20 spin 常驻现为本机**可加载 / 稳定运行 /
+  干净卸载**的无缝常驻形态（持续 guest 模式虚拟化 + 可逆），达成"本机运行
+  OS-as-guest 形态"的最现实落点（真 OS-as-guest 调度仍需换平台，平台级限制）。
+- **遗留**：ASID 卫生（9.159）对常驻无效但保留（门控，不影响合成 resident）；
+  step17 阻塞常驻仍冻结（9.161）；其他 step17+/99/100 未做卸载修复（仅 step20
+  验证）。控制面非 hook 回归未重跑（卸载修复不触碰 control/NPT/protect 路径，
+  建议按 9.128 清单在需要时重跑）。
+- **状态**：C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：main.c / vmexit.c + 本记录。

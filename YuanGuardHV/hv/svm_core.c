@@ -3,7 +3,7 @@
 #include "svm_vcpu.h"
 #include "vmcb.h"
 #include "debug.h"
-#define YGHV_DEBUG_LOG  /* development only */
+/* YGHV_DEBUG_LOG is provided by build.bat; do not redefine locally. */
 
 NTKERNELAPI NTSTATUS ZwYieldExecution(void);
 
@@ -579,7 +579,7 @@ svm_vcpu_t *svm_core_get_vcpu(uint32_t index) {
 int svm_core_set_npt(uint32_t core_id, uint64_t ncr3) {
     svm_vcpu_t *vcpu = svm_core_get_vcpu(core_id);
     if (!vcpu) return STATUS_NOT_FOUND;
-    /* ponytail: enable NPT with identity-map covering all phys memory */
+    /* enable NPT with identity-map covering all phys memory */
     vcpu->vmcb->control.np_enable = SVM_NP_ENABLE;
     vcpu->vmcb->control.ncr3 = ncr3;
     vcpu->resident_index = core_id;
@@ -759,8 +759,15 @@ ULONG_PTR svm_core_ipi_set_npt(ULONG_PTR arg) {
 
 void svm_core_stop_all_residents(void) {
     ULONG i;
+    /* Only ACTIVE residents need a stop signal.  Setting STOPPING on idle vcpus
+       (STOPPED/OFF) leaves them stuck in STOPPING forever — no resident loop
+       runs on them to consume STOPPING -> STOPPED — so every later
+       svm_resident_try_activate on that core hits the STOPPING branch and bails,
+       silently degrading to single-core persistent (observed 9.143, root cause
+       found 9.147). */
     for (i = 0; i < SVM_MAX_CORES; i++) {
-        if (g_vcpus[i]) {
+        if (g_vcpus[i] &&
+            g_vcpus[i]->resident_state == SVM_RESIDENT_ACTIVE) {
             InterlockedExchange((volatile LONG *)&g_vcpus[i]->resident_state,
                                 SVM_RESIDENT_STOPPING);
             if (g_vcpus[i]->pause_requested) {

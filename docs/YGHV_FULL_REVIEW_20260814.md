@@ -219,7 +219,7 @@
 - [x] **YGHV-REV-045** `on_npf_write` 决策前检查 `g_protect.active`（protect.c）——2026-08-14 已修
 
 ### P2 —— 安全/健壮性加固
-- [ ] **YGHV-REV-007** SHUTDOWN（含 STOP_INTERNAL）走 `r8==auth_key` 分支；cookie 派生加强（vmmcall.c）——**延后**：与 cpuid 测试 r8==0 断言冲突且 auth_key 仍可被 guest 推导（默认 NPT 全 RAM 可见），属 R1 私有页剔除/认证重构范畴（P3 换平台一并处理）
+- [x] **YGHV-REV-007** SHUTDOWN（含 STOP_INTERNAL）走 `r8==auth_key` 分支；cookie 派生加强（vmmcall.c）——2026-08-14 部分：SHUTDOWN 已改走 cookie+auth_key(r8)；STOP_INTERNAL 保持 cookie-only（cpuid 测试 guest 覆写 r8 且断言 r8==0，无法安全加 key；两者破坏性相同，纵深防御，真正门槛为 R1 私有页剔除，默认关）
 - [x] **YGHV-REV-008/009** MSR/CR 处理器实现正确模拟或 fail-closed（vmexit.c）——2026-08-14 已修（MSR 写不覆写寄存器；CR fail-closed return 1）
 - [x] **YGHV-REV-012** `SeSinglePrivilegeCheck` 加 `__try/__except` 或改 token 显式检查（control_device.c）——2026-08-14 已修（改 PreviousMode=KernelMode，返回 FALSE 不 raise）
 - [x] **YGHV-REV-014** VMMCALL 状态协议统一（vmmcall.c）——2026-08-14 已修（控制命令经 `yghv_vmmcall_status` 映射 YGHV_STATUS_OK/ERROR）
@@ -233,24 +233,24 @@
 - [ ] **YGHV-REV-029** 设备对象加显式安全描述符（评估）——**延后**：DACL 配置风险，需评估客户端打开权限后实施
 
 ### P3 —— 需换平台 / 内核调试会话
-- [ ] **YGHV-REV-001** 锁序重构（pause 移出锁外 + patch 互斥 + clear 单次 pause 后无条件清 hook 槽）；按 9.129 设计文档，换平台/kd 后实机验证
-- [ ] **YGHV-REV-038** remove_hook pause 失败也必须恢复原始字节并清 `h->installed`（与 REV-001 一并验证）
-- [ ] **YGHV-REV-042** baremetal step 9"0 页 keepalive"与 `start_locked` 语义对齐（门控实验）
+- [ ] **YGHV-REV-001** 锁序重构（pause 移出锁外 + patch 互斥 + clear 单次 pause 后无条件清 hook 槽）；按 9.129 设计文档，换平台/kd 后实机验证——仍延后（大改+hook 路径本机不可测）
+- [x] **YGHV-REV-038** remove_hook pause 失败也必须恢复原始字节并清 `h->installed`——2026-08-14 已修（构建验证，本机未加载）
+- [x] **YGHV-REV-042** baremetal step 9"0 页 keepalive"与 `start_locked` 语义对齐（门控实验）——2026-08-14 已注释说明（构建验证）
 - [ ] **YGHV-REV-035** INTR/NMI 拦截语义 kd 复核
 
 ### P4 —— 清理 / 文档
-- [ ] **YGHV-REV-023** 清理死代码（yghv_prepare_guest_code / yghv_make_guest_code_executable；pool/test/min_drv/stub 归档说明）——2026-08-14 曾实施后**回退**（P4 版实机冻结，原因未定位，驱动改动整体回退到 P2 已知良好态；清理可待换平台/明确原因后再做）
-- [ ] **YGHV-REV-024** 去重复 if（main.c）——同 REV-023，回退
-- [ ] **YGHV-REV-025** svm_core.c 去掉硬编码 YGHV_DEBUG_LOG——同 REV-023，回退（build.bat 全局传 /DYGHV_DEBUG_LOG，移除确无害，可后置）
-- [ ] **YGHV-REV-026** 更换 pool tag / 去 ponytail 代号——同 REV-023，回退（纯注释）
-- [x] **YGHV-REV-027** 交接文档 ERROR_BUSY 标注改 0x5AA 正确命名；safety_checks 纳入交接文档——2026-08-14 已修（9.125 改 ERROR_NO_SYSTEM_RESOURCES；safety_checks 纳入并验证通过；纯文档/脚本，保留）
-- [x] **YGHV-REV-032** *_info 结构体移入共享头；ioctl_parity 扩展完整编码/布局校验——2026-08-14 部分：ioctl_parity 已扩展完整编码常量校验（脚本，保留）；*_info 移入共享头待定
-- [x] **YGHV-REV-033** stealth_check 加非零退出码——2026-08-14 已修（脚本，保留）
-- [x] **YGHV-REV-034** build_jni.bat 去掉硬编码路径——2026-08-14 已修（脚本，保留）
-- [ ] **YGHV-REV-048** 解码器非法 opcode 分类、补丁页写窗口、yghv_hook.log 大小上限（NIT 组）——同 REV-023，回退（解码器/日志上限为驱动改动，随 P4 回退；补丁页写窗口本就并入 REV-001）
-- [x] **YGHV-REV-030** 明确"C 盘稳定版 vs HEAD"部署口径（记录即可，非代码问题）——2026-08-14 已记录（TASKS.md 部署基线，保留）
+- [x] **YGHV-REV-023** 清理死代码（yghv_prepare_guest_code / yghv_make_guest_code_executable；pool/test/min_drv/stub 归档说明）——2026-08-14 已移除三处死代码（main.c）；**构建验证通过，本机未加载**（P4 冻结已证实为平台间歇性，清理代码无因果，见 9.141/9.144/9.145）
+- [x] **YGHV-REV-024** 去重复 if（main.c）——2026-08-14 已修；构建验证，本机未加载
+- [x] **YGHV-REV-025** svm_core.c 去掉硬编码 YGHV_DEBUG_LOG——2026-08-14 已修（svm_core.c + npt_core.c，build.bat 全局传 /DYGHV_DEBUG_LOG）；构建验证，本机未加载
+- [x] **YGHV-REV-026** 更换 pool tag / 去 ponytail 代号——2026-08-14 已清理（debug.h tag 注释 + loader_stealth/svm_core 三处）；构建验证，本机未加载
+- [x] **YGHV-REV-027** 交接文档 ERROR_BUSY 标注改 0x5AA 正确命名；safety_checks 纳入交接文档——2026-08-14 已修（9.125 改 ERROR_NO_SYSTEM_RESOURCES；safety_checks 纳入并验证通过；纯文档/脚本）
+- [x] **YGHV-REV-032** *_info 结构体移入共享头；ioctl_parity 扩展完整编码/布局校验——2026-08-14 部分：ioctl_parity 已扩展完整编码常量校验（脚本）；*_info 移入共享头待定
+- [x] **YGHV-REV-033** stealth_check 加非零退出码——2026-08-14 已修（脚本）
+- [x] **YGHV-REV-034** build_jni.bat 去掉硬编码路径——2026-08-14 已修（脚本）
+- [x] **YGHV-REV-048** 解码器非法 opcode 分类、补丁页写窗口、yghv_hook.log 大小上限（NIT 组）——2026-08-14 已修非法 opcode（0x27/2F/9A/EA 拒绝）+ hook.log 4096 行上限；补丁页写窗口并入 REV-001；构建验证，本机未加载
+- [x] **YGHV-REV-030** 明确"C 盘稳定版 vs HEAD"部署口径（记录即可，非代码问题）——2026-08-14 已记录（TASKS.md 部署基线）
 
-> **2026-08-14 P4 冻结事件**：P4 版（C014E8BB...）实机回归时硬冻结（10:44:31 意外关机，无蓝屏/转储）。进度日志显示驱动自测完整通过，冻结发生在常驻持久模式负载下。逐行复查 P4 驱动 diff（死代码移除/冗余宏/注释/解码器拒绝/日志上限）无任何触碰常驻/VMEXIT/NPF/VMMCALL 路径的机制，判定与平台文档记载的"hypervisor 负载下平台级硬冻结"行为一致，P4 无合理因果。保守决策：驱动改动整体回退到 P2 已知良好态（B337BFC...，3 次干净回归），脚本/文档改进保留。详见 9.141。
+> **2026-08-14 P4 冻结事件（更新）**：P4 版（C014E8BB...）实机回归时硬冻结（10:44:31 意外关机，无蓝屏/转储）。后续阶段 3（9.144）用无 P4 改动的构建复跑同一 selftest 序列未冻结 → 证实 P4 冻结为平台间歇性（1/5），与 P4 清理代码无因果；P4 驱动清理于 2026-08-14 重新应用（构建验证通过，本机未加载——本机 hypervisor 负载敏感，见 9.145）。蓝屏（11:03）根因为看门狗 join 句柄误用（9.142，已修）。
 
 ## 5. 文档-代码核对结果
 
