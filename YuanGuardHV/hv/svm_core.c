@@ -62,6 +62,18 @@ static uint16_t yg_read_es(void) {
     return es;
 }
 
+static uint16_t yg_read_gs(void) {
+    uint16_t gs;
+    __asm__ volatile("mov %%gs, %0" : "=r"(gs));
+    return gs;
+}
+
+static uint16_t yg_read_fs(void) {
+    uint16_t fs;
+    __asm__ volatile("mov %%fs, %0" : "=r"(fs));
+    return fs;
+}
+
 static void yg_read_gdtr(uint64_t *base, uint16_t *limit) {
     struct { uint16_t limit; uint64_t base; } __attribute__((packed)) gdtr;
     __asm__ volatile("sgdt %0" : "=m"(gdtr));
@@ -168,6 +180,18 @@ int svm_alloc_vcpu(uint32_t core_id, svm_vcpu_t **out) {
     RtlZeroMemory(vcpu->guest_stack, HV_PAGE_SIZE);
     vcpu->guest_stack_pa = MmGetPhysicalAddress(vcpu->guest_stack).QuadPart;
 
+    /* 9.171: dedicated guest TSS page (copy of the host TSS).  OS-as-guest
+       Windows context switch writes TSS.RSP0; if the guest TR shares the host
+       TSS that pollutes the host RSP0 and the host faults on the next
+       interrupt -> whole-machine freeze.  The guest TR is repointed to this
+       page by yghv_os_guest_tss_isolate(); synthetic residents keep the host
+       TR.  Allocated here so it is per-vcpu and freed with the vcpu. */
+    vcpu->guest_tss = MmAllocateContiguousMemory(
+        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    if (!vcpu->guest_tss) goto fail_guest_tss;
+    RtlZeroMemory(vcpu->guest_tss, HV_PAGE_SIZE);
+    vcpu->guest_tss_pa = MmGetPhysicalAddress(vcpu->guest_tss).QuadPart;
+
     /* MSRPM — 2 pages, zero = allow MSR access (bit=1 means intercept) */
     vcpu->msrpm = MmAllocateContiguousMemory(SVM_MSRPM_PAGES * HV_PAGE_SIZE,
         (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
@@ -206,6 +230,8 @@ int svm_alloc_vcpu(uint32_t core_id, svm_vcpu_t **out) {
 fail_iopm:
     MmFreeContiguousMemory(vcpu->msrpm);
 fail_msrpm:
+    if (vcpu->guest_tss) MmFreeContiguousMemory(vcpu->guest_tss);
+fail_guest_tss:
     MmFreeContiguousMemory(vcpu->host_stack);
 fail_guest_stack:
     if (vcpu->guest_stack) MmFreeContiguousMemory(vcpu->guest_stack);
@@ -226,6 +252,7 @@ static void svm_free_vcpu(svm_vcpu_t *vcpu) {
     if (!vcpu) return;
     if (vcpu->iopm)  MmFreeContiguousMemory(vcpu->iopm);
     if (vcpu->msrpm) MmFreeContiguousMemory(vcpu->msrpm);
+    if (vcpu->guest_tss) MmFreeContiguousMemory(vcpu->guest_tss);
     if (vcpu->guest_stack) MmFreeContiguousMemory(vcpu->guest_stack);
     if (vcpu->host_stack) MmFreeContiguousMemory(vcpu->host_stack);
     if (vcpu->hsave) MmFreeContiguousMemory(vcpu->hsave);
@@ -308,6 +335,26 @@ void svm_prepare_vcpu(svm_vcpu_t *vcpu, uint64_t guest_rip) {
         uint32_t vmcr_bit = (vmcr_delta & 3u) * 2u;
         msrpm[vmcr_byte] |= (uint8_t)(0x3u << vmcr_bit);
     }
+    /* 9.174: intercept guest rdmsr/wrmsr of MSR_GS_BASE (0xC0000101) and
+       MSR_KERNEL_GS_BASE (0xC0000102).  Windows context switch saves/restores
+       per-CPU GS state via these MSRs; without interception the guest's wrmsr
+       writes straight through to the PHYSICAL MSR, polluting the host's GS
+       state (and vice versa on VMEXIT).  By intercepting and updating the VMCB
+       state (svm_handle_msr) the guest's GS/KERNEL_GS base lives entirely in
+       the VMCB, isolated from the host — the standard KVM approach, and the
+       missing half of the 9.168 GS-base virtualization plan (selector mirroring
+       was 9.170).  swapgs cannot be intercepted on SVM, but wrmsr can. */
+    {
+        uint8_t *msrpm = (uint8_t *)vcpu->msrpm;
+        uint32_t i;
+        for (i = 0; i < 2; i++) {
+            uint32_t msr = 0xC0000101u + i;   /* GS_BASE, KERNEL_GS_BASE */
+            uint32_t delta = msr - 0xC0000000u;
+            uint32_t byte = (delta / 4u) + 1u * 2048u;  /* 0xC0000000 bank */
+            uint32_t bit = (delta & 3u) * 2u;
+            msrpm[byte] |= (uint8_t)(0x3u << bit);       /* read+write */
+        }
+    }
 
     /* NPT disabled for minimal test */
     ctrl->np_enable = 0;
@@ -330,10 +377,16 @@ void svm_prepare_vcpu(svm_vcpu_t *vcpu, uint64_t guest_rip) {
     yg_read_seg_descriptor(state->ss_selector, &state->ss_attrib, &state->ss_limit, &state->ss_base);
     yg_read_seg_descriptor(state->ds_selector, &state->ds_attrib, &state->ds_limit, &state->ds_base);
     yg_read_seg_descriptor(state->es_selector, &state->es_attrib, &state->es_limit, &state->es_base);
-    /* FS/GS base from MSR — leave attributes/limits from GDT if selector is in GDT, or zero */
-    state->gs_selector = 0;
+    /* FS/GS base from MSR — mirror the HOST selectors (not 0!).  A null GS
+       selector makes every gs:[...] access in the guest #GP — Windows x64
+       kernel uses GS (KPCR / exception stack) on every context switch, so a
+       null GS selector is exactly what crashed OS-as-guest resident in
+       KiAbProcessContextSwitch -> KiAbEntryGetLockedHeadEntry -> #GP ->
+       KiExceptionDispatchOnExceptionStack -> 0x139 MISSING_GSFRAME_STACKPTR
+       (v100/v100b dumps both show KTRAP_FRAME.GsBase=0/SegGs=0). */
+    state->gs_selector = yg_read_gs();
     state->gs_base = yg_read_msr(0xC0000101); /* MSR_GS_BASE */
-    state->fs_selector = 0;
+    state->fs_selector = yg_read_fs();
     state->fs_base = yg_read_msr(0xC0000100); /* MSR_FS_BASE */
 
     /* Descriptor tables — mirror host */

@@ -26,6 +26,10 @@ extern volatile ULONG64 g_os_resident_exits;
 extern volatile BOOLEAN g_os_guest_avic_timer_emu;
 extern volatile BOOLEAN g_v98_apic_shadow;
 extern volatile BOOLEAN g_os_guest_stop_requested;
+/* 9.180 MSV: minimal shadow validation flags (defined in main.c). */
+extern volatile BOOLEAN g_msv_test;
+extern volatile BOOLEAN g_msv_cr3_seen;
+extern volatile ULONG64 g_msv_cr3_writes;
 extern volatile BOOLEAN g_v100_monitor_active;
 extern volatile BOOLEAN g_v101_gp_seen;
 extern volatile uint64_t g_v101_gp_exitcode;
@@ -46,6 +50,12 @@ extern volatile ULONG g_v98_last_icrh;
 extern volatile ULONG g_v98_last_lvtt;
 extern volatile ULONG g_v98_last_tmict;
 extern volatile ULONG g_v98_last_tdcr;
+extern volatile ULONG64 g_v98_apic_mmio_count;
+extern volatile ULONG64 g_npf_count;
+extern volatile uint64_t g_last_npf_gpa;
+extern volatile uint64_t g_last_npf_err;
+extern volatile uint64_t g_last_npf_rip;
+extern volatile ULONG64 g_intr_exit_count;
 
 #define YGHV_OS_GUEST_EXIT_LIMIT 10000ULL
 
@@ -340,12 +350,147 @@ static void yghv_v98_apic_scan_forward(void) {
     }
 }
 
+/* 9.190 B-1full: xAPIC MMIO write trap.  The APIC page is write-protected in NPT
+   (present+readable, W cleared) so guest writes to 0xFEE00000+offset cause NPF.
+   Decode the write from Decode-Assist, handle the register (EOI -> forward to the
+   real APIC so the LAPIC timer keeps re-firing; TPR/ICR/timer/LDR/DFR/SPIV/ESR ->
+   update the shadow and forward to the real APIC), then the caller advances RIP.
+   Reads are served from the shadow page directly (no NPF).  Returns 0 on success
+   (handled, caller must svm_finish_exit), 1 on decode failure (unhandled). */
+static int yghv_apic_mmio_npf(svm_vcpu_t *vcpu) {
+    const uint8_t *ib = vcpu->vmcb->control.instruction_bytes;
+    uint8_t n = vcpu->vmcb->control.byte_fetched;
+    int i = 0;
+    int rex_b = 0;
+    uint8_t opcode, modrm, rm, reg;
+    uint32_t offset, value;
+    uint64_t *slot;
+
+    if (!g_v98_apic_shadow || !g_v98_apic_shadow_va || !g_v98_real_apic_va)
+        return 0;
+    if (!(vcpu->vmcb->control.exitinfo1 & NPF_INFO1_WRITE))
+        return 0;   /* reads shouldn't NPF; fall through defensively */
+
+    /* skip REX prefix (0x40-0x4F); REX.B extends reg to r8-r15 */
+    while (i < n && (ib[i] & 0xF0) == 0x40) {
+        if (ib[i] & 0x01)
+            rex_b = 1;
+        i++;
+    }
+    if (i + 1 >= n)
+        return 1;
+    opcode = ib[i];
+    modrm = ib[i + 1];
+    reg = (modrm >> 3) & 7;
+    rm = modrm & 7;
+    /* 9.207: relax addressing — the faulting GPA (exitinfo2) already identifies
+       the xAPIC target, so we do NOT need to decode the effective address.
+       Windows APIC writes are typically `mov [rax+disp32], r32` (mod=2, rm=0),
+       which the old `rm!=5 || mod!=0` check rejected, causing decode failure and
+       a VM stall.  Take the page offset from the GPA instead. */
+    (void)rm;
+    offset = (uint32_t)(vcpu->vmcb->control.exitinfo2 & 0xFFFULL);
+    if (offset >= HV_PAGE_SIZE)
+        return 1;
+
+    if (opcode == 0xC7) {                 /* mov [m32], imm32: C7 /0 */
+        uint32_t ilen;
+        if (reg != 0)
+            return 1;
+        /* imm32 is the trailing 4 bytes of the instruction; next_rip-rip is the
+           instruction length (Decode-Assist), valid on NPF. */
+        if (vcpu->vmcb->control.next_rip <= vcpu->vmcb->state.rip)
+            return 1;
+        ilen = (uint32_t)(vcpu->vmcb->control.next_rip - vcpu->vmcb->state.rip);
+        if (ilen < 4 || ilen > 15 || (int)ilen > n)
+            return 1;
+        value = (uint32_t)(ib[ilen - 4] | (ib[ilen - 3] << 8) |
+                           (ib[ilen - 2] << 16) | (ib[ilen - 1] << 24));
+    } else if (opcode == 0x89) {          /* mov [m32], r32: 89 /r */
+        switch (reg | (rex_b << 3)) {
+            case 0x00: slot = &vcpu->regs.rax; break;
+            case 0x01: slot = &vcpu->regs.rcx; break;
+            case 0x02: slot = &vcpu->regs.rdx; break;
+            case 0x03: slot = &vcpu->regs.rbx; break;
+            case 0x05: slot = &vcpu->regs.rbp; break;
+            case 0x06: slot = &vcpu->regs.rsi; break;
+            case 0x07: slot = &vcpu->regs.rdi; break;
+            case 0x08: slot = &vcpu->regs.r8;  break;
+            case 0x09: slot = &vcpu->regs.r9;  break;
+            case 0x0A: slot = &vcpu->regs.r10; break;
+            case 0x0B: slot = &vcpu->regs.r11; break;
+            case 0x0C: slot = &vcpu->regs.r12; break;
+            case 0x0D: slot = &vcpu->regs.r13; break;
+            case 0x0E: slot = &vcpu->regs.r14; break;
+            case 0x0F: slot = &vcpu->regs.r15; break;
+            default: return 1;
+        }
+        value = (uint32_t)(*slot);
+    } else {
+        return 1;
+    }
+
+    g_v98_apic_mmio_count++;
+
+    switch (offset) {
+    case APIC_OFFSET_EOI:   /* write-only: forward EOI so the LAPIC timer keeps
+                               re-firing; no shadow store (unreadable) */
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_EOI), value);
+        return 0;
+    case APIC_OFFSET_TPR:
+        g_v98_last_tpr = value;
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TPR), value);
+        break;
+    case APIC_OFFSET_ICRH:
+        g_v98_last_icrh = value;
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRH), value);
+        break;
+    case APIC_OFFSET_ICRL:  /* write ICRH (pending) then ICRL (initiate IPI) */
+        g_v98_last_icrl = value;
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRH),
+                             g_v98_last_icrh);
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRL), value);
+        break;
+    case APIC_OFFSET_LVTT:
+        g_v98_last_lvtt = value;
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_LVTT), value);
+        break;
+    case APIC_OFFSET_TMICT:
+        g_v98_last_tmict = value;
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TMICT), value);
+        break;
+    case APIC_OFFSET_TDCR:
+        g_v98_last_tdcr = value;
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TDCR), value);
+        break;
+    case APIC_OFFSET_LDR:
+    case APIC_OFFSET_DFR:
+    case APIC_OFFSET_SPIV:
+    case APIC_OFFSET_ESR:
+        WRITE_REGISTER_ULONG((PULONG)((ULONG_PTR)g_v98_real_apic_va + offset), value);
+        break;
+    default:
+        break;   /* unknown register: shadow store only, no forward */
+    }
+    /* store the written value into the shadow so guest reads see it */
+    *(volatile uint32_t *)((ULONG_PTR)g_v98_apic_shadow_va + offset) = value;
+    return 0;
+}
+
 int svm_dispatch_exit(svm_vcpu_t *vcpu) {
     uint64_t exitcode = vcpu->vmcb->control.exitcode;
     vcpu->last_exitcode = exitcode;   /* 9.152 diag: for freeze/stop localization */
     vcpu->last_rip = vcpu->vmcb->state.rip;   /* 9.153 diag */
     vcpu->last_rsp = vcpu->vmcb->state.rsp;   /* 9.153 diag */
     vcpu->last_cr3 = vcpu->vmcb->state.cr3;   /* 9.153 diag */
+    /* 9.165 diag: GS base / KERNEL_GS_BASE at the last VMEXIT — Windows
+       context-switch/exception-dispatch uses GS base (KPCR) to find the
+       exception stack; the v100/v100b 0x139 dumps both fault in
+       KiAbProcessContextSwitch -> KiAbEntryGetLockedHeadEntry with
+       MISSING_GSFRAME_STACKPTR_ERROR.  Recording the guest GS state lets the
+       watchdog capture what GS base was live right before a freeze. */
+    vcpu->last_gs_base = vcpu->vmcb->state.gs_base;
+    vcpu->last_kgs_base = vcpu->vmcb->state.kernel_gs_base;
 
     /* 9.162: clean-unload for OS-as-guest resident.  Once stop is requested
        (sc stop -> DriverUnload), every OS-as-guest VMEXIT returns 1 so the
@@ -416,7 +561,10 @@ int svm_dispatch_exit(svm_vcpu_t *vcpu) {
     case SVM_EXIT_CR3_READ:  case SVM_EXIT_CR3_WRITE:
     case SVM_EXIT_CR4_READ:  case SVM_EXIT_CR4_WRITE:
     case SVM_EXIT_CR8_READ:  case SVM_EXIT_CR8_WRITE:
-        svm_handle_cr(vcpu);
+        /* svm_handle_cr is fail-closed (REV-009): non-emulated CR exits and the
+           MSV CR3-write stop return 1, which must stop the resident loop. */
+        if (svm_handle_cr(vcpu))
+            return 1;
         svm_finish_exit(vcpu);
         return 0;
 
@@ -445,6 +593,43 @@ int svm_dispatch_exit(svm_vcpu_t *vcpu) {
         uint64_t info1 = vcpu->vmcb->control.exitinfo1;
         uint64_t pf_ec = 0;
         yghv_npf_result_t npf_result = YGHV_NPF_NONE;
+
+        /* D1: NPF diagnostics — count every NPF, record the last fault site.
+           In-memory only (no file write in the VMEXIT path). */
+        g_npf_count++;
+        g_last_npf_gpa = vcpu->vmcb->control.exitinfo2;
+        g_last_npf_err = vcpu->vmcb->control.exitinfo1;
+        g_last_npf_rip = vcpu->vmcb->state.rip;
+
+        /* 9.190 B-1full: APIC MMIO write trap.  If the faulting GPA is the
+           virtualized xAPIC page, emulate the write (EOI/TPR/ICR/timer forward
+           to the real APIC) and advance RIP — never inject #PF on the APIC
+           page. */
+        if (g_v98_apic_shadow &&
+            (vcpu->vmcb->control.exitinfo2 & ~0xFFFULL) == 0xFEE00000ULL) {
+            if (yghv_apic_mmio_npf(vcpu) == 0) {
+                svm_finish_exit(vcpu);
+                return 0;
+            }
+            LOG_ERROR("APIC MMIO decode failed RIP=0x%llx GPA=0x%llx nf=%u ib=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                vcpu->vmcb->state.rip, vcpu->vmcb->control.exitinfo2,
+                vcpu->vmcb->control.byte_fetched,
+                vcpu->vmcb->control.instruction_bytes[0],
+                vcpu->vmcb->control.instruction_bytes[1],
+                vcpu->vmcb->control.instruction_bytes[2],
+                vcpu->vmcb->control.instruction_bytes[3],
+                vcpu->vmcb->control.instruction_bytes[4],
+                vcpu->vmcb->control.instruction_bytes[5],
+                vcpu->vmcb->control.instruction_bytes[6],
+                vcpu->vmcb->control.instruction_bytes[7],
+                vcpu->vmcb->control.instruction_bytes[8],
+                vcpu->vmcb->control.instruction_bytes[9],
+                vcpu->vmcb->control.instruction_bytes[10],
+                vcpu->vmcb->control.instruction_bytes[11],
+                vcpu->vmcb->control.instruction_bytes[12],
+                vcpu->vmcb->control.instruction_bytes[13],
+                vcpu->vmcb->control.instruction_bytes[14]);
+        }
 
         if (info1 & NPF_INFO1_WRITE)
             npf_result = yghv_protect_on_npf_write(vcpu,
@@ -512,6 +697,7 @@ int svm_dispatch_exit(svm_vcpu_t *vcpu) {
     case SVM_EXIT_INTR:
     case SVM_EXIT_NMI:
         vcpu->resident_interrupt_exits++;
+        g_intr_exit_count++;   /* D1b: INTR/NMI VMEXITs (= injection attempts) */
         return 0;
 
     /* Instruction-boundary exits — advance RIP */
@@ -634,6 +820,37 @@ static int svm_handle_msr(svm_vcpu_t *vcpu) {
         return 0;
     }
 
+    /* 9.174: virtualize MSR_GS_BASE / MSR_KERNEL_GS_BASE.  The guest's GS
+       state lives ONLY in the VMCB (svm_prepare_vcpu sets MSRPM read+write
+       intercept on both).  A guest wrmsr updates the VMCB state; a guest
+       rdmsr returns the VMCB state.  This keeps the guest's GS base isolated
+       from the physical MSR the host uses between VMEXITs — without it the
+       guest's context-switch wrmsr pollutes the host GS base (and VMEXIT
+       VMSAVE/VMLOAD fights over it), which the 9.165-9.170 dumps implicated
+       in the OS-as-guest freeze. */
+    if (msr == 0xC0000101u) {   /* MSR_GS_BASE */
+        if (write) {
+            data = (vcpu->regs.rdx << 32) | vcpu->regs.rax;
+            vcpu->vmcb->state.gs_base = data;
+        } else {
+            data = vcpu->vmcb->state.gs_base;
+            vcpu->regs.rax = (uint32_t)data;
+            vcpu->regs.rdx = (uint32_t)(data >> 32);
+        }
+        return 0;
+    }
+    if (msr == 0xC0000102u) {   /* MSR_KERNEL_GS_BASE */
+        if (write) {
+            data = (vcpu->regs.rdx << 32) | vcpu->regs.rax;
+            vcpu->vmcb->state.kernel_gs_base = data;
+        } else {
+            data = vcpu->vmcb->state.kernel_gs_base;
+            vcpu->regs.rax = (uint32_t)data;
+            vcpu->regs.rdx = (uint32_t)(data >> 32);
+        }
+        return 0;
+    }
+
     if (write)
         return 0; /* REV-008: drop guest writes to un-emulated MSRs without
                      clobbering guest RAX/RDX with a host read value */
@@ -646,10 +863,80 @@ static int svm_handle_msr(svm_vcpu_t *vcpu) {
 }
 
 static int svm_handle_cr(svm_vcpu_t *vcpu) {
+    uint64_t exitcode = vcpu->vmcb->control.exitcode;
     vcpu->resident_cr_exits++;
-    /* REV-009: CR intercepts are not currently enabled; if they ever are, fail
-       closed (stop the resident loop) instead of silently dropping the access,
-       which would leave the guest CR state corrupt. */
-    LOG_ERROR("CR intercept not emulated (exit=0x%llx)", vcpu->vmcb->control.exitcode);
+
+    /* 9.175: emulate guest CR3 writes (mov cr3, r/m64).  OS-as-guest's guest
+       IS Windows, so process switch writes CR3 constantly; without an
+       intercept that CR3 write runs naked in guest mode and its TLB effect can
+       race the host — the last untested candidate for the whole-machine
+       freeze.  Decode the source register from the VMCB Decode-Assist
+       instruction bytes; guest GPRs were saved to vcpu->regs by the trampoline
+       before dispatch.  All other CR intercepts stay fail-closed (REV-009). */
+    if (exitcode == SVM_EXIT_CR3_WRITE) {
+        const uint8_t *ib = vcpu->vmcb->control.instruction_bytes;
+        uint8_t n = vcpu->vmcb->control.byte_fetched;
+        int i = 0;
+        int rex_b = 0;
+        uint8_t modrm, rm, reg;
+        uint64_t *slot;
+
+        /* 9.180 MSV fail-close: under the minimal shadow validation the guest
+           must stay on the deep-copied independent CR3; a process-switch CR3
+           write would drag it back to the shared host tables (the 9.179
+           failure mode), so stop the guest cleanly on the first one instead
+           of letting it fall back / freeze.  No trace here: a file write in
+           the GIF=0 dispatch path can block and 0x139 (v100b lesson); the
+           host-side step200 block reports g_msv_cr3_seen after the stop. */
+        if (g_msv_test) {
+            g_msv_cr3_seen = TRUE;
+            g_msv_cr3_writes++;
+            g_os_guest_stop_requested = TRUE;
+            return 1;
+        }
+
+        if (n >= 3) {
+            /* skip REX prefix (0x40-0x4F); REX.B extends rm to r8-r15 */
+            while (i < n && (ib[i] & 0xF0) == 0x40) {
+                if (ib[i] & 0x02)
+                    rex_b = 1;
+                i++;
+            }
+            if (i + 2 < n && ib[i] == 0x0F && ib[i + 1] == 0x22) {
+                modrm = ib[i + 2];
+                reg = (modrm >> 3) & 7;
+                rm = modrm & 7;
+                if (reg == 3 /* CR3 */ && (modrm & 0xC0) == 0xC0) {
+                    switch (rm | (rex_b << 3)) {
+                        case 0x00: slot = &vcpu->regs.rax; break;
+                        case 0x01: slot = &vcpu->regs.rcx; break;
+                        case 0x02: slot = &vcpu->regs.rdx; break;
+                        case 0x03: slot = &vcpu->regs.rbx; break;
+                        case 0x05: slot = &vcpu->regs.rbp; break;
+                        case 0x06: slot = &vcpu->regs.rsi; break;
+                        case 0x07: slot = &vcpu->regs.rdi; break;
+                        case 0x08: slot = &vcpu->regs.r8;  break;
+                        case 0x09: slot = &vcpu->regs.r9;  break;
+                        case 0x0A: slot = &vcpu->regs.r10; break;
+                        case 0x0B: slot = &vcpu->regs.r11; break;
+                        case 0x0C: slot = &vcpu->regs.r12; break;
+                        case 0x0D: slot = &vcpu->regs.r13; break;
+                        case 0x0E: slot = &vcpu->regs.r14; break;
+                        case 0x0F: slot = &vcpu->regs.r15; break;
+                        default:
+                            LOG_ERROR("CR3 write src rm=%u unsupported", rm);
+                            return 1;
+                    }
+                    vcpu->vmcb->state.cr3 = *slot;
+                    yghv_trace_u64("os guest cr3 write", vcpu->vmcb->state.cr3);
+                    return 0;
+                }
+            }
+        }
+        LOG_ERROR("CR3 write not decoded (exit=0x%llx n=%u)", exitcode, n);
+        return 1;
+    }
+
+    LOG_ERROR("CR intercept not emulated (exit=0x%llx)", exitcode);
     return 1;
 }

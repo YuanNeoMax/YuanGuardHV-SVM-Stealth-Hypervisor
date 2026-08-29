@@ -2721,3 +2721,1544 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   建议按 9.128 清单在需要时重跑）。
 - **状态**：C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
 - 提交：main.c / vmexit.c + 本记录。
+
+### 9.164 2026-08-14 深度挖掘：OS-as-guest 常驻冻结机理代码级全链路（含新发现缺口）
+
+- **背景**：用户要求深度挖掘 guestos 常驻。Web 搜索不可用（无 API key），改用纯
+  代码级 + 历史实证（9.84-9.102 已归档）全链路分析。
+- **冻结证据链（已归档，9.84-9.102）**：
+  - v100/v100b：guest 内文件 I/O 触发 0x139 BSOD（栈在 `KiAbProcessContextSwitch`
+    GP → 栈越界），无 VMEXIT 捕获；
+  - v100c：移除全部 I/O → 硬冻结无 dump；
+  - v101：拦截 #DF/#NP/#SS/#GP → 未捕获、仍硬冻结；
+  - v102：拦截全 32 异常 + HLT → 未捕获、仍硬冻结。
+  - 结论：冻结 = guest 内 Windows 调度器上下文切换（`KiSwapThread`），**不经过
+    任何可拦截异常向量**；整机级硬停（宿主全核停滞）。
+- **代码级核实（本窗口）**：
+  - OS-as-guest 的 guest 用 `cr3=yg_read_cr3()`（宿主 CR3）→ 与 9.152 合成 resident
+    冻结同源，但独立 CR3 修复不适用（guest 是 Windows 本身）。
+  - ASID/TLB 卫生（9.159-9.161）已测，无效。
+  - **新发现缺口（从未测过）**：`svm_handle_cr` 是 REV-009 fail-closed、
+    `cr_write_intercepts=0` → **guest 内 Windows 调度器上下文切换写 CR3（进程
+    切换）时完全不被拦截、直接打到硬件**；`svm_handle_msr` 仅特殊处理 VM_CR，
+    **KERNEL_GS_BASE(0xC0000102)/STAR/LSTAR 等切换 MSR 未拦截**（MSRPM 全零=放行）。
+    即 guest 内上下文切换的 CR3 写 + 关键 MSR 写是**无 VMEXIT 干预的裸直通**。
+- **深挖结论**：
+  1. 冻结 = guest 内上下文切换路径（非单指令）→ 平台级（本机 Ryzen 5 5500 在
+     guest 态跑真实 Windows 调度器的限制）。
+  2. 已排除：异常向量拦截、HLT、ASID/TLB 卫生、核数/退出率/C 状态/APIC/IO 系列。
+  3. **剩余未测方向（代码缺口明确）**：CR3 写拦截（svm_handle_cr 已备 fail-closed
+     骨架）+ MSR 切换拦截（KERNEL_GS_BASE 等），通过 VMEXIT 模拟而非裸直通，可能
+     改变上下文切换路径的硬件行为——但无理论保证（若 CPU 在 guest 态上下文切换
+     本身锁死，拦截也无济于事）。
+- **建议**：本机维持"有界试点 + step20 spin 常驻（已可干净卸载）"为安全边界；
+  真 OS-as-guest 常驻仍需换平台（或接硬件调试器观测上下文切换路径的硬件行为）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.165 2026-08-14 深挖转储实证：冻结机制指向 GS base / swapgs / exception-stack 虚拟化缺口
+
+- **转储分析（`081226-19625-01.dmp`，v100 0x139）**：
+  - BugCheck 0x139，**Arg1=4 = FAST_FAIL_INCORRECT_STACK**；
+  - FAILURE_BUCKET = **`0x139_MISSING_GSFRAME_STACKPTR_ERROR`**；
+  - 栈：guest 内 `NtWriteFile → KeWaitForSingleObject → KiCommitThreadWait →
+    KiSwapThread → KiAbProcessContextSwitch → KiAbEntryGetLockedHeadEntry` → #GP →
+    `KiGeneralProtectionFault → KiExceptionDispatchOnExceptionStack → 0x139`。
+- **机理推断（比"平台级"更精确）**：
+  - Windows 上下文切换路径 `KiAbProcessContextSwitch`/异常分发依赖 **GS base
+    （KPCR per-CPU）**定位 exception stack / 锁头；
+  - 在 SVM guest 态，若 **GS base / KERNEL_GS_BASE / exception-stack 状态未正确
+    虚拟化**，异常分发读到错误的栈指针 → 0x139（可诊断形态）或整机硬冻结
+    （无 dump 形态，v100c/v101/v102）。
+  - **SVM 拦截位无 SWAPGS**（svm_defs.h bit 0-46 无 swapgs）→ 无法直接拦截
+    swapgs；但可拦截 **MSR_GS_BASE(0xC0000101)/MSR_KERNEL_GS_BASE(0xC0000102)
+    的 rdmsr/wrmsr**（MSR_PROT + svm_handle_msr 已具备骨架），并确保 VMRUN 时
+    GS base 初始化正确（svm_core.c:335/382 目前取宿主当前值）。
+- **深挖价值**：把冻结从"纯平台级、需换平台"提升到"**可能通过 GS base / KPCR /
+  exception-stack 虚拟化修复**"的具体方向——这是 9.84-9.102 与 9.149-9.163 都未
+  触达的层（此前聚焦 CR3/TLB/ASID/中断，从未聚焦 GS base 虚拟化）。
+- **未决**：需实机验证"GS base 虚拟化"是否改变冻结行为（有冻结风险，需重启预案）；
+  或接硬件调试器观测 guest 内 swapgs/KPCR 路径。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.166 2026-08-14 GS base 诊断增强 + step17 复测：硬冻结形态无观测能力（诊断局限）
+
+- **B 交叉验证（完成）**：v100b 转储（`081226-12390-01.dmp`）与 v100 完全一致：
+  0x139 / Arg1=4 / `0x139_MISSING_GSFRAME_STACKPTR_ERROR`；崩溃栈逐帧一致
+  （`yuanguard_hv+0x132d → NtWriteFile → KeWaitForSingleObject →
+  KiCommitThreadWait → KiSwapThread → KiAbProcessContextSwitch →
+  KiAbEntryGetLockedHeadEntry → #GP → KiExceptionDispatchOnExceptionStack`）。
+  **GS base / exception-stack 假说坐实（两份转储 100% 复现）**。
+- **A 第一步（诊断增强）**：`svm_vcpu.h` 加 `last_gs_base`/`last_kgs_base`；
+  `svm_dispatch_exit` 记录；`yghv_freeze_watchdog_thread`（persistent watchdog）
+  输出 `G=`/`K=` 字段。构建 PASS（默认/step17）。
+- **step17 复测（含诊断，SHA `2AC32D8E...`）**：再次冻结（无响应、用户重启）。
+  progress 停在 `os resident enter=1 → bm os resident running → bm done`，之后
+  **<5s 冻结，无 alive、watchdog 无新行、无转储**。
+- **诊断局限（重要）**：
+  1. 硬冻结太快（<5s），host 侧任何观察线程（alive 5s/watchdog）都来不及执行；
+  2. G=/K= 诊断加在 `yghv_freeze_watchdog_thread`（persistent 用），**step17 用
+     `yghv_resident_watchdog_thread`（仅 stall bugcheck，不写日志）→ 诊断未生效**；
+  3. 本质：step17（纯阻塞）是**硬冻结形态**——guest 内上下文切换直接 CPU 级全核
+     锁死，无 VMEXIT、无可拦截事件、host 线程无法调度（与 v100c/v101/v102 一致）。
+- **结论**：GS base 假说仅能在**可诊断形态**（v100/v100b 的 0x139，有文件 I/O 时
+  Windows 能检测栈损坏并 bugcheck）下验证；硬冻结形态无 host 侧观测能力。
+  代码缺口（MSR_GS_BASE/KERNEL_GS_BASE 未虚拟化）明确，但实机验证需换观测手段
+  （有 I/O 的 0x139 形态 / 硬件调试器）。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`（备份
+  `D:\yuanguard\backup_stable_70888311.sys`），服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.167 2026-08-14 GS base 假说实证（静态转储）：KTRAP_FRAME.GsBase=0 坐实根因
+
+- **静态转储验证（零机器风险，完成 A）**：
+  - v100（`081226-19625-01.dmp`）与 v100b（`081226-12390-01.dmp`）**两份转储的
+    KTRAP_FRAME 均为 `GsBase=0`、`SegGs=0`、`ExceptionActive=1`**。
+  - 即：guest 内上下文切换 → `KiAbProcessContextSwitch` 路径 #GP → 异常分发
+    `KiExceptionDispatchOnExceptionStack` 依赖 GS base（KPCR）定位 exception stack，
+    但 **guest GS base=0（无有效 KPCR 指针）** → 读 exception stack 失败 → 栈指针
+    非法 → 0x139 `MISSING_GSFRAME_STACKPTR_ERROR`（Arg1=4）。
+  - KPCR for Processor 1 @ `ffffcb017ab80000`（v100）/ `ffffad002e980000`（v100b）
+    正常存在 → 问题在 **guest 上下文里 GS base 未正确传递到异常分发**，而非
+    KPCR 本身缺失。
+- **机理链（完整）**：OS-as-guest guest 用宿主 CR3 运行 Windows 调度器 → 上下文
+  切换（KiSwapThread/KiAbProcessContextSwitch）→ 需要 GS base 访问 KPCR 锁头与
+  exception stack → **guest 模式下 GS base（MSR_GS_BASE/KERNEL_GS_BASE）未正确
+  虚拟化/保持** → #GP + 异常分发栈错误 → 0x139（可诊断形态）或整机硬冻结
+  （无 dump 形态）。
+- **修复方向（明确）**：实现 **GS base / KERNEL_GS_BASE 虚拟化**——拦截 guest 的
+  MSR_GS_BASE(0xC0000101)/MSR_KERNEL_GS_BASE(0xC0000102) 读写（MSRPM + 
+  `svm_handle_msr` 模拟），并确保 VMRUN 时 VMCB state 的 gs_base/kernel_gs_base
+  初始化与保持正确。**这是 9.84-9.163 全部实验从未触达的层**，且现在有转储实锤。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.168 2026-08-14 GS 处理链路深挖（D'）：定位 VMCB GS 初始化与 swapgs 语义疑点
+
+- **代码链路（svm_core.c / svm_trampoline.S）**：
+  - `svm_prepare_vcpu`：`state->gs_selector=0`、`state->gs_base = MSR_GS_BASE(0xC0000101)`
+    （宿主当前值）、`state->kernel_gs_base = MSR_KERNEL_GS_BASE(0xC0000102)`（宿主
+    当前值）、`state->tr_* = 宿主 TR`；随后 `yg_svm_vmsave(vcpu->vmcb_pa)` +
+    `yg_svm_vmsave(vcpu->host_vmcb_pa)`（VMSAVE 保存 FS/GS/TR/LDTR/KERNEL_GS_BASE）。
+  - trampoline `os_enter_exit`：VMEXIT 后 `VMSAVE guest`（存回 vcpu->vmcb）+ 
+    `VMLOAD host`（从 host_vmcb 恢复）；`os_enter_resume` VMRUN 前设 hsave_pa。
+- **疑点**：
+  1. **VMRUN 时 guest 的 GS base 完全取自 VMCB state.gs_base**（宿主进入时的快照），
+     guest 内 Windows 执行 **swapgs** 交换 MSR_GS_BASE/KERNEL_GS_BASE 时，若 VMCB
+     初始的 kernel_gs_base 与 Windows 期望不符（内核态应指向 KPCR），swapgs 后
+     GS base 指向错误 KPCR → 上下文切换/异常分发读 exception stack 失败。
+  2. **SVM 无 swapgs 拦截位**（svm_defs.h 无 INTERCEPT_SWAPGS）→ 无法直接拦 swapgs；
+     只能拦截 rdmsr/wrmsr 路径或保证 VMRUN 时 GS 状态正确。
+  3. `state->gs_selector=0` 但 `gs_base=宿主值`——x64 长模式 GS base 由 MSR 提供，
+     selector 0 仅影响 attributes/limit，理论上 base 仍有效；但 KTRAP_FRAME
+     GsBase=0 说明实际异常时 GS base 已丢（swapgs 后或 VMSAVE/VMLOAD 时序）。
+- **D' 结论**：GS base 假说已到"具体指令级"——修复方向 = ①VMRUN 前/VMEXIT 后
+  保证 VMCB state.gs_base/kernel_gs_base 与 Windows 内核 KPCR 语义一致；②拦截
+  guest 对这两个 MSR 的 wrmsr 并模拟（维持 VMCB 状态）；③trampoline 的
+  VMSAVE/VMLOAD 时序复核（VMSAVE guest 是否在正确的 MSR 状态下执行）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.170 2026-08-14 GS selector 修复实机负结果（step17/step100 仍冻结）
+
+- **修复**：`svm_core.c` 把 `state->gs_selector = 0` / `fs_selector = 0`（硬编码 null）
+  改为镜像宿主（新增 `yg_read_gs()`/`yg_read_fs()`，`gs_selector = 宿主当前值`，
+  x64 内核态 GS selector 应为 0x2B）。依据：v100/v100b 转储 KTRAP_FRAME GsBase=0/
+  SegGs=0 + Windows 内核处处用 GS 段（KPCR/exception stack），null selector 的
+  gs 段访问会 #GP。
+- **step17（阻塞常驻）实测**：仍 <5s 硬冻结（无 alive/watchdog/转储）→ **GS selector
+  非硬冻结根因**。
+- **step100（v100 可诊断形态，guest 文件写 + 阻塞，`g_os_guest_delay_quiet=FALSE`）实测**：
+  **硬冻结、无 0x139 转储**。对比历史 v100（无 GS 修复）是 0x139 可诊断——**修复后
+  从 0x139 变为硬冻结**，说明 GS selector 修复**移除了早期 GS #GP 症状**，但 guest
+  继续跑 Windows 调度器后仍触达**更深层 CPU 级冻结点**（无异常可拦、无 dump）。
+- **结论（穷尽）**：OS-as-guest 阻塞常驻在本机最终必冻结。已排除/无效：
+  独立 CR3（不可用）、ASID/TLB 卫生（9.161）、GS selector（9.170）、异常拦截/
+  HLT（9.99-9.102）、APIC/IO 系列（9.96-9.98）。冻结发生在 guest 内 Windows
+  调度器上下文切换，为**平台级 CPU 锁死**（本机 Ryzen 5 5500 平台限制）。
+- **本机可达成边界（最终）**：有界试点（12/14/16 全 PASS）+ step20 spin 常驻
+  （可加载/稳定/干净卸载，9.163）。真 OS-as-guest 常驻需换平台。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：svm_core.c（GS/FS selector 镜像宿主）+ step100 quiet 恢复注释 + 本记录。
+
+### 9.171 2026-08-14 TSS 隔离修复实机负结果（step17 仍冻结）——驱动级假设穷尽
+
+- **假设**：guest 共享宿主 TSS——Windows 上下文切换（KiSwapThread）写 TSS.RSP0，
+  若 guest TR 指向宿主 TSS 则污染 host RSP0 → host 下次中断/异常栈错误 → 全核冻结。
+  KVM 等真实 hypervisor 都为每 vCPU 配独立 TSS。
+- **实现**：`svm_vcpu.h` 加 `guest_tss/guest_tss_pa`；`svm_alloc_vcpu` 分配独立
+  TSS 页（复制宿主 TSS）；`svm_free_vcpu` 释放；main.c 新增
+  `yghv_os_guest_tss_isolate_apply(v)`（复制宿主 TSS + `tr_base` 指向 guest_tss），
+  接入全部 6 个 OS-as-guest 线程（与 tlb_hygiene 并列）。构建 PASS。
+- **step17 实测**：仍 <5s 硬冻结（无转储）→ **TSS 隔离非冻结根因**。
+- **驱动级假设穷尽（本机）**：ASID/TLB 卫生（9.161）、GS selector（9.170，0x139→
+  硬冻结转变但未解决）、TSS 隔离（9.171）——全部无效。GS selector 修复的
+  "0x139→硬冻结"转变说明它在改变 guest 行为，但未能消除更深层的冻结。
+- **诚实结论**：本机 OS-as-guest 阻塞常驻的冻结，经转储分析（0x139
+  MISSING_GSFRAME）+ 穷尽驱动级修复，指向**平台级 CPU 锁死**（guest 内真实
+  Windows 调度器上下文切换路径），非单一驱动字段/指令可修。9.152 独立 CR3 修复
+  仅适用于合成 resident（guest 需完整 Windows 地址空间，OS-as-guest 无法套用）。
+- **剩余可选**：① 接硬件调试器观测冻结点；② 换平台实测（用户已否决）；③ 接受
+  结论，本机维持有界试点 + step20 spin 常驻形态。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：svm_core.c / svm_vcpu.h / main.c（TSS 隔离）+ 本记录。
+
+### 9.172 2026-08-14 FLUSH_ALL 变体实机负结果——TLB 级假设穷尽，冻结非 TLB 别名
+
+- **背景**：用户坚持本机运行 OS-as-guest，继续钻研。web 检索 AMD SVM TLB_CONTROL
+  语义（AMD APM 33047）：`0`=不刷、`1`=FLUSH_BY_ASID、`2`=FLUSH_ALL（刷整 TLB 含
+  host ASID 0）、`3`=刷非全局。此前 ASID 卫生用 `tlb_control=1`（FLUSH_BY_ASID），
+  **只刷 guest ASID，host ASID 0 条目保留**。
+- **新假设**：若 9.152 冻结确为"guest TLB（guest ASID）与 host TLB（ASID 0）同
+  VA→PA 并存"，则 **FLUSH_ALL（=2，每次 VMRUN 刷整 TLB）** 应消除并存。
+- **实现**：`svm_defs.h` 加 `SVM_TLB_CONTROL_FLUSH_ALL`；main.c 加
+  `g_os_guest_tlb_flush_all`（默认 TRUE）；`yghv_os_guest_tlb_hygiene_apply`
+  在 flush_all 时用 `tlb_control=2`。构建 PASS（默认/step17 `2C10CC45...`）。
+- **step17 实测**：**仍 <5s 硬冻结**（无转储）→ **FLUSH_ALL 未消除冻结**。
+- **重要推论（推翻 9.152 简单解读）**：若冻结是"guest/host TLB 条目并存"，全刷
+  TLB 应消除——未消除说明**冻结不是 TLB 别名**，而是更深机制（可能 guest 内
+  Windows 调度器上下文切换路径触发的 CPU 级行为，如中断/锁交互死锁、或 NPT
+  页表遍历在 guest 态的真实 Windows 内存活动的未知交互）。
+- **TLB 级假设穷尽**：FLUSH_BY_ASID（9.160-9.161）、FLUSH_ALL（9.172）均无效。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：svm_defs.h / main.c（FLUSH_ALL 变体）+ 本记录。
+
+### 9.173 2026-08-14 web 检索 AMD errata：冻结获硬件级解释（1363/1235）
+
+- **背景**：FLUSH_ALL 负结果（9.172）推翻"TLB 别名"简单解读后，web 检索 AMD 官方
+  Revision Guide 与 SVM 架构手册，寻找冻结的硬件级解释。
+- **发现**：
+  1. **AMD errata 1363**（SVM APIC 中断在 guest 模式下的死锁，unexpected interrupt
+     handling）——"highly specific and detailed set of internal timing conditions"，
+     `No fix planned`，workaround 系统特定。**与"guest 内上下文切换 → 整机 CPU
+     死锁、无异常可拦、无转储、看门狗无法调度"完全吻合**。
+  2. **AMD errata 1235**（AVIC guest 可能无法处理 IPI）——`Suggested Workaround:
+     Do not enable AVIC`。印证本驱动始终未启用 AVIC（g_os_guest_avic_* 全 FALSE）
+     是正确规避。
+  3. AMD SVM "security-by-crash" 设计：ASID 不匹配导致 VM 崩溃——guest 独立
+     ASID 是硬件强制，不是可选优化。
+  4. KVM 生态：per-vCPU ASID 消除 blanket TLB flush（与 9.159 每核唯一 ASID
+     方向一致）；Ryzen 嵌套/虚拟化死锁在 Proxmox/KVM 生态有类似报告。
+- **结论**：本机 OS-as-guest 阻塞常驻冻结**很可能是 AMD 硬件 errata 1363 类
+  （SVM guest 模式中断/上下文切换死锁）的平台级体现**——非驱动逻辑 bug，无法
+  用驱动代码修复（无 fix planned，workaround 系统特定）。9.101 文档当时的推断
+  （"最可能是中断/锁交互在 SVM guest 态的死锁或硬件级 halt，符合 AMD
+  56683/errata 1363 方向"）现在获得官方 errata 佐证。
+- **本机最终边界（实证完备）**：有界试点（12/14/16 PASS）+ step20 spin 常驻
+  （可加载/稳定/干净卸载，9.163）。真 OS-as-guest 常驻（guest 内 Windows 调度器）
+  需换平台或接硬件调试器观测（errata 无 fix）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.174 2026-08-14 GS base MSR 虚拟化 + step23 组合实测负结果——TLB/GS/TSS/中断层穷尽
+
+- **GS base MSR 虚拟化（9.168 方案缺失一半）**：svm_prepare_vcpu 在 MSRPM 拦截
+  MSR_GS_BASE(0xC0000101)/KERNEL_GS_BASE(0xC0000102) 读写；svm_handle_msr 模拟
+  （写→更新 VMCB state，读→返回 VMCB state）。目的：guest 的 GS 状态完全活在
+  VMCB，不污染物理 MSR（KVM 标准做法）。构建 PASS。
+- **step17 + GS MSR 虚拟化实测**：仍 <5s 硬冻结。
+- **step23（阻塞常驻 + INTR/NMI 拦截 + 宿主 ISR + 全部修复：GS selector/TSS
+  隔离/GS MSR 虚拟化/ASID 卫生 FLUSH_ALL）实测**：**仍 <5s 硬冻结**。
+- **决定性含义**：9.58 曾推断"排除 guest 调度器切换，主因是 IF=1 物理中断
+  投递"（所以 step20 加 INTR/NMI 拦截 PASS）。但 **step23（阻塞+拦截+host ISR）
+  仍冻结** → 对**阻塞常驻**（guest 内真实 Windows 调度器上下文切换）而言，
+  **INTR/NMI 拦截 + host ISR 也不能解冻**（9.84 v95 旧代码同结论，现含全部新
+  修复仍同）。
+- **TLB/GS/TSS/中断层修复全部穷尽**：FLUSH_BY_ASID/FLUSH_ALL（9.160/9.172）、
+  GS selector（9.170）、TSS 隔离（9.171）、GS base MSR 虚拟化（9.174）、
+  INTR/NMI 拦截+host ISR（step23）、异常拦截/HLT（9.99-9.102）——全部无效。
+- **剩余唯一未测驱动级方向**：**拦截 guest 的 CR3 写**（cr_write_intercepts 开
+  CR3 位 + svm_handle_cr 模拟：进程切换的 CR3 更新走 VMEXIT，host 控制 CR3/TLB
+  刷新，而非裸直通硬件）。当前 cr_write_intercepts=0（svm_handle_cr 是 REV-009
+  fail-closed 骨架），guest 内 Windows 进程切换写 CR3 完全裸直通——这是最后一
+  个有理论依据的驱动级变量（KVM 也拦截 CR3 写）。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：svm_core.c / vmexit.c（GS base MSR 虚拟化）+ 本记录。
+
+### 9.175 2026-08-14 CR3 写拦截实测负结果——驱动级假设全部穷尽，确认平台级
+
+- **实现**：`svm_handle_cr` 实现 CR3 写模拟（Decode-Assist 解码 `mov cr3,r/m64`，
+  从 `vcpu->regs` 取源寄存器 → 更新 `VMCB state.cr3`，RIP 由 next_rip 推进）；
+  `yghv_os_guest_cr3_intercept_apply` 开启 `cr_write_intercepts` bit3（CR3 写，
+  u16 字段直接 bit3，非 32 位合并偏移），接入全部 6 个 OS-as-guest 线程。
+  构建 PASS（默认/step23 `817315A1...`）。
+- **step23（阻塞+INTR/NMI 拦截+host ISR+CR3 拦截+GS/TSS/MSR/ASID 全部修复）实测**：
+  **仍 <5s 硬冻结**（无转储）。
+- **驱动级假设全部穷尽（最终）**：
+  | 方向 | 结果 |
+  |---|---|
+  | 独立 CR3（9.152） | 仅合成 resident 可用，OS-as-guest 无法套用 |
+  | ASID/TLB 卫生 FLUSH_BY_ASID（9.161） | ❌ |
+  | FLUSH_ALL（9.172） | ❌（非 TLB 别名） |
+  | GS selector（9.170） | ❌（0x139→硬冻结） |
+  | TSS 隔离（9.171） | ❌ |
+  | GS base MSR 虚拟化（9.174） | ❌ |
+  | INTR/NMI 拦截+host ISR（step23） | ❌ |
+  | 异常拦截/HLT（9.99-9.102） | ❌ 无捕获 |
+  | APIC/IO 系列（9.96-9.98） | ❌ |
+  | **CR3 写拦截（9.175）** | ❌ |
+- **最终结论**：OS-as-guest 阻塞常驻（guest 内 Windows 调度器上下文切换）在本机
+  Ryzen 5 5500 为**平台级 CPU 全核锁死**，经全部驱动级修复穷尽 + web 检索 AMD
+  errata（1363 SVM guest 中断死锁，no fix planned）佐证，**非驱动代码可修**。
+  9.58/9.84/9.101 的历史推断（平台级限制）现在由 9.157-9.175 完整实验矩阵确认。
+- **本机最终边界（实证完备）**：有界试点（12/14/16 PASS）+ step20 spin 常驻
+  （可加载/稳定/干净卸载，9.163 突破）。真 OS-as-guest 常驻需换平台或接硬件
+  调试器。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：svm_core.c / vmexit.c / main.c（CR3 写拦截）+ 本记录。
+
+### 9.176 2026-08-14 KD 连接方案全面评估（官方文档实测）——硬件条件不满足
+
+- **背景**：用户要求重新研究如何链接 KD（内核调试器），提供微软官方网络调试文档，
+  并告知无第二台本地机器、有一台云服务器。按官方文档逐项实测。
+- **实测结果**：
+  1. **网络 KD（KDNET）**：`kdnet.exe`（官方检测工具）权威确认——本机 Realtek
+     RTL8168 网卡 + USB 控制器**均不支持 KDNET**（`Error 0xd` + `not supported`）。
+     KDNET 要求目标机（本机）网卡受支持，与调试主机（云服务器）无关。历史
+     9.87-9.92 曾试驱动更新/自编译 `kd_02_10ec.dll`/31 导入修正，均失败。
+  2. **串口 KD（COM1）**：本机确认有物理 COM1（ACPI\PNP0501 标准 16550 UART），
+     串口 KD 理论可行；已配置 `bcdedit /dbgsettings serial debugport:1
+     baudrate:115200` 并备份 BCD。但需**第二台本地机器** + 串口线物理连接本机
+     COM1——用户无第二台本地机器，云服务器远程无法物理连串口线。
+  3. **本地 kd -kl**：重启前验证能连接并读内核内存（KdDebuggerEnabled=0 命令受限）；
+     `/debug on` + serial 传输配置后反而报 `error 0n5`（本地调试通道与传输配置
+     冲突）。**根本局限**：9.148 证实冻结是 CPU 级全核完全锁死（连 KeBugCheck/NMI
+     /MCE 都无法运行、看门狗线程无法调度）——本地 kd 跑在同一台机器，冻结时 kd
+     也死，无法观测冻结瞬间。
+- **结论**：KD 观测本机冻结在硬件上不具备条件（网络 KD 缺受支持网卡、串口 KD 缺
+  第二台本地机器、本地 kd 同机会死）。与 9.175 平台级结论一致——即使有 KD，CPU
+  完全锁死时也无法捕获现场。
+- **唯一可行 KD 路径**：若有第二台本地机器 + 串口线（或 USB 转串口），串口 KD 可
+  建立（配置已就绪，BCD 已备份），在冻结前经驱动主动断点捕获 guest 状态。
+- **状态**：BCD 已恢复干净（/debug off），C 盘稳定版 `70888311`，服务 STOPPED。
+- 提交：本记录。
+
+### 9.177 2026-08-14 突破：独立完整镜像 guest CR3 把硬冻结变成可诊断蓝屏
+
+- **新方向**：重新审视 9.152——关键不是"页表内容"，而是 **guest CR3 值 ≠ host CR3**
+  （TLB 以 ASID+CR3 为 tag）。此前 OS-as-guest 各线程从未覆盖 `state->cr3`
+  （一直共享宿主 CR3），而 ASID/TLB 卫生只改 `guest_asid` 不改 CR3 值 → 无效。
+- **实现**：新增 `yghv_clone_host_cr3()`——完整复制宿主整棵页表树（PML4/PDPT/
+  PD/PT，2MB 大页逐项复制，4KB 页复制 PT），返回全新 PML4 PA 作为 guest CR3；
+  `g_os_guest_clone_cr3`（默认 TRUE）+ `yghv_os_guest_clone_cr3_apply(v)` 接入 6 个
+  OS-as-guest 线程。构建 PASS。
+- **step23（阻塞常驻 + 克隆 CR3 + 全部修复，SHA `FB02070B...`）实测**：
+  **0x7E 蓝屏（有转储 `081426-9781-01.dmp`）——不再是硬冻结！**
+- **转储分析**：0x7E / c0000005，崩溃在我自己的 `yghv_clone_host_cr3`（`+0x2d0b`
+  → `MmGetVirtualForPhysical`，访问无效地址，传参 `0xc7d2c000`）。**遍历宿主页表
+  时读到无效物理地址，克隆代码缺防护**。
+- **重大意义**：① 独立 CR3 方向正确——它绕过了共享 CR3 的 CPU 级全核锁死，
+  把"无法诊断的硬冻结"变成"可诊断的代码 bug"；② 首次在 OS-as-guest 阻塞常驻
+  下拿到可分析转储。**修复克隆函数（无效 PA 防护）后重测，可能让 OS-as-guest
+  常驻真正跑起来**——这是 9.157-9.176 全部实验从未达到的状态。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：main.c（克隆 CR3 机制）+ 本记录。
+
+### 9.178 2026-08-14 浅拷贝 PML4 克隆实测负结果——独立 CR3 根不足以消除冻结
+
+- **修复**：把 `yghv_clone_host_cr3` 从"深拷贝整棵页表树"改为"**浅拷贝 PML4 根
+  512 项**"（下层页表与宿主共享，guest CR3 根不同但映射相同）。理由：深拷贝在
+  `MmGetVirtualForPhysical` 遍历时遇无效 PA 崩溃（0x7E，9.177 转储）；浅拷贝更
+  安全且 guest=Windows 本应共享下层页表。构建 PASS。
+- **step23（阻塞常驻 + 浅拷贝 PML4 克隆 + 全部修复，SHA `A31977DE...`）实测**：
+  **仍 <5s 硬冻结（无转储）**。progress 日志确认克隆机制**成功执行**：
+  `os guest cr3 intercept enabled → os guest cloned cr3=0xc7d29000 → os guest cr3
+  cloned to=0xc7d29000 → os resident delay enter=1 → bm os resident block delay
+  running → bm done`，随后冻结。
+- **重要含义**：**独立 CR3 根（浅拷贝）不足以消除冻结**。9.152 的"独立 CR3 稳定"
+  在合成 resident 上有效，但那是**深拷贝独立页表**（guest 不共享下层页表页）；
+  浅拷贝仅改 CR3 根、下层仍共享 → TLB 隔离不彻底 → 仍冻结。
+- **推论**：要真正验证"共享页表页是冻结根因"，需**深拷贝完整独立页表**（修复
+  9.177 的遍历崩溃——无效 PA 防护：遍历时跳过无 PA/无法 MmGetVirtualForPhysical
+  的项），再测。但深拷贝完整页表 + Windows 动态改页表存在失同步问题（guest 改
+  PTE 只改副本，host 看不到），可能引入新故障。
+- **诚实评估**：这是 9.177 方向的第二个负结果。深拷贝修复后再测是本方向的最后
+  一搏；若仍冻结或失同步崩溃，则 9.175 的"平台级 CPU 锁死"结论基本定论。
+- **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：main.c（浅拷贝 PML4 克隆）+ 本记录。
+
+### 9.179 2026-08-14 决定性分析：独立 CR3 架构不可行 + 新方向（APIC/中断完整虚拟化）
+
+- **浅拷贝冻结根因澄清（非 TLB）**：浅拷贝给 guest 设了独立 CR3 根 `0xc7d29000`
+  （成功），但 guest 内 Windows 进程切换写 CR3 被拦截后 `VMCB state.cr3` 更新为
+  **真实进程页表**——guest 是 host 的 Windows，进程页表就是宿主页表 → 首次进程
+  切换后 guest 又回到共享宿主页表 → 独立 CR3 失效 → 冻结。**深拷贝也救不了**：
+  Windows 动态改页表（分配/释放/进程切换）→ 深拷贝失同步 → guest NPF/三重重置，
+  且进程切换仍拉回真实页表。**9.152 的"独立 CR3 稳定"仅适用于合成 resident**
+  （固定页表、不切换 CR3、只访问少数页面）；OS-as-guest 架构上必须共享宿主页表。
+- **新方向（比影子页表更对症、工程量更小）——APIC/中断完整虚拟化**：
+  - 关键证据（9.58）：**step18 自旋 IF=1 无拦截就冻结，step20 自旋+INTR/NMI
+    拦截+host ISR 就 PASS** → 冻结触发点是 **guest 模式内物理中断投递/APIC 交互**
+    （AMD errata 1363 方向），非页表/TLB。
+  - step20 能 PASS 正是因为它拦截了 INTR/NMI、guest 永不收物理中断。阻塞常驻
+    失败，是因为 Windows 调度器必须处理 APIC（TPR/EOI/ICR/时钟中断）→ guest 内
+    APIC 交互 → errata 1363 死锁。
+  - **方案**：在 step20 PASS 基线上，把阻塞常驻的 APIC/中断路径完整虚拟化：
+    ① INTR/NMI 拦截（已有，step20 验证有效）；② 拦截 guest 全部 APIC 访问
+    （MSRPM 拦 APIC MSR + NPT 剔除/重映射 APIC MMIO 页 → NPF → 模拟）；
+    ③ host 模拟 TPR/EOI/ICR/LVTT 并转发真实 APIC；④ 虚拟中断注入（V_INTR/
+    event injection）。工程量远小于影子页表，且直接针对 9.58 证据。
+- **待决策**：A（影子页表，数千行）vs B（APIC/中断完整虚拟化，推荐）vs C（接受
+  边界）。**本会话上下文将满，下窗口请先读本记录 + 9.157-9.178。**
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.180 2026-08-15 MSV：最小影子验证方案（用户确认，开始实施）
+
+- **背景**：9.179 把影子页表列为理论正确但成本最高（A），推荐 B。用户目标=本机运行
+  真 OS-as-guest，追问"影子表入手"。分析确认：完整影子页表是唯一能把"独立地址空间"
+  给到活 Windows 的方案（同时解决深拷贝失同步 + 进程切换拉回真实 CR3 两条理由），
+  且 9.152 是唯一解冻变量（独立 CR3，合成常驻 5 分钟稳定）。影子假设从未在 OS-as-guest
+  上被真正测过（此前失败：浅拷贝只换根/下层共享、或 CR3 拦截只模拟回真实表）。
+  **MSV = 在投入数千行完整实现前，用一个最小实验区分两条假设**：
+  - **H1**：共享 CR3（地址空间隔离）是冻结根因 → 独立 CR3 + 影子可解，投入完整影子；
+  - **H2**：errata 类中断/上下文切换死锁（与地址空间无关，AMD 1363 无修复）→ 影子无效，
+    本机停线止损。
+- **MSV 设计（用户 2026-08-15 确认 "ok"）**：
+  1. **深拷贝整棵宿主页表树**为完全独立 guest CR3（修复 9.177 的 0x7E：无效 PA 防护，
+     无法 `MmGetVirtualForPhysical` 的项跳过；分配上限 -1 不限 4GB；PML4→PDPT→PD→PT
+     逐级独立，1GB/2MB 大页项逐字复制，4KB 项复制整张 PT）；
+  2. OS-as-guest **阻塞 delay 线程**（step23 形态，core1）guest CR3 = 深拷贝；
+  3. **CR3 写拦截 fail-close**：首次 CR3 写（意外进程切换）→ 日志 + 置
+     `g_os_guest_stop_requested` 干净退出（避免映射混乱/冻结）；
+  4. **同进程调度切换**：guest 核创建 2-3 个 **System 进程辅助线程**（同 CR3）做
+     1ms delay 循环，使调度器在 guest 内只做**同进程切换**（KiSwapThread，无 CR3 写）
+     ——历史所有实验从未测过的组合：独立 CR3 + 真实上下文切换；
+  5. **判据**（alive + watchdog，历史冻结窗口 <5s）：
+     - 存活 ≥30-60s 同进程切换 → H1 成立 → 投入完整影子页表；
+     - 硬冻结（无 dump）→ H2 成立 → 本机停线；
+     - 可诊断故障（BSOD/三重故障/NPF）→ 独立 CR3 把硬冻结变可诊断（参考 9.177）
+       → 部分支持 H1，完整影子可修。
+- **实现接入**（本轮目标，改动范围明确）：
+  - `main.c`：新增 `yghv_clone_host_cr3_deep()`（深拷贝）、`g_msv_test/
+    g_msv_helper_stop` 全局、`yghv_msv_helper_thread()`、step 200 分发（复用 step23
+    编排 + 辅助线程）；`yghv_baremetal_step_test` 上限 102→200；
+  - `vmexit.c`：`svm_handle_cr` 的 CR3 写分支加 MSV fail-close（extern `g_msv_test`）；
+  - `svm_core.c` / `svm_trampoline.S` / NPT / 控制面 / hook 路径**不动**；
+  - 门控用 `YGHV_BAREMETAL_STEP=200`（build.bat 已有传参）。
+- **风险**：加载有冻结风险（需重启预案 + 恢复 C 盘 `70888311`，已有备份
+  `D:\yuanguard\backup_stable_70888311.sys`）；深拷贝内存几 MB 可接受。
+- **实现（2026-08-15，已构建验证）**：
+  - `main.c`：新增 `yghv_msv_pt_alloc/yghv_msv_pa_to_va/yghv_clone_host_cr3_deep`
+    （深拷贝整棵页表树，无效 PA 防护，分配上限 -1）、`g_msv_test/g_msv_helper_stop/
+    g_msv_cr3_seen/g_msv_cr3_writes`、`yghv_msv_helper_thread`（同进程 1ms delay 切换）、
+    step 200 分发（step23 编排 + 3 辅助线程 + `g_os_guest_delay_quiet=TRUE` 防 0x139）；
+    `yghv_os_guest_clone_cr3_apply` 在 `g_msv_test` 下走深拷贝；step 上限 102→200。
+  - `vmexit.c`：`svm_handle_cr` CR3 写分支加 MSV fail-close（首次 CR3 写 → 置
+    `g_os_guest_stop_requested` + return 1，**VMEXIT 路径内零文件写**——v100b 0x139
+    教训）；dispatch CR case 改为尊重 `svm_handle_cr` 返回值（fail-closed 语义，REV-009）。
+  - `svm_core.c`/`svm_trampoline.S`/NPT/控制面/hook 路径未动。
+- **构建**：MSV 门控版（`YGHV_BAREMETAL_STEP=200`）SUCCESS，SHA256
+  `27A9C34A512CD67A44F5589DC558E8E2BC48463D6ABCDC5C6F44DB5266029FD5`，归档
+  `D:\aaaaaavm\yuanguard_hv_msv_20260815.sys`，MSV 字符串（bm msv start / msv deep
+  cr3 cloned / msv survived 60s timeout / bm msv done）全部 PRESENT（防 9.94 常量折叠）；
+  默认版（门控关）SUCCESS，SHA256 `511B595DD211CBF332AD8C2B1E8639EBFE8BB0ED308061EE01B435B84A170294`。
+  **有界等待修正**：step200 的 `KeWaitForSingleObject` 改为 60s 有界等待 + 超时后置
+  `g_os_guest_stop_requested` 干净停止（否则 H1 成立时 guest 永不停止 → DriverEntry
+  卡 START_PENDING，同 9.145 挂起形态）。
+- **待实机验证**（需用户确认）：备份 C 盘稳定版 → 覆盖 MSV 版 → `sc start yuanguard` →
+  观察 `C:\Windows\yghv_progress.log`（期望 `bm step=0xc8 → bm msv start → msv deep
+  cr3 cloned → os resident delay enter=1 → bm msv done/stopped` + `resident alive`
+  递增；判据：存活 ≥30-60s 同进程切换 = H1 成立；<5s 硬冻结无 dump = H2 成立）→
+  `sc stop`（应干净 STOPPED）→ 恢复 C 盘稳定版。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.181 2026-08-15 MSV-1 实机结果：0x101 可诊断（非硬冻结），冻结点=guest 空闲 HLT 时钟中断
+
+- **执行**：用户确认后部署 MSV 门控版（`27A9C34A`）实机加载。
+- **结果**：**蓝屏 0x101 CLOCK_WATCHDOG_TIMEOUT**（09:43:03，转储
+  `C:\Windows\Minidump\081526-11296-01.dmp`，已归档
+  `D:\aaaaaavm\yghv_bsod_msv_20260815_0943.dmp`），机器重启后 C 盘已恢复稳定版
+  `70888311`，服务 STOPPED。
+- **进度日志**（崩溃前）：`bm step=0xc8 → bm msv start → os guest tss isolated →
+  os guest cr3 intercept enabled → **msv deep cr3 cloned=0x4219ff000** →
+  os guest cr3 cloned to=0x4219ff000 → os resident delay enter=1` → 无 `resident alive`
+  （<5s 内即 0x101）。
+- **转储分析（cdb !analyze）**：
+  - BugCheck **0x101**，Arg3=PRCB `ffffb5812e180180`，**Arg4=1（挂起核=核心 1 = guest
+    测试核）**；FAILURE_BUCKET `CLOCK_WATCHDOG_TIMEOUT_IDLE_THREAD_INVALID_CONTEXT_nt!
+    KeAccumulateTicks`；
+  - 核心 1 PRCB：**CurrentThread == IdleThread（System）** → 崩溃瞬间核心 1 处于
+    **空闲（HLT）状态**，未服务时钟中断；
+  - `yuanguard_hv` 已加载（base `fffff805594d0000`）。
+- **判据判定**：
+  - **不是硬冻结**（有转储、其它核存活）——独立深拷贝 CR3 把历史"无转储整机硬停"变成
+    **可诊断 0x101**（与 9.177 深拷贝 0x7E 同类：独立 CR3 改变失败形态，H1 方向获支持）；
+  - 但核心 1 仍 <5s 失败：**guest 空闲 HLT 时时钟中断未被服务** → 0x101。冻结点从
+    "内存侧（共享 CR3）"转移到"**中断/空闲 HLT 路径**"。
+- **机理推断**：step20 自旋稳定是因为 guest 永不 HLT、每次 CPUID VMEXIT、中断在宿主态收
+  （INTR/NMI 拦截 + host ISR）；阻塞常驻导致 guest 空闲执行 HLT，本机 SVM 在
+  "guest 态 HLT + 中断唤醒 → VMEXIT(INTR)" 路径上不工作（errata 1363 方向）→ 核心停在
+  halt、时钟中断不处理 → 0x101。**v97（HLT 拦截）当年在共享 CR3 上失败；与独立 CR3
+  组合（MSV-2）从未测过**——若拦截 HLT 使 guest 永不真正 halt（HLT→VMEXIT→RIP 推进→
+  重入，变成自旋式空闲），时钟中断经 INTR 退出在宿主态处理，0x101 应消失。
+- **MSV-2 提案（待用户确认）**：MSV 基线上加 `g_v97_hlt_intercept=TRUE`（拦截
+  HLT/MWAIT/MWAIT_COND，vmexit.c 已有 RIP 推进模拟），独立 CR3 + HLT 拦截组合首次测试；
+  判据同 MSV-1（存活 ≥30-60s = H1 成立；0x101/硬冻结 = 进一步收敛）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.182 2026-08-15 MSV-2 实机结果：HLT 拦截无效，仍 0x101 —— 中断路径是硬墙
+
+- **执行**：用户确认后部署 MSV-2 门控版（`2DC9C9C0`，= MSV + `g_v97_hlt_intercept=TRUE`
+  拦截 HLT/MWAIT/MWAIT_COND）实机加载。
+- **结果**：**仍蓝屏 0x101 CLOCK_WATCHDOG_TIMEOUT**（09:57:18，转储
+  `C:\Windows\Minidump\081526-8890-01.dmp`，已归档
+  `D:\aaaaaavm\yghv_bsod_msv2_20260815_0957.dmp`）。同一 bucket
+  `CLOCK_WATCHDOG_TIMEOUT_IDLE_THREAD_INVALID_CONTEXT`，Arg4=1（核心 1），
+  **核心 1 PRCB CurrentThread==IdleThread**（`!pcr 1` 复核）。PROCESS_NAME
+  `wetype_update.exe`（bugcheck 线程所在进程，非核心 1）。
+- **进度日志**：与 MSV-1 完全一致（`bm step=0xc8 → bm msv start → msv deep cr3 cloned →
+  os resident delay enter=1` → 无 `resident alive`，<5s 即 0x101）。HLT 拦截已接入
+  （step200 设 `g_v97_hlt_intercept`，delay 线程 VMCB 应用 HLT/MWAIT/MWAIT_COND）。
+- **判据判定**：
+  - **HLT 拦截未阻止 0x101** → 即使 guest 永不真正 halt（HLT→VMEXIT→RIP 推进→自旋），
+    核心 1 仍不服务时钟中断 → **0x101 不是"guest 空闲 HLT 中断唤醒坏"引起，而是更深层的
+    guest 态中断投递/服务路径失效**（errata 1363 方向）。
+  - 两次 MSV 形成清晰分离：**独立深拷贝 CR3 修好了内存侧**（硬冻结→可诊断 0x101，
+    H1 内存隔离方向获实证支持）；**但中断侧不受内存隔离/HLT 拦截影响，仍是硬墙**。
+- **结论（对路线的影响）**：
+  - **影子页表（选项 A）只解决内存侧**——MSV 证明内存侧已不再是硬冻结（变成可诊断），
+    但剩余 0x101 是**中断路径**，影子页表不覆盖 → **仅靠影子页表无法让阻塞 OS-as-guest
+    在本机跑起来**。
+  - 唯一理论上能处理中断路径的是**选项 B（APIC/中断完整虚拟化）**（9.179 推荐），但
+    AMD errata 1363（SVM guest 态中断死锁，无修复方案）→ **在本 CPU 上概率低**。
+  - 本机最终边界（两次 MSV 实证后更新）：独立 CR3 + 中断路径修复（B）仍可能不可达；
+    影子页表（A）单独不够。真阻塞 OS-as-guest 需换平台（或接硬件调试器验证 1363）。
+- **下一步候选（待用户决定）**：
+  - a) 尝试选项 B（APIC 虚拟化，在 step20 稳定基线上做 xAPIC MSR/MMIO 完整虚拟化 +
+    虚拟中断注入）——工程量中、针对 0x101 直接、但 1363 无修复概率低；
+  - b) 接受边界：本机维持"有界试点 + step20 自旋常驻（可干净卸载）"，OS-as-guest 常驻
+    换平台；
+  - c) 在 MSV 基线上继续细分中断路径（如 host ISR 路径注入虚拟中断 V_INTR、逐核观察
+    时钟中断计数）——诊断价值有限（已两次确认中断侧失效）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.183 2026-08-15 决策：接受本机边界（用户选 b）—— OS-as-guest 常驻线收尾
+
+- **决策**：用户选择 **b（接受边界）**。本机 OS-as-guest 常驻线正式收尾。
+- **本机最终边界（两次 MSV 实证后定稿）**：
+  - **可达**：有界试点（step12/14/16 全 PASS）+ **step20 自旋常驻**（可加载/稳定/9.163
+    起可干净卸载）——这是本机可运行的 OS-as-guest 形态；
+  - **不可达**：真阻塞 OS-as-guest（guest 内 Windows 调度器真实切换）——两次 MSV
+    （9.181/9.182）实证：内存侧已被独立 CR3 修成可诊断 0x101，但**中断侧是硬件墙**
+    （guest 态时钟中断不被服务，errata 1363 无修复），影子页表（A）与 HLT 拦截均无法
+    绕过 → **换平台项**。
+- **MSV 实验价值**：把"无转储整机硬停"精确定位为"内存侧可解 + 中断侧硬件墙"，为
+  OS-as-guest 常驻线提供最终代码级结论；MSV 门控代码（step200 + 深拷贝 +
+  HLT 拦截组合）保留在树中（`YGHV_BAREMETAL_STEP=200`，默认构建不激活），供换平台时
+  复用（深拷贝 + CR3 写 fail-close + 有界 60s 等待 + HLT 拦截均为已验证可复用的实验件）。
+- **当前状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- **本轮提交**：`main.c`（MSV 全局/深拷贝/step200/辅助线程/HLT 拦截）、`vmexit.c`
+  （CR3 写 MSV fail-close + dispatch 尊重 CR handler 返回值）、交接文档 9.180-9.183。
+- 提交：本记录。
+
+### 9.184 2026-08-15 选项 B 启动：B-0 = guest 态虚拟中断注入接收测试（step202）
+
+- **决策**：用户否决边界，选择 **选项 B（xAPIC MSR/MMIO 完整虚拟化 + 虚拟中断注入）**，
+  在 step20 稳定基线上推进。每次测试需重启（接受）。
+- **B-0（第一步，已实现 step202）**：在投入完整 APIC 虚拟化前，单独验证**整个 B 最关键的
+  风险假设——guest 能否在 guest 态接收并处理注入的中断**（ISR 必须跑在 guest 态，
+  任何 APIC 虚拟化都绕不过这一点）。
+  - 组合：spin guest（step20 形态，`yghv_os_guest_resident_spin_thread`）+ MSV 深拷贝
+    独立 CR3（`g_msv_test=TRUE`）+ INTR/NMI 拦截 + `g_os_guest_inject_intr=TRUE`
+    （拦截的中断经 VMCB event injection 重新注入 guest，时钟 ISR 在 guest 态跑）
+    + alive/watchdog + 60s 有界等待。
+  - 注：resident 线程在 trampoline 前就 signal 事件，等待实际是"进入即返回"，存活由
+    alive 线程每 5s 日志度量。
+- **判据**：
+  - **存活 ≥60s（`resident alive` 递增、无 0x101）→ guest 态中断接收/处理正常 →
+    继续完整 APIC 虚拟化（B-1）**；
+  - **0x101/硬冻结（<5s）→ guest 态中断处理本身是墙（errata 1363），APIC 虚拟化
+    无法修复（ISR 必须在 guest 态跑）→ 选项 B 在本 CPU 低价值，停止并回到边界**。
+- **构建**：B-0 门控版（`YGHV_BAREMETAL_STEP=202`）SUCCESS，SHA256
+  `DC565069E20CE623F5436B91B389B3371C12ED42DC1285F26A77239CAF44D259`，归档
+  `D:\aaaaaavm\yuanguard_hv_b0_20260815.sys`，字符串（bm b0 spin inject start /
+  bm b0 done / msv deep cr3 cloned）全部 PRESENT；默认版 SUCCESS。step 上限 202。
+- **待实机验证**（需用户确认）：备份 C 盘稳定版 → 覆盖 B-0 → `sc start yuanguard` →
+  观察 `C:\Windows\yghv_progress.log`（`bm step=0xca → bm b0 spin inject start →
+  msv deep cr3 cloned → os resident spin enter=1` → `resident alive` 递增为存活证据）
+  → `sc stop`（9.163 干净卸载机制）→ 恢复 C 盘稳定版。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.185 2026-08-15 B-0 实机结果：硬冻结（无 dump）——但被"未虚拟化 APIC"混淆
+
+- **执行**：用户确认后部署 B-0 门控版（`DC565069`，step202 = spin + 深拷贝独立 CR3 +
+  INTR/NMI 拦截 + 拦截中断经 VMCB 事件注入回 guest）实机加载。
+- **结果**：**整机硬冻结、无响应**（约 <5s，无 `resident alive`、无新 minidump、无
+  0x101）。机器重启后 C 盘已恢复稳定版 `70888311`，服务 STOPPED。
+- **进度日志**（崩溃前）：`bm step=0xca → bm b0 spin inject start → msv deep cr3
+  cloned=0x... → os resident spin enter=1` → 无 alive。
+- **解读（关键，与"选项 B 判死"不同）**：
+  - B-0 **没有虚拟化 APIC**：guest 收到注入的时钟中断后，时钟 ISR 在 guest 态执行，
+    其 **EOI 写直接打到物理 APIC 0xFEE000B0**——这正是 errata 1363（guest 态
+    APIC 交互/访问流→挂起/复位）描述的路径；
+  - 因此 B-0 冻结只能证明"**guest 态中断处理 + 物理 APIC 访问 = 冻结**"，**不能**证明
+    "guest 态中断处理本身 = 冻结"——后者是判死选项 B 的条件；
+  - 选项 B 的核心正是把 APIC 虚拟化（NPT 重映射 0xFEE00000→影子页 + 宿主代理），
+    使 guest 永不碰物理 APIC。B-0 缺这一环，冻结被混淆。
+- **现有 v98 APIC 影子代码缺口**（复核）：`yghv_v98_apic_scan_forward` 只按值比较
+  转发 TPR/ICRL/ICRH/LVTT/TMICT/TDCR；**EOI（0xB0，write-only）无法用值比较检测**，
+  RAM 影子无法捕获写——完整 APIC 虚拟化需对 APIC MMIO 页做**写陷阱（NPF）+ 指令解码
+  模拟 EOI/TPR/ICR/timer**，而非简单 RAM 影子。
+- **B-1 提案（待用户决定）**：
+  - **B-1min（廉价判别）**：B-0 基线上给 APIC 页加 RAM 影子（复用 v98 `npt_map_page`，
+    不转发 EOI）——若机器活过 <5s 窗口（哪怕后续因缺 EOI 变 0x101）→ 物理 APIC 访问
+    确为冻结触发点 → (a) 成立 → 值得投入完整 APIC 虚拟化；若仍 <5s 硬冻结 →
+    guest 态 ISR 执行本身是触发点 → (b) 成立 → 选项 B 本 CPU 判死，回到边界；
+  - **B-1full（完整 APIC 虚拟化）**：APIC MMIO 页 NPT 写陷阱 + 指令解码模拟
+    EOI/TPR/ICR/LVTT/TMICT/TDCR + 转发真实 APIC + 虚拟中断注入——工程量数百行，
+    概率低（1363 无修复）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.186 2026-08-15 B-1min 实现（step202 + APIC RAM 影子，待实机）
+
+- **实现（用户确认 B-1min）**：
+  - `main.c`：把 v98 APIC 影子设置抽成 `yghv_v98_apic_shadow_apply(v)`（分配影子页 +
+    MmMapIoSpace 真实 APIC + 复制初始状态 + `npt_map_page(0xFEE00000→影子)` +
+    tlb_control=FLUSH + trace），delay 线程与 **spin 线程**均调用（spin 用于 B-1min）；
+  - step202（B-1min）= B-0 组合（spin + 深拷贝独立 CR3 + INTR/NMI 拦截 + 事件注入）
+    + `g_v98_apic_shadow=TRUE`（guest ISR 的 EOI/TPR 写改走影子 RAM，**不再碰物理 APIC**）；
+    EOI 有意不转发（判别：是否"物理 APIC 访问"为冻结触发点）。
+  - 注：`yghv_v98_apic_scan_forward` 已在 dispatch 顶部调用（TPR/ICR/timer 值比较转发）。
+- **构建**：B-1min 门控版（`YGHV_BAREMETAL_STEP=202`）SUCCESS，SHA256
+  `9EAF9B7C60A35BC3D2CC63AFC108B5F2A4272C522F70A17DB311102569E71AE1`，归档
+  `D:\aaaaaavm\yuanguard_hv_b1min_20260815.sys`，字符串（bm b0 spin inject start /
+  v98 apic shadow armed / msv deep cr3 cloned）全部 PRESENT；默认版 SUCCESS。
+- **判据**（同 9.185 B-1min）：
+  - 活过 <5s 窗口（哪怕后续因缺 EOI 时钟停走而 0x101）→ 物理 APIC 访问 = 冻结触发点
+    → (a) 成立 → 投入 B-1full（完整 APIC 虚拟化，含 EOI 写陷阱转发）；
+  - 仍 <5s 硬冻结（无 dump）→ guest 态 ISR 执行本身 = 触发点 → (b) 成立 →
+    选项 B 本 CPU 判死，回到边界。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.187 2026-08-15 B-1min 首次实机无效（0xE2 看门狗在深拷贝阶段提前触发）+ 修复
+
+- **首次实机（B-1min，`9EAF9B7C`）**：用户反馈无响应，重启后转储
+  `081526-10953-01.dmp`（已归档 `D:\aaaaaavm\yghv_bsod_b1min_20260815_1031.dmp`）。
+- **转储分析**：**0xE2 MANUALLY_INITIATED_CRASH**，P1=`0x59475644`（=YuanGuardHV Debug
+  标记），P3=3（stall=3）——**是我们的看门狗（`yghv_resident_watchdog_thread`）触发**，
+  不是平台锁死；核心 0（宿主）活着并 bugcheck。
+- **根因（进度日志实锤）**：日志停在 `os guest cr3 intercept enabled`，**`msv deep cr3
+  cloned` 未出现**——深拷贝整棵页表树在 **3s 看门狗窗口内没完成**（分配成百上千个页表页
+  较慢），而 step202 在创建线程前就把 `g_os_resident_mode=TRUE`，导致看门狗把"深拷贝阶段
+  计数为 0"误判为 guest 停顿 → 3s 后 0xE2。**APIC 影子（`v98 apic shadow armed`）尚未
+  装上、guest 未进入，本次 B-1min 判据无效**。
+- **修复**：step202 不再提前置 `g_os_resident_mode`（spin 线程在深拷贝**之后**、进入
+  guest 前才置），看门狗在深拷贝阶段 `if (!g_os_resident_mode) continue` 跳过。
+- **B-1min-fixed 构建**：SHA256
+  `EA8FEEC4A192EE437C8F2EA1F9AF82C8BC6C25DF6F709680966BC383D3480304`，归档
+  `D:\aaaaaavm\yuanguard_hv_b1min2_20260815.sys`。
+- **待实机复测**（需用户确认）：覆盖 B-1min-fixed → `sc start` → 期望
+  `bm b0 spin inject start → msv deep cr3 cloned → v98 apic shadow armed →
+  os resident spin enter=1` → `resident alive` 递增（存活证据）→ `sc stop` → 恢复
+  稳定版。判据见 9.186。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.188 2026-08-15 决策：先做 BIOS/AGESA 更新（用户选 b，B-1min 复测暂缓）
+
+- **背景**：用户转来其他 AI 的 PVE/QEMU 建议（vcpu 分配/CPU Pinning/Host 饥饿/fTPM/
+  BIOS/AGESA）。逐条核验后结论：**该建议针对 QEMU/KVM 托管 VM，与本项目裸机驱动
+  OS-as-guest 场景不符**；其核心假设"全核→Host 饥饿"被本项目证据直接否定——MSV-1/2
+  只把核心 1 放 guest、其余 11 核均为空闲宿主核，核心 1 仍 0x101（guest 态时钟中断
+  不被服务）；9.149 核数 1→12 均冻结。因此"留 2 线程给 Host"对项目无效。
+- **用户选择 b：先做 BIOS/AGESA 更新再回测**（接受其为可执行、无副作用的稳定性项，
+  虽 errata 1363 官方无修复、概率低）。
+- **硬件/软件现状（已实测）**：
+  - 主板 ASUS **PRIME A320M-K**（AM4/A320），当前 BIOS **6042（2022-04-28）**；
+  - CPU Ryzen 5 5500（Cezanne/Zen3 6C12T）；OS Win10 Pro for Workstations 19045；
+  - **BitLocker 未启用**（C:/D: FullyDecrypted，ProtectionStatus Off）→ 升级 fTPM
+    无恢复密钥备份需求；fTPM 已启用（TpmEnabled/Activated）。
+- **web 检索（2026-08-15）**：PRIME A320M-K 较新 BIOS 有 **6251**（2025-08-14，
+  AGESA ComboV2 更新）与 **1168.27.50.919**（2025-12-31，AGESA ComboV2PI 1.2.0.B，
+  部分源标注面向 Ryzen 5000 G-Series）——均晚于当前 6042。用户需在 ASUS 官方支持页
+  确认适用于 Ryzen 5 5500 的最新正式版后下载（EZ Flash 3 USB 升级）。
+- **升级后动作**：BIOS 确认 SVM Mode=Enabled → 稳定基线回归（默认版 `70888311`）
+  → 再测 B-1min-fixed（`EA8FEEC4`）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.189 2026-08-15 BIOS 升级后回归 PASS + B-1min-fixed 复测（0x101，但硬冻结消除）
+
+- **BIOS 升级完成（用户操作）**：升级后 SVM 曾被重置为关（`VirtualizationFirmwareEnabled
+  =False`），用户重新开启 SVM Mode + 重启后恢复（=True）；12 逻辑核。
+- **稳定基线回归（当前 HEAD 默认版 `72A03675`，因 C 盘旧稳定版 `70888311` 不支持多目标
+  客户端命令 GET_TARGETS，改用当前默认版）**：`sc start` RUNNING、自测全过；`state`
+  active=1/2 页、`list-targets` returned=1、**`selftest` PASS**（set-target/add-page/
+  list-pages/start/写读）、**`exit-test` PASS**（child 槽自动清）。BIOS 更新后无回归。
+- **B-1min-fixed 复测（`EA8FEEC4`）**：用户确认后部署实机加载。**蓝屏 0x101
+  CLOCK_WATCHDOG_TIMEOUT**（11:27:53，转储 `081526-7937-01.dmp`，已归档
+  `D:\aaaaaavm\yghv_bsod_b1min2_20260815_1127.dmp`），Arg4=1（核心 1），bucket
+  `CLOCK_WATCHDOG_TIMEOUT_INVALID_CONTEXT`。
+- **进度日志（本次走得更远）**：`bm b0 spin inject start → msv deep cr3 cloned=
+  0x211c9000 → os guest cr3 cloned to=0x211c9000 → **v98 apic shadow armed=0xc7d2d000**
+  → os resident spin enter=1`——**深拷贝完成、APIC 影子装上、guest 真正进入**（上轮 9.187
+  看门狗时序修复生效）。
+- **关键判定（与 B-0 对比）**：
+  | 形态 | 结果 |
+  |---|---|
+  | B-0（spin+注入，**无** APIC 影子） | **整机硬冻结**（无 dump，errata 1363 物理 APIC 访问） |
+  | B-1min-fixed（spin+注入+**APIC 影子**） | **0x101 可诊断**（dump 捕获，核心 1 时钟未服务） |
+  - **APIC 影子消除了硬冻结** → 支持"guest 态物理 APIC 访问 = 硬冻结触发点"（errata 1363）；
+    guest 态 ISR 执行本身未冻结（否则 B-1min 也会硬冻结）。
+  - 剩余 0x101 = **时钟中断没被持续服务**——最可能根因：**EOI 未转发**（B-1min 有意不
+    转发），真实 APIC 的 timer ISR 保持置位 → timer 不再重发 → guest 时钟停走 →
+    Windows 时钟看门狗 0x101。
+- **B-1full 提案（待用户决定）**：在 B-1min 基线上把 APIC 虚拟化补完——APIC MMIO 页
+  **写陷阱（NPT 去 W）+ NPF 指令解码**，模拟并转发 **EOI/TPR/ICR/LVTT/TMICT/TDCR** 到
+  真实 APIC（EOI 转发是关键：让真实 timer 持续重发）。若存活 → 完整 APIC 虚拟化是路径，
+  阻塞 OS-as-guest 有戏；若仍 0x101/冻结 → guest 态中断处理仍是墙。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.190 2026-08-15 B-1full 实现（APIC MMIO 写陷阱 + EOI/TPR/ICR/timer 转发，待实机）
+
+- **实现（用户确认 B-1full）**：
+  - `main.c` `yghv_v98_apic_shadow_apply`：`npt_map_page(0xFEE00000→影子)` flags 改为
+    `(NPT_4K_PAGE_FLAGS & ~NPT_PERM_WRITABLE)|(1<<4)|(1<<63)`——**APIC 页写保护**
+    （present+可读、清 W），guest 写 0xFEE00000+offset → NPF；读仍走影子 RAM。
+  - `vmexit.c` 新增 `yghv_apic_mmio_npf(vcpu)`：从 Decode-Assist 指令字节解码
+    `mov [disp32], r32`（0x89 /r，REX.B 支持 r8-r15）与 `mov [m32], imm32`（0xC7 /0），
+    offset=disp32-0xFEE00000；按寄存器处理并转发真实 APIC：**EOI→写真实 APIC EOI**
+    （关键：让 LAPIC timer 持续重发）、TPR/ICRL/ICRH/LVTT/TMICT/TDCR→更新影子+转发、
+    LDR/DFR/SPIV/ESR→转发、其它→仅存影子；成功返回 0（调用方 svm_finish_exit 推进 RIP），
+    解码失败 LOG+返回未处理。
+  - NPF 分支顶部接入：GPA 页==0xFEE00000 且 `g_v98_apic_shadow` → 走 `yghv_apic_mmio_npf`，
+    处理成功即推进 RIP，**不注入 #PF**。
+  - 新增 `g_v98_apic_mmio_count`（内存计数，VMEXIT 路径零文件写），step202 完成时（宿主
+    上下文）`b0 apic mmio count` 落盘。
+  - `yghv_v98_apic_scan_forward`（值比较转发）保留兜底（写已由 NPF 处理，读无 NPF）。
+- **构建**：B-1full 门控版（`YGHV_BAREMETAL_STEP=202`）SUCCESS，SHA256
+  `0464D52DC4A3BDFF5C2AE2A16A5E854443C6BD31C4FA39AF121B5D1898E560DB`，归档
+  `D:\aaaaaavm\yuanguard_hv_b1full_20260815.sys`，字符串（v98 apic shadow armed /
+  APIC MMIO decode failed / b0 apic mmio count）全部 PRESENT；默认版 SUCCESS。
+- **判据**：存活 ≥30-60s（`resident alive` 递增、无 0x101）→ 完整 APIC 虚拟化是路径，
+  阻塞 OS-as-guest 有戏（下一步把 B-1full 接到阻塞 delay 形态验证调度器）；仍 0x101/
+  冻结 → guest 态中断处理仍是墙，选项 B 本 CPU 判死。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.191 2026-08-15 B-1full 实机：仍 0x101 —— 完整 APIC 虚拟化无法解锁 guest 态时钟服务
+
+- **执行**：用户确认后部署 B-1full（`0464D52D`）实机加载。
+- **结果**：**仍 0x101 CLOCK_WATCHDOG_TIMEOUT**（11:40:11，转储
+  `081526-8765-01.dmp`，已归档 `D:\aaaaaavm\yghv_bsod_b1full_20260815_1140.dmp`），
+  Arg4=1（核心 1），bucket `CLOCK_WATCHDOG_TIMEOUT_INVALID_CONTEXT`。
+- **进度日志**：与 B-1min-fixed 相同（`msv deep cr3 cloned → v98 apic shadow armed →
+  os resident spin enter=1`，之后 0x101）。
+- **转储细节**：核心 1 **非空闲**（CurrentThread=`ffffb20816c150c0` ≠ IdleThread，与 MSV
+  的空闲态不同）——guest 在执行某系统线程时 0x101；mini dump 无法进一步定位 ISR 内部。
+- **VMCB 偏移复核**：exitintinfo=+0x88、event_injection=+0xA8 均正确（vmcb.h static_assert
+  验证），**注入机制结构无误**——不是注入偏移的驱动 bug。
+- **判定（关键）**：
+  - B-1full 已把 APIC 完整虚拟化（MMIO 写陷阱 + EOI/TPR/ICR/timer 转发真实 APIC），
+    **0x101 仍复现** → 时钟不被服务的根因**不是 APIC/timer 机制**（已虚拟化），而是
+    **guest 态对注入中断的处理/ISR 执行本身**——ISR 必须在 guest 态跑，任何 APIC 虚拟化
+    都无法绕过。
+  - B 路线实验结果汇总：B-0（无影子）=硬冻结；B-1min（RAM 影子）=0x101；B-1full
+    （写陷阱+EOI 转发）=0x101。**APIC 影子消除了硬冻结（证实 errata 1363 物理 APIC 访问
+    是硬冻结触发点），但无法让 guest 在 guest 态正常服务时钟中断。**
+- **结论**：**选项 B（APIC 虚拟化）已真正实现并实测，在本 CPU 上无法解锁 OS-as-guest**。
+  剩余阻塞在 guest 态中断/ISR 执行路径（errata 1363 类，官方无修复），非 hypervisor 软件
+  可修。
+- **遗留未决**：注入中断是"没送达 guest"还是"送达但 ISR 未完成"（mini dump 无法区分）——
+  区分需额外诊断构建（计数 INTR 退出/注入/guest RIP，另一次重启），但**不改变战略结论**
+  （无论哪个，guest 态时钟服务在本 CPU 都失败）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.192 2026-08-15 D1：NPF 日志诊断（对"外部 AI 的 NPT 权限假说"的判别测试）
+
+- **背景**：用户转来另一 AI 的参考分析，主张"不是硬件墙、根因在共享 CR3 下 NPT 对
+  ISR 路径页面权限不完整（NPF 卡住中断投递）"，并给出实验 1（NPT 全权限）/2（NPF 日志）/
+  3（关键页预锁定）/4（关 NPT）。
+- **逐条核验后的更正**：
+  - **误读 1**："独立 CR3 稳定 5 分钟 = guest 态 ISR 硬件可行"不成立——9.152 合成常驻是
+    纯心跳 guest 且**中断全在宿主态服务（INTR/NMI 拦截+host ISR），从未在 guest 态执行
+    ISR**；B 系列才是首次真正在 guest 态处理注入中断的实验。
+  - **误读 2**："B 系列是共享 CR3"不成立——B-0/B-1min/B-1full 全用 `g_msv_test=TRUE`
+    → **深拷贝独立 CR3**（`msv deep cr3 cloned` 日志可证）。
+  - **实验 1（NPT 全权限）已天然满足**：NPT 为 `MmGetPhysicalMemoryRanges` 全内存
+    identity 映射、全 RW 无 NX（9.49 起），IDT/ISR/栈/页表页在 NPT 中本就完整 RW；且
+    B 系列在独立 CR3 下实测仍 0x101。
+  - **实验 2（NPF 日志）值得做**——决定性地回答"0x101 前 guest 是否有 NPF"：
+    有大量 NPF（GPA 指向 IDT/ISR/栈/页表区）→ NPT 权限/映射问题 → 可修；零 NPF →
+    guest 未在访存卡住 → NPT 理论证伪，锁定"注入没送达 / ISR 逻辑卡住"。
+  - GIF/clean bits 两点已复核：trampoline 分发期 GIF=0（9.57 设计），VMRUN 前
+    vmcb_clean_bits=0（v94），均已处理。
+- **D1 实现**：`main.c` 新增 `g_npf_count/g_last_npf_gpa/g_last_npf_err/g_last_npf_rip`
+  + `yghv_b0_diag_thread`（1s 宿主线程，核心 0 安全写文件，打印 npf/gpa/err/rip/
+  apic mmio/exits）；`vmexit.c` NPF 分支顶部计数+记录现场（内存，VMEXIT 路径零文件写）；
+  step202 创建/关闭 diag 线程并打印最终 npf 计数。
+- **构建**：D1 门控版（`YGHV_BAREMETAL_STEP=202`）SUCCESS，SHA256
+  `DE6881E9BF4929973E928D4E0354D911AB9B8EB21EECD479928899757869AB83`，归档
+  `D:\aaaaaavm\yuanguard_hv_d1_npfdiag_20260815.sys`，字符串 PRESENT；默认版 SUCCESS。
+- **判据**：`b0 diag npf` 计数若增长且 GPA 指向 ISR/IDT/栈/页表区 → NPT 假说成立、可修；
+  若 M=0 → NPT 假说证伪（guest 未访存卡住），锁定注入/ISR 逻辑。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.193 2026-08-15 D1/D1b/D1c/D2 诊断系列：0x101 <10ms 崩，轮询抓不到；深拷贝竞态 0x50
+
+- **D1（1s diag，`DE6881E9`）**：0x101；首个 diag tick（1s，深拷贝阶段）全零，guest 进入后
+  <1s 崩，下一条 diag 未及写。
+- **D1b（100ms diag，`AF8DC542`）**：0x101；抓到 6+ 个 100ms tick（均深拷贝阶段全零），
+  guest 进入后 <100ms 崩。**确认深拷贝需 600ms+**。
+- **D1c（10ms diag，`303FDEC9`）**：**0x50 PAGE_FAULT，崩在 `yuanguard_hv+0x3074`（深拷贝
+  遍历活页表读无效地址 `ffffdd81042c5000`）**——深拷贝 + 10ms 高频写盘（I/O 分配内存改
+  页表）竞态 → 读到半更新页表项。**深拷贝本身是慢(600ms+)+带竞态的驱动缺陷**。
+- **D2（浅拷贝快 setup，`38AF3937`）**：0x101；浅拷贝后 setup 飞快（日志无 diag 行），
+  guest 进入后 **<10ms 崩**（0x101，16 tick）。**任何轮询都抓不到进入后数据**。
+- **汇总（对 NPT 权限假说的判别）**：
+  - B-1min/B-1full/D1/D2 全用**独立 CR3（深/浅拷贝）+ 全 RW identity NPT**（无权限限制），
+    guest 进入后 **<10ms 0x101**（时钟不被服务）；
+  - **未观测到 NPF**（diag 从未抓到进入后数据，无法证实/证伪 NPF，但 NPT 本就是全 RW，
+    权限假说在独立 CR3+全 RW NPT 下不成立）；
+  - **0x101 太快（<10ms），轮询式诊断（10ms/100ms/1s）均无法捕获**进入后现场。
+- **结论（暂定）**：只要 guest 必须处理注入中断（B/D 系列），就在 <10ms 内 0x101——指向
+  guest 态 ISR 执行路径本身（errata 1363 类）。但"guest 能否处理**单个**受控注入中断"
+  这一最后一问仍未观察（0x101 抢在轮询前）。
+- **D3 提案（待用户决定，可观察的最终判别）**：在 **step20 稳定基线（host ISR，guest 不
+  收中断，机器不崩）** 上，以受控速率（如每 100ms）向 guest **注入单个受控中断**，host
+  ISR 继续服务真实时钟 → **机器存活，轮询可观察**：
+  - guest 能处理受控注入中断（存活、可轮询）→ guest 态 ISR 执行可用 → B 的 0x101 是
+    "时钟全量注入速率/特定向量"问题 → 可修 → 重大突破；
+  - guest 在首个受控注入中断即崩 → guest 态 ISR 执行是墙（errata 1363 类）→ 选项 B 定论。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.194 2026-08-15 D3 实现（host ISR + 受控单中断注入，待实机）
+
+- **实现（用户确认 D3）**：
+  - step202 改为 **D3 配置**：spin guest + INTR/NMI 拦截 + **`g_os_guest_host_isr=TRUE`**
+    （host ISR 服务真实时钟 → 机器存活、可轮询）+ **`g_os_guest_inject_intr=FALSE`**
+    （不洪水注入）；保留浅拷贝快 setup + B-1full APIC 影子 + 10ms diag + alive/watchdog；
+  - 新增 `yghv_b0_injector_thread`（100ms）：每 100ms 把 vcpu1 最近一次拦截中断
+    （exitintinfo，VALID bit31 检查）写入 `event_injection`，下个 VMRUN 注入 guest——
+    受控速率（10 次/秒），host ISR 处理其余；
+  - 修复：先前编辑误删 `yghv_resident_watchdog_thread` 主体，已恢复完整（0xE2 逻辑）；
+    默认版重建验证通过。
+- **构建**：D3 门控版（`YGHV_BAREMETAL_STEP=202`）SUCCESS，SHA256
+  `B7F5A068A97AEFC64FD90F328C093CCCD25A21E00E89C75ACF8DC4A8476E90AB`，归档
+  `D:\aaaaaavm\yuanguard_hv_d3_hostisr_inject_20260815.sys`；默认版 SUCCESS。
+- **判据（决定性，可观察）**：
+  - **guest 能处理受控注入中断**（机器存活、`b0 diag`/`resident alive` 持续、无 0x101）
+    → guest 态 ISR 执行可用 → B 的 0x101 是"全量注入速率/特定向量"问题 → 可修、重大突破；
+  - **guest 在首个受控注入中断即崩**（0x101/冻结，但 host ISR 已让轮询抓到注入前数据）
+    → guest 态 ISR 执行是墙（errata 1363 类）→ 选项 B 定论。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.195 2026-08-15 D3 实机：仍 0x101 <10ms，但被"浅拷贝 CR3 基座不稳定"混淆
+
+- **执行**：用户确认后部署 D3（`B7F5A068`，host ISR + 受控 100ms 单中断注入 + 浅拷贝 +
+  APIC 影子 + 10ms diag）实机加载。
+- **结果**：**仍 0x101**（13:16:32，转储 `081526-9078-01.dmp`，已归档
+  `D:\aaaaaavm\yghv_bsod_d3_20260815_1316.dmp`），Arg4=1（核心 1），同一 bucket。
+  日志：`os resident spin enter=1 → b0 guest entered` 后 <10ms 崩（注入器 100ms 未及
+  触发一次，**注入本身未参与**）。
+- **混淆（关键）**：D3 相对 step20 稳定基线一次改了多变量（浅拷贝 CR3 + APIC 影子 +
+  10ms diag + 注入器）；而**浅拷贝共享宿主下层页表**（9.178 已证浅拷贝对阻塞冻结；D1c
+  0x50 也证明共享页表在负载下有竞态）。因此 **D3 的 0x101 可能是浅拷贝 CR3 基座本身不稳定**
+  （与注入无关），不能据此判定"受控注入导致崩溃"。
+- **结论（对 D3 假设）**：受控注入测试**未干净完成**——需先做**基座控制实验**：
+  - **D3-base（去掉注入器）**：若基座稳定 → 注入器是唯一变量 → 受控注入崩溃即证明
+    guest 态 ISR 执行是墙（干净观察）；若基座也 <10ms 0x101 → 浅拷贝 CR3 是问题 → 需
+    深拷贝 CR3（修 D1c 竞态：深拷贝期间暂停 10ms diag/降 I/O）再做注入测试。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.196 2026-08-15 D3-base 控制实机：基座本身 0x101 <10ms —— 注入不是变量
+
+- **执行**：用户确认后部署 D3-base（`554D6A7A`，shallow CR3 + host ISR + APIC 影子 +
+  10ms diag，**无注入器**）实机加载。
+- **结果**：**仍 0x101 <10ms**（15:03:18，转储 `081526-9437-01.dmp`，已归档
+  `D:\aaaaaavm\yghv_bsod_d3base_20260815_1503.dmp`，Arg4=1，同一 bucket）。
+  日志 `os resident spin enter=1 → b0 guest entered` 后崩。
+- **关键判定**：**控制组（无注入器）也崩** → **基座（shallow CR3 + host ISR + APIC 影子
+  + 10ms diag）本身不稳定**，D3 的 0x101 与注入无关。注入器变量被排除。
+- **B/D 证据重新归位**：
+  - **B-1min/B-1full（深拷贝 CR3，无 diag，全量时钟注入）**：0x101 —— 深拷贝独立页表
+    （不共享宿主表）+ 无 diag 混淆，是"guest 无法处理注入时钟"的最干净证据；
+  - **D3-base（浅拷贝 + host ISR，无注入）**：0x101 —— **浅拷贝共享宿主下层页表 + 宿主
+    I/O 改页表 → guest 走不一致页表 → 核心 1 锁死 → 0x101**（与 9.178 浅拷贝冻结、D1c
+    0x50 同类，属 CR3 页表问题，非注入）；
+  - 因此 D2/D3/D3-base（浅拷贝系）的 0x101 是**浅拷贝 CR3 基座问题**，不能作为
+    "guest 态 ISR 执行"证据；B-1min/B-1full（深拷贝系）才是。
+- **未决（受控注入最后一步）**：需**稳定基座 + 受控注入**才能干净回答"guest 能否处理单个
+  注入中断"。稳定基座 = 深拷贝 CR3 + host ISR（9.152 证 12 核 5 分钟稳定），但深拷贝
+  慢(600ms+)+竞态（D1c 0x50）需先修（深拷贝期间暂停 10ms diag）。工程+多轮重启成本高。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.197 2026-08-15 D4-base 实机：深拷贝+host ISR+APIC 影子基座也 0x101 —— 受控注入测试被阻断
+
+- **执行**：用户选 A（修深拷贝竞态 + 稳定基座 + 受控注入）。实现：`g_b0_cloning` 标志
+  使 10ms diag 在深拷贝期间暂停写盘（修 D1c 0x50 竞态）；step202 恢复 `g_msv_test=TRUE`
+  深拷贝 + host ISR + APIC 影子；注入器仍 `g_b0_inject=FALSE`（D4-base 控制）。
+- **构建**：D4-base SHA256 `BB955FA9E6AF691D601709DF931DB4911F07C677FC0B9B395FAA7616A494B825`，
+  归档 `D:\aaaaaavm\yuanguard_hv_d4base_deep_20260815.sys`。
+- **实机结果**：**仍 0x101 <10ms**（15:16:40，转储 `081526-9750-01.dmp`，已归档
+  `D:\aaaaaavm\yghv_bsod_d4base_20260815_1516.dmp`，Arg4=1）。日志：`msv deep cr3
+  cloned → v98 apic shadow armed → os resident spin enter=1 → b0 guest entered` 后崩。
+  **深拷贝竞态已修复（无 0x50）**，但基座仍 0x101。
+- **关键判定（补全拼图）**：
+  - 9.152 的稳定配置用的是 **yghv_build_guest_cr3（合成 resident 的最小页表）**，而
+    OS-as-guest 路径用的是**克隆整张宿主页表（深/浅）**——两者 CR3 构造不同；
+  - **深拷贝全量页表 + host ISR + APIC 影子（无注入）= 0x101** → "稳定基座"在 OS-as-guest
+    路径**不存在**（只有合成最小页表基座稳定，而它不是真 OS-as-guest）；
+  - 受控注入测试**必须**有完整映射的基座（IDT/ISR/栈需映射才能处理注入中断）→ 该基座
+    本身不稳定 → **受控注入测试在本机无法进行**（无稳定基座可注入）。
+- **最终结论（OS-as-guest 本机定论）**：
+  - 唯一稳定形态 = 合成最小页表心跳 guest（9.152），**从不运行真实 Windows 内核代码**
+    （不跑调度器/ISR）；
+  - 任何让 guest 运行真实 Windows 内核路径（阻塞/MSV、注入/B、APIC 影子/D4、浅拷贝/
+    D2/D3、全量深拷贝/D4）的尝试都在 <10s 内 0x101 或硬冻结；
+  - 判定：**本机（Ryzen 5 5500）无法运行 OS-as-guest（真实 Windows 在 guest 态执行
+    调度器/中断），平台级限制（errata 1363 类），非驱动逻辑可修**——经完整实验矩阵
+    （9.84-9.197，含外部 AI 的 NPT 权限假说判别：全 RW NPT 下仍失败）确认。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.198 2026-08-15 OS-as-guest 完整总结文档 + 收尾状态
+
+- **新增 `docs/YGHV_OS_AS_GUEST_SUMMARY_20260815.md`**：OS-as-guest 研究线**完整横向总结**
+  （9.84-9.197 全部路径、问题、判别、结论、归档清单、换平台重启条件）。
+- **工作区状态**：`main.c`、`vmexit.c`（B/D 系列：step200/202 分发、深/浅拷贝、APIC
+  影子/写陷阱、NPF 诊断、受控注入、clone 竞态修复）+ `docs/YUANMOD_HANDOFF_CURRENT.md`
+  （9.180-9.198）+ 新总结文档，均为未提交改动；HEAD `edf42ce`。
+- **机器状态**：C 盘稳定默认版 `70888311`，服务 STOPPED，机器安全。
+- **待定**：是否将 B/D 系列代码与文档提交（step200/202 为门控实验，默认构建不激活）。
+- 提交：本记录。
+
+### 9.199 2026-08-15 提交 + 新窗口提示词更新
+
+- **提交**：B/D 系列代码 + 文档（main.c / vmexit.c / HANDOFF 9.180-9.198 / 新总结文档）
+  已提交为 `7f19683`（+964 行）；工作区干净；bin 已重建当前 HEAD 默认版
+  `8B59430C...`（构建 SUCCESS）。
+- **新增 `docs/YGHV_OS_AS_GUEST_SUMMARY_20260815.md`**：OS-as-Guest 完整横向总结。
+- **更新 `docs/YUANMOD_NEXT_WINDOW_PROMPT.md`**：完整重写为 9.198 状态（协作铁律、当前
+  状态、关键结论、本机雷区、归档、下一步、常用命令、文档索引）。
+- **状态**：C 盘稳定默认版 `70888311`，服务 STOPPED，机器安全；工作区干净，HEAD
+  `7f19683`（NEXT_WINDOW_PROMPT 更新未提交，待下次一并提交）。
+- 提交：本记录。
+
+### 9.200 2026-08-15 用户决策：VM + KD 重新开启全核常驻路线（第一步）
+
+- **背景**：用户希望用 VM + kd 调试继续研究全核常驻（OS-as-guest）路线，理由：
+  VMware 是软件 L0，guest 态执行由 VMware 模拟调度，可能绕开本机裸机 errata 1363
+  类平台限制；且 VM 里冻结最多是 VM 冻结，宿主安全，配合 kd 可反复实验。
+- **环境核实**（只读）：
+  - SVM/NPT 开启（`VirtualizationFirmwareEnabled=True`），HypervisorPresent=False，裸机。
+  - yuanguard 服务 STOPPED；C 盘稳定版 `70888311`（9.112 旧版，无多目标命令）。
+  - VMware Workstation 17.6.4 已装；kd.exe 在 Windows Kits Debuggers。
+  - 调试 VM `C:\Users\Administrator\Documents\Virtual Machines\Windows 10 x64\
+    Windows 10 x64.vmx` 完整可用：官方 Win10 Pro 19045.2965，`vhv.enable=TRUE`，
+    numvcpus=4、memsize=8192，serial0 命名管道 `\\.\pipe\yuanhv_debug`（server,
+    startConnected=TRUE），共享目录 `D:\aaaaaavm` 挂载为 `aaaaaavm`。
+- **历史纠错（重要）**：此前提示词把 "VMware 17.6.4 启动任何 VM 硬卡死" 标为
+  9.85-9.88——**编号有误**。9.85-9.88 实际是云服务器 KDNET 调试（Realtek RTL8168
+  硬件级不支持 KDNET）记录。真实 VMware 冻结是 8.1-8.5 节（2026-08-09/10，精简镜像
+  "不忘初心" + 调试管道组合），9.4 官方镜像重装 VM 后该 VM 一直稳定，9.11-9.22 在
+  VM 里把 VMRUN/VMMCALL/NPT/保护/hook 全链路验证通过。
+- **VM 冻结前科（9.43，2026-08-11）**：v56/v57 在 VM 里跑多核心跳回归时 "VM 仍整机
+  冻结"；但该结论在 v58 诊断刷盘副作用（ZwFlushBuffersFile 进常驻热路径 → I/O 风暴
+  死锁）未清除时得出；v60 清除后实机稳定，**VM 未用干净版复测**。
+- **OS-as-guest 从未在 VM 里试过**：9.44 之后全转实机，9.197 本机定论是裸机平台限制。
+- **用户确认的第一步**（本会话问答确认）：
+  1. 构建门控版 `YGHV_BAREMETAL_STEP=11`（有界 2 核心跳 + INTR/NMI/SHUTDOWN 拦截，
+     与 9.43 冻结形态对齐；wait_all_stopped 自动退出，不常驻，风险低）。
+  2. 复制到共享目录 `D:\aaaaaavm\`（VM 内 `aaaaaavm`）。
+  3. 用户 GUI 启动 VM；我连 kd（run_kd.bat / kd_ctl.ps1）。
+  4. VM 内加载 step11 跑有界心跳回归；通过 = VM 基座可用，冻结 = 分析冻结点。
+- **已确认**：构建覆盖 `bin\yuanguard_hv.sys`（当前 HEAD 默认版 8B59430C），C 盘稳定版
+  `70888311` 不受影响；本机不承载持续 VMRUN 常驻负载，VM 内实验。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.201 2026-08-15 VM 路线第一步+第二步实机结果：VM 基座可用 + OS-as-guest 有界试点成功（突破）
+
+- **执行链**（用户 GUI 启动 VM → kd 管道先连再 reset VM 才能激活串口 → VM 内 sc 加载门控版）：
+  1. **KD 串口关键教训**：serial0 是 pipe **server** 端，必须先让 kd 客户端连上
+     `\\.\pipe\yuanhv_debug` **再启动/重启 VM**，串口后端才就绪、guest 才枚举 COM1；
+     否则 guest 无 COM1、kdcom 不激活、kd 一直 Waiting to reconnect。本次复现并解决。
+  2. **step11（有界 2 核心跳 + INTR/NMI/SHUTDOWN 拦截）**：VM 内加载成功，服务
+     RUNNING，`WIN32_EXIT_CODE 0`。kd 日志：`r1 unit: PASS`、`NPT enabled for 2
+     cores: pml4=0xbf7a2000`、`heartbeat limit reached, stopping resident loop`
+     （10000 次心跳跑满正常停止）。CPUID 8000000A：`NPT=1 FLUSHBYASID=1`（VMware
+     嵌套下 NPT/FLUSHBYASID 均暴露）。**9.43 的 VM 多核心跳冻结前科未复现** → VM
+     基座可用（v60 后干净版首次 VM 复测通过）。
+  3. **step12（单核 core1 有界 OS guest：guest 内 5000 次 CPUID/RDTSC + 60s 超时）**：
+     VM 内加载成功，服务 RUNNING，`WIN32_EXIT_CODE 0`（STATUS_SUCCESS，非超时）。
+     guest `C:\Windows\yghv_progress.log` 完整链：`bm os guest start → tss
+     isolated=0xbf7a6000 → cr3 intercept enabled → cloned cr3=0xbf794000 → thread
+     enter=1 → host done=1 → **os guest counter=0x1388(=5000)** → bm os guest done
+     → bm done`。**真实 Windows 内核代码在 guest 态完整执行 5000 次 CPUID/RDTSC**。
+- **重大结论**：裸机 OS-as-guest step12 实机 0x7E/硬冻结（9.44-9.45），**VM 里成功**。
+  → 证实用户核心假设：**VMware 软件 L0 绕开了本机裸机 errata 1363 类平台限制**，
+  VM 是 OS-as-guest/全核常驻研究的可用平台（宿主安全，冻结最多是 VM 冻结）。
+- **环境说明**：kd 当前保持连接（PID 6024，kd_auto.log 记录 YGHV DbgPrint）。step12
+  驱动已加载于 VM（服务 RUNNING）。共享目录根 `D:\aaaaaavm\yuanguard_hv.sys` 被 VM
+  共享句柄占用无法覆盖，改用带日期命名 `yuanguard_hv_step1X_20260815.sys`。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 内 step12 服务 RUNNING
+  （待卸载/继续）。
+- 提交：本记录。
+
+### 9.202 2026-08-15 step20 常驻在 VM 里复测 PASS（自旋常驻 + INTR 拦截 + host ISR）
+
+- **执行**：卸载 step12 → 构建 `YGHV_BAREMETAL_STEP=20`（SHA256
+  `2cb62bc49310511186f00d5d2c9fcd8a72867459bad81ac2842f20bd72e20d5c`，归档
+  `D:\aaaaaavm\yuanguard_hv_step20_20260815.sys`）→ VM 内创建服务加载。
+- **结果（完整 PASS）**：
+  - `sc start` → `STATE 4 RUNNING, WIN32_EXIT_CODE 0`；
+  - guest 进度日志：`bm os resident spin host-isr start → tss isolated=0xbf7a8000
+    → cr3 intercept enabled → cloned cr3=0xbf796000 → os resident spin enter=1
+    → bm os resident spin host-isr running → bm done`；
+  - **常驻稳定**：`resident alive` 从 `0x5` 每 5 秒递增到 `0x28`（40 秒持续运行，
+    无冻结）；
+  - **干净卸载**：`sc stop` → `STATE 1 STOPPED, WIN32_EXIT_CODE 0`（无 0xCE/冻结），
+    `sc query` 复核 STOPPED/0。
+- **结论**：自旋常驻 + INTR 拦截 + host ISR（裸机唯一 PASS 形态）在 VM 里复测
+  PASS——VM 常驻基线建立，且验证无宿主风险。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 内 step20 已卸载。
+- 提交：本记录。
+
+### 9.203 2026-08-15 step14 全核有界 OS guest 在 VM 里 PASS（多核并发进入 guest 态）
+
+- **执行**：构建 `YGHV_BAREMETAL_STEP=14`（SHA256
+  `c128ce2cbe17a4cef9d9bcdadccf3550fd066721eae954933c48487f5ac01f7d`，归档
+  `D:\aaaaaavm\yuanguard_hv_step14_20260815.sys`）→ VM 内加载（先 `sc delete` 清理
+  step20 残留服务再 create）。
+- **结果（完整 PASS）**：`sc start` → RUNNING/WIN32_EXIT_CODE 0；guest 进度日志：
+  `bm os guest all start → 两核均 tss isolated/cr3 intercept/cloned cr3/thread
+  enter → 两核 host done=1/0 → 两核 os guest exits=0x2710(=10000) → os guest
+  counter=0x2710 → bm os guest all done → bm done`。kd：`NPT enabled for 2 cores`
+  （VM 内驱动检测 active processors=2）。
+- **结论**：多核（全核）同时进入 guest 态执行 CPUID/RDTSC 有界跑完，VM 里稳定；
+  比 step12 单核更进一步。渐进路线继续。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 内 step14 已加载
+  （服务 RUNNING，待卸载）。
+- 提交：本记录。
+
+### 9.204 2026-08-15 step16 全核 seamless OS guest 在 VM 里 PASS（无缝上下文延续）
+
+- **执行**：构建 `YGHV_BAREMETAL_STEP=16`（SHA256
+  `b96af48f9551d58975b12b4fbccac361657c36133a9792c4eaf131ca10fab2cd`，归档
+  `D:\aaaaaavm\yuanguard_hv_step16_20260815.sys`）→ VM 内加载（step14 服务已卸载）。
+- **结果（完整 PASS）**：`sc start` → RUNNING/WIN32_EXIT_CODE 0；guest 进度日志：
+  `bm os seamless all start → 两核均 tss isolated/cr3 intercept/cloned cr3/
+  os seamless enter=1/0 → 两核 host done=1/0 → 两核 os seamless exits=0x2710
+  (=10000) → os guest counter=0x2710 → bm os seamless all done → bm done`。
+  guest 用 `svm_os_seamless_cont`（无缝延续上下文）执行。
+- **结论**：seamless 形态（上下文延续）在 VM 里全核稳定，渐进路线 step12/14/16
+  全部 PASS。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 内 step16 已加载
+  （服务 RUNNING，待卸载）。
+- 提交：本记录。
+
+### 9.205 2026-08-15 step17 阻塞常驻在 VM 里硬冻结：NPF 捕获 guest 态物理 APIC 访问（决定性证据）
+
+- **执行**：构建 `YGHV_BAREMETAL_STEP=17`（阻塞常驻，guest 用 `svm_os_seamless_cont`
+  延续执行真实 Windows 上下文，SHA256 `92373a70aee3aeb71a24eaa7d87aa96e80dc6e6128
+  2f24e3266aaaf3d2027480`，归档 `D:\aaaaaavm\yuanguard_hv_step17_20260815.sys`）。
+- **结果**：VM 内 `sc start` 执行时 **VM 整机卡死**（guest 无响应，宿主正常；
+  用户报告"虚拟机卡住了"，已用 vmrun reset 重启 VM）。
+- **决定性诊断（kd 冻结前捕获 NPF early）**：
+  - `NPF early: exits=2 GPA=0xfee000b0 info1=0x100000006`（fetch+write）
+  - `NPF early: exits=13 GPA=0xfee00300 info1=0x100000004`（write）
+  - `NPF early: exits=18 GPA=0xfee00300 info1=0x100000004`（write）
+  - `NPF early: exits=20 GPA=0xfee00300 info1=0x100000004`（write）
+  - **GPA=0xfee000b0 / 0xfee00300 均为 xAPIC 地址空间（FEE00000-FEEFFFFF）**，
+    write 访问。→ **guest 态物理 APIC 访问触发 NPF → 硬冻结**，与裸机 9.189 结论
+    一致（errata 1363：guest 态物理 APIC 访问 = 硬冻结触发点）。
+- **意义**：VM 里 step17 冻结根因与裸机**同一堵 APIC 墙**——VMware 软件 L0 绕开了
+  "真实 Windows 代码在 guest 态执行"本身，但 **guest 态物理 APIC 访问仍是冻结点**。
+  裸机 B-1min（v98 APIC 影子）把硬冻结变成可诊断 0x101（9.189）→ **VM 里应复测
+  step98（APIC 影子）**，看能否同样消除硬冻结。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 vmrun reset 重启
+  进桌面；kd 进程存活（PID 6024），VM 重启后需重新握手。
+- 提交：本记录。
+
+### 9.206 2026-08-15 step98（APIC 影子 + 阻塞常驻）在 VM 里硬冻结：npt_map_page 对 APIC 失败
+
+- **执行**：构建 `YGHV_BAREMETAL_STEP=98`（`g_v98_apic_shadow=TRUE` + step23 阻塞常驻
+  基座，SHA256 `ef430ee13de4c0a78d2478cd218516f3a855647d86f8fbe0be9c33b28ed90d00`，
+  归档 `D:\aaaaaavm\yuanguard_hv_step98_20260815.sys`）→ VM 内加载（kd 已先持管道
+  再 reset VM 成功重握手，Connected count=2，新内核基址 0xfffff801`6e200000）。
+- **结果**：VM 内 `sc start` 执行时**再次整机卡死**（用户报告"执行加载卡住"，已
+  vmrun reset 重启）。
+- **根因（kd 冻结前捕获）**：最后一条 `[YGHV][E] v98: npt_map_page failed`。
+  - `yghv_v98_apic_shadow_apply` 调 `npt_map_page(&g_npt, 0xFEE00000ULL, shadow_pa,
+    ...)` 返回非 STATUS_SUCCESS；
+  - 裸机 B-1min（9.189）该调用成功（`v98 apic shadow armed=0xc7d2d000`），VM 里失败
+    → **VMware 嵌套下 NPT 无法重映射 0xFEE00000 xAPIC 页**（与"VMware 嵌套不能剔除
+    NPT 私有页"限制一致）；
+  - APIC 影子未装上 → guest 态物理 APIC 访问依旧硬冻结（同 step17，无 NPF 新日志
+    即卡在 APIC 访问路径）。
+- **VM 路线阶段性负面结论**：VMware 软件 L0 能绕开"真实 Windows 代码在 guest 态
+  执行"（step12/14/16 PASS），但 **guest 态物理 APIC 访问仍是硬冻结点**，且
+  **VMware 嵌套下 APIC 影子（裸机 B-1min 解法）无法部署** → VM 里阻塞常驻同样卡在
+  errata 1363 类 APIC 墙。VM 与裸机结论收敛：**APIC 虚拟化/影子是唯一出路**，需在
+  支持 APIC MMIO 重映射的平台（KVM/真实硬件）验证。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启进桌面，kd 已
+  重握手（PID 11148）。
+- 提交：本记录。
+
+### 9.207 2026-08-15 v98fix 生效 + 诊断：Decode-Assist 正常，卡点=解码器只支持 [disp32] 寻址
+
+- **v98fix（main.c）**：`yghv_v98_apic_shadow_apply` 在 `npt_map_page` 前补
+  `npt_identity_map_range(&g_npt, 0xFEE00000, 0xFEE00000+HV_PAGE_SIZE)`。备份
+  `D:\aaaaaavm\main.c.bak-20260815-v98fix`。**修复生效**：VM 里不再报
+  `v98: npt_map_page failed`，APIC 影子装上，guest APIC 访问被 NPT 捕获
+  （GPA=0xfee00300/0xfee00310）。
+- **新卡点 + 诊断（vmexit.c 解码失败日志加 nf/ib 打印，SHA256
+  `42fd489e08d1d6c3956f79c7824980b4b9d3d891450f1f934bc5e591a82dc3e3`，归档
+  `D:\aaaaaavm\yuanguard_hv_step98diag_20260815.sys`）**：
+  - `APIC MMIO decode failed RIP=... GPA=0xfee00300 nf=15
+    ib=89 90 00 03 00 00 c3 ...` → 89 90 00 03 00 00 = `mov [rax+0x300], ecx`
+  - `GPA=0xfee00310 nf=15 ib=89 88 10 03 00 00 48 8b 05 ...` → `mov [rax+0x310], ecx`
+  - **`nf=15`（byte_fetched）→ Decode-Assist 填充完全正常（非 VMware 限制）**；
+  - **解码器 bug**：`yghv_apic_mmio_npf` line 386 强制 `rm!=5 || mod!=0`
+    （只支持 `[disp32]` 裸寻址），而 Windows APIC 写用 **`[rax+disp32]` 基址寻址**
+    （mod=2, rm=0）→ 被拒 → 解码失败 → 无法推进 RIP → VM 卡住。
+- **修复方向（明确）**：放宽寻址检查（GPA 已由 exitinfo2 提供，无需从指令解码
+  地址），`89 /r` value 从 reg 字段对应寄存器取，`next_rip` 推进 RIP。这是纯解码器
+  增强，不涉平台限制。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 vmrun reset 重启
+  进桌面，kd 需重握手。
+- 提交：本记录。
+
+### 9.208 2026-08-15 解码器修复生效 + step98 阻塞常驻仍硬冻结：kd 无法打断（VM 与裸机收敛）
+
+- **解码器修复（vmexit.c `yghv_apic_mmio_npf`）**：放宽寻址检查——不再要求
+  `rm!=5||mod!=0`（[disp32] 裸寻址），GPA offset 直接取 `exitinfo2 & 0xFFF`，
+  `89 /r` value 从 reg 字段对应寄存器取，`C7 /0` imm32 用 `next_rip-rip` 定位
+  （Decode-Assist 已证填充正常，nf=15）。备份 `D:\aaaaaavm\main.c.bak-20260815-v98fix`。
+  构建 step98 含修复 SHA256 `71b6186859bea64ff57451b2b4ad100ff936199afa66bb6aac7d1e573d7783ca`
+  （归档 `D:\aaaaaavm\yuanguard_hv_step98decodefix_20260815.sys`）。
+- **断点教训（run_kd.bat）**：原 `-c ".reload;bu yuanguard!DriverEntry;g"` 在 kd
+  真正连接时，驱动加载到 DriverEntry 即命中断点→guest 冻结等待 kd 输入（SCM 显示
+  RUNNING 但 guest 卡住）。已改为 `.reload;g`（无断点）。**kd 连接时不能设
+  DriverEntry 断点，除非用交互续行。**
+- **step98decodefix 实机（VM）**：progress log 走到**前所未有的深度**：
+  `bm step=0x62 → v98 apic shadow armed=0xbf78e000 → os resident delay enter=1 →
+  bm os resident block delay running → bm done`（APIC 影子+解码器两项修复生效）。
+  但**之后无 `resident alive` 递增 → 阻塞常驻卡死**。
+- **kd 交互（kd_ctl.ps1 -b 模式）打断失败（决定性）**：VM 卡住后发 Ctrl+C，
+  **kd 无法打断**（kd_ctl.log 停在 prepare vcpu CPUID 8000000A，无 `kd>` 提示符，
+  进程存活 CPU 2.08）。→ **与裸机 9.166/9.197 的"硬冻结形态无观测能力"完全一致**：
+  guest 态进入后整机卡死，kd 连 Ctrl+C 都无法打断，无 dump、无现场。
+- **VM 与裸机最终收敛**：
+  - 有界/自旋形态（step11/12/14/16/20）：VM 全部 PASS（远超裸机）；
+  - **阻塞常驻（step17/step98，guest 态跑真实 Windows 调度器/ISR）：VM 硬冻结，
+    kd 无观测能力**，与裸机 9.197 定论一致；
+  - APIC 影子+解码器修复让 progress 走得更深，但**未消除阻塞常驻冻结**——冻结点
+    是"guest 态执行真实 Windows 调度器"本身，APIC 访问已不是主要墙。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 reset 重启进桌面。
+- 提交：本记录。
+
+### 9.209 2026-08-15 step202（自旋+深拷贝+APIC 影子）VM 冻结 <10ms：变量锁定=APIC 影子/深拷贝
+
+- **执行**：构建 `YGHV_BAREMETAL_STEP=202`（B 路线：自旋 guest + 深拷贝 CR3
+  g_msv_test=TRUE + APIC 影子 g_v98_apic_shadow=TRUE + host ISR + 10ms b0 diag
+  观测，SHA256 `f941638087d5678a73a8782d6f498e4e44a331b621fd2d7b674f19fb45c1c392`，
+  归档 `D:\aaaaaavm\yuanguard_hv_step202_20260815.sys`）。
+- **结果**：VM 内加载后 **整机冻结 <10ms**（`b0 guest entered` 后**零笔 b0 diag
+  样本**——10ms 采样线程都没来得及写，比裸机 <10s 更快，全核瞬间停转，core0 diag
+  线程也死）。
+- **关键变量锁定（对比 step20）**：
+  | 形态 | CR3 | APIC 影子 | VM 结果 |
+  |---|---|---|---|
+  | step20 | 浅拷贝 | 无 | ✅ PASS（alive 0x28） |
+  | step202 | **深拷贝** | **有** | ❌ 冻结 <10ms |
+  - 裸机 9.152 证深拷贝 CR3 稳定（12 核 5min）；裸机 B-1min 证 APIC 影子有效
+    （硬冻结→0x101 可诊断）→ 两者在 VM 里行为**反常**，需对照实验区分。
+- **未决**：step202 冻结是 APIC 影子导致，还是深拷贝 CR3 导致，还是组合？
+  对照实验设计：A) step202 关 APIC 影子（g_v98_apic_shadow=FALSE 保留深拷贝）；
+  B) step202 关深拷贝（g_msv_test=FALSE 用浅拷贝保留 APIC 影子）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 reset 重启进桌面。
+- 提交：本记录。
+
+### 9.210 2026-08-15 对照实验 A 结果：关 APIC 影子仍冻结 → 冻结源=深拷贝 CR3
+
+- **变体 A 构建**：`YGHV_BAREMETAL_STEP=202` + `YGHV_NO_APIC_SHADOW=1`（main.c step202
+  加 `#ifndef YGHV_NO_APIC_SHADOW` 门控，build.bat 加传递；备份
+  `D:\aaaaaavm\main.c.bak-20260815-step202-ctlA`、`build.bat.bak-20260815-ctlA`）。
+  SHA256 `e8780f05e67088417f242cf62f56a54519a6a9611ff25d7bbdf935ef162ac7a1`，归档
+  `D:\aaaaaavm\yuanguard_hv_step202_noapicshadow_20260815.sys`。
+- **变体 A 实机（VM）**：仍整机冻结。progress log：`bm step=0xca → b0 spin inject
+  start → tss isolated → cr3 intercept → msv deep cr3 cloned=0x2399ce000 → os
+  resident spin enter=1 → b0 guest entered → b0 apic mmio count=0`（比标准 step202
+  多写一笔 diag，但仍在 guest 进入后极快冻结，VM 完全卡死，需 reset）。
+- **关键定位（对照表）**：
+  | 形态 | CR3 | APIC 影子 | VM 结果 |
+  |---|---|---|---|
+  | step20 | 浅拷贝 | 无 | ✅ PASS |
+  | 变体 A | 深拷贝 | 无 | ❌ 冻结 |
+  | 标准 step202 | 深拷贝 | 有 | ❌ 冻结 |
+  - step20 与变体 A 同为"无 APIC 影子 + 自旋 + host ISR"，唯一差异=深/浅拷贝 CR3；
+    step20 浅拷贝 PASS、变体 A 深拷贝冻结 → **深拷贝 CR3 在 VM 里是冻结源**。
+  - 裸机 9.152 证深拷贝稳定（12核5min），**VM 里深拷贝整棵宿主页表反而冻结**
+    （VMware 嵌套下页表遍历/克隆 600ms+ 慢 + D1c 0x50 竞态类问题）。
+- **未决**：变体 B（浅拷贝 + APIC 影子）待测——确认"浅拷贝 + APIC 影子 + 自旋"
+  能否在 VM 存活。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 reset 重启进桌面。
+- 提交：本记录。
+
+### 9.211 2026-08-15 对照实验 B 结果：浅拷贝+APIC 影子仍冻结 → 深拷贝与 APIC 影子均为独立冻结源
+
+- **变体 B 构建**：`YGHV_BAREMETAL_STEP=202` + `YGHV_NO_MSV_DEEP=1`（main.c step202
+  加 `#ifndef YGHV_NO_MSV_DEEP` 门控使 g_msv_test=FALSE 用浅拷贝，保留 APIC 影子；
+  build.bat 加传递）。SHA256
+  `24c7532db1fd23732edd49707a402575dc36696c7b36143839e297a37fb51ec5`，归档
+  `D:\aaaaaavm\yuanguard_hv_step202_shallow_20260815.sys`。
+- **变体 B 实机（VM）**：仍整机冻结。progress log：`bm step=0xca → b0 spin inject
+  start → tss isolated → cr3 intercept → os guest cloned cr3=0xbf78d000（浅拷贝
+  bf 段）→ v98 apic shadow armed=0xbf78c000 → os resident spin enter=1 → b0 guest
+  entered`（冻结，VM 完全卡死，reset 恢复）。
+- **对照实验完整矩阵（VM）**：
+  | 变体 | CR3 | APIC 影子 | 结果 |
+  |---|---|---|---|
+  | step20 | 浅拷贝 | 无 | ✅ PASS（alive 0x28） |
+  | 变体 A | 深拷贝 | 无 | ❌ 冻结 |
+  | 变体 B | 浅拷贝 | 有 | ❌ 冻结 |
+  | 标准 step202 | 深拷贝 | 有 | ❌ 冻结 |
+  - **结论：深拷贝 CR3 与 APIC 影子在 VM 里均为独立冻结源**（各自单独加入即冻结）。
+    只有 step20（浅拷贝 + 无 APIC 影子 + 自旋 + host ISR）在 VM 存活。
+- **意义**：VMware 嵌套下 APIC 影子（NPT 重映射 0xFEE00000）即便浅拷贝也导致冻结
+  ——裸机 B-1min 有效（硬冻结→0x101），VM 里不可用；深拷贝整棵宿主页表在 VM 里
+  也冻结（VMware 嵌套页表遍历问题）。VM 路线进一步收敛：阻塞常驻所需的两项关键
+  技术（APIC 影子/深拷贝）在 VMware 嵌套下都不可用。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 reset 重启进桌面。
+- 提交：本记录。
+
+### 9.212 2026-08-15 变体 C' 决定性结论：VM 里拦截 APIC 写本身即冻结（完整矩阵）
+
+- **变体 C'（正确构建）**：`YGHV_BAREMETAL_STEP=202` + `YGHV_NO_MSV_DEEP=1`（浅拷贝）
+  + `YGHV_APIC_IDENTITY=1`（APIC 影子不重定向 shadow，`npt_map_page` 目标=
+  0xFEE00000 自身 identity，仅清 W 位拦截写；main.c 加 `#ifndef YGHV_APIC_IDENTITY`
+  门控，备份 `D:\aaaaaavm\main.c.bak-20260815-step202-ctlC`）。SHA256
+  `5077f8f53fe2d6e53d16b76ed17f45af963b26def3444c2a563d3ac121dff290`，归档
+  `D:\aaaaaavm\yuanguard_hv_step202_apicidentity_shallow_20260815.sys`。
+  （注：先误构建了深拷贝+identity 的 C，progress 显示 deep cr3 cloned，已废弃；
+   重建成正确 C'。）
+- **变体 C' 实机（VM）**：仍整机冻结。progress log：`bm step=0xca → b0 spin inject
+  start → tss isolated → cr3 intercept → os guest cloned cr3=0xbf791000（浅拷贝）→
+  v98 apic shadow armed=0xbf790000 → os resident spin enter=1 → b0 guest entered`
+  （冻结，无 diag，VM 完全卡死，reset 恢复）。
+- **完整对照矩阵（VM）**：
+  | 变体 | CR3 | APIC 处理 | VM 结果 |
+  |---|---|---|---|
+  | step20 | 浅拷贝 | 无拦截，直通 VMware 虚拟 APIC | ✅ PASS |
+  | 变体 A | 深拷贝 | 无拦截 | ❌ 冻结 |
+  | 变体 B | 浅拷贝 | 重定向 shadow + 拦截 | ❌ 冻结 |
+  | 变体 C' | 浅拷贝 | **identity + 清 W（只拦截写）** | ❌ 冻结 |
+  | 标准 step202 | 深拷贝 | 重定向 shadow + 拦截 | ❌ 冻结 |
+- **决定性结论**：step20 与 C' 唯一差异=是否拦截 guest APIC 写（清 W 触发 NPF+转发）；
+  C' 不重定向、仅清 W 拦截写仍冻结 → **VM 里拦截 guest 对 APIC 页的任何访问（哪怕
+  只清 W 位）即整机冻结**。VMware L0 自虚拟化 APIC，不允许 L1 经 NPT 权限位干预
+  APIC 页（与"VMware 嵌套不能剔除 NPT 私有页"限制同源）。→ **VM 里无 APIC 虚拟化
+  空间**，阻塞常驻所需的所有关键技术在 VMware 嵌套下均不可用。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 reset 重启进桌面。
+- 提交：本记录。
+
+### 9.213 2026-08-15 变体 D（APIC 直通+阻塞常驻）突破：硬冻结→可诊断 0x139，guest 存活 10 分钟
+
+- **变体 D 构建**：`YGHV_BAREMETAL_STEP=17` + `YGHV_APIC_PASSTHROUGH=1`（main.c
+  step17 阻塞线程 `yghv_os_guest_resident_thread` 在 `svm_core_set_npt` 后补
+  `npt_identity_map_range(&g_npt, 0xFEE00000, +HV_PAGE_SIZE)`——APIC 页全权限
+  identity 直通，不清 W 不拦截；build.bat 加传递；备份
+  `D:\aaaaaavm\main.c.bak-20260815-step17-ctlD`）。SHA256
+  `4eca79d1d5717cdc0a6efff53d9dc297b6db45e4042ff846abf3a9a8eb28c6a3`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_apicpassthrough_20260815.sys`。
+- **变体 D 实机（VM）：重大突破——硬冻结变成可诊断蓝屏**：
+  - **guest 存活 10 分钟**（dump `System Uptime: 0:10:24`），期间真实运行含
+    NtWriteFile 文件写入（写 progress log），远超此前 step17 系 <10ms 冻结；
+  - **蓝屏 0x139 KERNEL_SECURITY_CHECK_FAILURE，Arg1=0x4 = FAST_FAIL_INCORRECT_
+    STACK**（线程栈指针超出合法栈范围），dump `081526-5937-01.dmp`（428KB，归档
+    `D:\aaaaaavm\yghv_bsod_variantD.dmp`）；
+  - **完整调用栈**：`nt!NtWriteFile → IopWriteFile → FLTMGR!FltpFastIoWrite →
+    FltpPassThroughFastIo → nt!IoGetStackLimits → RtlpGetStackLimits →
+    KiRaiseSecurityCheckFailure → KiFastFailDispatch → KiBugCheckDispatch →
+    KeBugCheckEx`，且 `yuanguard_hv_step17d+0x132d` 出现在
+    `KiSystemServiceCopyEnd+0x28` 之后（syscall 返回路径）——**guest 执行真实
+    syscall 返回时栈指针非法**；
+  - 根因指向代码：`yghv_os_guest_resident_thread` 里
+    `v->vmcb->state.rip = svm_os_seamless_cont; v->vmcb->state.rsp = 0;`
+    ——**RSP 被清 0**，guest 从无缝延续入口进入时无合法栈 → syscall 返回时 0x139
+    （与裸机 9.11 FAST_FAIL_INCORRECT_STACK 一致，但裸机之后转硬冻结，VM 稳定可诊断）。
+- **突破意义**：APIC 页 identity 直通（不拦截）解决了"APIC 页未映射→NPF→硬冻结"
+  （此前 step17 冻结根因 = APIC 页未映射，非平台墙）；剩余问题 = **guest 栈 RSP=0**
+  是可修复的代码问题。→ **阻塞常驻在 VM 里可行**，需修 guest 栈。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启进桌面。
+- 提交：本记录。
+
+### 9.214 2026-08-15 变体 E（最小干预根治）重大进展：guest 态真实 Windows 持续运行
+
+- **变体 E 构建**：`YGHV_BAREMETAL_STEP=17` + `YGHV_APIC_PASSTHROUGH=1` +
+  `YGHV_NO_CR3_INTERCEPT=1`（main.c step17 线程加 `#ifndef YGHV_NO_CR3_INTERCEPT`
+  门控：跳过 `yghv_os_guest_cr3_intercept_apply` + `yghv_os_guest_clone_cr3_apply`，
+  guest 直接用宿主 CR3；保留 APIC 直通 + TLB 卫生 + TSS 隔离；build.bat 加传递；
+  备份 `D:\aaaaaavm\main.c.bak-20260815-step17-ctlE`）。SHA256
+  `b3d50a618fc8f68522850141ff5e269f23bcf1e205cbd837811e50306e94c071`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_minimal_20260815.sys`。
+- **变体 E 实机（VM）：重大进展——guest 态真实 Windows 持续运行（非冻结）**：
+  - VM 加载后**有画面（Windows 渲染持续）但鼠标键盘无响应**；
+  - **vmware-vmx CPU 持续增长**（5739→5851→6024s，Responding=True）= vCPU 一直
+    guest 态执行；
+  - **VMware Tools heartbeat 停在 9721**（vmtoolsd 用户态交互线程被抢占/受影响）；
+  - **soft stop 超时**（guest 无法优雅关机），**hard stop 立即成功**（VMware L0
+    层完全健康——对比 step17 旧版硬冻结时连 reset 都难）；
+  - 无 0x139、无冻结、无蓝屏——**变体 E 消除了 step17 的硬冻结和变体 D 的 0x139**。
+- **意义**：最小干预（APIC 直通 + 宿主 CR3 直通，不拦截不克隆）让 guest 态真实
+  Windows **持续运行**——核心矛盾（CR3 拦截+克隆静态快照 vs 多进程栈一致性）被
+  绕过。剩余问题 = "无法交互"（vCPU 全在 guest 态，输入中断被抢占/未服务）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 hard stop 关闭
+  （待重启）。
+- 提交：本记录。
+
+### 9.215 2026-08-15 变体 F（+host ISR）复测：同样有画面无响应——host ISR 不解决交互
+
+- **变体 F 构建**：`YGHV_BAREMETAL_STEP=17` + `YGHV_APIC_PASSTHROUGH=1` +
+  `YGHV_NO_CR3_INTERCEPT=1` + `YGHV_HOST_ISR=1`（main.c step17 编排加
+  `#ifdef YGHV_HOST_ISR`：`g_os_guest_intr_intercept=TRUE` + `g_os_guest_host_isr
+  =TRUE` + `g_os_guest_inject_intr=FALSE`——host 侧服务时钟，step20 的 PASS 组合；
+  build.bat 加传递）。SHA256
+  `4fdeaf85e30ec3779161c53b3d147bc5b4027048e663f8ba5e880be36e983e6b`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_hostisr_20260815.sys`。
+- **变体 F 实机（VM）**：同样"有画面无响应"（用户确认）。vmx CPU 持续增长
+  （227s→...），heartbeat 有值（577 新会话）但 Tools 交互停。已 hard stop+重启恢复。
+- **对比结论**：变体 E（无 host ISR）与 F（有 host ISR）**均为有画面无响应**——
+  host ISR 不改变交互状态。两变体都证明 **guest 态真实 Windows 持续运行**（无
+  冻结/0x139/蓝屏，vmx CPU 持续增长，有画面），这是本轮核心突破；剩余"无响应"
+  = guest 态占满 vCPU 后交互线程饿死，不影响"Windows 在 guest 态运行"核心目标。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已 hard stop+重启
+  进桌面。
+- 提交：本记录。
+
+### 9.216 2026-08-15 决定性归因：VM 阻塞常驻的墙 = 单核不对称跨核 IPI 死锁
+
+- **验证**：变体 E 加载后卡死（有画面无响应），hard stop 重启后读 progress log：
+  `bm step=0x11 → os resident start → ctlD apic passthrough mapped → os guest tss
+  isolated → ctlE: host cr3 passthrough → os resident enter=1 → bm os resident
+  running → bm done`，**无任何 `resident alive` 行**（alive 线程 pin core0 每 5s
+  写一帧，一帧都没写）→ **core0 也死了**。
+- **精确根因（跨核 IPI 死锁）**：Windows 2 核（core0+core1）；core1 进 guest 态跑
+  真实 Windows 调度器 → guest 态调度器向 core0 发 IPI/访问共享调度器锁 → core0
+  宿主态不知道 core1 在 guest 态 → 双向跨核交互在"一核 guest + 一核 host"不对称
+  配置下死锁 → core0 卡死 → alive/交互线程饿死 → "有画面无响应"。
+- **解释 step20 为何 PASS**：自旋 guest 不跑真实 Windows 调度器 → 不跨核协作 →
+  不死锁。
+- **意义**：VM 里阻塞常驻的墙比 APIC/CR3/栈更深——是**多核拓扑下的跨核协作
+  死锁**。候选修复方向：A) 全核进 guest（core0+core1 对称）；B) 隐藏 CPU 拓扑让
+  guest 只看到 1 核（不做跨核调度）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启进桌面。
+- 提交：本记录。
+
+### 9.217 2026-08-15 变体 G（全核对称）仍死锁：跨核协作在 L1 双层虚拟化下本质有问题
+
+- **变体 G 构建**：`YGHV_BAREMETAL_STEP=99`（全核阻塞常驻 `yghv_os_guest_allcore_
+  thread`）+ `YGHV_APIC_PASSTHROUGH=1` + `YGHV_NO_CR3_INTERCEPT=1` +
+  `YGHV_HOST_ISR=1`（给 allcore_thread 加与变体 E/F 相同的"最小干预"门控；
+  build.bat 已支持；备份 `D:\aaaaaavm\main.c.bak-20260815-step99-ctlG`）。SHA256
+  `d1c06b9d8f272d35fda7258d34ce582904dac38b1929b478e762529fe0ad50ec`，归档
+  `D:\aaaaaavm\yuanguard_hv_step99_allcore_20260815.sys`。
+- **变体 G 实机（VM）**：仍整机卡死。progress log：`bm step=0x63 → bm os allcore
+  resident start → core1 和 core0 均 ctlG apic passthrough/tss isolated/host cr3
+  passthrough/allcore enter=1/0 → bm os allcore resident running → bm done`，
+  **两核都进 guest 仍无 `resident alive`**（core0 alive 线程也死）。
+- **结论**：**全核对称不消除跨核死锁**——推翻"不对称是死锁根因"假设。跨核 IPI/锁
+  协作在 VMware 嵌套的 L1 双层虚拟化下（两个独立 VMRUN 循环）本质无法正确协作。
+- **下一步候选**：B) **单核 VM**——把 VMX `numvcpus` 改为 1，Windows 启动即单核，
+  调度器不做跨核调度 → 跨核死锁根本不会发生（配置层改动，非代码）。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启进桌面。
+- 提交：本记录。
+
+### 9.218 2026-08-15 单核方案（变体 H）结果：加载后 VM 立即重启（triple fault 类）
+
+- **单核配置**：VMX `numvcpus=4 → 1`（备份 `D:\aaaaaavm\Windows 10 x64.vmx.bak-
+  20260815-singlecore`）。代码 step17 加 `YGHV_SINGLECORE` 门控：guest core 1→0、
+  event index 1→0（`g_os_guest_done_events[0]`）。构建
+  `YGHV_BAREMETAL_STEP=17`+APIC_PASSTHROUGH+NO_CR3_INTERCEPT+HOST_ISR+SINGLECORE
+  （SHA256 `ad7ca2e6ec95029584988a558c1117ed9005425a0969a7da43b00c1d38170679`，
+  归档 `D:\aaaaaavm\yuanguard_hv_step17_singlecore_20260815.sys`）。
+- **单核实机（VM）**：`sc start` 后 **VM 立即软重启**（vmware.log `TOOLS soft reset
+  detected`），无新 minidump、无 bugcheck 事件 1001（最新仍 18:50 的 0x139）。
+  progress log 走完 `bm done`（DriverEntry 返回），`os resident enter=0`（core0 进
+  guest）后 VM 层面崩溃。
+- **结论**：单核没有消除问题——guest 态执行真实 Windows 调度器在单核下无第二核
+  分担，某些异常/中断处理直接触发 VM 层面重启（triple fault 类）。**跨核死锁假设
+  被单核结果排除**（单核无跨核仍崩）。
+- **VM 路线全景**：硬冻结→0x139→多核死锁→全核死锁→单核 VM 重启。核心突破是
+  变体 E/F 的"guest 态真实 Windows 持续运行（有画面）"，但阻塞常驻的可用性
+  （交互/稳定）在所有形态下均未达成——VMware 嵌套的 L1 双层虚拟化对真实 Windows
+  调度的支持存在根本限制。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启进桌面（单核
+  配置）。
+- 提交：本记录。
+
+### 9.219 2026-08-15 VM 路线收尾：总结文档第 8 章 + 工作区状态
+
+- **收尾动作**：`docs/YGHV_OS_AS_GUEST_SUMMARY_20260815.md` 新增**第 8 章**（VMware
+  嵌套 VM 路线完整实验与结论 9.198-9.218）——含前置纠错/KD 串口/kd 断点教训、有界/
+  自旋形态全 PASS、阻塞常驻逐层归因矩阵（step17→变体 A/B/C'/D/E/F/G/H）、三项代码
+  修复（v98fix/解码器/run_kd）、0x139 精确定位、VM 路线最终结论、归档清单。
+- **工作区状态（本轮全部改动，未提交）**：
+  - `YuanGuardHV/hv/main.c`（+90）：v98fix APIC 映射、step202 门控（NO_APIC_SHADOW/
+    NO_MSV_DEEP/APIC_IDENTITY）、step17 门控（APIC_PASSTHROUGH/NO_CR3_INTERCEPT/
+    HOST_ISR/SINGLECORE）；
+  - `YuanGuardHV/hv/vmexit.c`（+46）：APIC MMIO 解码器修复（[rax+disp32]）+ nf/ib 诊断；
+  - `YuanGuardHV/build.bat`（+7）：7 个新门控传递；
+  - `YuanGuardHV/run_kd.bat`：去掉 DriverEntry 断点；
+  - 文档：HANDOFF 9.200-9.218、SUMMARY 第 8 章、NEXT_WINDOW_PROMPT。
+- **VM 遗留**：VMX `numvcpus=1`（单核方案遗留，备份 `Windows 10 x64.vmx.bak-
+  20260815-singlecore`）；如需多核改回 4。
+- **下一步待定**：是否提交本轮改动（7 文件）；是否恢复 VM numvcpus=4。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 运行中（单核）。
+- 提交：本记录。
+
+### 9.220 2026-08-15 诊断实锤：变体 E"有画面无响应"= 跨核死锁（heartbeat 停）
+
+- **提交**：本轮 7 文件改动提交为 `f8f74fd`（工作区干净）。
+- **诊断**（变体 E 重新加载，VM 恢复 4 核后）：
+  - 加载后卡住（有画面无响应）；host 侧监控 vmware.log heartbeat：
+    基线 `heartbeat 147 (36s ago)`，60s 后**仍 147**（无递增），log 最后写入停在
+    20:06:08（无新日志），vmx CPU 查询为空；
+  - **结论**：heartbeat 停 = guest 态 Windows **未真正存活**；"有画面"是冻结的
+    最后一帧，vmx CPU 增长是 VMRUN 循环卡死空转。**变体 E 的"持续运行"表象实为
+    跨核 IPI 死锁**（9.216 core0 也死的延伸）。
+- **方向 3（深入"无响应"）判死**：无响应即死锁本身，不是独立的中断服务问题。
+- **下一步**：方向 1（伪装单核）——全核进 guest + CPUID 伪装逻辑处理器数为 1，
+  让 guest 态 Windows 调度器不做跨核调度（避免跨核死锁）；同时多核冗余避免单核
+  triple fault。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 运行中（4 核，变体 E
+  卡死，需 hard stop）。
+- 提交：本记录。
+
+### 9.221 2026-08-15 单核变体 H 复测：卡住（非重启）——无宿主核可用是预期，根因=guest 态中断/时钟服务
+
+- **复测**：VM 恢复单核（numvcpus=1）全新启动，kd 确认 `MP (1 procs)`（UP Windows）。
+  加载变体 H 后**卡住**（非上次的立即重启）。progress log：`bm step=0x11 → os
+  resident start → ctlD apic passthrough mapped → tss isolated → ctlE: host cr3
+  passthrough → os resident enter=0（core0 进 guest）→ bm os resident running →
+  bm done`，无 alive。
+- **关键判断**：**单核下无 alive 是预期**——core0（唯一核）进 guest 后，alive/
+  watchdog 线程 pin core0 但 core0 在 guest，宿主态无核可用。**不能据此判死锁**。
+- **重要收窄**：单核无跨核 IPI（UP Windows），但 guest 态**仍卡住** → **根因不是
+  跨核，而是"guest 态执行真实 Windows 时的中断/时钟服务"本身**（与裸机 9.197
+  "guest 态中断处理是墙"方向一致）。跨核只是多核下的放大器。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启（单核）。
+- 提交：本记录。
+
+### 9.222 2026-08-15 变体 I（单核+无 INTR 拦截）立即重启：单核问题=guest 态异常未捕获→triple fault
+
+- **变体 I 构建**：`YGHV_BAREMETAL_STEP=17` + `YGHV_APIC_PASSTHROUGH=1` +
+  `YGHV_NO_CR3_INTERCEPT=1` + `YGHV_SINGLECORE=1`（不设 HOST_ISR——guest 自己处理
+  时钟中断，最小干预极致）。SHA256
+  `5af5d5b0f39ff29b2a5904b1990fb2f608b7b48c0fd9ce2a7b183048a82faea0`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_singlecore_noin_tr_20260815.sys`。
+- **变体 I 实机（VM）**：`sc start` 后 **VM 立即软重启**（同变体 H）。单核形态无论
+  是否拦截 INTR（H 有 HOST_ISR / I 无）均立即重启。
+- **结论**：单核下 guest 态 UP Windows 立即重启 = **guest 态执行真实 Windows 时触发
+  的异常未被捕获 → triple fault → VM 复位**（vmware.log 无诊断，无 dump）。
+- **修复方向**：用现有 v101/v102 门控（`g_v101_gp_intercept`/`g_v102_catchall`——
+  拦截 guest 异常向量 + HLT，把 guest 态异常变成 VMEXIT 捕获而非 triple fault），
+  在单核形态下拦截异常，把"立即重启"变成"可诊断的 VMEXIT"，定位 guest 态崩在哪个
+  异常/指令。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启（单核）。
+- 提交：本记录。
+
+### 9.223 2026-08-15 变体 J（catchall）仍立即重启：VMware 嵌套下 L1 异常拦截不生效（根本障碍实锤）
+
+- **变体 J 构建**：`YGHV_BAREMETAL_STEP=17` + `YGHV_APIC_PASSTHROUGH=1` +
+  `YGHV_NO_CR3_INTERCEPT=1` + `YGHV_SINGLECORE=1` + `YGHV_CATCHALL=1`（main.c
+  step17 线程加 `#ifdef YGHV_CATCHALL`：exception_intercepts=0xFFFFFFFF + HLT 拦截
+  并 `yghv_trace("ctlJ: catchall intercepts armed")`；step17 编排 `g_v102_catchall
+  =TRUE`；build.bat 加传递）。SHA256
+  `f7ebc1607c325c21381e5d84dccb124d02144b921eee8b1d8f8fff2f0a218b90`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_catchall_20260815.sys`。
+- **变体 J 实机（VM）**：仍**立即软重启**。progress log：`bm step=0x11 → os resident
+  start → ctlJ: catchall intercepts armed → ctlD apic passthrough mapped → tss
+  isolated → ctlE: host cr3 passthrough → os resident enter=0`——**无 `r1 catchall`
+  记录，且 `bm os resident running` 都未出现**（DriverEntry 主线程等 event 未等到，
+  VM 在进 guest 后立即被 VMware L0 复位）。
+- **根本原因（决定性）**：**VMware 嵌套下 L1 的 exception_intercepts 不生效**——
+  VMware L0 不把 guest 异常路由给 L1 拦截，guest 态真实 Windows 的 triple fault 由
+  VMware L0 直接处理并复位 VM，**L1 的 catchall 永远无法捕获**。与此前一致
+  （"VMware 嵌套：MSRPM/IOPM 拦截不生效、不能剔除 NPT 私有页、不能写 CR0"）。
+- **最终判断**：VMware 嵌套下 **L1 对 guest 的异常/中断拦截不完整**——这是做
+  OS-as-guest 阻塞常驻的**根本平台障碍**（非代码可修）。有界/自旋 PASS 因合成 guest
+  不触发；真实 Windows 一进 guest 即跑偏 → VMware L0 复位。VM 路线**正式收尾**。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启（单核）。
+- 提交：本记录。
+
+### 9.224 2026-08-15 变体 K（4 向量异常拦截）仍立即重启：设置 L1 exception_intercepts 本身破坏 VMRUN
+
+- **变体 K 构建**：`YGHV_BAREMETAL_STEP=17` + `YGHV_APIC_PASSTHROUGH=1` +
+  `YGHV_NO_CR3_INTERCEPT=1` + `YGHV_SINGLECORE=1` + `YGHV_V101_4VEC=1`（main.c
+  step17 线程：`exception_intercepts = (1<<8)|(1<<11)|(1<<12)|(1<<13)` = #DF/#NP/#SS/
+  #GP，不拦 HLT；编排 `g_v102_catchall=TRUE`；build.bat 加 `YGHV_V101_4VEC` 传递）。
+  SHA256 `0615ba3fee85708fd88548e54e28b35fc956196e7e39bef5668f51f7e4c171a4`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_4vec_20260815.sys`。
+- **变体 K 实机（VM）**：仍**立即软重启**。progress log：`bm step=0x11 → os resident
+  start → ctlK: 4-vec intercepts armed → ctlD apic passthrough mapped → tss isolated
+  → ctlE: host cr3 passthrough → os resident enter=0`——**无 `r1 catchall` 记录，且
+  `bm os resident running` 未出现**。
+- **决定性对比**：变体 H/I（**无**异常拦截）走到 `bm os resident running` + `bm done`
+  （DriverEntry 返回）；变体 J/K（**有**异常拦截）连 `bm os resident running` 都未到
+  → **设置 exception_intercepts 后 VMRUN 行为异常，VM 崩得比不设置更早**。
+- **结论升级**：VMware L0 对 L1 的 exception_intercepts（哪怕仅 4 向量）存在实现缺陷
+  ——不是"拦截不转发"而是"**设置拦截本身破坏嵌套 VMRUN**"。VMware 嵌套下真实 Windows
+  OS-as-guest 阻塞常驻**平台级不可行**（非代码可修），VM 路线正式收尾。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启（单核）。
+- 提交：本记录。
+
+### 9.225 2026-08-15 变体 E（多核有画面）复测：全死锁（非跨核死锁）——alive 零输出
+
+- **复测**：VM 回 4 核（numvcpus=4），加载变体 E
+  `D:\aaaaaavm\yuanguard_hv_step17_apicpassthrough_20260815.sys`（step17 + APIC
+  passthrough + host CR3 passthrough，多核 core1 进 guest，core0 宿主态 alive/
+  watchdog）。执行后**几秒即无响应**（有画面冻结，符合 9.218-9.220）。
+- **决定性数据**：progress log 走到 `bm step=0x11 → os resident start → ctlD apic
+  passthrough mapped → tss isolated → os guest cr3 intercept enabled → cloned cr3 →
+  os resident enter=1（core1 进 guest）→ bm os resident running → bm done`，但
+  **`resident alive`（alive 线程 pin core0，每 5 秒一条）零输出**。
+- **结论修正（推翻 9.220 的"跨核死锁"诊断）**：alive 线程创建成功（main.c line
+  2799）但从未打印 → **core0 宿主态在 `bm done` 后立即停摆 = 全死锁**（所有核的
+  Windows 调度器都停），不是"宿主态活 + guest 态死"的跨核死锁模型。"有画面"是冻结帧。
+- **机制推测**：core1 进 guest 态后跑 Windows SMP 内核（调度器/自旋锁/时钟），
+  guest 态与宿主态共享宿主 CR3/内存，Windows 全局调度器锁（KiSchedulerLock 等）被
+  guest 态 core1 持有/破坏 → core0 宿主态调度器无法推进 → 全死锁。
+- **状态**：C 盘稳定版 `70888311`，服务 STOPPED，机器安全；VM 已重启（4 核）。
+- 提交：本记录。
+
+### 9.226 2026-08-15 裸机变体 M（APIC 影子 + host CR3 passthrough + host ISR）冻结重启：共享宿主 CR3 冻结根因钉死
+
+- **裸机等价物**（用户坚持裸机实验，已确认风险）：step17 + **APIC 影子**（B-1full，
+  非 passthrough——裸机无 VMware 虚拟 APIC，guest 碰物理 APIC=B-0 硬冻结）+ host CR3
+  passthrough + host ISR，多核 core1 进 guest。代码：step17 线程加 `yghv_v98_apic_shadow_apply`
+  （YGHV_APIC_SHADOW 门控 + 前置声明），step17 编排 `g_v98_apic_shadow=TRUE`，build.bat
+  加 `YGHV_APIC_SHADOW` 传递。SHA256
+  `8763cb818eec1c635b7de6bf1a3235eccfdce4153354caff5408362dd0b82f22`，归档
+  `D:\aaaaaavm\yuanguard_hv_step17_bm_shadow_20260815.sys`。
+- **裸机实机**：用户确认现在测试（接受物理重启风险）。`sc start` 返回 RUNNING
+  （DriverEntry 进入），progress log 走到 `bm step=0x11 → os resident start → ctlM:
+  apic shadow enabled → v98 apic shadow armed=0xc7c50000 → tss isolated → ctlE: host
+  cr3 passthrough → os resident enter=1 → bm os resident running → bm done`，之后
+  **无响应 → 冻结 → 用户物理重启**。
+- **决定性结论**：**APIC 影子成功武装 + core1 进 guest + DriverEntry 返回后仍冻结**。
+  与 VM 变体 E（passthrough + alive 零输出全死锁）结果一致 → **共享宿主 CR3（guest
+  态跑真实 Windows 内核）= 冻结根因**，与 APIC 处理（passthrough/影子）和 host ISR
+  无关。9.152 结论在"APIC 影子 + host ISR + host CR3 passthrough"新组合下再次验证。
+  结合 9.179（独立 CR3 不可行）→ **OS-as-guest 在本机（裸机 + VMware）平台级不可行，
+  非代码可修**。
+- **状态**：C 盘稳定版 `70888311` 未被覆盖（变体 M 在 C:\yuanguard_hv_bm_m.sys），
+  服务已 STOPPED，机器已恢复安全；VM 运行中（4 核）。
+- 提交：本记录。

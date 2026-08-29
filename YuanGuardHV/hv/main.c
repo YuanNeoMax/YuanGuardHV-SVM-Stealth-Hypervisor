@@ -37,6 +37,10 @@ NTKERNELAPI NTSTATUS ZwFlushBuffersFile(HANDLE FileHandle,
                                         PIO_STATUS_BLOCK IoStatusBlock);
 NTSTATUS yghv_loader_stealth(PDRIVER_OBJECT DriverObject,
                              PUNICODE_STRING RegistryPath);
+/* 9.177: clone the host page table into a fresh independent tree (defined later
+   in this TU) and return its PML4 PA for use as a dedicated guest CR3. */
+static uint64_t yghv_clone_host_cr3(void);
+static npt_entry_t *yghv_guest_pt_alloc(void);
 
 npt_mgr_t g_npt;
 uint64_t g_npt_test_pa;
@@ -74,6 +78,165 @@ volatile BOOLEAN g_os_guest_delay_quiet = FALSE;
    aliasing behind the 9.152 shared-CR3 freeze can be avoided for OS-as-guest
    (which cannot use a dedicated minimal guest CR3). */
 volatile BOOLEAN g_os_guest_tlb_hygiene = TRUE;
+/* 9.172: FLUSH_ALL variant of TLB hygiene.  When TRUE (and tlb_hygiene TRUE),
+   every OS-as-guest VMRUN requests a FULL TLB flush (tlb_control=2) instead of
+   FLUSH_BY_ASID (1).  Rationale: the 9.152 shared-CR3 freeze was judged to be
+   guest TLB (guest ASID) coexisting with host TLB (ASID 0) for the same
+   VA->PA; FLUSH_BY_ASID only clears guest entries, leaving host ASID 0 entries
+   behind.  FLUSH_ALL clears the whole TLB (host included) before the guest
+   runs, so guest TLB never coexists with host entries — the last untested
+   TLB-level variable for the OS-as-guest resident freeze. */
+volatile BOOLEAN g_os_guest_tlb_flush_all = TRUE;
+/* 9.177: dedicated guest CR3 root for OS-as-guest.  When TRUE, each OS-as-guest
+   vcpu gets a new PML4 (copy of the host PML4's 512 entries) so the guest runs
+   under its own CR3 root value, avoiding the 9.152 shared-CR3 TLB aliasing
+   freeze.  Lower page tables are shared with the host on purpose (the guest IS
+   Windows; guest PTE updates must stay visible to the host). */
+volatile BOOLEAN g_os_guest_clone_cr3 = TRUE;
+/* 9.180 MSV: minimal shadow validation mode.  When TRUE (YGHV_BAREMETAL_STEP=200),
+   the OS-as-guest blocking delay thread runs on a DEEP-copied fully independent
+   page table (yghv_clone_host_cr3_deep), CR3 writes fail-close (stop the guest
+   cleanly instead of letting it fall back to shared host tables), and helper
+   System threads force same-process scheduler switching on the guest core —
+   the combination "independent CR3 + real context switch" never tested before. */
+volatile BOOLEAN g_msv_test = FALSE;
+volatile BOOLEAN g_msv_helper_stop = FALSE;
+volatile BOOLEAN g_msv_cr3_seen = FALSE;
+volatile ULONG64 g_msv_cr3_writes = 0;
+static uint64_t yghv_clone_host_cr3(void) {
+    npt_entry_t *src_pml4 = NULL, *dst_pml4 = NULL;
+    uint64_t src_pa, dst_pml4_pa = 0;
+
+    __asm__ volatile("mov %%cr3, %0" : "=r"(src_pa));  /* host CR3 = PA of PML4 */
+
+    src_pml4 = (npt_entry_t *)MmGetVirtualForPhysical(
+        (PHYSICAL_ADDRESS){ .QuadPart = src_pa });
+    if (!src_pml4)
+        return 0;
+    dst_pml4 = yghv_guest_pt_alloc();
+    if (!dst_pml4)
+        return 0;
+    dst_pml4_pa = MmGetPhysicalAddress(dst_pml4).QuadPart;
+
+    /* Copy all 512 PML4 entries verbatim: each entry already holds the PA of
+       the next-level table plus attributes, so sharing the lower tables is
+       correct for OS-as-guest (guest and host are the same Windows).  Only the
+       CR3 root differs, which is what gives the guest its own TLB tag. */
+    RtlCopyMemory(dst_pml4, src_pml4, 512 * sizeof(npt_entry_t));
+    yghv_trace_u64("os guest cloned cr3", dst_pml4_pa);
+    return dst_pml4_pa;
+}
+
+/* 9.180 MSV: page-table page allocator for the deep clone.  Uses -1
+   HighestAcceptableAddress so the tree may live above 4 GB (per 9.140). */
+extern volatile BOOLEAN g_b0_cloning;   /* D4: defined later; set during deep clone */
+static npt_entry_t *yghv_msv_pt_alloc(void) {
+    npt_entry_t *t = (npt_entry_t *)MmAllocateContiguousMemory(
+        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = -1LL });
+    if (t)
+        RtlZeroMemory(t, HV_PAGE_SIZE);
+    return t;
+}
+
+static npt_entry_t *yghv_msv_pa_to_va(uint64_t pa) {
+    return (npt_entry_t *)MmGetVirtualForPhysical(
+        (PHYSICAL_ADDRESS){ .QuadPart = pa });
+}
+
+/* 9.180 MSV: deep-copy the WHOLE host page table tree (PML4/PDPT/PD/PT pages
+   all private; leaf mappings still point at the same physical pages, since the
+   guest IS the same Windows).  This gives OS-as-guest a guest CR3 that never
+   aliases the host, and — unlike the shallow 9.177/9.178 clone — no lower-level
+   page-table page is shared, so the guest never walks a host-owned page table.
+   Invalid-PA protection (skip any present entry whose next-level page cannot be
+   resolved) fixes the 9.177 deep-copy 0x7E crash.  Returns new PML4 PA, or 0. */
+static uint64_t yghv_clone_host_cr3_deep(void) {
+    npt_entry_t *src_pml4, *dst_pml4;
+    uint64_t src_pa, dst_pml4_pa = 0;
+    ULONG i;
+
+    /* D4: pause the 10ms diag's file I/O while we walk the LIVE host page
+       table, so its allocations don't churn the tables we are copying (the
+       D1c 0x50 clone-vs-I/O race). */
+    g_b0_cloning = TRUE;
+
+    __asm__ volatile("mov %%cr3, %0" : "=r"(src_pa));  /* host CR3 = PML4 PA */
+    src_pml4 = yghv_msv_pa_to_va(src_pa);
+    if (!src_pml4) {
+        g_b0_cloning = FALSE;
+        return 0;
+    }
+    dst_pml4 = yghv_msv_pt_alloc();
+    if (!dst_pml4) {
+        g_b0_cloning = FALSE;
+        return 0;
+    }
+    dst_pml4_pa = MmGetPhysicalAddress(dst_pml4).QuadPart;
+
+    for (i = 0; i < 512; i++) {
+        uint64_t se = src_pml4[i].all;
+        npt_entry_t *src_pdpt, *dst_pdpt;
+        ULONG j;
+
+        if (!(se & 1))                     /* not present */
+            continue;
+        src_pdpt = yghv_msv_pa_to_va(se & 0x000FFFFFFFFFF000ULL);
+        if (!src_pdpt)                     /* invalid PA: skip */
+            continue;
+        dst_pdpt = yghv_msv_pt_alloc();
+        if (!dst_pdpt)
+            goto fail;
+        dst_pml4[i].all = MmGetPhysicalAddress(dst_pdpt).QuadPart | 0x3;
+
+        for (j = 0; j < 512; j++) {
+            uint64_t se2 = src_pdpt[j].all;
+            npt_entry_t *src_pd, *dst_pd;
+            ULONG k;
+
+            if (!(se2 & 1))
+                continue;
+            if (se2 & (1ULL << 7)) {       /* 1GB large page: copy verbatim */
+                dst_pdpt[j].all = se2;
+                continue;
+            }
+            src_pd = yghv_msv_pa_to_va(se2 & 0x000FFFFFFFFFF000ULL);
+            if (!src_pd)
+                continue;
+            dst_pd = yghv_msv_pt_alloc();
+            if (!dst_pd)
+                goto fail;
+            dst_pdpt[j].all = MmGetPhysicalAddress(dst_pd).QuadPart | 0x3;
+
+            for (k = 0; k < 512; k++) {
+                uint64_t se3 = src_pd[k].all;
+                npt_entry_t *src_pt, *dst_pt;
+
+                if (!(se3 & 1))
+                    continue;
+                if (se3 & (1ULL << 7)) {   /* 2MB large page: copy verbatim */
+                    dst_pd[k].all = se3;
+                    continue;
+                }
+                src_pt = yghv_msv_pa_to_va(se3 & 0x000FFFFFFFFFF000ULL);
+                if (!src_pt)
+                    continue;
+                dst_pt = yghv_msv_pt_alloc();
+                if (!dst_pt)
+                    goto fail;
+                dst_pd[k].all = MmGetPhysicalAddress(dst_pt).QuadPart | 0x3;
+                RtlCopyMemory(dst_pt, src_pt, 512 * sizeof(npt_entry_t));
+            }
+        }
+    }
+    yghv_trace_u64("msv deep cr3 cloned", dst_pml4_pa);
+    g_b0_cloning = FALSE;
+    return dst_pml4_pa;
+
+fail:
+    g_b0_cloning = FALSE;
+    yghv_trace("msv deep cr3 clone failed");
+    return 0;
+}
 /* 9.162: clean-unload for OS-as-guest resident (fixes 0xCE).  When
    g_os_guest_stop_requested is set, svm_dispatch_exit returns 1 so the
    trampoline's jnz host_done terminates the guest thread on its next VMEXIT
@@ -96,6 +259,16 @@ volatile ULONG g_v98_last_icrh = 0;
 volatile ULONG g_v98_last_lvtt = 0;
 volatile ULONG g_v98_last_tmict = 0;
 volatile ULONG g_v98_last_tdcr = 0;
+volatile ULONG64 g_v98_apic_mmio_count = 0;   /* B-1full: APIC MMIO write-trap hits */
+volatile ULONG64 g_npf_count = 0;              /* D1: total NPF exits */
+volatile uint64_t g_last_npf_gpa = 0;          /* D1: last NPF faulting GPA */
+volatile uint64_t g_last_npf_err = 0;          /* D1: last NPF exitinfo1 error code */
+volatile uint64_t g_last_npf_rip = 0;          /* D1: last NPF guest RIP */
+volatile ULONG64 g_intr_exit_count = 0;        /* D1b: INTR/NMI VMEXITs (= injection attempts) */
+volatile BOOLEAN g_b0_inject = FALSE;          /* D3-base control: off = no injector */
+volatile BOOLEAN g_b0_cloning = FALSE;         /* D4: set during deep clone so the 10ms
+                                                  diag pauses its file I/O (fixes the
+                                                  D1c 0x50 clone-vs-I/O page-table race) */
 static volatile LONG g_v99_allcore_ready = 0;
 static volatile LONG g_v99_allcore_go = 0;
 static volatile LONG g_v99_allcore_abort = 0;
@@ -905,7 +1078,72 @@ static void yghv_os_guest_tlb_hygiene_apply(svm_vcpu_t *v, uint32_t core) {
     if (!v || !g_os_guest_tlb_hygiene)
         return;
     v->vmcb->control.guest_asid = core + 1;   /* per-core unique; host keeps 0 */
-    v->vmcb->control.tlb_control = SVM_TLB_CONTROL_FLUSH;  /* FLUSH_BY_ASID */
+    v->vmcb->control.tlb_control = g_os_guest_tlb_flush_all
+                                       ? SVM_TLB_CONTROL_FLUSH_ALL  /* 2 */
+                                       : SVM_TLB_CONTROL_FLUSH;     /* 1 */
+}
+
+/* 9.171: give OS-as-guest a DEDICATED TSS so the guest Windows context switch
+   (KiSwapThread writes TSS.RSP0) never pollutes the HOST TSS.  With the guest
+   TR sharing the host TSS, the guest's RSP0 write lands in the host TSS, so the
+   very next host interrupt/exception uses a corrupted RSP0 -> whole-machine
+   freeze.  This is exactly what real hypervisors do (per-vCPU TSS).  The guest
+   TR base is repointed at a per-vcpu copy of the host TSS; selector/attrib/
+   limit are kept (the VMCB provides the base directly, so the GDT descriptor
+   base is irrelevant to VMRUN).  Guest RSP0 writes then go to the guest TSS
+   only. */
+static void yghv_os_guest_tss_isolate_apply(svm_vcpu_t *v) {
+    ULONG copy_len;
+
+    if (!v || !v->guest_tss)
+        return;
+    /* copy the host TSS contents (RSP0, IST, I/O map base, etc.) so the guest
+       starts with a valid task state; cap at one page.  tr_limit is bytes. */
+    copy_len = (ULONG)v->vmcb->state.tr_limit + 1;
+    if (copy_len > HV_PAGE_SIZE)
+        copy_len = HV_PAGE_SIZE;
+    RtlCopyMemory(v->guest_tss, (void *)v->vmcb->state.tr_base, copy_len);
+    v->vmcb->state.tr_base = (uint64_t)v->guest_tss;
+    yghv_trace_u64("os guest tss isolated", v->guest_tss_pa);
+}
+
+/* 9.175: enable guest CR3 write interception for OS-as-guest.  Windows process
+   switch writes CR3 constantly; without interception that write executes naked
+   in guest mode.  With the CR3 write intercept (cr_write_intercepts bit 16+3)
+   the write VMEXITs and svm_handle_cr emulates it (updates VMCB state.cr3; RIP
+   advanced via next_rip), so the host owns the CR3 change and TLB refresh.
+   Only set for OS-as-guest vcpus — synthetic residents keep existing behavior. */
+static void yghv_os_guest_cr3_intercept_apply(svm_vcpu_t *v) {
+    if (!v)
+        return;
+    /* cr_write_intercepts is a u16 field (VMCB+0x02): bit N = CRn write.  CR3
+       write is bit 3 (SVM_CR_INTERCEPT_WRITE_SHIFT(3)=19 is the 32-bit merged
+       offset; the split u16 field uses bit 3 directly). */
+    v->vmcb->control.cr_write_intercepts |= (uint16_t)(1u << 3);  /* CR3 write */
+    yghv_trace("os guest cr3 intercept enabled");
+}
+
+/* 9.177: give OS-as-guest a dedicated full-mirror CR3 (clone of the host page
+   table, new page-table pages, same VA->PA).  9.152's shared-CR3 freeze was
+   avoided by a different CR3 value; OS-as-guest has never tried a dedicated
+   CR3.  KNOWN LIMITATION: the clone is a static snapshot — Windows-as-guest
+   PTE updates touch the clone, not the host tables, so mapping changes diverge
+   (guest may fault on newly-mapped pages).  This first step is a mechanism
+   test: does a different CR3 value change the freeze into something
+   diagnosable (e.g. triple-fault / NPF) rather than a hard lock?  gated by
+   g_os_guest_clone_cr3. */
+static void yghv_os_guest_clone_cr3_apply(svm_vcpu_t *v) {
+    uint64_t cloned;
+
+    if (!v || !g_os_guest_clone_cr3)
+        return;
+    cloned = g_msv_test ? yghv_clone_host_cr3_deep() : yghv_clone_host_cr3();
+    if (!cloned) {
+        LOG_ERROR("os guest clone cr3 failed, keeping host cr3");
+        return;
+    }
+    v->vmcb->state.cr3 = cloned;
+    yghv_trace_u64("os guest cr3 cloned to", cloned);
 }
 
 __declspec(noinline) __declspec(noreturn)
@@ -957,6 +1195,9 @@ static VOID yghv_os_guest_thread(PVOID ctx) {
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
     yghv_os_guest_tlb_hygiene_apply(v, core);
+    yghv_os_guest_tss_isolate_apply(v);
+    yghv_os_guest_cr3_intercept_apply(v);
+    yghv_os_guest_clone_cr3_apply(v);
     yghv_trace_u64("os guest thread enter", core);
     svm_trampoline_os_enter(v, 0);
     /* Trampoline exits via yghv_os_guest_host_done; this is a fallback. */
@@ -993,6 +1234,9 @@ static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
     yghv_os_guest_tlb_hygiene_apply(v, core);
+    yghv_os_guest_tss_isolate_apply(v);
+    yghv_os_guest_cr3_intercept_apply(v);
+    yghv_os_guest_clone_cr3_apply(v);
     yghv_trace_u64("os seamless enter", core);
     svm_trampoline_os_enter(v, 0);
     /* Seamless continuation: this caller now runs in guest mode. */
@@ -1006,6 +1250,12 @@ static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
         __asm__ volatile("pause");
     }
 }
+
+/* 9.226 裸机等价物: step17 线程在 YGHV_APIC_SHADOW=1 时使用 APIC 影子（B-1full，
+   guest 写 APIC 触发 NPF 由 host 转发），而非 passthrough——裸机无 VMware 虚拟
+   APIC，guest 直接碰物理 APIC = B-0 硬冻结（errata 1363）。前置声明供
+   yghv_os_guest_resident_thread 调用。 */
+static void yghv_v98_apic_shadow_apply(svm_vcpu_t *v);
 
 static VOID yghv_os_guest_resident_thread(PVOID ctx) {
     uint32_t core = (uint32_t)(uintptr_t)ctx;
@@ -1039,11 +1289,53 @@ static VOID yghv_os_guest_resident_thread(PVOID ctx) {
             INTR_GEN2(SVM_INTERCEPT_MWAIT_COND);
     }
     v->vmcb->control.exception_intercepts = 0;
+    /* 9.222 变体 J: YGHV_CATCHALL=1 时拦截 guest 全异常 + HLT——把单核下
+       guest 态真实 Windows 的 triple fault 变成可诊断 VMEXIT（定位崩在哪个
+       异常/指令），而非 VM 立即复位。 */
+#ifdef YGHV_CATCHALL
+    v->vmcb->control.exception_intercepts = 0xFFFFFFFFULL;
+    v->vmcb->control.general1_intercepts |=
+        INTR_GEN1(SVM_INTERCEPT_HLT);
+    yghv_trace("ctlJ: catchall intercepts armed");
+#elif defined(YGHV_V101_4VEC)
+    /* 9.224 变体 K: 只拦截 4 向量（#DF=8/#NP=11/#SS=12/#GP=13），不拦 HLT——
+       VMware 可能对 L1 的 0xFFFFFFFF 拦截组合 VMRUN 不兼容（变体 J 崩得比
+       H/I 更早），用最小向量集判别 VMware 是否转发 L1 异常拦截。 */
+    v->vmcb->control.exception_intercepts =
+        (1ULL << 8) | (1ULL << 11) | (1ULL << 12) | (1ULL << 13);
+    yghv_trace("ctlK: 4-vec intercepts armed (DF/NP/SS/GP)");
+#endif
     v->vmcb->control.tlb_control = 0;
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    /* 9.213 变体 D: YGHV_APIC_PASSTHROUGH=1 时把 xAPIC 页 0xFEE00000 identity
+       映射进 NPT（全权限，不清 W，不拦截）——guest 直接访问 VMware 虚拟 APIC
+       （step20 的 PASS 方式），同时跑真实 Windows 调度器（阻塞常驻）。区分
+       "APIC 页未映射"（step17 冻结的 NPF 根因）vs "拦截 APIC"（变体 B/C' 冻结）。 */
+#ifdef YGHV_APIC_PASSTHROUGH
+    if (npt_identity_map_range(&g_npt, 0xFEE00000ULL,
+                               0xFEE00000ULL + HV_PAGE_SIZE) != STATUS_SUCCESS)
+        LOG_ERROR("ctlD: identity-map APIC 2MB failed");
+    yghv_trace("ctlD apic passthrough mapped");
+#endif
+#ifdef YGHV_APIC_SHADOW
+    /* 9.226 裸机等价物: APIC 影子（B-1full）——guest 写 APIC 触发 NPF 由 host
+       EOI/ICR/timer 转发，避免 guest 直接碰物理 APIC（裸机 B-0 硬冻结）。 */
+    yghv_v98_apic_shadow_apply(v);
+#endif
     yghv_os_guest_tlb_hygiene_apply(v, core);
+    yghv_os_guest_tss_isolate_apply(v);
+    /* 9.214 变体 E (根治): YGHV_NO_CR3_INTERCEPT=1 时跳过 CR3 拦截 + 克隆 CR3，
+       guest 直接用宿主 CR3——VM 里 VMware L0 处理 CR3 写/TLB，core0/core1 共享
+       同一套宿主页表，跨核线程分派时栈/页表一致（0x139 FAST_FAIL_INCORRECT_STACK
+       根因 = 克隆静态快照 + 两核页表不一致）。 */
+#ifndef YGHV_NO_CR3_INTERCEPT
+    yghv_os_guest_cr3_intercept_apply(v);
+    yghv_os_guest_clone_cr3_apply(v);
+#else
+    yghv_trace("ctlE: host cr3 passthrough (no intercept/clone)");
+#endif
     if (g_v96_apic_tpr_stress && !g_v96_apic_tpr_va) {
         PHYSICAL_ADDRESS apic_pa;
         apic_pa.QuadPart = 0xFEE00000ULL;
@@ -1083,6 +1375,37 @@ static VOID yghv_resident_alive_thread(PVOID ctx) {
     }
 }
 
+/* D1c: 10ms host-side diagnostic for the B experiments.  The 0x101 crashes
+   <100ms after guest entry (16 clock ticks), so even 100ms polling misses it.
+   At 10ms we capture a sample within ~10ms of entry: whether the guest VMEXITs
+   (last exit/RIP), hits NPFs, and how many INTR exits (= injection attempts).
+   Runs on host core 0; file writes safe there (not in the VMEXIT path). */
+static VOID yghv_b0_diag_thread(PVOID ctx) {
+    LARGE_INTEGER delay;
+    svm_vcpu_t *v;
+    (void)ctx;
+
+    KeSetSystemAffinityThread((KAFFINITY)1);
+    delay.QuadPart = -10LL * 10000LL;   /* 10 ms */
+    for (;;) {
+        if (g_os_guest_stop_requested)
+            break;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (g_b0_cloning)
+            continue;   /* D4: pause file I/O during the deep clone (0x50 race) */
+        yghv_trace_u64("b0 diag npf", g_npf_count);
+        yghv_trace_u64("b0 diag npf gpa", g_last_npf_gpa);
+        yghv_trace_u64("b0 diag intr", g_intr_exit_count);
+        yghv_trace_u64("b0 diag apic mmio", g_v98_apic_mmio_count);
+        yghv_trace_u64("b0 diag exits", g_os_resident_exits);
+        v = g_vcpu_count > 1 ? svm_core_get_vcpu(1) : NULL;
+        if (v) {
+            yghv_trace_u64("b0 diag last exit", v->last_exitcode);
+            yghv_trace_u64("b0 diag last rip", v->last_rip);
+        }
+    }
+}
+
 static VOID yghv_resident_watchdog_thread(PVOID ctx) {
     LARGE_INTEGER delay;
     ULONG64 last = 0;
@@ -1106,6 +1429,31 @@ static VOID yghv_resident_watchdog_thread(PVOID ctx) {
         } else {
             last = g_os_resident_exits;
             stall = 0;
+        }
+    }
+}
+
+/* D3: controlled interrupt injection.  Every 100ms, re-inject the most recent
+   intercepted interrupt (exitintinfo, when valid) into the guest via VMCB
+   event_injection, while host ISR keeps servicing the real clock.  Tests
+   whether the guest can handle a SINGLE injected interrupt in guest mode
+   without being flooded — with the machine kept alive by host ISR so polling
+   can observe it. */
+static VOID yghv_b0_injector_thread(PVOID ctx) {
+    LARGE_INTEGER delay;
+    svm_vcpu_t *v;
+    (void)ctx;
+
+    KeSetSystemAffinityThread((KAFFINITY)1);
+    delay.QuadPart = -100LL * 10000LL;   /* 100 ms */
+    for (;;) {
+        if (g_os_guest_stop_requested)
+            break;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        v = g_vcpu_count > 1 ? svm_core_get_vcpu(1) : NULL;
+        if (v && g_v98_apic_shadow &&
+            (v->vmcb->control.exitintinfo & (1ULL << 31))) {
+            v->vmcb->control.event_injection = v->vmcb->control.exitintinfo;
         }
     }
 }
@@ -1204,6 +1552,73 @@ static VOID yghv_v100_monitor_thread(PVOID ctx) {
     }
 }
 
+/* 9.185 B-1min: xAPIC MMIO shadow.  NPT-remaps guest 0xFEE00000 to a private
+   shadow RAM page so the guest's APIC register access (incl. the ISR EOI write)
+   never touches the PHYSICAL APIC in guest mode (the errata 1363 path).  The
+   real APIC is mapped host-side; yghv_v98_apic_scan_forward (on VMEXIT)
+   forwards TPR/ICR/timer changes.  EOI is intentionally NOT forwarded here
+   (B-1min tests whether avoiding physical APIC access alone prevents the
+   freeze). */
+static void yghv_v98_apic_shadow_apply(svm_vcpu_t *v) {
+    PHYSICAL_ADDRESS apic_pa;
+
+    if (!g_v98_apic_shadow || !v || g_v98_apic_shadow_va)
+        return;
+    apic_pa.QuadPart = 0xFEE00000ULL;
+    g_v98_apic_shadow_va = MmAllocateContiguousMemory(
+        HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
+    if (!g_v98_apic_shadow_va) {
+        LOG_ERROR("v98: shadow page alloc failed");
+        return;
+    }
+    RtlZeroMemory(g_v98_apic_shadow_va, HV_PAGE_SIZE);
+    g_v98_apic_shadow_pa = MmGetPhysicalAddress(g_v98_apic_shadow_va).QuadPart;
+    g_v98_real_apic_va = MmMapIoSpace(apic_pa, HV_PAGE_SIZE, MmNonCached);
+    if (!g_v98_real_apic_va) {
+        LOG_ERROR("v98: map real APIC failed");
+        return;
+    }
+    RtlCopyMemory(g_v98_apic_shadow_va, g_v98_real_apic_va, HV_PAGE_SIZE);
+    g_v98_last_tpr = READ_REGISTER_ULONG(
+        (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TPR));
+    g_v98_last_icrl = READ_REGISTER_ULONG(
+        (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRL));
+    g_v98_last_icrh = READ_REGISTER_ULONG(
+        (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRH));
+    g_v98_last_lvtt = READ_REGISTER_ULONG(
+        (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_LVTT));
+    g_v98_last_tmict = READ_REGISTER_ULONG(
+        (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TMICT));
+    g_v98_last_tdcr = READ_REGISTER_ULONG(
+        (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TDCR));
+    /* 9.206 v98fix: the xAPIC page (0xFEE00000) is MMIO, not RAM, so
+       yghv_npt_map_ram (MmGetPhysicalMemoryRanges) leaves its 2MB PD entry
+       unmapped on VMs whose RAM layout does not cover it (bare metal 16GB
+       happened to).  Map the 2MB page identity first so npt_map_page's
+       npt_split_2mb_to_4kb finds a present PD entry; then remap the single
+       4K APIC page to the shadow. */
+    if (npt_identity_map_range(&g_npt, 0xFEE00000ULL,
+                               0xFEE00000ULL + HV_PAGE_SIZE) != STATUS_SUCCESS)
+        LOG_ERROR("v98: identity-map APIC 2MB failed");
+    /* 9.212 变体 C (对照): YGHV_APIC_IDENTITY=1 构建时 APIC 影子不重定向到 shadow
+       RAM 页，而是把 0xFEE00000 映射到自身（identity）并清 W 位——guest 写 APIC
+       仍触发 NPF 由 handler 转发，但 NPT 目标不变。区分"重定向到 shadow"vs
+       "拦截 APIC 写"哪个是 VM 里的冻结点。 */
+#ifndef YGHV_APIC_IDENTITY
+    if (npt_map_page(&g_npt, 0xFEE00000ULL, g_v98_apic_shadow_pa,
+                     (NPT_4K_PAGE_FLAGS & ~NPT_PERM_WRITABLE) |
+                     (1ULL << 4) | (1ULL << 63)) != STATUS_SUCCESS)
+        LOG_ERROR("v98: npt_map_page failed");
+#else
+    if (npt_map_page(&g_npt, 0xFEE00000ULL, 0xFEE00000ULL,
+                     (NPT_4K_PAGE_FLAGS & ~NPT_PERM_WRITABLE) |
+                     (1ULL << 4) | (1ULL << 63)) != STATUS_SUCCESS)
+        LOG_ERROR("v98 ctlC: npt_map_page(identity) failed");
+#endif
+    v->vmcb->control.tlb_control = SVM_TLB_CONTROL_FLUSH;
+    yghv_trace_u64("v98 apic shadow armed", g_v98_apic_shadow_pa);
+}
+
 static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     uint32_t core = (uint32_t)(uintptr_t)ctx;
     svm_vcpu_t *v;
@@ -1242,6 +1657,10 @@ static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
     yghv_os_guest_tlb_hygiene_apply(v, core);
+    yghv_os_guest_tss_isolate_apply(v);
+    yghv_os_guest_cr3_intercept_apply(v);
+    yghv_os_guest_clone_cr3_apply(v);
+    yghv_v98_apic_shadow_apply(v);
     g_os_resident_mode = TRUE;
     yghv_trace_u64("os resident spin enter", core);
     if (core < SVM_MAX_CORES)
@@ -1277,8 +1696,11 @@ static VOID yghv_os_guest_allcore_thread(PVOID ctx) {
     v->vmcb->control.general1_intercepts =
         INTERCEPT_CPUID | INTERCEPT_RDTSC |
         INTR_GEN1(SVM_INTERCEPT_SHUTDOWN) |
-        INTR_GEN1(SVM_INTERCEPT_MSR_PROT) |
+        INTR_GEN1(SVM_INTERCEPT_MSR_PROT);
+#ifdef YGHV_HOST_ISR
+    v->vmcb->control.general1_intercepts |=
         INTR_GEN1(SVM_INTERCEPT_INTR) | INTR_GEN1(SVM_INTERCEPT_NMI);
+#endif
     v->vmcb->control.general2_intercepts =
         INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
     v->vmcb->control.exception_intercepts = 0;
@@ -1286,7 +1708,24 @@ static VOID yghv_os_guest_allcore_thread(PVOID ctx) {
     v->vmcb->control.vmcb_clean_bits = 0;
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
+    /* 9.216/9.217 变体 G: step99 全核形态复用变体 E/F 的"最小干预"门控——
+       APIC 直通（不清 W 不拦截）+ 宿主 CR3 直通（不拦截不克隆）。全核（core0+
+       core1）都进 guest 态后，跨核 IPI 在两个 guest 态 vCPU 之间走 VMware 模拟
+       路径，消除"一核 guest + 一核 host"的跨核死锁（9.216 实锤）。 */
+#ifdef YGHV_APIC_PASSTHROUGH
+    if (npt_identity_map_range(&g_npt, 0xFEE00000ULL,
+                               0xFEE00000ULL + HV_PAGE_SIZE) != STATUS_SUCCESS)
+        LOG_ERROR("ctlG: identity-map APIC 2MB failed");
+    yghv_trace("ctlG apic passthrough mapped");
+#endif
     yghv_os_guest_tlb_hygiene_apply(v, core);
+    yghv_os_guest_tss_isolate_apply(v);
+#ifndef YGHV_NO_CR3_INTERCEPT
+    yghv_os_guest_cr3_intercept_apply(v);
+    yghv_os_guest_clone_cr3_apply(v);
+#else
+    yghv_trace("ctlG: host cr3 passthrough (no intercept/clone)");
+#endif
     g_os_resident_mode = TRUE;
 
     InterlockedIncrement(&g_v99_allcore_ready);
@@ -1364,41 +1803,10 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
     v->resident_index = core;
     svm_core_set_npt(core, g_npt.pml4_pa);
     yghv_os_guest_tlb_hygiene_apply(v, core);
-    if (g_v98_apic_shadow && !g_v98_apic_shadow_va) {
-        PHYSICAL_ADDRESS apic_pa;
-        apic_pa.QuadPart = 0xFEE00000ULL;
-        g_v98_apic_shadow_va = MmAllocateContiguousMemory(
-            HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
-        if (!g_v98_apic_shadow_va) {
-            LOG_ERROR("v98: shadow page alloc failed");
-        } else {
-            RtlZeroMemory(g_v98_apic_shadow_va, HV_PAGE_SIZE);
-            g_v98_apic_shadow_pa = MmGetPhysicalAddress(g_v98_apic_shadow_va).QuadPart;
-            g_v98_real_apic_va = MmMapIoSpace(apic_pa, HV_PAGE_SIZE, MmNonCached);
-            if (!g_v98_real_apic_va) {
-                LOG_ERROR("v98: map real APIC failed");
-            } else {
-                RtlCopyMemory(g_v98_apic_shadow_va, g_v98_real_apic_va, HV_PAGE_SIZE);
-                g_v98_last_tpr = READ_REGISTER_ULONG(
-                    (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TPR));
-                g_v98_last_icrl = READ_REGISTER_ULONG(
-                    (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRL));
-                g_v98_last_icrh = READ_REGISTER_ULONG(
-                    (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_ICRH));
-                g_v98_last_lvtt = READ_REGISTER_ULONG(
-                    (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_LVTT));
-                g_v98_last_tmict = READ_REGISTER_ULONG(
-                    (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TMICT));
-                g_v98_last_tdcr = READ_REGISTER_ULONG(
-                    (PULONG)((ULONG_PTR)g_v98_real_apic_va + APIC_OFFSET_TDCR));
-                if (npt_map_page(&g_npt, 0xFEE00000ULL, g_v98_apic_shadow_pa,
-                                 NPT_4K_PAGE_FLAGS | (1ULL << 4) | (1ULL << 63)) != STATUS_SUCCESS)
-                    LOG_ERROR("v98: npt_map_page failed");
-                v->vmcb->control.tlb_control = SVM_TLB_CONTROL_FLUSH;
-                yghv_trace_u64("v98 apic shadow armed", g_v98_apic_shadow_pa);
-            }
-        }
-    }
+    yghv_os_guest_tss_isolate_apply(v);
+    yghv_os_guest_cr3_intercept_apply(v);
+    yghv_os_guest_clone_cr3_apply(v);
+    yghv_v98_apic_shadow_apply(v);
     g_os_resident_mode = TRUE;
     yghv_trace_u64("os resident delay enter", core);
     g_v100_guest_entered = TRUE;
@@ -1419,6 +1827,23 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
                                  : "a"(1) : "memory");
         (void)__rdtsc();
     }
+}
+
+/* 9.180 MSV: same-process scheduler-switch helpers.  Pinned to the guest core,
+   each loops on a 1 ms delay.  When the OS-as-guest delay thread blocks, the
+   scheduler (running inside guest mode) switches among these System-process
+   threads — same CR3, no CR3 write — exercising KiSwapThread on the independent
+   deep-copied CR3, the exact combination never tested before. */
+static VOID yghv_msv_helper_thread(PVOID ctx) {
+    uint32_t core = (uint32_t)(uintptr_t)ctx;
+    LARGE_INTEGER t;
+
+    KeSetSystemAffinityThread((KAFFINITY)(1ULL << core));
+    t.QuadPart = -1LL * 10000LL;           /* 1 ms */
+    while (!g_msv_helper_stop) {
+        KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static void *yghv_avic_alloc_page(uint64_t *pa_out) {
@@ -1643,7 +2068,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
     if (!v)
         return STATUS_NOT_FOUND;
-    if (step > 102)
+    if (step > 202)
         return STATUS_NOT_IMPLEMENTED;
     yghv_trace_u64("bm step", (uint64_t)step);
     yghv_trace("bm start");
@@ -1688,6 +2113,267 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
     if (step == 102) {
         g_v102_catchall = TRUE;
         step = 100;
+    }
+
+    /* 9.180 MSV: minimal shadow validation.  step23 shape (blocking delay
+       resident on core 1) but the guest runs on a DEEP-copied fully independent
+       page table (yghv_clone_host_cr3_deep via g_msv_test), CR3 writes
+       fail-close (svm_handle_cr stops the guest on the first process-switch
+       CR3 write), and 3 System-process helper threads force same-process
+       scheduler switching on the guest core.  Judge H1 (independent address
+       space fixes the freeze -> full shadow paging) vs H2 (errata-class
+       context-switch deadlock -> stop the line on this machine). */
+    if (step == 200) {
+        HANDLE thread = NULL, alive = NULL, watchdog = NULL;
+        HANDLE helpers[3] = { NULL, NULL, NULL };
+        NTSTATUS st200;
+        ULONG h;
+
+        yghv_trace("bm msv start");
+        g_msv_test = TRUE;
+        g_msv_cr3_seen = FALSE;
+        g_msv_cr3_writes = 0;
+        g_msv_helper_stop = FALSE;
+        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
+        g_os_guest_intr_intercept = TRUE;
+        g_os_guest_host_isr = TRUE;
+        g_os_guest_inject_intr = FALSE;
+        g_os_guest_delay_quiet = TRUE;   /* no guest-mode file I/O (0x139 lesson) */
+        g_v97_hlt_intercept = TRUE;      /* MSV-2: intercept HLT/MWAIT so guest
+                                            idle never actually halts in guest
+                                            mode (0x101 fix direction) */
+        g_os_resident_mode = TRUE;
+        g_os_resident_log_active = TRUE;
+
+        for (h = 0; h < 3; h++) {
+            st200 = PsCreateSystemThread(&helpers[h], THREAD_ALL_ACCESS, NULL,
+                                         NULL, NULL, yghv_msv_helper_thread,
+                                         (PVOID)(uintptr_t)1);
+            if (!NT_SUCCESS(st200)) {
+                LOG_ERROR("bm msv: helper %u create failed 0x%x", h, st200);
+                break;
+            }
+        }
+        st200 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_os_guest_resident_delay_thread,
+                                     (PVOID)(uintptr_t)1);
+        if (!NT_SUCCESS(st200)) {
+            LOG_ERROR("bm msv: thread create failed 0x%x", st200);
+            goto msv_fail;
+        }
+        st200 = PsCreateSystemThread(&alive, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_resident_alive_thread, NULL);
+        if (!NT_SUCCESS(st200)) {
+            LOG_ERROR("bm msv: alive create failed 0x%x", st200);
+            goto msv_fail;
+        }
+        st200 = PsCreateSystemThread(&watchdog, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_resident_watchdog_thread, NULL);
+        if (!NT_SUCCESS(st200)) {
+            LOG_ERROR("bm msv: watchdog create failed 0x%x", st200);
+            goto msv_fail;
+        }
+        {
+            LARGE_INTEGER msv_timeout;
+            NTSTATUS wait_st;
+
+            /* Bounded wait: the guest only stops itself on an MSV CR3-write
+               fail-close or a fault.  If H1 holds (independent address space
+               fixes the freeze) the guest runs indefinitely doing same-process
+               switches, so we must time out and stop it cleanly, otherwise
+               DriverEntry would hang in START_PENDING forever. */
+            msv_timeout.QuadPart = -60LL * 10000000LL;   /* 60 s */
+            wait_st = KeWaitForSingleObject(&g_os_guest_done_events[1],
+                                            Executive, KernelMode, FALSE,
+                                            &msv_timeout);
+            if (wait_st == STATUS_TIMEOUT) {
+                yghv_trace("msv survived 60s timeout - H1 supported");
+                g_os_guest_stop_requested = TRUE;
+                msv_timeout.QuadPart = -10LL * 10000000LL;   /* 10 s grace */
+                KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                                      KernelMode, FALSE, &msv_timeout);
+            } else {
+                yghv_trace("msv stopped by guest event");
+            }
+        }
+        /* Resident guest stopped (host_done) — MSV CR3-write fail-close, a
+           fault, or the 60s timeout.  Stop helpers and exit. */
+        g_msv_helper_stop = TRUE;
+        if (g_msv_cr3_seen)
+            yghv_trace_u64("msv stopped on cr3 write", g_msv_cr3_writes);
+        else
+            yghv_trace("msv stopped without cr3 write");
+        if (thread) ZwClose(thread);
+        if (alive) ZwClose(alive);
+        if (watchdog) ZwClose(watchdog);
+        for (h = 0; h < 3; h++)
+            if (helpers[h]) ZwClose(helpers[h]);
+        g_msv_test = FALSE;
+        g_os_resident_mode = FALSE;
+        g_os_guest_intr_intercept = FALSE;
+        g_os_guest_host_isr = FALSE;
+        g_os_guest_delay_quiet = FALSE;
+        g_v97_hlt_intercept = FALSE;
+        g_os_resident_log_active = FALSE;
+        yghv_trace("bm msv done");
+        return STATUS_SUCCESS;
+
+    msv_fail:
+        g_msv_test = FALSE;
+        g_msv_helper_stop = TRUE;
+        g_os_resident_mode = FALSE;
+        g_os_guest_intr_intercept = FALSE;
+        g_os_guest_host_isr = FALSE;
+        g_os_guest_delay_quiet = FALSE;
+        g_v97_hlt_intercept = FALSE;
+        g_os_resident_log_active = FALSE;
+        if (thread) ZwClose(thread);
+        if (alive) ZwClose(alive);
+        if (watchdog) ZwClose(watchdog);
+        for (h = 0; h < 3; h++)
+            if (helpers[h]) ZwClose(helpers[h]);
+        return st200;
+    }
+
+    /* 9.184 B-0: Option B first sub-step — guest-mode virtual interrupt
+       reception test.  step21 shape (spin guest + INTR/NMI intercept + re-inject
+       the intercepted event into the guest via VMCB event injection) combined
+       with the MSV deep-copied independent CR3.  This isolates the single
+       riskiest assumption of Option B (full APIC virtualization): can the guest
+       RECEIVE and handle an interrupt (the clock ISR) in guest mode at all?  If
+       it survives 60 s (resident alive keeps advancing, no 0x101) -> guest-mode
+       interrupt reception works -> build the full APIC virtualization.  If it
+       0x101/freezes -> guest-mode interrupt handling is the wall (errata 1363),
+       and no APIC virtualization can fix it (the guest ISR must run in guest
+       mode regardless) -> Option B low-value on this CPU, stop. */
+    if (step == 202) {
+        HANDLE thread = NULL, alive = NULL, watchdog = NULL, diag = NULL;
+        HANDLE injector = NULL;
+        NTSTATUS st202;
+
+        yghv_trace("bm b0 spin inject start");
+        /* 9.210 变体 B (对照): YGHV_NO_MSV_DEEP=1 构建时用浅拷贝 CR3（g_msv_test=FALSE，
+           保留 APIC 影子）——变体 A 已证深拷贝是 VM 冻结源，本变体确认"浅拷贝+APIC
+           影子"是否可存活。 */
+#ifndef YGHV_NO_MSV_DEEP
+        /* D4: use the DEEP clone (g_msv_test=TRUE -> yghv_clone_host_cr3_deep) for
+           the STABLE base — 9.152 proved deep independent CR3 + spin + host ISR is
+           stable (12 cores, 5 min).  The deep clone's slowness/race (D1c 0x50) is
+           mitigated by pausing the 10ms diag's file I/O during the clone
+           (g_b0_cloning).  Controlled injection is gated by g_b0_inject. */
+        g_msv_test = TRUE;
+#endif
+        /* 9.209 ctl A: YGHV_NO_APIC_SHADOW disables APIC shadow for VM freeze isolation. */
+#ifndef YGHV_NO_APIC_SHADOW
+        g_v98_apic_shadow = TRUE;   /* B-1min: shadow xAPIC MMIO so guest ISR
+                                       EOI/TPR never touch the physical APIC */
+#endif
+        g_v98_apic_mmio_count = 0;
+        g_npf_count = 0;
+        g_last_npf_gpa = 0;
+        g_last_npf_err = 0;
+        g_last_npf_rip = 0;
+        g_intr_exit_count = 0;
+        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
+        g_os_guest_intr_intercept = TRUE;
+        /* D3: host ISR services the real clock (machine stays alive, polling
+           works); a controlled injector thread re-injects ONE intercepted
+           interrupt into the guest every 100ms to test guest-mode ISR handling
+           without flooding. */
+        g_os_guest_inject_intr = FALSE;
+        g_os_guest_host_isr = TRUE;
+        /* g_os_resident_mode deliberately NOT set here: the spin thread sets it
+           AFTER the deep clone, so the watchdog skips the (multi-second) page
+           table deep-copy setup phase instead of 0xE2-ing on a 3s stall (9.186
+           invalid test lesson). */
+        g_os_resident_log_active = TRUE;
+        st202 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_os_guest_resident_spin_thread,
+                                     (PVOID)(uintptr_t)1);
+        if (!NT_SUCCESS(st202)) {
+            LOG_ERROR("bm b0: thread create failed 0x%x", st202);
+            goto b0_fail;
+        }
+        st202 = PsCreateSystemThread(&alive, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_resident_alive_thread, NULL);
+        if (!NT_SUCCESS(st202)) {
+            LOG_ERROR("bm b0: alive create failed 0x%x", st202);
+            goto b0_fail;
+        }
+        st202 = PsCreateSystemThread(&watchdog, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_resident_watchdog_thread, NULL);
+        if (!NT_SUCCESS(st202)) {
+            LOG_ERROR("bm b0: watchdog create failed 0x%x", st202);
+            goto b0_fail;
+        }
+        st202 = PsCreateSystemThread(&diag, THREAD_ALL_ACCESS, NULL, NULL,
+                                     NULL, yghv_b0_diag_thread, NULL);
+        if (!NT_SUCCESS(st202)) {
+            LOG_ERROR("bm b0: diag create failed 0x%x", st202);
+            goto b0_fail;
+        }
+        if (g_b0_inject) {   /* D3-base control: injector off by default */
+            st202 = PsCreateSystemThread(&injector, THREAD_ALL_ACCESS, NULL, NULL,
+                                         NULL, yghv_b0_injector_thread, NULL);
+            if (!NT_SUCCESS(st202)) {
+                LOG_ERROR("bm b0: injector create failed 0x%x", st202);
+                goto b0_fail;
+            }
+        }
+        {
+            LARGE_INTEGER b0_timeout;
+            NTSTATUS wait_st;
+
+            /* Returns on guest entry (the resident thread signals the event
+               before the trampoline); survival is measured by the alive thread
+               logging "resident alive" every 5 s on core 0. */
+            b0_timeout.QuadPart = -60LL * 10000000LL;   /* 60 s cap */
+            wait_st = KeWaitForSingleObject(&g_os_guest_done_events[1],
+                                            Executive, KernelMode, FALSE,
+                                            &b0_timeout);
+            if (wait_st == STATUS_TIMEOUT) {
+                yghv_trace("b0 waited 60s");
+                g_os_guest_stop_requested = TRUE;
+                b0_timeout.QuadPart = -10LL * 10000000LL;
+                KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                                      KernelMode, FALSE, &b0_timeout);
+            } else {
+                yghv_trace("b0 guest entered");
+            }
+        }
+        if (thread) ZwClose(thread);
+        if (alive) ZwClose(alive);
+        if (watchdog) ZwClose(watchdog);
+        if (diag) ZwClose(diag);
+        if (injector) ZwClose(injector);
+        g_msv_test = FALSE;
+        g_v98_apic_shadow = FALSE;
+        g_os_resident_mode = FALSE;
+        g_os_guest_intr_intercept = FALSE;
+        g_os_guest_inject_intr = FALSE;
+        g_os_guest_host_isr = FALSE;
+        g_os_resident_log_active = FALSE;
+        yghv_trace_u64("b0 apic mmio count", g_v98_apic_mmio_count);
+        yghv_trace_u64("b0 npf count", g_npf_count);
+        yghv_trace("bm b0 done");
+        return STATUS_SUCCESS;
+
+    b0_fail:
+        g_msv_test = FALSE;
+        g_v98_apic_shadow = FALSE;
+        g_os_resident_mode = FALSE;
+        g_os_guest_intr_intercept = FALSE;
+        g_os_guest_inject_intr = FALSE;
+        g_os_guest_host_isr = FALSE;
+        g_os_resident_log_active = FALSE;
+        if (thread) ZwClose(thread);
+        if (alive) ZwClose(alive);
+        if (watchdog) ZwClose(watchdog);
+        if (diag) ZwClose(diag);
+        if (injector) ZwClose(injector);
+        return st202;
     }
 
     if (step == 6) {
@@ -2084,13 +2770,42 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st17;
 
         yghv_trace("bm os resident start");
+        /* 9.217 单核方案: YGHV_SINGLECORE=1 时 step17 用 core0（VMX numvcpus=1 时
+           g_vcpu_count=1 只有 core0）。单核 Windows 调度器不做跨核调度 → 消除
+           跨核 IPI 死锁（9.216/9.217）。单核下 alive/watchdog 线程 pin core0 与
+           guest 竞争同一 vCPU，无法运行——观测靠 guest 态交互/heartbeat。 */
+#ifdef YGHV_SINGLECORE
+        KeInitializeEvent(&g_os_guest_done_events[0], NotificationEvent, FALSE);
+#else
         KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+#endif
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
+#ifdef YGHV_HOST_ISR
+        /* 9.215 变体 F: host ISR 服务时钟（step20 的 PASS 组合）——拦截 INTR/NMI，
+           host 侧服务中断，guest 态不需要自己处理时钟中断（变体 E"有画面无响应"
+           的可能根源 = guest 态时钟/中断服务断）。 */
+        g_os_guest_intr_intercept = TRUE;
+        g_os_guest_host_isr = TRUE;
+        g_os_guest_inject_intr = FALSE;
+#endif
+#if defined(YGHV_CATCHALL) || defined(YGHV_V101_4VEC)
+        /* 9.222 变体 J / 9.224 变体 K: 拦截 guest 异常，把 triple fault 变可诊断 VMEXIT */
+        g_v102_catchall = TRUE;
+#endif
+#ifdef YGHV_APIC_SHADOW
+        /* 9.226 裸机等价物: step17 用 APIC 影子（B-1full），非 passthrough */
+        g_v98_apic_shadow = TRUE;
+        yghv_trace("ctlM: apic shadow enabled for step17");
+#endif
         st17 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
                                     NULL, yghv_os_guest_resident_thread,
+#ifdef YGHV_SINGLECORE
+                                    (PVOID)(uintptr_t)0);
+#else
                                     (PVOID)(uintptr_t)1);
+#endif
         if (!NT_SUCCESS(st17)) {
             LOG_ERROR("bm step 17: thread create failed 0x%x", st17);
             g_os_resident_mode = FALSE;
@@ -2116,8 +2831,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             g_os_resident_log_active = FALSE;
             return st17;
         }
+#ifdef YGHV_SINGLECORE
+        KeWaitForSingleObject(&g_os_guest_done_events[0], Executive,
+                              KernelMode, FALSE, NULL);
+#else
         KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
                               KernelMode, FALSE, NULL);
+#endif
         ZwClose(thread);
         ZwClose(alive);
         ZwClose(watchdog);
@@ -3355,7 +4075,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         /* step100 isolation: guest continuation performs no file I/O
            (no yghv_trace), leaving only a pure KeDelayExecutionThread
            block, to separate "any guest-mode scheduler switch" from
-           "blocking file write triggers the 0x139". */
+           "blocking file write triggers the 0x139".  (9.170: briefly set
+           FALSE to validate the GS-selector fix against the v100 0x139
+           shape — result was hard freeze, confirming GS selector is not
+           the hard-freeze root cause; restored to TRUE.) */
         g_os_guest_delay_quiet = TRUE;
         mv = svm_core_get_vcpu(1);
         if (mv) {
@@ -3749,6 +4472,21 @@ static VOID yghv_freeze_watchdog_thread(PVOID ctx) {
             if (i) line[off++] = ',';
             yghv_wd_hex(line, sizeof(line), &off,
                 g_vcpus[i] ? g_vcpus[i]->last_cr3 : 0xEE);
+        }
+        /* 9.165 diag: per-core guest GS base / KERNEL_GS_BASE at the last
+           VMEXIT — capture the KPCR/swapgs state before a context-switch
+           freeze (v100/v100b 0x139 = MISSING_GSFRAME_STACKPTR_ERROR). */
+        line[off++] = ' '; line[off++] = 'G'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->last_gs_base : 0xEE);
+        }
+        line[off++] = ' '; line[off++] = 'K'; line[off++] = '=';
+        for (i = 0; i < n; i++) {
+            if (i) line[off++] = ',';
+            yghv_wd_hex(line, sizeof(line), &off,
+                g_vcpus[i] ? g_vcpus[i]->last_kgs_base : 0xEE);
         }
         line[off] = 0;
         yghv_watchdog_log(line);
