@@ -4262,3 +4262,314 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **状态**：C 盘稳定版 `70888311` 未被覆盖（变体 M 在 C:\yuanguard_hv_bm_m.sys），
   服务已 STOPPED，机器已恢复安全；VM 运行中（4 核）。
 - 提交：本记录。
+
+### 9.227 2026-09-18 参考构型复审（SimpleSvm/HelloAmdHv）：平台判定降级为"未证实"；C0 上游构建完成 + C1 step203 入库（待实机）
+
+- 触发：用户指定 SimpleSvm/DdiMon/HelloAmdHvPkg/SimpleVisor + AMD APM 复审冻结线；
+  全部源码/issue 证据提取与构型对照见 `docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md`。要点：
+  1. **SimpleSvm（驱动态 OS-as-guest）与 HelloAmdHv（UEFI 型）的参考构型 =
+     "只拦 CPUID/VMRUN（±EFER 写/#SX）、全核无缝进入、不拦 INTR（guest 原生服务
+     中断）、ASID=1、tlb_ctl=0、NPT identity 全 RW"**——恰为本仓库判定"必然冻结"的
+     同类构型；而本仓库全部裸机常驻系（v95/99、step17、变体 E/F/M）都保留了
+     INTR|NMI 拦截 + 宿主 ISR（在 GIF=0 的 VMEXIT 窗口里跑 Windows ISR/DPC 派发）
+     + RDTSC/MSR_PROT(VM_CR、KERNEL_GS_BASE)/CR3 拦截等高频退出，常驻循环内还有
+     ZwYieldExecution/KeSetEvent/文件 trace——正是 SimpleSvm issue #1 中作者点名的
+     反模式（IPI 不会送达正在处理 VMEXIT 的核 → 全局死锁），与 9.225
+     "全死锁、alive 零输出"观测精确同构。
+  2. **errata 1363 归因不牢**：本机实测 CPUID = Family 19h Model 50h（Zen3
+     Cezanne），1363/1235 为 Family 17h revision guide 编号系（9.173 web 检索所
+     得，本会话网络受限未取到原文复核覆盖面）；KVM svm.c 无 1363 处理；同硅片
+     家族上 Hyper-V/KVM 常态化跑 OS-as-guest；且 9.189 BIOS/AGESA 更新使硬冻结
+     变为可转储 0x101——行为依赖固件，非纯硅片。**"平台级不可修"降级为"未证实"，
+     交 C0 实机裁决。**
+- 产物（本轮）：
+  - **C0**：`thirdparty/SimpleSvm`（codeload tarball，gitignore 不入库）+ 两处可
+    加载性补丁（`ExAllocatePool2`→`ExAllocatePoolWithTag`+清零，不触碰任何虚拟化
+    语义；上游面向 Win11，本机 19045 无该导出）+ `YuanGuardHV/tools/build_simplesvm.bat`
+    （WDK 10.0.26100.0 头/库 + MSVC 14.44 + 测试证书签名，绕开 WDK-MSBuild 集成）。
+    构建成功；dumpbin 导入表全为 Win10 可用导出；SHA256
+    `2ce8c17c71f658689ca7d5d6b544b612dd0b7ffffbf043af7f728cce6d863a09`
+    （`thirdparty\SimpleSvm\bin\SimpleSvm.sys`）。
+  - **C1**：`main.c` 新增 `step203`（SimpleSvm 等价）：`yghv_os_guest_simplevm_thread`
+    （纯减法拦截集 = CPUID + VMRUN|VMMCALL；IF=1 原生中断；~10ms TSC 节流 CPUID
+    轮询；停止/卸载沿用 9.162/9.163 契约，并补齐 step203 线程的 DriverUnload
+    逐核 join）、`step == 203` 编排（alive/watchdog 挂入既有 join 全局）、
+    `yghv_join_system_thread` 前向声明。
+    **构建陷阱实录**：`yghv_baremetal_step_test` 顶部有 `if (step > 202) return
+    STATUS_NOT_IMPLEMENTED` 上界守卫，/O2 会折叠整个 step 函数——首次 203 门控构建
+    曾静默产出默认二进制。守卫修正为 `> 203`；验证方法固化为字符串级断言：trace 串
+    `bm os simplevm resident start`/`s203 enter` 只应存在于 203 构建（实测存在），
+    默认构建中不存在（实测 0 命中，默认构建同时静态检查全 PASS）。
+    203 构建 SHA256 `83b0c85b2ea5696e201625dddb12c8f6d37a1d823fdde38e4b672ae2066267a9`，
+    归档 `D:\aaaaaavm\yuanguard_hv_step203_20260918.sys`。
+- **待办（实机，顺序 C0 → C1）**：runbook 与分支决策树见
+  `docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md` §4/§5；需重启预案，确认 Hyper-V/VBS
+  未占用 SVM。C0 原版稳定 ≥10min 即作废"平台级"判定；203 若仍冻结而 C0 稳 →
+  按 §5 决策树逐项隔离残余差异（clean-bits 强制 0、per-resume VM_HSAVE 重写、
+  v100 ring 写入等）。
+- **状态**：未上机；C 盘稳定版 `70888311` 未动，服务 STOPPED，机器安全。
+- 提交：本记录。
+
+### 9.228 2026-09-18 C0 实机完成：原版 SimpleSvm 在本机稳定 ≥10min（压测全程存活）——「平台级不可行」判定被证伪；卸载 quirk 记录
+
+- **预检**：管理员 ✓；testsigning=Yes（bcdedit 确认）✓；Hyper-V 未运行
+  （HypervisorPresent=False）✓；VMware 进程未运行（SVM 空闲）✓；
+  CrashDumpEnabled=0x7（automatic，页面文件 13824MB）✓；AutoReboot 原为 0，
+  **本次已置 1**（BSOD 后自动重启收集 dump）。
+- **负载工具**：`D:\aaaaaavm\yghv_stress.c/exe`（本次新增，gitignore 外）：
+  N 线程 CPUID(1)/CPUID(0)/CPUID(0x80000001)+RDTSC 风暴 + SwitchToThread +
+  线程创建/销毁 churn + 堆分配，5s 心跳打印。C0/C1 共用同一负载。
+- **C0 部署**：`copy thirdparty\SimpleSvm\bin\SimpleSvm.sys C:\SimpleSvm.sys`
+  （hash `2ce8c17c...` 核对一致）；`sc create SimpleSvm type= kernel start= demand`。
+  坑：git-bash 会把 `binPath=` 参数路径转换坏（首次落到 system32，启动报 2），
+  需 `MSYS_NO_PATHCONV=1 sc config SimpleSvm binPath= "C:\\SimpleSvm.sys"` 修正。
+- **C0 实机（08:19:22 起）**：`sc start SimpleSvm` → **RUNNING**（12 核全部无缝
+  进 guest、DriverEntry 正常返回）。随后 `yghv_stress 600s x6 线程`（08:20-08:30）：
+  **全程 121 个 5s 心跳无中断，600s 跑满正常退出**；期间多轮独立命令（sc query、
+  systeminfo、文件 IO）响应正常；服务始终 RUNNING。
+  → **决定性结果：上游原版 SimpleSvm（不拦 INTR、只拦 CPUID/VMRUN/EFER 的最小
+  拦截构型）在本机（Ryzen 5 5500，此前判定"平台级硬冻结"的那台）稳定运行并扛住
+  定向压测。**"让 guest 执行真实 Windows 内核代码（调度器切换/ISR）<15-60s 必冻"
+  的历史判定**被证伪**；"平台级限制（errata 1363 类）"归因不再成立——冻结是
+  构型问题（INTR 拦截 + GIF=0 宿主服务窗口 + 高频退出/NT API 混入），
+  不是硅片问题。C1（step203）由此具备明确的正向预期。
+- **C0 卸载 quirk（上游 SimpleSvm 自身问题，记录）**：`sc stop` → 1052
+  （NOT_STOPPABLE，CanStop=False）；`unload_driver.ps1`（NtUnloadDriver）→
+  0xC0000010 STATUS_INVALID_DEVICE_REQUEST。反汇编核实 DriverEntry 确有写
+  DriverObject->DriverUnload(+0x68)=0x140001320 且函数有效；对照组
+  yuanguard（未加载时 0xC0000034）证明脚本无毛病。推测与 DriverEntry 的返回
+  本身经由 VMEXIT/CPUID backdoor 路径完成有关（内核侧驱动记录状态不完整）。
+  **影响：SimpleSvm 无法在线卸载，需物理重启清除**（服务 DEMAND_START，
+  重启后不会自加载）。→ C1 前需重启一次；重启后先 `sc delete SimpleSvm`。
+- **待办**：重启 → 删除 SimpleSvm 服务与 C:\SimpleSvm.sys → **C1 step203 实机**
+  （runbook 见 `docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md` §5：服务名 yuang203、
+  镜像 `D:\aaaaaavm\yuanguard_hv_step203_20260918.sys`→C:\yuanguard_hv_s203.sys，
+  看 C:\Windows\yghv_progress.log 的 s203 enter/alive 序列，sc stop 验证干净卸载）。
+- **状态**：本机当前运行于 SimpleSvm guest 之下（稳定）；服务注册已
+  `sc delete`（重启后不再加载，镜像存 `D:\aaaaaavm\SimpleSvm.sys.keep`）；
+  C 盘稳定版 `70888311` 未动；yuanguard 服务不存在（未注册）。
+- 提交：本记录（C0 部分）；9.229 留给 C1。
+
+### 9.229 2026-09-18 C1/C1s/diag/diag2 全弧线实机：203 从"静默硬锁"进化到"可诊断 0xB8"；冻结定性为驱动侧 VMEXIT 进出模型问题（非平台、可修）
+
+- 承接 9.227。顺序：C1 全核 → C1s 单核 → 203-diag(加窗口内 trace) → 203-diag2(修掉窗口写)。
+  镜像/证据（SHA256 前缀）：all-core 203 `83b0c85b`、single-core 203-s `6fe17e55`、
+  diag `30d0431a`、diag2 `9b512f32`（归档 `D:\aaaaaavm\yuanguard_hv_step203*_.sys`）。
+- **C1 全核 203（09:11 实机）**：`sc start` → progress.log 逐核 `s203 enter`（写通），
+  随后整机静默冻结、无 dump（watchdog 也没跑成 0xE2 → 连 host core0 都停摆）。用户物理重启。
+- **C1s 单核 203（core1 guest + core0 host，09:36 实机）**：`s203 enter=0x1 → resident
+  running → bm done → resident alive` 连出 3 拍后，约 15s 整机再次静默硬锁、无 dump。
+  → 关键排除：不是"多核/全核进入"专属，单核 guest 也死。
+- **203-diag（加"VMEXIT 岛内写 trace"，09:58 实机）**：**0x139 KERNEL_SECURITY_CHECK_FAILURE**
+  首次留 dump。`!analyze` 栈：`KiGeneralProtectionFault→KiAbEntryGetLockedHeadEntry→
+  KiAbProcessContextSwitch→KiSwapThread→KeWaitForSingleObject→NtWriteFile→yuanguard_hv_s203d+0x132d`。
+  **破案：是我自己加的诊断写文件踩了仓库早就记录的地雷**（vmexit.c 早已注释"不要在 GIF=0
+  dispatch 路径里 file I/O，会 block→0x139，v100b 教训"）——在 VMEXIT 窗口里 `yghv_trace`
+  阻塞于文件锁，guest 线程上下文被切走 → 安全检查失败。**非 203 本体逻辑。**
+- **203-diag2（窗口纯内存 fail-close + 宿主观察者线程每 500ms 落盘，10:15/10:19 实机）**：
+  - 短跑：obs exits 187→8642（全 CPUID 0x72、零意外退出），`sc stop` 干净退出 1.8s、
+    `os guest host done=0x1`、全机存活 → **VMEXIT 岛本身证明是干净可用的**。
+  - 6min soak：**撑到约 115s**（远超 C1s 的 15s；差异只是调度运气）后 **0xB8
+    ATTEMPTED_SWITCH_FROM_DPC**（dump 已存 `D:\aaaaaavm\yghv_bsod_c3diag2_0xB8.dmp`，
+    2f8cc822）。faulting thread = 空闲线程 `KiIdleLoop→SwapContext`，栈地址
+    `fffffa012322fbd8` 落在 **per-CPU DPC 栈**（运行内核基址 fffff806`41a00000 之外）——
+    即"DPC/高 IRQL 下发生上下文切换"。progress.log 尾部显示崩溃前 obs 一路正常。
+- **综合定性**：
+  1. **不是平台级**（C0 同硬件 SimpleSvm 600s+ 稳，已钉死）；
+  2. 不是 VMEXIT 岛里的 NT API（diag2 证明岛干净）；
+  3. 根因收敛到**我们 203 的进出（entry/exit）+ 宿主态恢复模型**与 SimpleSvm 的差异：
+     203 每次退出走 `VMSAVE/VMLOAD host_vmcb` + 4 页 host_stack、guest 靠 `svm_os_seamless_cont`
+     的 `ret` 回到那个 yghv 系统线程栈继续 `cpuid/pause`。当 guest 核在该之上取到真实时钟
+     中断进 DPC 时，进出未能像 SimpleSvm 那样把 IRQL/DPC 状态干净交还，累积到 0xB8。
+     （C1s 15s vs diag2 115s 只是命中竞争的快慢。）
+  4. 观察：SimpleSvm 能跑的关键，可能还包括它 guest 侧延续体**根本不做 cpuid 轮询循环**
+     （guest 就是被 DriverEntry 线程 `ret` 之后正常接管该核的 Windows 代码），而 203 让一个
+     专门的 yghv 线程在 guest 里持续 cpuid+pause 轮询——这条 guest 侧轮询线程在 guest 调度器
+     眼里是普通线程，但它 `ret` 进 guest 时的栈/IRQL 交接可能是 0xB8 的近因。
+- **下一步（驱动侧可修，待用户拍板，不再连续烧重启）**：
+  A. **对齐 SimpleSvm 进出模型**（首选）：guest 延续体不轮询、进入后即 `ret` 让出该核；
+     停止/观测改由"另一个仍在 host 常态的核 + 极少量不触发 guest 调度的 CPUID 心跳"或
+     干脆像 SimpleSvm 那样把退出处理做到与之一致（VMLOAD guest vmcb 复位 host 段）。逐项 diff
+     `svm_vmrun_trampoline`/`os_enter_*` 与 SimpleSvm `SvLaunchVm/SvHandleVmExit` 的 RSP/CR/EFER/GS 恢复。
+  B. 或先做一个"203 但 guest 延续体 = 立即 `ret`（不轮询）"的最小变体，直接验证
+     "轮询线程 vs DPC 交接"假设——若这样能 600s 稳，则锁定轮询线程。
+  C. 每次仍是一次重启，建议先离线 diff（A）再决定跑哪一个，避免再烧 boot。
+- **状态**：机器已重启、SVM 空闲；测试服务 `yuang203e/yuang203d/yuang203/SimpleSvm` 均已
+  `sc delete`；C 盘稳定版 `70888311` 未动；证据 dump/progress 归档 `D:\aaaaaavm\`。
+- 提交：本记录（含 203-diag2 代码：窗口纯内存 fail-close + 观察者线程 + g_s203_* 诊断门控）。
+
+### 9.230 2026-09-18 203-q 单变量实验：busy-pause 不是近因；定性收敛到「部分核 guest + 共享 CR3」架构不自洽
+
+- 承接 9.229 下一步选项 A。构建 `YGHV_203Q=1 + SINGLECORE + STEP=203`
+  （镜像 `yuanguard_hv_step203q_20260918.sys`，SHA256 `e2fb24ff...`）：
+  **唯一改动** = guest 核延续体把 `while(rdtsc delta) pause` 忙等自旋，换成
+  `KeDelayExecutionThread(5ms)` + 每轮一次 CPUID（停止响应不变）。目的：验证
+  "guest 核上的 busy-pause 轮询与真实 DPC 交接不干净" 是否为 0xB8 近因。
+- **实机结果：更早就崩**。soak 刚开始（`c4_soak_q.log` 仅 `soak start` 一行，
+  round 1 未到）约 1 分钟内 → **0x139 KERNEL_SECURITY_CHECK_FAILURE**（非 diag2 的
+  0xB8）。dump（`yghv_bsod_203q_0x139.dmp`，`...7765-01.dmp`）栈：崩溃线程含
+  `yuanguard_hv_s203q+0x30b2 → KeDelayExecutionThread`，以及
+  `RtlpGetStackLimits ← IoGetStackLimits ← FLTMGR!FltpFastIoWrite ← IopWriteFile ←
+  NtWriteFile ← yuanguard_hv_s203q+0x132d`（观察者/trace 的 ZwWriteFile）→ 内核栈边界
+  完整性检查失败。progress.log 尾部：obs exits 停在 0x64（100 次）即崩，比 diag2
+  的 ~115s 明显更早。
+- **判定：把 busy-pause 换成 sleep 不但没修好，反而更早、换码死 → busy-pause 不是近因，
+  变量被排除。** 结合两次不同 bugcheck（0xB8 idle/DPC、0x139 stack-limit）都落在
+  "调度器/栈/DPC 记账被破坏" 一类，根因收敛到**架构级不自洽**：
+  1. 203 是"**部分核进 guest、其余核保持 host 常态，且两者共享同一个 Windows 内核实例 +
+     同一份 CR3 + 同一套 KPCR/DPC 队列/调度器结构**"；guest 核每次 VMEXIT 又切到
+     我们 per-core 的 4 页 host_stack、以 VMM 的 GS 跑一段 dispatch 再 VMRUN 回去。
+  2. 于是 guest 核既是"运行普通 Windows 线程的处理器"（会真取时钟中断/DPC/上下文切换、
+     会改共享内核结构），又周期性被我们的 host 窗口劫持；两条时间线交错破坏
+     调度器/栈/DPC 记账 → 0xB8 / 0x139，快慢只是命中竞争的运气（C1s 15s、diag2 115s、
+     203-q 60s）。
+- **唯一被本机实机验证可用的对照 = C0 原版 SimpleSvm**，它的关键与 203 的差异：
+  - 全部核都从**各自的 DriverEntry 线程上下文无缝进 guest**（`ret` 回真实 OS 代码流），
+    **没有"一部分核 guest + 一部分核 host 共享一个内核"的混态**；
+  - VMEXIT 处理器**只处理同步退出（CPUID/VMRUN/EFER 写），绝不跑 NT API、无独立
+    4 页 host_stack 调度劫持**；guest = 正常 Windows 服务自己的所有中断/DPC/调度。
+- **下一步方向（选项 2，需较大改动，但离线可做，之后仅需一次重启验证）**：
+  放弃"203 部分核 guest"骨架，改为**照搬 SimpleSvm 的进出与宿主态模型**——
+  全核从各自线程无缝进入、退出岛仅同步退出零 NT 调用、去掉 observer 的 ZwWriteFile
+  （改纯内存计数 + 需要时经控制面在 host 常态线程里落盘）。把 YGHV 的保护语义
+  （NPF 页保护 / VMMCALL 认证）作为"同步退出处理器"挂上去，而非依赖轮询/宿主 ISR。
+  这是一次结构重写，不是又一个门控变体；实现可全部离线完成后，再用一次实机重启验证。
+- **状态**：203/203-s/diag/diag2/203-q 系列实机全部 FAIL，但每次都把问题从"静默无解"
+  推进到"有 dump 有结论"，最终锁定架构根因；C0 成功仍成立（非平台）。测试服务已清、
+  C:\ 测试镜像已删、稳定版 `70888311` 未动、SVM 空闲。dump/progress 证据归档
+  `D:\aaaaaavm\`（`yghv_bsod_203q_0x139.dmp`、`c4_progress.log` 等）。
+- 提交：本记录（含 203-q 代码：YGHV_203Q 门控 + build.bat 透传）。
+
+### 9.231 2026-09-18 step204（全核 ret-to-guest）也 FAIL：单变量增量法耗尽，根因锁定在我们 trampoline 的 guest↔host 状态交接
+
+- 承接 9.230 选项 A。step204 = 最贴近 SimpleSvm 语义、但**不重写整套 trampoline** 的
+  最小增量：**全部核**进入 guest；guest 延续体进入后**立即 `PsTerminateSystemThread`
+  （在 guest 上下文的普通线程退出）**——即"交还该核给正常 guest OS"，**去掉占用 guest
+  核的常驻 cpuid/pause 轮询线程**；退出岛仍只处理同步 CPUID/VMRUN/VMMCALL、零 NT 调用；
+  observer 落盘保留（全核 guest 下 observer 是普通 guest 线程）。代码 `main.c`：
+  `g_s204_ret_immediately` + 进入后 ret-to-guest 分支 + `step==203||204` 共用编排 +
+  上界守卫 `>204`；构建 `YGHV_BAREMETAL_STEP=204`（镜像 `d1f82dcd...`，字符串级验证
+  `s204 all-core ret-to-guest mode armed` 命中、单核串 0 命中）。默认构建 + 静态检查全 PASS。
+- **实机（机器本次 SVM 空闲，启动未耗重启，11:45 崩）：仍 FAIL，且更早。** bugcheck
+  **0x139 KERNEL_SECURITY_CHECK_FAILURE，subtype 3 = CORRUPT_LIST_ENTRY**。dump 栈：
+  `KeBugCheckEx←KiFastFailDispatch←KiRaiseSecurityCheckFailure←KeWaitForSingleObject←
+  IopWaitForLockAlertable←…IopWriteFile←NtWriteFile←yuanguard_hv_s204+0x132d`
+  （+0x132d = 我们的 trace/ZwWriteFile 站点）。progress.log 尾部：仅进了一半核（7/12）
+  就崩，无 `bm done`。归档 `D:\aaaaaavm\yghv_bsod_204_0x139_cl.dmp`；已删 1.2GB 全量
+  MEMORY.DMP，保留 Minidump + 归档。
+- **查证 + 结论**：核对 `svm_prepare_vcpu`——VMEXIT 后 `VMLOAD host_vmcb` 的 host GS/
+  KERNEL_GS/TR 来源已在 441-442 行 `vmsave vmcb_pa` + `vmsave host_vmcb_pa` 正确快照，
+  故"host GS 未初始化"假设**排除**。0x139_CORRUPT_LIST_ENTRY 是 guest Windows 内部
+  dispatcher 链表被破坏，由我们 observer 的文件写**最先撞上**（症状点≠根因点）——
+  与历史 `KiAbProcessContextSwitch MISSING_GSFRAME`（9.165/9.170/9.175）同族。
+- **单变量增量法到此耗尽**：已逐一排除 平台(C0 PASS)/全核vs单核(C1s)/窗口内 NT API
+  (diag2 岛干净、sc stop 1.8s)/busy-pause(203-q)/**常驻轮询线程(204 已移除仍崩)**。
+  剩余唯一未排除变量 = **我们 `svm_os_seamless_cont`+`svm_trampoline_os_enter` 进出模型的
+  某处 guest↔host 状态交接细节**（RSP 切换/seamless-ret 帧/host_stack 复用/段与 MSR 快照
+  时机）与 SimpleSvm `SvLaunchVm`/`SvHandleVmExit` 的差异——这需要**逐行对齐移植 + 多轮
+  dump 验证**，不是一轮猜能锁死的。
+- **决策（停止盲试）**：不再连续消耗用户重启做盲猜增量。下一步二选一，交用户定：
+  (A) **专门立项做 SimpleSvm-faithful 进出移植**：以 thirdparty/SimpleSvm 的 `SvLaunchVm`
+      (asm) + `SvHandleVmExit` + VpData/HostStackLayout 为准逐行重写我们 OS-as-guest 进出，
+      每轮一次 boot+dump 收敛（预计数轮）；风险高、耗重启多，但直接消除已知唯一差异。
+  (B) **收口**：把"OS-as-guest 整机隐形"作为**已知需换用 SimpleSvm 式专用骨架**的远期项，
+      当前非驻留保护主线（已全绿）不受影响；本 9.227-9.231 弧线作为"为何不能用现有
+      trampoline 做常驻 OS-guest"的完备负结果档案封存。
+- **状态**：机器 11:46 崩溃后已重启、SVM 空闲；测试服务 `yuang204`/`yuang203*` 均不在；
+  C:\ 测试镜像已清；C 盘稳定版 `70888311` 未动；证据 dump/progress 归档 `D:\aaaaaavm\`；
+  step204 代码已提交（f312ffe）。
+- 提交：本记录。
+
+### 9.232 2026-09-18 step205 = 忠实移植 SimpleSvm 进出模型（选项 A，离线完成，待一次实机）
+
+- 承 9.231 用户选 A1：不在 203 骨架上继续改，而是把 SimpleSvm 已在本机验证 600s+ 的
+  进出机制原样移植进 YGHV，作为全新门控 step205。逐行读 SimpleSvm
+  `SvVirtualizeProcessor`/`SvPrepareForVirtualization`/`SvLaunchVm`(asm)/`SvHandleVmExit`
+  与 YGHV trampoline diff 后确立 §7 规格（docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md）。
+- 产物：
+  - `hv/svm_simplevm_port.S`：忠实移植 `SvLaunchVm`——`mov rsp,&GuestVmcbPa`；环内
+    `VMLOAD guest; clgi; VMRUN`；VMEXIT 后 `VMSAVE guest` → 减 KTRAP_FRAME → PUSHAQ(16) →
+    取 `[rsp+0x220]=self` 与 GuestRegisters → 存 XMM0-5 → `call yghv_sv_handle_vmexit` →
+    还原 → POPAQ → 非零则 SvLV20（`mov rsp,rcx; mov ecx,'SVMP'; jmp rbx` 交还 bare-metal）。
+  - `hv/svm_simplevm_port.c`：`#if YGHV_BAREMETAL_STEP==205` 门控，否则空 TU+
+    `yghv_sv_handle_vmexit` 桩（保证默认构建里被无条件编译的 asm obj 可链接）。
+    自带 clang-cl 可用的 `p_read_msr/p_write_msr/p_cr*/p_tr/p_vmload/p_vmsave/p_stgi/
+    p_writeeflags/p_capture`（避开 intrin.h/__readcr/RtlCaptureContext）。VpData 布局配
+    `_Static_assert` 锁定 `Self==HostRsp+0x10` 与 VMCB 4KB 对齐。`p_virtualize_one`：先
+    `p_capture`（guest rip 落其后 installed-check），CPUID(0x4FFFFFFC)==SVP_MAGIC 判定
+    2nd-pass 已虚拟化即返回，否则开 SVME、建 VpData、`VM_HSAVE_PA`、`p_prepare`
+    （`vmsave` 抓 guest 段）、`vmsave host_vmcb`、`yghv_sv_launch`（成为该核 host 环）。
+    `p_run_on_each` 用 `KeSetSystemGroupAffinityThread` 逐核进入。NPT 复用 `g_npt`。VMEXIT 岛
+    只处理 CPUID(installed/卸载后门/否则 `__cpuidex` 透传)/VMRUN(注 #GP)，零 NT 调用零 I/O。
+  - `main.c`：上界改 `>205`；新增 `step==205`（`yghv_sv205_start(g_vcpu_count)` 后正常返回）。
+    `build.bat` 编译 `.c`+`.S`（→ `svm_simplevm_port_asm.obj`），**修了 .c/.S 同名 obj 覆盖坑**。
+- 构建验证（离线，全绿）：默认构建成功且不含 `bm step 205`（0）；STEP=205 成功且含该 trace；
+  step203-q 回归构建成功。205 镜像 `945f40e5...` 归档 `D:\aaaaaavm\yuanguard_hv_step205_20260918.sys`。
+- 实机脚本 `D:\aaaaaavm\run_c6_step205.ps1`：SVM 空闲时启动不耗重启；仅 ~200s 轻压测首测
+  （每崩一次耗一次重启故首测刻意短）；205 无干净卸载（后门未接 sc stop），测完重启清除。
+- 判读预案：
+  1. 稳定 ≥200s → faithful 移植成功，203 系失败确证为旧 trampoline 模型问题；下一步在 205
+     VMEXIT 岛叠加 NPF 页保护 / VMMCALL 认证 / NPT 自剔除，挂产品语义。
+  2. 仍崩 → port 与 SimpleSvm 仍有具体不一致（重点核 `p_capture` 的 rip 落点、VMLOAD/VMSAVE
+     时机、host 栈 RSP 起点、DriverEntry 返回时是否所有核已进入）；用 dump + 逐条 diff x64.asm 收敛。
+- 状态：代码+文档已提交；机器未加载 205（离线验证，本会话无新重启消耗）；稳定版
+  `70888311` 未动；测试服务均不在。等用户择机跑 run_c6。
+- 提交：本记录。
+
+### 9.233 2026-09-18 step205 首测实机：进入即卡死（无 dump、无 DriverEntry returns）→ 升级 step205b 诊断构型
+
+- 用户跑 `run_c6_step205.ps1`：机器**立即无响应**、手动重启。progress.log（逐行 write-through）
+  停在 `bm step 205 SimpleSvm-port start`，**无** `all cores virtualized, DriverEntry returns`；
+  无新 bugcheck/dump → 判定**卡死发生在 p_run_on_each 进入过程中**（第一个/前几个核 VMRUN 附近），
+  非运行期腐蚀。与 203 系（跑到 resident running、运行后腐蚀）不同。
+- 零重启静态复核：asm 栈/偏移平衡（self@`[rsp+0x220]`、loop rsp 收支对称）正确；`mov %%cr0..`
+  AT&T 内联 asm 有 203 先例（`yg_read_cr3`）非语法坑；VMCB 一致性检查项（4K 对齐、ASID=1、
+  必拦 VMRUN、vmsave 抓 guest 段/TR）逐条核过，未见明显非法。最可能：**首个 VMRUN 触发
+  `#VMEXIT_INVALID` → 我 default 分支"推进 rip 重 vmrun"→ 无效退出死循环 → 核打满、整机假死**
+  （无 dump，因是活锁非 bugcheck）。
+- 升级 **step205b**（`main` 改动见提交 5eab178，全离线，无新重启消耗）：
+  1. 每核 `VMRUN` 前 write-through trace `s205 pre-vmrun cpuN`（裸金属上下文，安全）+ 二次返回
+     `s205 guest-return cpuN`（guest 普通 syscall）；
+  2. `default:` 改**有界失效保护**：`BadExits` 连超 16 → `p_devirt` 逐核优雅退出（不再无限重进），
+     机器保命、DriverEntry 有机会返回；健康 CPUID 退出清零计数；
+  3. 抽出 `p_devirt`（卸载后门 + 失效保护共用，纯内存/特权指令，岛内安全）。
+- 构建验证（离线全绿）：205b 镜像 `60ba5a68...`（含两条 trace 串）归档为
+  `yuanguard_hv_step205_20260918.sys`（run_c6 直接复用）；默认构建无 205 串（0）；step203 回归通过。
+- 下一次 boot 的判读（run_c6 重跑，启动不耗重启、崩才耗）：
+  - progress 走到 `s205 pre-vmrun cpu0..cpuN` 逐个 + `guest-return` + `DriverEntry returns`
+    且系统响应 → 进入通了，问题在稳态（转 §205b-后续：叠加保护语义或继续观察存活）。
+  - 停在某 `pre-vmrun cpuK` 且机器**不假死**（因有界失效保护把坏核弹出）+ 出现
+    `DriverEntry returns` → 说明 cpuK 的 VMRUN 立刻无效退出，被 fail-safe 兜住；据此定位
+    cpuK 的 VMCB 差异（重点：`p_capture` 的 rip 是否为有效代码、guest segs/cr3、PAT/EFER）。
+  - 若仍在 `pre-vmrun` 处整机假死 → 无效退出发生在 `p_devirt` 兜住前的极早期，需回到 asm 级
+    逐条 diff（`Vpd->BadExits` 用内存计数不进日志，避免岛内 I/O）。
+- 状态：step205b 代码已提交；机器未加载 205；稳定版未动。等用户再跑一次 run_c6（诊断版）。
+- 提交：本记录。
+
+### 9.234 2026-09-18 step205 首测根因锁定（高置信）：p_capture 真实函数帧 → guest rip/rsp 落错 → triple fault → CPU shutdown（= 无 dump 静默假死）；修复 = step205c
+
+- **推理**：205 首测"进入即假死、无 dump、无 DriverEntry returns"——无 dump + 不自动重启
+  = 不是 bugcheck，而是 **guest 内 triple fault → CPU 进 shutdown 态**（205 未拦 SHUTDOWN，
+  整机静默挂死），这与 progress.log 停在 `SimpleSvm-port start` 完全一致。
+- **根因（与 SimpleSvm 逐行对比得出）**：SimpleSvm 依赖 **`RtlCaptureContext`（intrinsic/
+  ntoskrnl 导出）"捕获调用者上下文"的契约**——guest rip = SvVirtualizeProcessor 的
+  installed-check 行、guest rsp = 该函数自己的帧，二次进入时非易失寄存器完好、plain return
+  正确解栈。而我的 `p_capture` 是**普通 C 函数**：捕获到的 rip 落在 helper 内部、rsp 是
+  helper 帧 → 第一次 VMRUN 后 guest 从 helper 尾部执行、帧结构全错 → `ret` 到野地址 →
+  guest #PF/#GP（未拦异常）→ triple fault → shutdown。**完全解释首测全部现象。**
+- **修复（step205c，离线，零重启消耗）**：删除 `SVP_CTX`/`p_capture`；手工声明
+  `NTKERNELAPI VOID RtlCaptureContext(PCONTEXT)`（ntoskrnl 导出）；`p_virtualize_one`
+  重排为 SvVirtualizeProcessor 同构：`RtlCaptureContext(&ctx)` → installed-check（2nd pass
+  在此恢复并 return）→ 建链/准备/`yghv_sv_launch` → 其后 `KeBugCheck(MANUALLY_INITIATED_CRASH)`
+  （正常永不可达，镜像 SimpleSvm fail-loud）。`p_prepare` 改收 `PCONTEXT`（SegCs.. 为 DWORD）。
+  step205b 的 per-core trace 与 16 次有界失效保护保留。
+- **构建验证（全绿）**：205c 镜像 `a0c6021f...`（RtlCaptureContext 链接解析成功、
+  pre-vmrun trace 在）归档 `yuanguard_hv_step205_20260918.sys`；默认构建 + step203 回归通过。
+- 下一次 run_c6 判读升级：
+  - 走到逐核 `pre-vmrun` + `guest-return` + `DriverEntry returns` 且系统响应 → **进入模型通了**，
+    转稳态观察/叠保护语义；
+  - 仍崩但**这次有 dump**（三重故障被 fail-safe 或另有 bugcheck）→ 按新 dump 精确定位；
+  - 仍静默假死且 progress 停在 `pre-vmrun cpu0` → 剩余嫌疑收敛到 VMRUN 一致性检查或
+    `p_prepare` 字段，回到 asm 级逐条 diff x64.asm。
+- 状态：205c 代码已提交（89b746c）；机器未加载 205；稳定版未动。等用户再跑一次 run_c6。
+- 提交：本记录。
