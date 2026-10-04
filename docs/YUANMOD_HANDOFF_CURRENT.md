@@ -5006,3 +5006,351 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   对 CR4 相同，一套解码通用。
 - 构建全绿，镜像 `9f1e2c19...` 归档；default 回归干净；已提交。
 - 提交：本记录。
+
+### 9.253 2026-10-04 run_c10（40dfde66）卡死判读：运行期持 FastMutex 调 ZwWriteFile = 新雷；addpage 遥测改岛内 ring
+
+- **回补（提交即记录）**：9.251 DENY 环（da975e2d）→ 9.252 NPF-entry 环 + addpage
+  progress.log 遥测（4c9410b6）→ 9.252b addpage trace 206 门控（29ab820）→ 镜像
+  40dfde66。
+- **run_c10 实况（用户执行）**：进入全绿（entry rc=0、coexist dispatch、npt set ok），
+  selftest 启动后**整体挂起**（症状从 AV 变为卡死）：脚本停在
+  `--- yghv_ctl selftest ---` 40+min，系统本身存活。
+- **只读取证（挂起态现场）**：
+  - progress.log 止于 `s206 addpage va=0x24000d7bb90`，**下一行（相邻语句）
+    `s206 addpage gpa` 缺失**——yghv_trace 逐条 write-through（ZwWriteFile+
+    ZwFlushBuffersFile），缺行 = 第二次调用永远没写完 → 卡点唯一：同步盘写内部。
+  - selftest 子进程（powershell PID 13320）存活但 8s 采样 CPU 增量=0，主线程
+    Wait/Executive = 阻塞在内核 I/O 等待，非自旋。
+  - 高 CPU 核（0/2/6 @69%）为 IDE/agent 自身负载（ZCode/Qoder/msedgewebview2），
+    排除；系统 40min 存活 = 全核上下文切换持续流动 = **CR3/CR4 仿真自取指路径首次在
+    coexist+真实桌面负载下验证通过**（银边）。
+  - 事件日志无 storport 129/153 超时。
+- **根因定性**：`yghv_protect_add_page_for_locked` 在 `ExAcquireFastMutex
+  (g_protect_lock)`（APC_LEVEL）持锁下调用两条 `yghv_trace_u64` → 同步 FS 写。
+  9.229 教训（岛内禁 NT API/FS I/O）推广成文：**运行期（全核虚拟化后）驱动内任何
+  Zw*File 都是无限期等待风险**；持锁+APC_LEVEL 变量下首个样本即命中（此前 5 次运行期
+  写均为 PASSIVE 无锁，全部成功）。
+- **修复（本提交）**：addpage 遥测改岛内 `g_s206_addlog` ring（va/gpa 对 16 槽，
+  protect.c static；`yghv_s206_flush_addlog` 由 DriverUnload 在 Sv206CoopUnload
+  **之后**与 deny 环一起落盘——裸金属态 FS 写安全）。运行期唯一残余 FS 写 =
+  control_device.c `ioctl code`（PASSIVE 无锁，5/5 成功）——按单变量原则保留，
+  run_c11 若再卡此条再升级全 ring 化。
+- 构建：default 绿（回归 0）+ STEP=206/COEXIST/GNPT 绿；串标记 `s206 addpage`=0、
+  `s206 addlog va`=1、npf/coexist=2。镜像 SHA256 `f46c7ccc…`（md5 `127073fb`）归档
+  `D:\aaaaaavm\yuanguard_hv_step206c2b_20261004.sys`；脚本
+  `D:\aaaaaavm\run_c11_step206c2b.ps1`（=run_c10 换镜像）。
+- **判读不变**：C2 判据 = npf-entry gpa vs addlog gpa（现两组都走 ring，sc stop
+  落盘后一并可见）；等 = NONE 分支逻辑，不等 = 页迁移/CR3 错，npf 环空 = NPF 未到
+  handler。
+- 提交：本记录。
+
+### 9.254 2026-10-04 run_c11（127073fb）全绿判读：遥测环闭环 + AV 根因双 bug（ALLOW 跳写 / #DB 字节跳）
+
+- **9.253 验证通过**：run_c11（镜像 127073fb）全程无卡死——selftest 跑到写入点、
+  AV 立即出现（两轮一致）、2×65s 压测存活、**sc stop 51ms 干净卸载**、post-unload
+  sanity exit=0。addlog 环随卸载正确落盘（岛内 ring 方案成立）。
+- **遥测环闭环判读（决策规则兑现）**：
+  - npf 环 3 条 vs addlog 环 2 页：#1 `gpa=28F2CFFA8 cpl=3` ∈ 页A `28F2CF000`；
+    #2 `gpa=230013360 cpl=3` ∈ 页B `230013000` —— **测试写全部精确到达 handler，
+    gpa 零漂移**（页迁移/CR3 链嫌疑排除）。
+  - #3 `gpa=28F2CF000 cpl=0 cr3=1AD000` = 内核脏页回写线程写用户页 → 未蓝屏 →
+    **cpl==0→ALLOW 分支 + find_page/armed 全部工作正常**。
+  - deny 环空 + 无内核 #PF 误注入 → #1/#2 verdict = **ALLOW**（唯一与全部证据一致的
+    分支）；cr3 匹配（PCID 掩码修复）也间接得证。
+- **AV 根因（两个，同修）**：vendored handler 的 RIP 处理错误——
+  1. **ALLOW 路径 `Rip=NRip` 跳过被保护写**：NPF 退出时写指令**未执行**且保存 RIP
+     指向它；NRip=RIP+指令长度 → 恢复后写被整个跳过，保护值永不落内存（静默丢失）。
+     修复：**保持 saved RIP**——页已重开可写，写指令重新执行，TF 在写完成后触发
+     #DB 重武装（auto_disarm 语义完整闭环）。
+  2. **#DB 路径 `Rip=NRip` 字节跳 = AV 直接原因**：TF 单步 #DB 是 trap，saved RIP
+     已指向下一条指令；APM 异常退出 NRIP=RIP+**1 字节** → `Rip=NRip` 落到指令中间
+     → guest 执行损坏指令流 → 两轮 selftest 稳定复现的
+     AccessViolationException（AV 栈 = 动态调用点 stub = 字节跳落点，全部吻合）。
+     修复：**#DB 路径完全不碰 RIP**（只重武装 + 清 TF）。
+- 构建：default + STEP=206/COEXIST/GNPT 双绿。镜像 SHA256 `f6c6ad26…`（md5
+  `bee02158`）归档 `D:\aaaaaavm\yuanguard_hv_step206c2c_20261004.sys`；脚本
+  `run_c12_step206c2c.ps1`。
+- **run_c12 预期（206-C2 PASS 判据）**：selftest 双轮全绿（写入值落内存 + 读回校验
+  通过 + ALLOW→#DB 重武装闭环）、deny 环仍空或仅含预期 DENY、npf/addlog 环 gpa
+  继续对齐、压测 + sc stop 干净。全绿 → **206-C2 正式 PASS** → 206-C3（控制面加固：
+  IOCTL 批变更多样静止、last-hit 查询、目标退出看门狗）。
+- 提交：本记录。
+
+### 9.255 2026-10-04 run_c12（bee02158）判读：写步仍未完成（ioctl 序列证实）+ DENY 风暴 1414 + deny 环步进 bug；c2d 遥测包
+
+- **run_c12 基础设施全绿**（stress×2、sc stop 69ms、post sanity 0），但 selftest
+  两轮仍死在写入步——**ioctl 序列（write-through 逐条）精确证实**：
+  `14(state),00(set-target),38(pages),04(add),38(pages),1C(fn7),0C(start)` 后
+  post-start 的 state(0x14) 从未到达 driver → 死亡锁定在 WriteInt64/ReadInt64。
+- **DENY 风暴（count=1414）**：npf 环 #3–#8 = 无辜进程（cr3=0x24EACE000）对
+  round-1 死后泄漏的武装页（0x320615FC0）反复写 → foreign-write DENY → 注入
+  #PF(ec.P=1) → guest 见可写 PTE → spurious-retry 死循环。**两个弹窗 = 被误杀的
+  无辜进程**。这就是 206-C3 目标退出看门狗要根治的场景。
+- **deny 环步进 bug**：写入 `[idx%8]`+3 槽重叠 + 读取按 q*3 → 三元组互相覆盖成
+  糊状（cr3=gpa=cpl 同值）。修复：3 槽 no-wrap、idx+=3、cap 8 组。
+- **软件链全验证**：set_target 的 CR3 捕获（KPROCESS+0x28）✓、find_page（受害者
+  路径反证）✓、npt_set_page_perm（按位 P/RW/NX）✓、npt_split 重入 no-op（line 87
+  非 large page 直接 SUCCESS）✓、verdict 分支逻辑 ✓。c11 已证 verdict=ALLOW
+  （deny 环空），c12 只改 RIP → verdict 仍应为 ALLOW，但 ALLOW 后窗口
+  （写重执行→#DB→重武装→恢复）不可见 → 死因仍藏在这段。
+- **c2d 遥测包（本提交）**：verdict 环 `g_S206VrLog`（gpa, vr|TF<<3 对，cap 16）+
+  #DB 环 `g_S206DbgLog`（rip/rearmSlot/rflags 三元组，cap 8）+ deny 环修复；全部
+  岛内内存、DriverUnload 落盘。verdict 环把每次 write-NPF 的裁决（0=NONE 1=ALLOW
+  2=DENY + TF 状态）变成可观测；#DB 环证明 ALLOW 后窗口是否到达 #DB、RIP/TF 形态。
+- 构建：default + 206c2 双绿；串标记 vr/dbg 全部入链。镜像 md5 `bb4fa894` 归档
+  `D:\aaaaaavm\yuanguard_hv_step206c2d_20261004.sys`；脚本 `run_c13_step206c2d.ps1`。
+- **run_c13 判读表**：vr=1(TF置位) 且 dbg 环有对应 rip → ALLOW 窗口走到 #DB，看
+  dbg 的 rip/rflags 定位死因；vr=1 但 dbg 空 → #DB 从未触发（TF/中断窗口问题）；
+  vr=0 → verdict=NONE（cr3 链问题回归）；vr=2 → DENY（KPTI/PCID 变体）。
+- 提交：本记录。
+
+### 9.256 2026-10-04 run_c13（bb4fa894）判读：vr 环证 ALLOW + dbg 环空 → #DB 从未拦截 = 死代码洞；补 InterceptException bit1
+
+- **c2d 遥测一击命中**：verdict 环 = 两轮 selftest 写 **vr=1（ALLOW）**；victim 风暴
+  = vr=2（DENY，round-1 泄漏页再次被无辜进程循环写）。deny 环（修复后）干净三元组
+  可读（cr3=1D28A1000 / gpa=2CB2F000 / cpl=3 ×N）。
+- **dbg 环 = EMPTY**：整个运行零次 #DB VMEXIT。结合 ALLOW 已执行（页重开+TF 置位
+  +rearm 装载+写重执行成功，npf 无第二次），唯一解释 = **#DB 没被拦截，原生递交
+  KiTrap01** → STATUS_SINGLE_STEP 给用户线程 → .NET 无 handler → WER 弹窗即死
+  （fast death + 弹窗 + dbg 空三点全吻合）。
+- **根因**：vendored prepare 从不写 `InterceptException`（9.244 为 206-A 基线撤销了
+  205k 块），VMCB 该字段保持 0 → **ALLOW→TF→#DB→重武装整条设计从未上过硬件**。
+  9.254 的 RIP 修复必要但不充分。
+- **修复（本提交）**：prepare 中 `InterceptException |= (1u<<1)`（仅 #DB，GNPT 门控
+  内，与 InterceptCrWrite 同块）。9.244 的 #GP 探针关切不受影响（vector 13 未触碰）。
+  stray #DB（真调试器）会进 handler 被吞——测试环境无调试器，可接受，206-C3 再收紧。
+- 构建：default + 206c2 双绿。镜像 md5 `552dd681` 归档
+  `D:\aaaaaavm\yuanguard_hv_step206c2e_20261004.sys`；脚本 `run_c14_step206c2e.ps1`。
+- **run_c14 预期（206-C2 PASS 判据）**：selftest 双轮打出 `user write/read OK` +
+  `selftest: PASS`（写重执行落内存 → #DB VMEXIT 进 handler（dbg 环应有记录，
+  rflags TF 位=1）→ 重武装 → 读回一致 → stop/remove 全链）；vr 环继续
+  ALLOW；victim 风暴仍在（C3 看门狗根治）。全绿 = **206-C2 PASS**。
+- 提交：本记录。
+
+### 9.257 2026-10-04 run_c14（552dd681）：**206-C2 正式 PASS** —— 页写保护在 OS-as-guest 下端到端闭环
+
+- **selftest 双轮全绿**：`user write/read OK (page armed in NPT)` + `selftest: PASS`
+  ×2（round 2 = 换新页新进程的**重武装性**验证）；`selftest overall: PASS`。无 AV、
+  无弹窗、无蓝屏。
+- **state probe：`active=0 pid=15480 page_count=0`** = round 1 走完完整
+  stop(0x804)+remove(0x802) 流程——**页零泄漏 → 本轮 DENY 风暴未出现**（风暴纯粹
+  是泄漏页的后果，9.255 判读的反证闭环）。
+- **遥测环终判**：npf count=2（每轮恰 1 次写 NPF，无循环）；vr count=4 = 2 对
+  verdict 全 = ALLOW；**dbg count=6（每轮 3 次 #DB）——rearm gpa 精确对应各轮页面
+  （0x1F3B78000 / 0x10EE28000），rflags=0x346 = TF 位(0x100)置位** —— TF 单步
+  →#DB 拦截→重武装机制首次在硬件完整工作。
+- 基础设施：stress ×2 存活（round1 exited:False 仍为 65s 采样竞态，进程本身正常
+  退出）、**sc stop 55ms 在线卸载**、post-unload sanity exit=0。
+- **管线全景（全部 OS-as-guest 下硬件实证）**：arm（split+PRESENT-only）→ 用户写
+  → NPF → 岛内裸判（ALLOW: 重开+TF+写重执行+#DB 拦截+重武装 / DENY: #PF 注入）
+  → 读回一致 → stop/remove 干净 → 在线卸载。**"页写保护下沉到虚拟化层"的核心
+  科学问题（206-C2）正式关闭。**
+- **下一步 206-C3（控制面加固）**：①目标退出看门狗——目标进程死亡时 disarm+remove
+  其武装页（本 PASS 依赖 selftest 自觉清理；真实崩溃/被杀场景 = 9.255 的泄漏→
+  风暴机制）；②IOCTL 批变更静止（锁自由岛读 vs 多字更新）；③last-hit 查询
+  （g_S206LastProtectHit 控制面读）。另：dbg 环每轮 3 次 #DB（期望 1 次）——多出
+  2 次为 rearm 槽残留触发（arm_page_bare 对已武装页 no-op，无害），C3 顺带查。
+- 提交：本记录。
+
+### 9.258 2026-10-04 206-C3 实现：看门狗 + NONE-on-write 静默重开 + last-hit 查询 + 发布序修复（镜像 e22f6142）
+
+- **①目标退出看门狗**：`PsSetCreateProcessNotifyRoutine`（coexist 块注册，DriverUnload
+  顶部先注销）→ 进程 teardown 时 `yghv_protect_on_process_exit(pid)`（PASSIVE 回调
+  上下文、持锁）：disarm 全部武装页（复用 `disarm_page_locked`：重开 RW + 清 armed +
+  per-vcpu flush_pending）→ ObDereference → 清槽 → 刷新 cr3 list。**根治 9.255 的
+  泄漏→风暴放大器**（c12/c13 的无辜进程死循环与弹窗）。
+- **②NONE-on-write 静默重开**（vendored NPF case）：写故障 verdict=NONE 时不再注入
+  #PF——`yghv_protect_reopen_page_bare(gpa)`（无锁、active 检查、恢复 PRESENT|RW）+
+  TlbControl=1 + 保持 RIP 重执行。**杀掉风暴类本身**：guest PTE 可写时注入 #PF 必然
+  spurious-retry 死循环（c12 机制）；现在任何 stale-TLB/竞态写都自愈。TLB 传播零新增
+  机器：CR3/CR4 退出仿真每次上下文切换已带 TlbControl=1 全刷。
+- **③add-page 发布序**：先填字段后 `page_count++`（x86 存储序 = 读者安全；原代码先
+  ++ 后填 = 岛内读者可见垃圾条目窗口，IOCTL 批变更静止的根）。
+- **④last-hit 查询**：IOCTL_YGHV_GET_LASTHIT（fn 0x80F，206 门控 case——getter 在
+  仅 206 编译的 vendored TU，default 构建曾 LNK2019）+ cpp `yghv_s206_last_hit()` +
+  ps1 `lasthit` 命令 + **selftest 断言**（写回读通过后 last-hit 必须非零）。
+- **⑤dbg 环 4 元组 +DR6**（BS vs B0-B3 位判定 c14 每轮 3 次 #DB 之谜）。
+- **门禁同步实录**：0x80F 加行 → ioctl_parity FAIL（Java 侧补 FN_GET_LASTHIT）→
+  command_parity FAIL（client README 补 `yghv_ctl.ps1 lasthit`）→ selftest-abort
+  命令同理。默认构建 LNK2019 → case 加 206 门控。
+- **看门狗验证设计**：新命令 `selftest-abort`（set-target/add-page/start 后**不清理
+  直接死** = 故意复现 c12 泄漏）→ 3s 后 state 探针应显示槽已被看门狗释放
+  （pid=0/page_count=0）→ 压测churn 该物理页 → 风暴不得出现（deny 环应≈空）。
+- 构建：default + 206c2 双绿；奇偶门禁全过（IOCTL 16/16、Command PS=22/Java=18）。
+  镜像 md5 `e22f6142` 归档 `D:\aaaaaavm\yuanguard_hv_step206c3a_20261004.sys`；
+  脚本 `run_c15_step206c3a.ps1`（selftest 回归 → 看门狗测试 → lasthit 查询 →
+  压测 → sc stop）。
+- **run_c15 判据（206-C3 PASS）**：selftest 双轮 PASS（回归）+ watchdog state 探针
+  page_count=0/pid=0（槽释放）+ 压测两轮存活且 deny 环空/近空（风暴根治）+
+  sc stop 干净。全绿 → 206-C3 PASS → 206-C4（或按用户优先级进入实进程保护）。
+- 提交：本记录。
+
+### 9.259 2026-10-04 run_c15（e22f6142）：**206-C3 正式 PASS** —— 控制面加固全链闭环
+
+- **看门狗注册 rc=0x0**；selftest 回归双轮 PASS（9.257 行为不变）。
+- **看门狗验证（selftest-abort = 故意 c12 泄漏）**：pid=17004 武装页后不清理直接死
+  → **3s 后 state 探针 `active=1 pid=0 page_count=0`** + list-targets 槽全零
+  （cr3=0x0 pages=0）——脏死槽被 teardown 回调精确释放。
+- **风暴根治实证**：npf count=2（仅两轮 selftest 写各一次）、vr 全 ALLOW、
+  **deny-log empty（整个运行零 DENY，对比 c12 的 1414）**、abort 页（addlog #3
+  gpa=0xBD19000）死后零受害者 NPF。②NONE-on-write 静默重开为兜底（本轮未触发 =
+  看门狗在源头断供）。
+- **lasthit=0x359804A80** = round-2 写 gpa，与 npf/vr 环一致（0x80F 查询链通）。
+- **DR6 判读**：dbg 环 8 槽 4 元组 = 每轮恰 1 次 #DB（**c14 的"3 次/轮"是我把
+  6 槽 3 元组数成 3 条的误读，本无异常**）；DR6=0xFFFF4FF0：BS(bit14)=1、B0-B3=0
+  = 纯 TF 单步。
+- 基础设施：stress ×2 全 True、**sc stop 54ms**、post sanity 0。
+- **206-C1/C2/C3 全部关闭**：OS-as-guest 下的页写保护从"进入"到"控制面"完整可
+  用——arm→NPF→岛内裸判（ALLOW/DENY）→重武装→读回→看门狗→last-hit 查询→
+  在线卸载，全链硬件实证。
+- 提交：本记录。
+
+### 9.260 2026-10-04 206-C4 实现：跨进程保护（add_page_for_pid + 0x810/0x811 + ctl MMF 命令族 + run_c16；镜像 faa4cbda，**未实机验证**）
+
+- **驱动（通用代码，无 206 门控——default 构建 LNK2019 教训，protect.c 恒编译）**：
+  1. `yghv_protect_add_page_for_pid(pid, va)` / `yghv_protect_remove_page_for_pid`
+     （protect.c）：`find_target_by_pid_locked → *_for_locked` 复用，目标槽必须已由
+     set-target 注册（NOT_FOUND 拒绝）；`resolve_va_for` 本就走目标页表
+     （KeStackAttachProcess），无需再改；
+  2. **add_page_for_locked 去重守卫**：同 (target, va) 幂等 SUCCESS——两槽别名同一
+     gpa 会毁掉 armed/disarm 记账（find_page 只见第一条）；
+  3. control_ioctl.h：IOCTL_YGHV_ADD_PAGE_FOR_PID=0x810 / REMOVE_PAGE_FOR_PID=0x811
+     + `yghv_ioctl_va_pid_t {ULONG pid; ULONG_PTR target_va}`（x64 对齐后 16 字节，
+     ps1 侧手排 [0..3]=pid [8..15]=va）；control_device.c 两个 case 直调。
+- **门禁 ritual（0x810/0x811 三端同步）**：ps1 `IoCtl(0x810/0x811)`（protect-page/
+  unprotect-page case 内实调）+ Java `FN_ADD_PAGE_FOR_PID/FN_REMOVE_PAGE_FOR_PID`
+  常量 + client README 5 行 `yghv_ctl.ps1` 命令 → ioctl_parity PASS（C=PS=Java=18）
+  + command_parity PASS（PS=27/Java=18）。Java 不加 case（其 parity 只对 README
+  run.bat 行），REV-019 注记补 206-C4 出口说明。
+- **ctl 新命令**：`protect-page <pid> <hex_va>`（pid+va 16B 缓冲→0x810；
+  hex 解析剥 0x 前缀——.NET Framework `Convert.ToUInt64(s,16)` 拒收 0x）/
+  `unprotect-page`（0x811）/ `mmf-open`（Win32 CreateFileMappingW+MapViewOfFile，
+  打印原生基 VA——MMF view accessor 藏指针，protect-page 需要真 VA）/ `mmf-loop
+  <path> <sec> [info]`（目标：映射→打印 pid+va→写 [0]=0x00C4C4…+i 循环 400ms，
+  info 文件发布 pid/va 供控制器解析）/ `mmf-write <path>`（攻击者：一次
+  Marshal.WriteInt64 → `TryWrite` 内 `[HandleProcessCorruptedStateExceptions]+
+  [SecurityCritical]` 捕获 DENY 注入的 AV → 确定性 BLOCKED / LANDED）。
+  **YghvMmf C# 只在 powershell.exe（.NET Framework）下 CSE 可捕获；pwsh7 fail-fast，
+  run_c16 全部子进程显式 powershell**。介质 = 真 file-backed section（PAGE_READWRITE
+  + FILE_SHARE_READWRITE），两进程同 PFN，脏页不被搬移（MPW 回写是 cpl=0 → ALLOW
+  路径，不产生 DENY）。
+- **run_c16_step206c4.ps1**（D:\aaaaaavm，部署 206c4a 镜像→yuang206c2 服务）：
+  mmf-open sanity → 目标 mmf-loop（90s，info 文件轮询 20s 取 pid/va）→ set-target
+  → protect-page（失败即中止）→ start → 4s 目标写窗（ALLOW+#DB 重武装 ×N）→
+  攻击者 mmf-write **gate1=BLOCKED** → lasthit → 杀目标 → 看门狗轮询
+  **gate2=槽释放**（判据要求 ctl 输出含 `list-targets: returned=` 才有效，空输出
+  不算释放）→ 攻击者第二次 mmf-write **gate3=LANDED**（无目标=无保护）→ 压测×2
+  → sc stop 计时 → post sanity → 卸载后 s206 遥测环全量落盘判读。
+- **run_c16 判据（206-C4 PASS）**：三 gate 全 PASS + 遥测交叉：vr 环 ALLOW×N
+  （目标 CR3 写）、deny 环恰含攻击者 gpa（cpl=3、CR3≠目标，1–2 条——mmf-write 单
+  写单 NPF，无风暴）、dbg 环 #DB 对应目标页 re-arm、addlog va/gpa 对齐、npf 环
+  无无辜 CR3 条目。fall-out 风险：gate3 若仍 BLOCKED = 看门狗未 disarm（查
+  PsSetCreateProcessNotifyRoutine 回调 + on_process_exit 对 pid 槽的清理）；
+  gate1 若 LANDED = arm 未生效（查 split/PERSENT-only/set-target CR3 捕获时序）。
+- 构建：default 绿（SHA256 43c8b4d8…）+ STEP=206/COEXIST/GNPT 绿；静态检查全过
+  （ioctl parity 18/18、command parity PS=27/Java=18、safety PASS）；两 C# 内联块
+  Add-Type 编译 OK；Java client 编译 OK；两 ps1 Parser 零错。镜像 SHA256
+  `460027e912999b942d2e9c6c28fb2891344a473168060b6e0c73a2178cead3f7`（md5
+  `faa4cbda`）归档 `D:\aaaaaavm\yuanguard_hv_step206c4a_20261004.sys`；脚本
+  `D:\aaaaaavm\run_c16_step206c4.ps1`。机器未加载 206；稳定版未动。
+- 提交：本记录。
+
+### 9.261 2026-10-04 run_c16 首跑（206c4a/faa4cbda）判读：跨进程 arm/ALLOW/看门狗全实证 + **DENY #PF 从未设置 CR2 = 攻击者写自旋落地**；206c4b 修复（md5 7b4c52d4）
+
+- **9.260b 修复先行**：yghv_ctl.ps1 param 块补 `$Arg3`（Position 3）——mmf-loop 的
+  info 文件实参绑定失败致目标发布超时（06e8f58）。
+- **run_c16 实况（用户执行，全程零蓝屏）**：进入全绿；mmf-open probe OK；
+  目标 mmf-loop（pid=10592）发布 va=0x1F602900000；set-target→protect-page(0x810)
+  OK→start；list-pages `gpa=0x166524000 armed=1`——**外部控制器对另一进程的页
+  完成 arm，206-C4 驱动面首次实机工作**。
+- **gate2 PASS（看门狗）**：杀目标 3s 后 list-targets 槽全零；gate3 PASS：攻击者
+  第二次写 LANDED（无目标=无保护）；压测×2 存活；sc stop 81ms；post sanity 0。
+- **gate1 FAIL（本轮核心发现）**：攻击者（pid=2876）一次写 **LANDED**，且 deny 环
+  **8 条饱和**（cr3=0x1CB0DB000 ≠ 目标 0x28FB3D000，cpl=3，gpa=0x166524000）。
+  攻守双方是仅有的两个映射该 section 的进程，攻击者只写一次——**1 次写 ≥8 次
+  DENY 只能是注入 #PF 后 guest 内 spurious-retry 自旋**，自旋第 9 次重试撞进目标
+  ALLOW 的重开窗（目标每 400ms 写一次，ALLOW=重开可写+#DB 前窗口）→ 写入落地。
+  vr 环 16 条全 ALLOW（目标）；ATT2 读值 0xC4C4…29 = 目标写覆盖了攻击者落地的
+  0xDEADBEEF（时间线自洽）。
+- **根因（vendored NPF DENY 分支）**：**NPF 是 VMEXIT 不是异常，CPU 不写 CR2**；
+  注入 #PF 时从未设置 `SSA.Cr2` → guest #PF handler 拿到的是本核上一次真 #PF 的
+  陈旧 CR2（per-core 漂移）。Windows 按 CR2 的 VA 解析 fault：解析得动 → IRET →
+  重试 store → NPF → DENY → 自旋。**c10/c11 的"DENY→干净 AV"是运气**（陈旧 CR2
+  恰好指向不可解析 VA → Windows 直接递 AV）；c12 的 1414 风暴即同一机制
+  （9.258 只修了 NONE 分支的注入，DENY 分支的 CR2 缺陷一直在）。
+- **修复（206c4b）**：DENY 分支注入前 `SSA.Cr2 = 0` + ec 强制 `0x2|0x4`（P=0,
+  W=1, U=1）——CR2=永不映射的空页且 ec 与 PTE 状态自洽（not-present），Windows
+  走标准 demand-fault→未提交→**确定性递 STATUS_ACCESS_VIOLATION**（异常地址=
+  store 的 RIP，TryWrite 必捕获 BLOCKED）。准确 GVA 重建（DecodeAssist+modrm
+  解码）记为后续精化，捕获语义不需要它。NONE/reflect 分支按单变量原则本轮不动。
+- 构建：default + 206 双绿；镜像 SHA256 `285a8035…`（md5 `7b4c52d4`）归档
+  `D:\aaaaaavm\yuanguard_hv_step206c4b_20261004.sys`；run_c16 改部署 206c4b。
+- **run_c16 重跑判据（206-C4 PASS）**：gate1 变为确定性 BLOCKED（deny 环恰 1–2 条
+  即攻击者单写，不再饱和自旋）+ gate2/gate3 维持 + 遥测同 9.260 判读。gate1 仍
+  LANDED 才需要下钻（DecodeAssist GVA / KPTI 变体）。
+- 提交：本记录。
+
+### 9.262 2026-10-04 run_c16 重跑（206c4b/7b4c52d4）：**206-C4 正式 PASS** —— 跨进程保护产品语义端到端闭环
+
+- **三 gate 全 PASS**：gate1 攻击者（pid=5016）单写 `BLOCKED (value still
+  0xC4C40000000025)`；gate2 杀目标后看门狗释放槽（active=0 pid=0 pages=0）；
+  gate3 攻击者第二次写 `LANDED`（无目标=无保护）。
+- **CR2 修复判定性证据**：deny count=0x3（3 槽 = **恰 1 条 DENY**，攻击者
+  cr3=0x1F0521000 / gpa=0x1D12F8000 / cpl=3）——对比 206c4a 的 0x18（8 条饱和
+  自旋）。攻击者单写 → 1 次 NPF → DENY → 注入 #PF（CR2=0, ec P=0|W=1|U=1）→
+  AV 确定性递送 → CSE 捕获。**9.261 根因分析完全兑现，零自旋零风暴。**
+- **遥测终判**：npf 8 条全目标 cr3=0x2794FA000（cap 8 饱和，真实次数 ≥8）；vr
+  16 条全 ALLOW；dbg 8 条 #DB 重武装（rip=0x7ff87ee51b95 恒定=目标 store，
+  rflags=0x346=TF，DR6=0xFFFF4FF0 纯 TF 单步）；addlog va/gpa 对齐（
+  0x1B8458A0000 → 0x1D12F8000）；deny 唯一攻击者条目，**无任何无辜 CR3**。
+  lasthit=0x1D12F8000（0x80F 链通）。
+- 基础设施：mmf-open probe OK、目标发布/protect-page(0x810)/start 全 OK、
+  压测×2 存活、**sc stop 73ms 在线卸载**、post-unload sanity 0。全程零蓝屏。
+- **206-C4 关闭**：产品语义（目标自己的写 ALLOW + 外部进程写 DENY）在
+  OS-as-guest 下端到端硬件实证：外部控制器 → set-target → protect-page(0x810
+  按pid) → arm → 目标 ALLOW+#DB 重武装循环 → 攻击者 DENY→AV(BLOCKED) →
+  目标死亡 → 看门狗释放 → 攻击者写落地 → 在线卸载。
+  （遗留小项：npf/deny/dbg 环 cap 小无回绕，长跑会静默截断——按需扩容；DENY
+  的 AV 报告地址是 VA 0 而非真实 GVA，DecodeAssist 精确重建记为后续精化。）
+- **下一步（按用户优先级）**：实进程保护试点（把管线指向真实目标进程：
+  目标选择 + 页选取走现有控制面，MMF 介质已证），或 206-C5 控制面继续加固。
+- 提交：本记录。
+
+### 9.263 2026-10-04 206-C5 实现：遥测环扩容 + DENY GVA 解码器 + 实进程试点（run_c17；镜像 58841e76，未实机验证）
+
+- **206-C5a 遥测环扩容**（no-wrap 语义保留，cap 扩为条目数）：npf 8→32 条（24→96
+  槽）、deny 8→32 组、vr 16→32 条（32→64 槽）、dbg 8→32 条（32→128 槽）；
+  npf flush 的陈旧 `%24` 取模一并去除。长跑不再静默截断前 8 条。
+- **206-C5b DENY GVA 解码器**（svm_simplevm206.cpp `S206DecodeStoreGva`）：
+  自取指（`yghv_protect_guest_va_to_pa(Padding1, rip)` + `MmGetVirtualForPhysical`
+  直接映射读，CR 写路径同款）+ **紧 store-opcode 白名单**（88/89/86/87/C6/C7/
+  80/81/83/F6/F7 + 0F B0/B1/C0/C1/AB/B3/BB/BA/A4/A5/AC/AD/11/7F/2B/E7/38/3A，
+  白名单外一律回退）+ GPR 从 PUSHAQ 影像取（VMEXIT 不存 R8–R15 进 SSA，
+  `(&R15)[15-reg]` 索引法与 CR 路径同款）。支持 SIB/RIP-rel（RIP-rel 需已知尾
+  imm 形态）/mod1/2 disp/FS/GS 段基（SSA.FsBase/GsBase）/canonical 校验；
+  rip 页尾 <0xFF0 界卫。成功 → `SSA.Cr2=真实GVA + ec=P|W|U`（标准 EPT-protector
+  形态：guest PTE 认为可写的用户写在硬件层失败 = AV；c4a 证明只有 CR2 错误才
+  自旋）；失败 → 9.261 兜底 `CR2=0 + ec P=0`（9.262 硬件实证确定性）。
+  **deny 环改 4 槽/条，第 4 槽记录 GVA（0=回退）——一次 run 同时验证解码器与
+  递送配对**；若 gate1 意外 LANDED 且 gva 非零 = P=1 配对在该 Windows 上不可靠，
+  回退开关 = CR2 恒 0（单行）。
+- **实进程试点准备（ctl 新命令，纯用户态不加 IOCTL）**：`scan-pid <pid> [count]`
+  （VirtualQueryEx 枚举目标 committed MEM_PRIVATE RW/RWX 页，跳 <0x10000）+
+  `wpm-write <pid> <hex_va> <hex_val>`（WriteProcessMemory+ReadProcessMemory
+  回读）。`YghvMem` Add-Type。README 两行同步（command_parity PS=29/Java=18）。
+- **run_c17_step206c5.ps1**（部署 206c5a）：启动真实未修改 notepad.exe →
+  scan-pid 选私有 RW 页 → set-target/protect-page/start → **gate1 = 8s soak
+  目标存活（armed 页下的误杀免疫）** → **gate2 = wpm-write 预期 WROTE**——
+  MmCopyVirtualMemory 经 KeStackAttachProcess 携带目标 CR3 且 cpl=0 → 命中
+  `is_target_cr3 || cpl==0` ALLOW 分支 → **内核中介跨进程写旁路 = 现行裁决语义
+  的产品级缺口，本轮定性实证（非缺陷回归）** → 杀目标 **gate3 = 看门狗释放**
+  → 压测 → sc stop → 遥测判读。
+- 构建：default + 206 双绿；两 ps1 Parser 零错；静态检查全过。镜像 SHA256
+  `5715f01c…`（md5 `58841e76`）归档 `D:\aaaaaavm\yuanguard_hv_step206c5a_20261004.sys`。
+  机器未加载 206；稳定版未动。
+- **run_c17 判据（206-C5 PASS）**：gate1/gate3 PASS + gate2 WROTE（旁路确认）+
+  遥测：deny 空（全程应零 DENY——notepad 未必写所选页；若写了 = vr ALLOW 自由
+  证据）、npf/vr/dbg 扩容环完整可见、post sanity 0。旁路修复方向记 C6 候选：
+  裁决细化（区分 cpl=0 attach 写 vs MPW 系统空间写）需 APC/异常派发路径合法性
+  分析，不可简单翻转。
+- 提交：本记录。

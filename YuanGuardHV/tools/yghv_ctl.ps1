@@ -22,12 +22,21 @@ Commands:
   harden-service
   unharden-service
   selftest
+  selftest-abort
   exit-test
+  protect-page <pid> <hex_va>      (206-C4: cross-process arm by pid)
+  unprotect-page <pid> <hex_va>
+  mmf-open <path>                  (map a file-backed MMF, print VA)
+  mmf-loop <path> <sec> [info]     (target: write loop on the MMF view)
+  mmf-write <path>                 (attacker: one write; BLOCKED or LANDED)
+  scan-pid <pid> [count]           (206-C5: enumerate target's private RW pages)
+  wpm-write <pid> <hex_va> <hex_val> (cross-process write via kernel API)
 #>
 param(
     [Parameter(Position = 0)][string]$Command = 'state',
     [Parameter(Position = 1)]$Arg1 = $null,
-    [Parameter(Position = 2)]$Arg2 = $null
+    [Parameter(Position = 2)]$Arg2 = $null,
+    [Parameter(Position = 3)]$Arg3 = $null
 )
 
 $ErrorActionPreference = 'Stop'
@@ -152,6 +161,163 @@ public static class YghvPrivilege
 if (-not [YghvPrivilege]::EnableSeDebugPrivilege()) {
     throw 'Unable to enable SeDebugPrivilege. Run this script from an elevated PowerShell session.'
 }
+
+# 206-C4: file-backed MMF helper. Two processes mapping the same file section
+# share the physical pages (GC cannot move a mapped view), so the controller
+# can arm the target's mapped VA via protect-page and the attacker's write to
+# the same content hits the DENY path. MapViewOfFile returns the native base
+# VA directly (MemoryMappedFile views hide it), which protect-page needs.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public sealed class YghvMapView
+{
+    public IntPtr View;
+    public IntPtr Map;
+    public IntPtr File;
+}
+
+public static class YghvMmf
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string name, uint access,
+        uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateFileMappingW(IntPtr hFile, IntPtr sa,
+        uint protect, uint sizeHigh, uint sizeLow, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr MapViewOfFile(IntPtr hMap, uint access,
+        uint offHigh, uint offLow, UIntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UnmapViewOfFile(IntPtr baseAddr);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+
+    public static YghvMapView MapFile(string path, uint size)
+    {
+        IntPtr f = CreateFileW(path, 0x80000000u | 0x40000000u,
+            0x1u | 0x2u, IntPtr.Zero, 4 /* OPEN_ALWAYS */, 0, IntPtr.Zero);
+        if (f == (IntPtr)(-1))
+            throw new Exception("CreateFile failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        IntPtr m = CreateFileMappingW(f, IntPtr.Zero, 0x4 /* PAGE_READWRITE */,
+            0, size, IntPtr.Zero);
+        if (m == IntPtr.Zero)
+        {
+            CloseHandle(f);
+            throw new Exception("CreateFileMapping failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        }
+        IntPtr v = MapViewOfFile(m, 0x2u | 0x4u /* FILE_MAP_WRITE|READ */,
+            0, 0, (UIntPtr)size);
+        if (v == IntPtr.Zero)
+        {
+            CloseHandle(m);
+            CloseHandle(f);
+            throw new Exception("MapViewOfFile failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        }
+        YghvMapView r = new YghvMapView();
+        r.View = v; r.Map = m; r.File = f;
+        return r;
+    }
+
+    public static void UnmapFile(YghvMapView v)
+    {
+        if (v == null) return;
+        if (v.View != IntPtr.Zero) UnmapViewOfFile(v.View);
+        if (v.Map != IntPtr.Zero) CloseHandle(v.Map);
+        if (v.File != IntPtr.Zero) CloseHandle(v.File);
+        v.View = v.Map = v.File = IntPtr.Zero;
+    }
+
+    public static long ReadVal(IntPtr view)
+    {
+        return Marshal.ReadInt64(view);
+    }
+
+    public static void WriteVal(IntPtr view, long value)
+    {
+        Marshal.WriteInt64(view, value);
+    }
+
+    /* One machine store, then report. The DENY verdict arrives as an injected
+     * #PF (present, write, user) on this store; .NET raises it as an
+     * AccessViolationException, which is a corrupted-state exception — only
+     * catchable from a method marked HandleProcessCorruptedStateExceptions.
+     * Windows PowerShell 5.1 (.NET Framework) honours the attribute; pwsh 7
+     * fail-fasts instead, so this must run under powershell.exe. */
+    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
+    [System.Security.SecurityCritical]
+    public static string TryWrite(IntPtr view, long value)
+    {
+        try
+        {
+            Marshal.WriteInt64(view, value);
+            return "WROTE";
+        }
+        catch (AccessViolationException)
+        {
+            return "BLOCKED";
+        }
+    }
+}
+'@
+
+# 206-C5: cross-process memory inspection helpers for the real-process pilot
+# (scan-pid / wpm-write). Kernel-mediated reads/writes never hit the NPT write
+# protection as cpl=3 user stores — wpm-write deliberately demonstrates that
+# trust gap.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class YghvMem
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit,
+        uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr VirtualQueryEx(IntPtr hProcess, IntPtr addr,
+        out MEMORY_BASIC_INFORMATION mbi, uint len);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadProcessMemory(IntPtr h, IntPtr addr,
+        byte[] buf, uint size, out uint read);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool WriteProcessMemory(IntPtr h, IntPtr addr,
+        byte[] buf, uint size, out uint written);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORY_BASIC_INFORMATION
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+    }
+
+    public static MEMORY_BASIC_INFORMATION VirtualQueryEx(IntPtr h,
+        IntPtr addr)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        uint r = VirtualQueryEx(h, addr, out mbi,
+            (uint)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION)));
+        if (r == 0)
+        {
+            mbi = new MEMORY_BASIC_INFORMATION();
+            mbi.BaseAddress = IntPtr.Zero;
+            mbi.RegionSize = IntPtr.Zero;
+        }
+        return mbi;
+    }
+}
+'@
 
 $sysCommands = @('set-auto-start', 'unset-auto-start', 'harden-service', 'unharden-service')
 if ($sysCommands -contains $Command.ToLower()) {
@@ -349,6 +515,12 @@ try {
             Write-Host ("state: active={0} pid={1} page_count={2}" -f
                 $st.active, $st.pid, $st.pageCount)
         }
+        'lasthit' {
+            # 9.258 (206-C3): last protection verdict hit (exact faulting gpa)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x80F)) -OutputLength 8
+            $hit = [BitConverter]::ToUInt64($out, 0)
+            Write-Host ("lasthit: 0x{0:X}" -f $hit)
+        }
         'set-target' {
             $pidVal = [uint32]::Parse($Arg1)
             Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x800)) `
@@ -506,6 +678,12 @@ try {
                 if ($readback -ne 0x1122334455667788) {
                     throw 'selftest: write/read mismatch on protected page'
                 }
+                # 9.258 (206-C3): the verdict must have recorded a hit
+                $hitOut = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x80F)) -OutputLength 8
+                $lastHit = [BitConverter]::ToUInt64($hitOut, 0)
+                if ($lastHit -eq 0) {
+                    throw 'selftest: no protection hit recorded (last-hit==0)'
+                }
                 Write-Host 'selftest: user write/read OK (page armed in NPT)'
 
                 Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x804)) | Out-Null
@@ -525,6 +703,33 @@ try {
             } finally {
                 $gc.Free()
             }
+        }
+        'selftest-abort' {
+            # 9.258 (206-C3): watchdog test — arm a page then die WITHOUT any
+            # cleanup (the deliberate c12 leak scenario). The driver's process
+            # -exit watchdog must disarm + free the slot; a state probe right
+            # after this process exits must show page_count=0 for this pid.
+            $bytes = New-Object byte[] 4096
+            $gc = [Runtime.InteropServices.GCHandle]::Alloc(
+                $bytes, [Runtime.InteropServices.GCHandleType]::Pinned)
+            try {
+                $addr = $gc.AddrOfPinnedObject().ToInt64()
+                $pidVal = [YghvCtlNative]::GetCurrentProcessId()
+                Write-Host ("selftest-abort: pid={0} buf_va=0x{1:X}" -f
+                    $pidVal, $addr)
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x800)) `
+                    -InBytes ([BitConverter]::GetBytes([uint32]$pidVal)) | Out-Null
+                Write-Host 'selftest-abort: set-target OK'
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x801)) `
+                    -InBytes ([BitConverter]::GetBytes([uint64]$addr)) | Out-Null
+                Write-Host 'selftest-abort: add-page OK'
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x803)) | Out-Null
+                Write-Host 'selftest-abort: start OK — dying WITHOUT cleanup'
+            } finally {
+                $gc.Free()
+            }
+            # process exits here with the page still armed; the driver's
+            # watchdog does the disarm+free during teardown
         }
         'exit-test' {
             $child = Start-Process -FilePath 'cmd.exe' `
@@ -573,6 +778,194 @@ try {
                     Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
                 }
                 $child.Dispose()
+            }
+        }
+        'protect-page' {
+            # 206-C4: cross-process arm. The target slot must already exist
+            # (set-target <pid>); the page VA is resolved in the TARGET's
+            # address space by the driver (KeStackAttachProcess), so the
+            # controller never needs the target's CR3 itself.
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'protect-page: usage: protect-page <pid> <hex_va>'
+            }
+            $pidVal = [uint32]::Parse($Arg1)
+            # .NET Framework Convert.ToUInt64(s,16) rejects the 0x prefix
+            $va = [Convert]::ToUInt64(($Arg2 -replace '^0[xX]', ''), 16)
+            $buf = New-Object byte[] 16
+            [BitConverter]::GetBytes($pidVal).CopyTo($buf, 0)
+            [BitConverter]::GetBytes([uint64]$va).CopyTo($buf, 8)
+            Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x810)) `
+                -InBytes $buf | Out-Null
+            Write-Host ("protect-page: pid={0} va=0x{1:X} OK" -f $pidVal, $va)
+        }
+        'unprotect-page' {
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'unprotect-page: usage: unprotect-page <pid> <hex_va>'
+            }
+            $pidVal = [uint32]::Parse($Arg1)
+            $va = [Convert]::ToUInt64(($Arg2 -replace '^0[xX]', ''), 16)
+            $buf = New-Object byte[] 16
+            [BitConverter]::GetBytes($pidVal).CopyTo($buf, 0)
+            [BitConverter]::GetBytes([uint64]$va).CopyTo($buf, 8)
+            Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x811)) `
+                -InBytes $buf | Out-Null
+            Write-Host ("unprotect-page: pid={0} va=0x{1:X} OK" -f $pidVal, $va)
+        }
+        'mmf-open' {
+            if ($null -eq $Arg1) { throw 'mmf-open: usage: mmf-open <path>' }
+            $size = [uint32]4096
+            $map = [YghvMmf]::MapFile($Arg1, $size)
+            try {
+                $probe = [long]0x59474856   # 'YGHV'
+                [YghvMmf]::WriteVal($map.View, $probe)
+                $back = [YghvMmf]::ReadVal($map.View)
+                Write-Host ("mmf-open: pid={0} va=0x{1:X} probe=0x{2:X} file={3}" -f
+                    [YghvCtlNative]::GetCurrentProcessId(),
+                    $map.View.ToInt64(), $back, $Arg1)
+            } finally {
+                [YghvMmf]::UnmapFile($map)
+            }
+        }
+        'mmf-loop' {
+            # Target side: map the section, report pid + mapped VA (the
+            # controller feeds both to set-target/protect-page), then write
+            # the slot on a cadence so the armed page exercises the full
+            # ALLOW -> reopen -> TF -> #DB -> re-arm cycle per store.
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'mmf-loop: usage: mmf-loop <path> <seconds> [info_path]'
+            }
+            $path = $Arg1
+            $secs = [int]$Arg2
+            $map = [YghvMmf]::MapFile($path, [uint32]4096)
+            $pidVal = [YghvCtlNative]::GetCurrentProcessId()
+            $line = ("mmf-loop: pid={0} va=0x{1:X}" -f $pidVal, $map.View.ToInt64())
+            Write-Host $line
+            if ($null -ne $Arg3) {
+                Set-Content -LiteralPath $Arg3 -Value $line -Encoding ASCII
+            }
+            try {
+                $deadline = (Get-Date).AddSeconds($secs)
+                $i = 0
+                while ((Get-Date) -lt $deadline) {
+                    $i++
+                    $val = [long]0x00C4C40000000000 + $i
+                    [YghvMmf]::WriteVal($map.View, $val)
+                    Write-Host ("mmf-loop: wrote i={0} val=0x{1:X}" -f $i, $val)
+                    Start-Sleep -Milliseconds 400
+                }
+            } finally {
+                [YghvMmf]::UnmapFile($map)
+            }
+            Write-Host 'mmf-loop: done'
+        }
+        'mmf-write' {
+            # Attacker side: same section, foreign CR3. One store; while the
+            # page is armed this must come back BLOCKED (DENY -> injected #PF
+            # -> AccessViolationException caught in TryWrite). After the
+            # target dies and the watchdog disarms, the same command must
+            # report LANDED.
+            if ($null -eq $Arg1) { throw 'mmf-write: usage: mmf-write <path>' }
+            $map = [YghvMmf]::MapFile($Arg1, [uint32]4096)
+            try {
+                $before = [YghvMmf]::ReadVal($map.View)
+                Write-Host ("mmf-write: pid={0} va=0x{1:X} current=0x{2:X}" -f
+                    [YghvCtlNative]::GetCurrentProcessId(),
+                    $map.View.ToInt64(), $before)
+                $r = [YghvMmf]::TryWrite($map.View, [long]0xDEADBEEF00000001)
+                if ($r -eq 'BLOCKED') {
+                    $after = [YghvMmf]::ReadVal($map.View)
+                    Write-Host ("mmf-write: BLOCKED (value still 0x{0:X})" -f $after)
+                } else {
+                    Write-Host 'mmf-write: LANDED'
+                }
+            } finally {
+                [YghvMmf]::UnmapFile($map)
+            }
+        }
+        'scan-pid' {
+            # 206-C5 pilot helper: enumerate a foreign process's committed
+            # PRIVATE read-write pages (VirtualQueryEx; kernel-mediated read,
+            # never hits the NPT write protection). Pure userland — the ctl
+            # device handle is opened only because this tool always requires
+            # the driver service to be present.
+            if ($null -eq $Arg1) { throw 'scan-pid: usage: scan-pid <pid> [count]' }
+            $pidVal = [uint32]::Parse($Arg1)
+            $max = if ($null -ne $Arg2) { [int]$Arg2 } else { 16 }
+            $h = [YghvMem]::OpenProcess(0x0438, 0, $pidVal)  # QUERY|VM_READ|VM_OP
+            if ($h -eq [IntPtr]::Zero) {
+                throw ("scan-pid: OpenProcess {0} failed, err {1}" -f
+                    $pidVal, [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+            }
+            try {
+                $addr = [UInt64]0
+                $found = 0
+                $scanned = 0
+                while ($found -lt $max -and $scanned -lt 100000) {
+                    $scanned++
+                    $mbi = [YghvMem]::VirtualQueryEx($h, [IntPtr]$addr)
+                    $rsize = $mbi.RegionSize.ToUInt64()
+                    if ($rsize -eq 0) { break }
+                    $state = $mbi.State
+                    $prot = $mbi.Protect
+                    $type = $mbi.Type
+                    $base = [UInt64]$mbi.BaseAddress.ToInt64()
+                    if ($state -eq 0x1000 -and $type -eq 0x20000 -and
+                        ($prot -eq 0x04 -or $prot -eq 0x40) -and
+                        $base -ge 0x10000) {
+                        # MEM_COMMIT + MEM_PRIVATE + PAGE_READWRITE(4) or
+                        # PAGE_READWRITE+GUARD-adjacent RWX(40); skip low VAs
+                        Write-Host ("scan-pid: va=0x{0:X} size=0x{1:X}" -f
+                            $base, $rsize)
+                        $found++
+                    }
+                    $addr = $base + $rsize
+                    if ($addr -ge 0x800000000000) { break }
+                }
+                Write-Host ("scan-pid: pid={0} regions={1}" -f $pidVal, $found)
+            } finally {
+                [YghvMem]::CloseHandle($h) | Out-Null
+            }
+        }
+        'wpm-write' {
+            # 206-C5 pilot: cross-process write via the kernel API
+            # (WriteProcessMemory). Under the current verdict semantics this
+            # is a cpl=0 write with the TARGET's CR3 attached (MmCopyVirtual
+            # Memory), so it takes the cpl==0/own-CR3 ALLOW branch and LANDS
+            # by design — run_c17 documents this as the known kernel-mediated
+            # trust gap, not as a failure.
+            if ($null -eq $Arg1 -or $null -eq $Arg2 -or $null -eq $Arg3) {
+                throw 'wpm-write: usage: wpm-write <pid> <hex_va> <hex_val>'
+            }
+            $pidVal = [uint32]::Parse($Arg1)
+            $va = [Convert]::ToUInt64(($Arg2 -replace '^0[xX]', ''), 16)
+            $val = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+            $h = [YghvMem]::OpenProcess(0x0438, 0, $pidVal)
+            if ($h -eq [IntPtr]::Zero) {
+                throw ("wpm-write: OpenProcess {0} failed, err {1}" -f
+                    $pidVal, [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+            }
+            try {
+                $bytes = [BitConverter]::GetBytes([UInt64]$val)
+                $written = [UInt32]0
+                $ok = [YghvMem]::WriteProcessMemory($h, [IntPtr][Int64]$va,
+                    $bytes, [UInt32]8, [ref]$written)
+                if ($ok) {
+                    Write-Host ("wpm-write: pid={0} va=0x{1:X} WROTE {2} bytes" -f
+                        $pidVal, $va, $written)
+                } else {
+                    Write-Host ("wpm-write: pid={0} va=0x{1:X} FAILED err=0x{2:X}" -f
+                        $pidVal, $va,
+                        [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+                }
+                $rb = New-Object byte[] 8
+                $read = [UInt32]0
+                if ([YghvMem]::ReadProcessMemory($h, [IntPtr][Int64]$va, $rb,
+                        [UInt32]8, [ref]$read)) {
+                    Write-Host ("wpm-write: readback=0x{0:X}" -f
+                        [BitConverter]::ToUInt64($rb, 0))
+                }
+            } finally {
+                [YghvMem]::CloseHandle($h) | Out-Null
             }
         }
         default {

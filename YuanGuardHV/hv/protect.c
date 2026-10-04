@@ -382,21 +382,34 @@ static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
     uint64_t target_va) {
     uint64_t gpa;
     yghv_protect_page_t *p;
+    uint32_t i;
     if (!t || t->page_count >= YGHV_PROTECT_MAX_PAGES)
         return STATUS_INSUFFICIENT_RESOURCES;
     if (!t->cr3)
         return STATUS_INVALID_PARAMETER;
+    /* Duplicate (target, va) entries would alias the same gpa in two slots
+       and corrupt the armed/disarm accounting (find_page only ever sees the
+       first). Idempotent no-op keeps a repeated protect-page call safe. */
+    for (i = 0; i < t->page_count; i++) {
+        if (t->pages[i].target_va == target_va)
+            return STATUS_SUCCESS;
+    }
     gpa = yghv_protect_resolve_va_for(t, target_va);
     gpa &= ~(uint64_t)0xFFFULL;
     if (!gpa) {
         LOG_ERROR("protect add_page: va 0x%llx not mapped", target_va);
         return STATUS_INVALID_ADDRESS;
     }
-    p = &t->pages[t->page_count++];
+    /* 9.258 (206-C3): fill the entry BEFORE publishing page_count — the
+     * island's lock-free readers scan by page_count, so incrementing first
+     * exposed a garbage entry window (batch-change quiesce, store-order
+     * release on x86). */
+    p = &t->pages[t->page_count];
     p->gpa = gpa;
     p->target_va = target_va;
     p->flags = YGHV_PROTECT_MEM;
     p->armed = 0;
+    t->page_count++;
 #if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
     /* 9.253: island ring only (was 9.252 progress.log traces — file I/O under
        FastMutex during live virtualization wedged run_c10 for 40min). */
@@ -421,6 +434,47 @@ NTSTATUS yghv_protect_remove_page_for(uint64_t cr3, uint64_t target_va) {
     if (!t) {
         ExReleaseFastMutex(&g_protect_lock);
         return STATUS_ACCESS_DENIED;
+    }
+    st = yghv_protect_remove_page_for_locked(t, target_va);
+    ExReleaseFastMutex(&g_protect_lock);
+    return st;
+}
+
+/* 206-C4: cross-process protection. The 0x801/0x802 variants resolve the
+ * target slot by the CALLER's CR3, which only works when the controlling
+ * process IS the target (selftest). Product semantics need an external
+ * controller to arm a page inside another process, so these resolve the
+ * slot by pid instead; the target itself must already be registered via
+ * set-target. resolve_va_for already walks the TARGET's page tables
+ * (KeStackAttachProcess), so no further changes are needed. General code,
+ * deliberately not 206-gated: protect.c compiles in the default build too
+ * and an unmatched-symbol default link (LNK2019) is worse than dead code. */
+NTSTATUS yghv_protect_add_page_for_pid(uint32_t pid, uint64_t target_va) {
+    NTSTATUS st;
+    yghv_protect_target_t *t;
+    if (pid == 0)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&g_protect_lock);
+    t = yghv_protect_find_target_by_pid_locked(pid);
+    if (!t) {
+        ExReleaseFastMutex(&g_protect_lock);
+        return STATUS_NOT_FOUND;
+    }
+    st = yghv_protect_add_page_for_locked(t, target_va);
+    ExReleaseFastMutex(&g_protect_lock);
+    return st;
+}
+
+NTSTATUS yghv_protect_remove_page_for_pid(uint32_t pid, uint64_t target_va) {
+    NTSTATUS st;
+    yghv_protect_target_t *t;
+    if (pid == 0)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&g_protect_lock);
+    t = yghv_protect_find_target_by_pid_locked(pid);
+    if (!t) {
+        ExReleaseFastMutex(&g_protect_lock);
+        return STATUS_NOT_FOUND;
     }
     st = yghv_protect_remove_page_for_locked(t, target_va);
     ExReleaseFastMutex(&g_protect_lock);
@@ -499,6 +553,47 @@ static int yghv_protect_disarm_page_locked(yghv_protect_page_t *p) {
         }
     }
     return st;
+}
+
+/* 9.258 (206-C3): island-safe silent reopen for the vendored NPF handler's
+ * NONE-on-write path (unknown/removed armed page). Lock-free, no telemetry:
+ * the guest PTE is writable, so the right move is to restore the NPT to
+ * writable and let the write re-execute — an injected #PF there loops
+ * forever (spurious-fault retry, the c12 victim storm). TLB propagation is
+ * free: this core gets TlbControl=1 from the caller, and every CR3-write
+ * exit already flushes. */
+void yghv_protect_reopen_page_bare(uint64_t gpa) {
+    if (!g_protect.active)
+        return;
+    (void)npt_set_page_perm(&g_npt, gpa & ~(uint64_t)0xFFFULL,
+        NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+}
+
+/* 9.258 (206-C3): target-exit watchdog. Registered via
+ * PsSetCreateProcessNotifyRoutine (main.c); fires on process teardown.
+ * Without this, a dead target's armed pages leak write-protected NPT state
+ * onto freed physical pages — the next owner's writes hit stale NPT
+ * entries (the c12 victim storm amplifier). PASSIVE_LEVEL callback context,
+ * mutex-protected, memory + NPT bit ops only. */
+void yghv_protect_on_process_exit(uint32_t pid) {
+    yghv_protect_target_t *t;
+    uint32_t i;
+
+    if (pid == 0)
+        return;
+    ExAcquireFastMutex(&g_protect_lock);
+    t = yghv_protect_find_target_by_pid_locked(pid);
+    if (t) {
+        for (i = 0; i < t->page_count; i++) {
+            if (t->pages[i].armed)
+                (void)yghv_protect_disarm_page_locked(&t->pages[i]);
+        }
+        if (t->process)
+            ObDereferenceObject(t->process);
+        RtlZeroMemory(t, sizeof(*t));
+        yghv_protect_refresh_cr3_list_locked();
+    }
+    ExReleaseFastMutex(&g_protect_lock);
 }
 
 NTSTATUS yghv_protect_start(void) {
