@@ -82,9 +82,15 @@ static FAST_MUTEX g_protect_lock;
 
 static BOOLEAN yghv_protect_is_target_cr3_locked(uint64_t cr3) {
     uint32_t i;
+    /* 9.249 (run_c10 evidence): with CR4.PCIDE=1 the CR3 in the VMCB carries
+     * the PCID in bits 11:0 (and possibly bit 63 no-flush), while targets[]
+     * stores KPROCESS.DirectoryTableBase = PFN only. A raw == compare always
+     * fails -> every protected write was DENY'd. Compare PFN bits only
+     * (51:12); PCID/no-flush must not affect target matching. */
+    uint64_t cr3_pfn = cr3 & YGHV_PT_ADDR_MASK;
     for (i = 0; i < g_protect.target_count; i++) {
         if (g_protect.targets[i].cr3 != 0 &&
-            g_protect.targets[i].cr3 == cr3)
+            (g_protect.targets[i].cr3 & YGHV_PT_ADDR_MASK) == cr3_pfn)
             return TRUE;
     }
     return FALSE;
@@ -105,9 +111,10 @@ static yghv_protect_page_t *yghv_protect_find_page_locked(uint64_t gpa) {
 static yghv_protect_target_t *yghv_protect_find_target_by_cr3_locked(
     uint64_t cr3) {
     uint32_t i;
+    uint64_t cr3_pfn = cr3 & YGHV_PT_ADDR_MASK;   /* 9.249: PCID-immune */
     for (i = 0; i < g_protect.target_count; i++) {
         if (g_protect.targets[i].cr3 != 0 &&
-            g_protect.targets[i].cr3 == cr3)
+            (g_protect.targets[i].cr3 & YGHV_PT_ADDR_MASK) == cr3_pfn)
             return &g_protect.targets[i];
     }
     return NULL;
@@ -347,6 +354,30 @@ NTSTATUS yghv_protect_add_page_for(uint64_t cr3, uint64_t target_va) {
     return st;
 }
 
+#if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
+/* 9.253: island-safe armed-page ring. The 9.252 progress.log traces ran under
+ * ExAcquireFastMutex (APC_LEVEL) while all cores were virtualized; the run_c10
+ * wedge was exactly such a synchronous ZwWriteFile that never completed (the
+ * selftest thread sat 40min between the two adjacent trace calls). Runtime
+ * file I/O from this driver is banned — record to memory here, flush in
+ * DriverUnload after Sv206CoopUnload brings the cores back to bare metal. */
+static uint64_t g_s206_addlog[16];
+static uint32_t g_s206_addidx;
+static void yghv_s206_addlog_record(uint64_t va, uint64_t gpa) {
+    if (g_s206_addidx + 2 <= 16) {
+        g_s206_addlog[g_s206_addidx++] = va;
+        g_s206_addlog[g_s206_addidx++] = gpa;
+    }
+}
+void yghv_s206_flush_addlog(void) {
+    uint32_t i;
+    for (i = 0; i + 1 < g_s206_addidx; i += 2) {
+        yghv_trace_u64("s206 addlog va", g_s206_addlog[i]);
+        yghv_trace_u64("s206 addlog gpa", g_s206_addlog[i + 1]);
+    }
+}
+#endif
+
 static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
     uint64_t target_va) {
     uint64_t gpa;
@@ -366,7 +397,11 @@ static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
     p->target_va = target_va;
     p->flags = YGHV_PROTECT_MEM;
     p->armed = 0;
-    LOG_ERROR("protect add_page: va=0x%llx gpa=0x%llx", target_va, gpa);
+#if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
+    /* 9.253: island ring only (was 9.252 progress.log traces — file I/O under
+       FastMutex during live virtualization wedged run_c10 for 40min). */
+    yghv_s206_addlog_record(target_va, gpa);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -537,6 +572,85 @@ static NTSTATUS yghv_protect_stop_locked(void) {
         return STATUS_UNSUCCESSFUL;
     g_protect.active = FALSE;
     return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* 9.249 step206-C2: LOCK-FREE in-island NPF verdict for the vendored    */
+/* upstream handler (svm_simplevm206.cpp). Constraints of that context:  */
+/* IRQL = DISPATCH (SvHandleVmExit raises), GIF=0, and NO blocking —     */
+/* ExAcquireFastMutex would bugcheck (DISPATCH) / deadlock (island,      */
+/* 9.229 lesson twice). So this path must be pure memory + NPT           */
+/* arithmetic (direct-map writes), no locks, no LOG/trace, no allocs.    */
+/*                                                                       */
+/* Lock-free correctness: the protected-page table (g_protect.targets)   */
+/* is nonpaged and only mutated at PASSIVE under g_protect_lock by       */
+/* IOCTLs. The island reads it WITHOUT the lock, so an IOCTL racing an   */
+/* NPF verdict may see a torn view. Mitigations: (a) mutations are       */
+/* small fixed-struct writes (single u64 gpa / u8 flags — naturally      */
+/* atomic on x64 for aligned u64); (b) a wrong verdict's worst case is   */
+/* one spurious #PF or one missed protection hit, self-correcting on     */
+/* the next write; (c) the add/remove IOCTL paths will set               */
+/* g_protect.active=0 (quiesce) around batch mutations in 206-C3.        */
+/* TLB: npt_set_page_perm flips the NPT PTE; the handler sets            */
+/* TlbControl=1 (flush-all on next VMRUN) when a flip happened — no      */
+/* INVLPGA needed since we do not tag per-ASID in the vendored VMCB.     */
+/* ------------------------------------------------------------------ */
+yghv_npf_result_t yghv_protect_on_npf_write_bare(uint64_t guest_cr3,
+                                                 uint32_t cpl,
+                                                 uint64_t gpa,
+                                                 uint64_t *rearm_gpa_out,
+                                                 int *flip_out) {
+    yghv_protect_page_t *pp;
+    yghv_npf_result_t result = YGHV_NPF_NONE;
+    int st;
+
+    *flip_out = 0;
+    if (!g_protect.active) {
+        /* REV-045: protection off — no disarm/re-arm from stray writes. */
+        return YGHV_NPF_NONE;
+    }
+    pp = yghv_protect_find_page_locked(gpa);   /* lock-free read */
+    if (pp) {
+        if (yghv_protect_is_target_cr3_locked(guest_cr3) || cpl == 0) {
+            if (g_protect.config.auto_disarm) {
+                st = npt_set_page_perm(&g_npt, pp->gpa,
+                    NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+                if (st) {
+                    result = YGHV_NPF_DENY;   /* could not reopen: deny */
+                } else {
+                    pp->armed = 0;
+                    *rearm_gpa_out = pp->gpa;
+                    *flip_out = 1;
+                    result = YGHV_NPF_ALLOW;
+                }
+            } else {
+                result = YGHV_NPF_DENY;       /* deny = inject #PF, stay armed */
+            }
+        } else {
+            result = YGHV_NPF_DENY;           /* foreign write: deny */
+        }
+    }
+    return result;
+}
+
+/* 9.249: re-arm (flip back to read-only) for the vendored handler's #DB path.
+ * Same discipline as above: no locks. gpa comes from the vcpu's rearm slot. */
+int yghv_protect_arm_page_bare(uint64_t gpa) {
+    yghv_protect_page_t *pp;
+    int st;
+
+    if (!g_protect.active)
+        return 0;
+    pp = yghv_protect_find_page_locked(gpa);
+    if (!pp || pp->armed)
+        return 0;
+    st = npt_split_2mb_to_4kb(&g_npt, pp->gpa);
+    if (st)
+        return st;
+    st = npt_set_page_perm(&g_npt, pp->gpa, NPT_PERM_PRESENT);
+    if (!st)
+        pp->armed = 1;
+    return st;
 }
 
 yghv_npf_result_t yghv_protect_on_npf_write(svm_vcpu_t *vcpu, uint64_t gpa) {

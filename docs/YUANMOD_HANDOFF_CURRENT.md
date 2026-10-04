@@ -4871,3 +4871,138 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 状态：206-B 代码已提交（上一笔）；机器仍可能运行在 206-A 之下——**run_c8 前
   需先重启**（脚本会自己检测并提示）；稳定版未动。
 - 提交：本记录。
+
+### 9.247 2026-10-04 step206-B 实机 PASS + 分派点前移修 trace 盲区
+
+- 用户跑 run_c8：**三项里程碑一次全中**——`sc start 71ms → RUNNING`（progress.log
+  完整走完 yghv 自身 init：svm_core_init/npt_init/R1 单测/NPT 测试/hook 测试/合成
+  resident 心跳全绿后，vendored 上游入口才接管）→ **共存成立**；NCr3=g_npt（扩展到
+  512GB 同构覆盖）→ **我方 NPT 成立**；3 轮 ×100s 压测存活；**`sc stop` 78ms →
+  STOPPED + 卸载后 30s 压测 exit=0 系统健全** → **在线卸载成立**。C0 时代
+  "实验一次重启一次"结束；sc stop quirk 根因（缺 DRVO_LEGACY_DRIVER）推断被验证。
+- **判读细节 + 修复**：progress.log 无 `s206b coexist dispatch` trace——旧分派点在
+  默认路径 `yghv_trace_close()`（"all stopped"）之后，日志已关。部署镜像与归档逐字节
+  一致（b043bd40），且 sc start 返回 RUNNING 本身即证明 Sv206Entry 全核成功（失败
+  会让 SCM 报启动失败）。但证据应进日志：分派点前移到 **"npt set ok" 之后、合成
+  resident/hook 测试序列之前**（trace 仍开 + 跳过 OS-as-guest 下无意义的合成测试）。
+  三套重建全绿（s206b 串 default/206-A=0、206-B=1/1），镜像 `1e167922`。
+- 提交：本记录（代码同批）。
+
+### 9.248 2026-10-04 step206-C1：控制设备前移到虚拟化之前 → OS-as-guest 下客户端可用
+
+- 206-C 拆两增量。**C1（本轮，零岛风险）**：`yghv_control_device_init` 是纯
+  PASSIVE_LEVEL 操作（IoCreateDevice + 符号链接 + MajorFunction 表），前移到
+  Sv206Entry **之前**执行。进 guest 后客户端连 `\\.\YuanGuardHV` 的 IRP 路径 =
+  普通 Windows 执行（不触发 VMEXIT），IOCTL 只动 g_protect + g_npt（无 VMRUN）→
+  **保护控制面在整机隐形状态下可用**（产品地基）。DriverUnload 已有
+  yghv_control_device_cleanup。
+- 构建：默认/206-A/206-C1 三套全绿（控制设备失败串 0/0/1），镜像 `b64aba89` 归档
+  `yuanguard_hv_step206c1_20260918.sys`。验证脚本 `run_c9_step206c1.ps1`：进 guest 后
+  用**独立进程**跑 yghv_ctl state×3 + selftest（关键测点）→ 2 轮压测 → sc stop →
+  卸载后设备应消失 → 健全性压测。
+- **C2（下一增量，最高风险，待 C1 实机确认后做）**：NPF 页保护桥接。难点=岛内纪律：
+  vendored `SvHandleVmExit` 抬 IRQL 到 DISPATCH，而 `yghv_protect_on_npf_write` 用
+  `ExAcquireFastMutex`（DISPATCH 直接 bugcheck + 岛内阻塞=死锁，9.229 教训）→ 需写
+  **无锁岛内版** NPF verdict（复用 `_locked` 逻辑但去锁；表为非分页只读、NPT 翻转走
+  direct map 纯算术，岛内安全）+ #DB rearm 同路径 + 桥接函数放 vmexit.c 导出、
+  vendored handler 在 VMEXIT_NPF/EXCEPTION_DB case 调用。
+- 状态：C1 代码已提交；机器未加载 206；稳定版未动。
+- 提交：本记录。
+
+### 9.249 2026-10-04 step206-C2 离线实现完成：无锁岛内 NPF 桥接 + #DB rearm——页写保护在 OS-as-guest 下可验证（待用户一次 boot）
+
+- C2 实现（岛内纪律优先）：
+  1. **protect.c 无锁 bare 路径**（新增两函数，岛内 DISPATCH+GIF=0 安全：无锁、无
+     LOG/trace、无分配；NPT 翻转 = direct map 纯算术写）：
+     `yghv_protect_on_npf_write_bare(cr3,cpl,gpa,&rearm,&flip)`——复刻
+     `_locked` verdict（active 读/find_page/is_target_cr3/cpl==0/auto_disarm 分支，
+     REV-045 保留），DISARM 用 `npt_set_page_perm` 直写（不再走 disarm_locked 的
+     vcpu 广播——vendored VMCB 用 `TlbControl=1` 下次 VMRUN 全刷替代）；
+     `yghv_protect_arm_page_bare(gpa)`——split+清 W+armed=1。锁free 正确性论证：
+     表为非分页、IOCTL 侧 PASSIVE+锁变更 vs 岛内无锁读，撕裂最坏=一次误判（自愈于
+     下次写）；206-C3 将在批量变更时 quiesce。
+  2. **vendored handler 桥接**（svm_simplevm206.cpp SvHandleVmExit 新增两 case）：
+     `VMEXIT_NPF`——写故障时调 bare verdict：ALLOW（auto-disarm 开）→ 翻回 W +
+     `TlbControl=1` + 置 TF + RIP=NRip（写重试，写完 #DB 触发）+
+     `g_S206RearmGpa` 记录；DENY（外来写/auto_disarm 关）→ 注入 #PF（NPT 错误码
+     精确重组）；NONE（保护关/未知页/读故障）→ 注入 #PF。`VMEXIT_EXCEPTION_DB`——
+     `arm_page_bare` 翻回 NX + 清 TF + RIP=NRip（trap 类 NRip 有效）。
+     `extern "C"` 桥（snake 命名对齐 protect.c； ordinal 0/1/2 注释）。后续可经
+     `g_S206LastProtectHit` 挂控制面查询。
+  3. **还原语义差异说明**：原引擎的 ALLOW 是" disarm→单步重放→#DB rearm"，#DB 由
+     yghv 自己的 IDT（合成 guest）；206-C2 中 #DB 是 guest 真实 IDT 的 int1 处理，
+     vendored handler 在它 VMEXIT 时 rearm——语义等价（TF 由 handler 管理，guest
+     应用程序看不到 TF 泄漏）。
+- **构建**：206-B 门控下全绿（首败=符号名不匹配 Yghv*/yghv_*，已统一 snake）；
+  镜像 `f4a7782e...` 归档 `yuanguard_hv_step206c2_20260918.sys`；default/206-A
+  回归全绿（s206b/bare 串 0/0）。
+- **runbook `run_c10_step206c2.ps1`**：启动 → **yghv_ctl selftest ×2 轮在
+  OS-as-guest 下跑**（set-target/add-page/start→真实写武装页→NPF→bare verdict→
+  ALLOW+TF+#DB rearm→读回校验→stop/remove——完整的页写保护生命周期）→ state
+  探测 → 2 轮压测 → sc stop → 卸载后健全性。带防呆（检测残留 VMM）。
+- 判读：selftest PASS ×2 = **页写保护在整机隐形状态下端到端工作** = 最初产品目标
+  （"保护逻辑下沉到虚拟化层、宿主内核看不见"）的可观测达成；失败模式（蓝屏/冻）按
+  dump + c10 日志定位于 bare 桥接或 #DB 时序。
+- 状态：C2 代码+文档已提交；机器未加载 206；稳定版未动。
+- 提交：本记录。
+
+### 9.250 2026-10-04 run_c10 首跑判读 + 206-C2b：StateSaveArea.Cr3 陈旧 = ALLOW 永不触发真因；CR3 写拦截 + 每核 current-cr3 槽
+
+- 用户跑 run_c10（f4a7782e）：**DENY 路径实机成功**——selftest 写武装页 → AV（#PF 注入
+  到用户态）→ 机器零冻零蓝屏跑完全程。控制面（C1）在 guest 态完全可用。但 selftest
+  期望的 ALLOW 流未触发，PCID 修复后仍 DENY。
+- **第二线索**：round 2 的 state 探测在 PowerShell **编译器自身内存**（ILGen.EmitConstant）
+  AV——与被保护页无关的随机进程 AV。解释：round 1 的 selftest AV 死亡后 armed 页未清理，
+  物理页被 Windows 回收 → 任何进程摸到该物理页 → NPF → stale target 命中 → 非目标
+  CR3 → DENY → #PF 注入 → 随机 AV。（脚本卫生问题，driver 侧 sc stop 后 NPT 拆除即清；
+  C3 用 target-exit 看门狗根治。）
+- **ALLOW 永不触发的真因（本轮根因）**：**VMEXIT 不保存 CR3 到 VMCB state area**
+  （保存集 = RIP/RSP/RFLAGS/RAX/CR2/DR6/DR7/段状态；CR3 只在 VMRUN 从 VMCB 装载）。
+  NPF 时读 `StateSaveArea.Cr3` = prepare 时刻的陈旧值 → is_target_cr3 对任何用户进程
+  必败 → DENY。HSAVE 里是 host CR3（System 进程），同样不可用。PCID 修复是对的但不够。
+- **修复（206-C2b）**：
+  1. **拦截 CR3 写**（InterceptCrWrite bit3，GNPT 门控；206-A 基线保持逐字）：
+     每次 guest 上下文切换一次 VMEXIT，emulate = SSA.Cr3=ExitInfo2（VMRUN 恢复时
+     装载）+ RIP=NRip + **TlbControl=1**（拦截移除了原生 CR3 写的 TLB flush，ASID
+     全刷是保守等价；代价 = 每次切换一次 VMEXIT，可接受）；
+  2. **当前 guest CR3 存 per-VCPU 槽** `HostStackLayout.Padding1`（我们拥有的字段，
+     每核独立无竞争；Reserved1 是 canary 不能动）；NPF verdict 改读 Padding1；
+  3. **rearm 槽从全局变量改 per-VCPU** `ControlArea.GuestPaOfGhcb`（复用；SEV-ES 专用
+     字段我们不用）——修掉双核并发保护写 + #DB 的 rearm 竞争；
+  4. 构建全绿，镜像 `e8819876...` 归档。
+- **遗留（206-C3 清单）**：armed 页在目标进程死亡后无人 disarm（本轮脚本级 `clear`
+  缓解；根治 = target-exit 看门狗进 206 模式）；IOCTL 批变更 quiesce；
+  `g_S206LastProtectHit` 挂控制面查询。
+- 状态：C2b 已提交；镜像归档；机器未加载 206；稳定版未动。
+- 提交：本记录。
+
+### 9.250d 2026-10-04 0x20631 蓝屏判读：EXITINFO1 bits[7:6] 才是 CR3 源寄存器的硬件答案；升级为 PRIMARY 路径
+
+- 用户跑 C2c（349c0458）：蓝屏但**带参可观测**——`0xE2 (0x20631, rip=0xFFFFF80777E24DDC,
+  curCr3=0x1EF80E000, exitinfo1=0x8000000000000000)`。这正是 C2c 的"拒绝喂假 CR3"设计
+  出口（自取指+DecodeAssist 都拿不到指令字节 → 拒绝 → 带参蓝屏，秒级定位）。
+- **解码**：curCr3=0x1EF80E000 = 真实进程 CR3（PCID 位=0，prepare 种子正确工作）；
+  EXITINFO1=0x8000_0000_0000_0000 → **bit63=1**（APM：MOV-CR 扩展寄存器形式）+
+  bits[7:6]=0（=RAX 或扩展位）。即 Windows 该处用的是 `mov cr3, rXX`，**EXITINFO1 的
+  bits[7:6] 本来就可靠地携带源 GPR 号**——把它升为主路径（自取指/DecodeAssist 降为
+  尝试性补充），bit63 时用 bits[9:8] 定位 R8-R15（PUSHAQ 索引 15-gpr）。0x20631
+  bugcheck 仅保留给真正未知的形态。
+- 构建全绿，镜像 `153b4c21...` 归档；default 回归干净；已提交。
+- 提交：本记录。
+
+### 9.250e 2026-10-04 0x20601 蓝屏判读（SHUTDOWN 拦截生效）+ 206-C2e：CR4 写一并拦截仿真
+
+- 用户跑 C2d（153b4c21）：蓝屏 `0xE2 (0x20601, 0x7F, rip=0xFFFFF80654C84DDF, 0)` =
+  **SHUTDOWN 拦截出口**（0x20601 tag）——guest 三重故障被接住、带最后 RIP，可观测化
+  第二步生效。
+- **dump 反汇编最后 RIP**：`mov cr4,rax; …; mov cr3,rax; mov cr4,rcx` = Windows
+  `KiSwapContext` 的 PCIDE 原子切换序列（`mov cr4,~PGE; mov cr3,new; mov cr4,old`）。
+  只拦 CR3 仿真 + TlbControl=1，使两条**原生 CR4 写**运行在"TLB 状态与原生次序不一致"
+  的环境中 → 末条 `mov cr4,rcx` 故障 → 三重故障。
+- **修复（206-C2e）**：CR4 写一并拦截（`InterceptCrWrite=0x0018`），统一 CRx 仿真
+  （ExitCode 0x10+idx → CR3 更新 SSA.Cr3+Padding1 / CR4 更新 SSA.Cr4；TlbControl=1
+  等价原生全刷；意外 idx → `0xE2/0x20602`）。KiSwapContext 三连写全部岛内完成，
+  无中间原生写。代价 = 每次上下文切换 +2 VMEXIT（可接受）。EXITINFO1 源 GPR 编码
+  对 CR4 相同，一套解码通用。
+- 构建全绿，镜像 `9f1e2c19...` 归档；default 回归干净；已提交。
+- 提交：本记录。

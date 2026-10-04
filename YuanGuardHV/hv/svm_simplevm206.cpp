@@ -32,6 +32,73 @@ extern yghv_npt_mgr_t g_npt;
 #endif
 #endif
 
+//
+// 9.249 step206-C2: YuanGuardHV protection bridge (lock-free in-island NPF
+// verdict + page re-arm), plus a last-hit record for the control plane to
+// query. These are YGHV functions (protect.c); the vendored file keeps its
+// own include set, so re-declare the two entry points here with C linkage.
+// Ordinals match protect.h's yghv_npf_result_t: 0=NONE, 1=ALLOW, 2=DENY.
+//
+extern "C" {
+// ordinals match protect.h's yghv_npf_result_t: 0=NONE, 1=ALLOW, 2=DENY
+int yghv_protect_on_npf_write_bare(UINT64 guest_cr3, UINT32 cpl,
+                                   UINT64 gpa, UINT64 *rearm_gpa, int *flip);
+int yghv_protect_arm_page_bare(UINT64 gpa);
+UINT64 yghv_protect_guest_va_to_pa(UINT64 cr3, UINT64 va);
+}
+static volatile UINT64 g_S206LastProtectHit = 0;
+// 9.251: DENY telemetry ring (cr3/gpa/cpl triplets, island-memory only).
+// Flushed to progress.log by the yghv DriverUnload path AFTER Sv206CoopUnload
+// (bare-metal context, file I/O safe).
+extern "C" void yghv_trace(const char *msg);
+extern "C" void yghv_trace_u64(const char *label, UINT64 v);
+static volatile UINT64 g_S206DenyLog[24] = { 0 };
+static volatile ULONG g_S206DenyIdx = 0;
+/* 9.252: NPF-entry telemetry (write-fault NPFs reaching the handler) */
+static volatile UINT64 g_S206NpfLog[24] = { 0 };
+static volatile ULONG g_S206NpfIdx = 0;
+extern "C" void yghv_s206_flush_deny_log(void) {
+    /* 9.252: NPF-entry records (write faults reaching the handler) — dumps
+     * even when DENY was never taken (find_page-miss path). */
+    if (g_S206NpfIdx == 0)
+        yghv_trace("s206 npf-log empty");
+    else {
+        yghv_trace_u64("s206 npf count", (UINT64)g_S206NpfIdx);
+        for (ULONG q = 0; q < g_S206NpfIdx && q < 8; q++) {
+            yghv_trace_u64("s206 npf cr3", g_S206NpfLog[(q * 3) % 24]);
+            yghv_trace_u64("s206 npf gpa", g_S206NpfLog[(q * 3 + 1) % 24]);
+            yghv_trace_u64("s206 npf cpl", g_S206NpfLog[(q * 3 + 2) % 24]);
+        }
+        g_S206NpfIdx = 0;
+    }
+    if (g_S206DenyIdx == 0) {
+        yghv_trace("s206 deny-log empty");
+        return;
+    }
+    yghv_trace_u64("s206 deny count", (UINT64)g_S206DenyIdx);
+    for (ULONG q = 0; q < g_S206DenyIdx && q < 8; q++) {
+        yghv_trace_u64("s206 deny cr3", g_S206DenyLog[(q * 3) % 24]);
+        yghv_trace_u64("s206 deny gpa", g_S206DenyLog[(q * 3 + 1) % 24]);
+        yghv_trace_u64("s206 deny cpl", g_S206DenyLog[(q * 3 + 2) % 24]);
+    }
+    g_S206DenyIdx = 0;
+}
+// 9.250: the re-arm slot moved INTO the per-VCPU VMCB (ControlArea.GuestPaOfGhcb,
+// repurposed — SEV-ES only, we are not SEV). The old machine-global
+// g_S206RearmGpa raced when two cores had concurrent protected-write cycles.
+
+// 9.250c: fatal-state record, stored per-VCPU in the VPD's Padding1..Reserved1
+// pair is too small; instead we keep a small static record (one crash at a
+// time is enough) AND the caller KeBugCheckEx's with the details, so the full
+// dump carries everything. Pure memory, island-safe.
+static volatile UINT64 g_S206Fatal[4] = { 0 };
+static VOID S206RecordFatal(UINT64 exitcode, UINT64 rip, UINT64 extra) {
+    g_S206Fatal[0] = 0x3156433252505653ULL; /* 'SVPR2CV1' */
+    g_S206Fatal[1] = exitcode;
+    g_S206Fatal[2] = rip;
+    g_S206Fatal[3] = extra;
+}
+
 EXTERN_C DRIVER_INITIALIZE Sv206Entry;
 static DRIVER_UNLOAD SvDriverUnload;
 static CALLBACK_FUNCTION SvPowerCallbackRoutine;
@@ -823,13 +890,252 @@ SvHandleVmExit (
     case VMEXIT_VMRUN:
         SvHandleVmrun(VpData, &guestContext);
         break;
+    case VMEXIT_NPF:
+        //
+        // 9.249 step206-C2: nested page fault. With NCr3 = YuanGuardHV's
+        // g_npt, a protected page (armed: W cleared) write lands here. The
+        // verdict MUST be the lock-free bare path — we are at DISPATCH with
+        // GIF=0; ExAcquireFastMutex would bugcheck/deadlock (9.229). Verdicts:
+        //   ALLOW (target/ring0 write, auto-disarm) -> reopen page W,
+        //     set TF so the #DB after the retried write re-arms (NX-back),
+        //     advance RIP to NRip (the write retries with W now open);
+        //   DENY  (foreign write) -> inject #PF with the NPT error code;
+        //   NONE  (protection off / unknown GPA) -> inject #PF too (the page
+        //     really is not writable in the NPT; the guest must see the fault).
+        // TLB: after flipping a NPT PTE, set TlbControl=1 so the next VMRUN
+        // flushes (the vendored VMCB has no per-ASID INVLPGA path of ours).
+        //
+        {
+            UINT64 gpa = VpData->GuestVmcb.ControlArea.ExitInfo2;
+            UINT64 rearmGpa = 0;
+            int flip = 0;
+            BOOLEAN writeFault =
+                (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x2ULL) != 0;
+            // 9.250: current guest CR3 = per-VCPU slot maintained by the
+            // CR3-write exit (Padding1). StateSaveArea.Cr3 is the STALE
+            // prepare-time value (VMEXIT does not save CR3) — using it made
+            // every target match fail -> DENY.
+            UINT64 curCr3 = VpData->HostStackLayout.Padding1;
+
+            /* 9.252: NPF-entry telemetry — record EVERY write-fault NPF that
+             * reaches this handler (cr3/gpa/cpl), island-memory only. The AV
+             * mystery needs this: DENY telemetry was empty, so either the NPF
+             * never reached the handler (NPT TLB staleness?) or it exited
+             * through the NONE path (find_page miss). Both now leave evidence. */
+            if (writeFault && g_S206NpfIdx < 8) {
+                g_S206NpfLog[g_S206NpfIdx * 3] = curCr3;
+                g_S206NpfLog[g_S206NpfIdx * 3 + 1] = gpa;
+                g_S206NpfLog[g_S206NpfIdx * 3 + 2] =
+                    VpData->GuestVmcb.StateSaveArea.Cpl;
+                g_S206NpfIdx++;
+            }
+
+            if (writeFault)
+            {
+                int vr = yghv_protect_on_npf_write_bare(
+                    curCr3,
+                    VpData->GuestVmcb.StateSaveArea.Cpl,
+                    gpa, &rearmGpa, &flip);
+
+                if (vr == 1 /* YGHV_NPF_ALLOW */)
+                {
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                    VpData->GuestVmcb.StateSaveArea.Rip =
+                        VpData->GuestVmcb.ControlArea.NRip;
+                    // per-VCPU re-arm slot (repurposed GHCB GPA field):
+                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = rearmGpa;
+                    g_S206LastProtectHit = gpa;
+                    break;
+                }
+                if (vr == 2 /* YGHV_NPF_DENY */)
+                {
+                    UINT64 ec = 0;
+                    if (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x1ULL) ec |= 1;
+                    if (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x2ULL) ec |= 2;
+                    if (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x4ULL) ec |= 4;
+                    VpData->GuestVmcb.ControlArea.EventInj =
+                        (1ULL << 31) | (3ULL << 8) | (1ULL << 11) |
+                        0x0EULL | (ec << 32);
+                    g_S206LastProtectHit = gpa;
+                    /* 9.251: verdict-input telemetry (pure memory, island-safe;
+                     * yghv DriverUnload flushes it to progress.log after
+                     * Sv206CoopUnload brings the cores back to bare metal). */
+                    g_S206DenyLog[g_S206DenyIdx % 8] = curCr3;
+                    g_S206DenyLog[(g_S206DenyIdx + 1) % 8] = gpa;
+                    g_S206DenyLog[(g_S206DenyIdx + 2) % 8] =
+                        VpData->GuestVmcb.StateSaveArea.Cpl;
+                    g_S206DenyIdx++;
+                    break;
+                }
+            }
+            // protection off / read fault / unknown page: reflect as #PF
+            {
+                UINT64 ec = 0;
+                if (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x1ULL) ec |= 1;
+                if (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x2ULL) ec |= 2;
+                if (VpData->GuestVmcb.ControlArea.ExitInfo1 & 0x4ULL) ec |= 4;
+                VpData->GuestVmcb.ControlArea.EventInj =
+                    (1ULL << 31) | (3ULL << 8) | (1ULL << 11) |
+                    0x0EULL | (ec << 32);
+            }
+        }
+        break;
+    case VMEXIT_CR3_WRITE /* 0x0013 — APM: CR writes are 0x10+index */:
+    case VMEXIT_CR4_WRITE /* 0x0014 — intercepted alongside CR3 (see prepare):
+                              KiSwapContext's mov cr4/cr3/cr4 PCIDE dance must
+                              run entirely in-emulation */:
+        //
+        // 9.250b: intercept CR3 writes so the protection verdict knows the
+        // CURRENT guest address space. The write did not execute (intercepted):
+        // emulate it — StateSaveArea.Cr3 = new value (VMRUN loads it on resume),
+        // per-VCPU current-cr3 slot, TLB flush (we break the native CR3-write
+        // flush by intercepting; ASID-flush is the conservative equivalent),
+        // RIP = NRip (valid for CR-access exits).
+        //
+        // The new CR3 value is NOT in ExitInfo2 (the frozen dump shows 0) and
+        // DecodeAssist does NOT fill GuestInstructionBytes for CR exits either
+        // (frozen dump: NumOfBytesFetched=0). Self-fetch the instruction: walk
+        // the guest page tables (current CR3 = Padding1, set by earlier CR3
+        // writes... chicken-and-egg for the FIRST one — prepare seeds Padding1
+        // with the prepare-time CR3, which IS correct for the first window)
+        // via yghv_protect_guest_va_to_pa, then read through the identity NPT.
+        // Decode [REX] 0F 22 /r. Any failure = bugcheck with the state, NEVER a
+        // garbage CR3 (that triple-faults instantly, the 12:34 failure mode).
+        //
+        {
+            /* Which control register is being written: ExitCode 0x10+idx.
+               (APM: CR-write exits are 0x10+CR-index; ExitInfo1's
+               "general1" bits 3:0 echo the CR index too.) */
+            UINT32 crIdx = (UINT32)(VpData->GuestVmcb.ControlArea.ExitCode & 0xF);
+            UINT64 newCr = 0;
+            UINT32 rex = 0, rm = 0, ok = 0;
+            UINT64 rip = VpData->GuestVmcb.StateSaveArea.Rip;
+            UINT64 curCr3 = VpData->HostStackLayout.Padding1;
+            UINT8  ib[8] = { 0 };
+            UINT8 *inst = NULL;
+
+            /* self-fetch: guest VA -> GPA (guest PT walk) -> SPA (identity NPT)
+               -> VA (direct map). Falls back to DecodeAssist bytes if present. */
+            UINT8 n = VpData->GuestVmcb.ControlArea.NumOfBytesFetched;
+            if (n > 0) {
+                for (UINT8 q = 0; q < 8 && q < n; q++)
+                    ib[q] = VpData->GuestVmcb.ControlArea.GuestInstructionBytes[q];
+                inst = ib;
+            } else if (curCr3 != 0) {
+                UINT64 gpa = yghv_protect_guest_va_to_pa(curCr3, rip);
+                if (gpa) {
+                    PHYSICAL_ADDRESS pa;
+                    pa.QuadPart = (LONGLONG)gpa;
+                    PVOID va = MmGetVirtualForPhysical(pa);
+                    if (va) {
+                        for (UINT8 q = 0; q < 8; q++)
+                            ib[q] = ((volatile UINT8 *)va)[q];
+                        inst = ib;
+                    }
+                }
+            }
+
+            if (inst && inst[0] == 0x0F && inst[1] == 0x22) {
+                rm = inst[2] & 7;                        /* MOV cr3, rm */
+                ok = 1;
+            } else if (inst && (inst[0] & 0xF0) == 0x40 &&
+                       inst[1] == 0x0F && inst[2] == 0x22) {
+                rex = inst[0] & 0xF;
+                rm = (inst[3] & 7) | ((rex & 1) << 3);   /* REX.B extends rm */
+                ok = 1;
+            }
+            if (ok && rm == 4) ok = 0;      /* RSP never sources a CR3 write */
+            if (ok) {
+                newCr = (&guestContext.VpRegs->R15)[15 - rm];
+            }
+            if (!ok) {
+                /* PRIMARY path (13:28 crash fix): EXITINFO1 bits[7:6] ALWAYS
+                 * carry the source GPR number for a CR write (hardware-filled,
+                 * APM "LMSW and MOV to/from CR"). The 0x20631 bugcheck proved
+                 * DecodeAssist/self-fetch can both miss (bit63=1: the task-gate
+                 * / extended form zeroes bit4 and keeps bits[7:6]=0 = RAX), so
+                 * trust the hardware field. bit63 additionally means "GPR is
+                 * one of R8-R15" — adjust the PUSHAQ index (R8..R15 sit
+                 * FIRST in GUEST_REGS). */
+                UINT64 e1 = VpData->GuestVmcb.ControlArea.ExitInfo1;
+                UINT32 gpr = (UINT32)((e1 >> 6) & 3ULL);
+                if (e1 & 0x8000000000000000ULL) {
+                    /* extended register: bits[9:8] give R8..R15 */
+                    gpr = 8 + (UINT32)((e1 >> 8) & 3ULL);
+                    newCr = (&guestContext.VpRegs->R15)[15 - gpr];
+                } else {
+                    /* gpr: 0=RAX 1=RCX 2=RDX 3=RBX (RSP/RBP are illegal here) */
+                    static UINT8 const regIdx[4] = { 15, 14, 13, 12 };
+                    newCr = (&guestContext.VpRegs->R15)[regIdx[gpr]];
+                }
+            }
+            if (crIdx == 3) {
+                /* CR3 write: update VMCB state (VMRUN loads it) + the
+                   protection-verdict's current-CR3 slot */
+                VpData->GuestVmcb.StateSaveArea.Cr3 = newCr;
+                VpData->HostStackLayout.Padding1 = newCr;
+            } else if (crIdx == 4) {
+                /* CR4 write: update VMCB state (VMRUN loads it). Native TLB
+                   flush semantics are replaced by TlbControl=1 below. */
+                VpData->GuestVmcb.StateSaveArea.Cr4 = newCr;
+            } else {
+                /* unexpected CR index (we only intercept 3 and 4) */
+                S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
+                                rip, newCr);
+                KeBugCheckEx(0xE2, 0x20602,
+                             VpData->GuestVmcb.ControlArea.ExitCode,
+                             rip, newCr);
+            }
+            VpData->GuestVmcb.ControlArea.TlbControl = 1;
+            VpData->GuestVmcb.StateSaveArea.Rip =
+                VpData->GuestVmcb.ControlArea.NRip;
+        }
+        break;
+    case VMEXIT_EXCEPTION_DB:
+        //
+        // 9.249: after an ALLOWed protected write, we set TF; the #DB fires on
+        // the instruction AFTER the write — re-arm the page (W->NX) here, clear
+        // TF, and resume at NRip (the #DB is a trap: it already advanced).
+        // Lock-free: same bare discipline as the NPF path.
+        //
+        {
+            VpData->GuestVmcb.ControlArea.TlbControl = 1;
+            if (VpData->GuestVmcb.ControlArea.GuestPaOfGhcb != 0) {
+                yghv_protect_arm_page_bare(
+                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb);
+                VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
+            }
+            VpData->GuestVmcb.StateSaveArea.Rflags &= ~0x100ULL; /* clear TF */
+            VpData->GuestVmcb.StateSaveArea.Rip =
+                VpData->GuestVmcb.ControlArea.NRip;
+        }
+        break;
+    case VMEXIT_SHUTDOWN /* 0x7f */:
+        //
+        // 9.250c: the guest triple-faulted (SHUTDOWN state). With SHUTDOWN
+        // intercepted this becomes an OBSERVABLE bug check carrying the last
+        // guest RIP — never the silent instant reset.
+        //
+        S206RecordFatal(VMEXIT_SHUTDOWN,
+                        VpData->GuestVmcb.StateSaveArea.Rip,
+                        VpData->HostStackLayout.Padding1);
+        KeBugCheckEx(0xE2, 0x20601, VMEXIT_SHUTDOWN,
+                     VpData->GuestVmcb.StateSaveArea.Rip,
+                     VpData->HostStackLayout.Padding1);
+        break;
     default:
-        // 9.244: the 205k discriminator's exception-bugcheck block was reverted;
-        // exceptions are not intercepted in the 206-A baseline (see NOTE at the
-        // intercept setup), so this stays the verbatim upstream unrecoverable path.
-        SV_DEBUG_BREAK();
-#pragma prefast(suppress : __WARNING_USE_OTHER_FUNCTION, "Unrecoverble path.")
-        KeBugCheck(MANUALLY_INITIATED_CRASH);
+        // 9.250c: an unhandled exit code must be OBSERVABLE (bugcheck with the
+        // exit info) — a plain KeBugCheck here is indistinguishable from the
+        // silent-reset failure mode. The 12:12 crash (0xE2 zero-params) was
+        // exactly this path with ExitCode=0x13.
+        S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
+                        VpData->GuestVmcb.StateSaveArea.Rip,
+                        VpData->GuestVmcb.ControlArea.ExitInfo1);
+        KeBugCheckEx(0xE2, 0x20600,
+                     VpData->GuestVmcb.ControlArea.ExitCode,
+                     VpData->GuestVmcb.StateSaveArea.Rip,
+                     VpData->GuestVmcb.ControlArea.ExitInfo1);
     }
 
     //
@@ -1048,6 +1354,35 @@ SvPrepareForVirtualization (
     // Consistency Checks" on "VMRUN Instruction".
     //
     VpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_CPUID;
+#if defined(YGHV_206B_GNPT)
+    // 9.250: intercept CR3 writes (UINT16 bit 3 of the write half at +0x002).
+    // Two reasons: (a) the protection verdict needs the CURRENT guest CR3 —
+    // VMEXIT does not save CR3 into the VMCB state area (it is stale from
+    // prepare), and the HSAVE area holds the host CR3, so interception is the
+    // only clean source; (b) the emulated write (RIP=NRip, StateSaveArea.Cr3
+    // = new value) must be paired with TlbControl=1 since intercepting
+    // removes the native CR3-write TLB flush. Cost: one VMEXIT per context
+    // switch. Only in the g_npt mode; 206-A baseline stays verbatim.
+    // 9.250: intercept CR3 AND CR4 writes (UINT16 write half at +0x002:
+    // bit3 = CR3, bit4 = CR4). 9.250e (13:43 SHUTDOWN bugcheck): Windows'
+    // KiSwapContext does  mov cr4,~PGE; mov cr3,new; mov cr4,old  — an
+    // atomicity trick around PCIDE. Intercepting ONLY the CR3 write and
+    // emulating it with TlbControl=1 left the surrounding native CR4 writes
+    // running with a TLB state the native sequence doesn't expect -> the
+    // final mov cr4,rcx faulted -> triple fault -> SHUTDOWN (our 0xE2/0x20601).
+    // Intercepting BOTH CR3 and CR4 writes moves the whole sequence into the
+    // island: each write is emulated + TlbControl=1, which is the exact
+    // semantics a native write would have (full flush), and no intermediate
+    // native CR4 write executes with a half-updated PCID/TLB state.
+    // ExitInfo1 encoding is the same for all CR writes (bits[7:6] source GPR,
+    // bit63 extended GPR), so one emulator serves both. Cost: +2 VMEXITs per
+    // KiSwapContext. 206-A baseline stays verbatim.
+    VpData->GuestVmcb.ControlArea.InterceptCrWrite |= 0x0018;
+    // 9.250c: intercept SHUTDOWN (bit 31) — a guest triple fault then becomes
+    // an observable VMEXIT (handler bugchecks with the state) instead of the
+    // CPU dying silently = the instant-reset failure mode.
+    VpData->GuestVmcb.ControlArea.InterceptMisc1 |= (1u << 31);
+#endif
     VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_VMRUN;
 
     //
@@ -1148,6 +1483,13 @@ SvPrepareForVirtualization (
     VpData->HostStackLayout.Self = VpData;
     VpData->HostStackLayout.HostVmcbPa = hostVmcbPa.QuadPart;
     VpData->HostStackLayout.GuestVmcbPa = guestVmcbPa.QuadPart;
+#if defined(YGHV_206B_GNPT)
+    // 9.250c: seed the per-VCPU current-guest-CR3 slot with the CR3 at
+    // prepare time (correct for the first CR3 self-fetch; the CR3-write
+    // exit keeps it current from then on). Padding1 is an otherwise-unused
+    // alignment field in the HostStackLayout we own.
+    VpData->HostStackLayout.Padding1 = __readcr3();
+#endif
 
     //
     // Set an address of the host state area to VM_HSAVE_PA MSR. The processor
