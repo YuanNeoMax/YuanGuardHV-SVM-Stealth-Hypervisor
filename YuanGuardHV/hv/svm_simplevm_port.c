@@ -51,6 +51,12 @@ static uint64_t p_cr2(void) { uint64_t v; __asm__ volatile("mov %%cr2,%0":"=r"(v
 static uint64_t p_cr3(void) { uint64_t v; __asm__ volatile("mov %%cr3,%0":"=r"(v)); return v; }
 static uint64_t p_cr4(void) { uint64_t v; __asm__ volatile("mov %%cr4,%0":"=r"(v)); return v; }
 static uint16_t p_tr(void)  { uint16_t t; __asm__ volatile("str %w0":"=r"(t)); return t; }
+/* step205h: read SS from the register itself. RtlCaptureContext's SegSs is NOT
+ * reliable on x64 (205e/f read 0x0000 vs 205g 0x493 across boots with identical
+ * code — the field is stale/garbage), and VMRUN validates guest CPL from the SS
+ * descriptor, so the VMCB must get the hardware value. A plain value read has
+ * no frame problem (unlike the old p_capture). */
+static uint16_t p_read_ss(void) { uint16_t s; __asm__ volatile("mov %%ss,%0":"=r"(s)); return s; }
 static void p_vmsave(uint64_t pa) { __asm__ volatile("vmsave %0"::"r"(pa):"memory"); }
 static void p_vmload(uint64_t pa) { __asm__ volatile("vmload %0"::"r"(pa):"memory"); }
 static void p_stgi(void)    { __asm__ volatile("stgi"); }
@@ -110,14 +116,23 @@ typedef struct _SVP_VPD {
     DECLSPEC_ALIGN(PAGE_SIZE) vmcb_t GuestVmcb;   /* page-aligned */
     DECLSPEC_ALIGN(PAGE_SIZE) vmcb_t HostVmcb;
     DECLSPEC_ALIGN(PAGE_SIZE) uint8_t HostStateArea[PAGE_SIZE];
-    /* step205b (appended AFTER the page-aligned regions so their offsets are
-     * untouched): this CPU's index + a bounded bad-exit counter for fail-safe. */
+    /* step205f: valid MSRPM (2 pages) + IOPM (3 pages), all-zero = permit every
+     * MSR / IO port natively. Every proven-good config on this machine (upstream
+     * SimpleSvm, YGHV 203) sets NON-ZERO page-aligned bases; leaving them 0 is
+     * the one remaining delta and a candidate VMEXIT_INVALID source. We still do
+     * NOT enable the MSR_PROT / IOIO intercepts, so the maps are simply valid
+     * and unused. */
+    DECLSPEC_ALIGN(PAGE_SIZE) uint8_t Msrpm[PAGE_SIZE * 2];
+    DECLSPEC_ALIGN(PAGE_SIZE) uint8_t Iopm[PAGE_SIZE * 3];
+    /* step205b diagnostics (appended after page-aligned regions): */
     ULONG CpuIndex;
     volatile LONG BadExits;
 } SVP_VPD, *PSVP_VPD;
 
 _Static_assert(offsetof(SVP_VPD, GuestVmcb) % PAGE_SIZE == 0, "GuestVmcb page-aligned");
 _Static_assert(offsetof(SVP_VPD, HostVmcb) % PAGE_SIZE == 0, "HostVmcb page-aligned");
+_Static_assert(offsetof(SVP_VPD, Msrpm) % PAGE_SIZE == 0, "Msrpm page-aligned");
+_Static_assert(offsetof(SVP_VPD, Iopm) % PAGE_SIZE == 0, "Iopm page-aligned");
 _Static_assert(offsetof(SVP_VPD, hs.Self) - offsetof(SVP_VPD, hs.GuestVmcbPa) == 0x10,
                "Self at HostRsp+0x10");
 
@@ -150,6 +165,65 @@ static void p_devirt(PSVP_VPD Vpd, GUEST_REGS *Regs, uint64_t resume_rip) {
     p_writeeflags(Vpd->GuestVmcb.state.rflags);
 }
 
+/* step205f: park THIS cpu forever (host mode, GIF=0 already cleared by VMEXIT,
+ * cli+hlt -> only NMI/SMI could wake and the loop re-halts). Used for exits we
+ * cannot resume safely (VMEXIT_INVALID / unknown exitcode, where state.rip and
+ * nRIP are untrustworthy) — resuming there is what produced the wild jumps that
+ * corrupted unrelated kernel threads (stornvme 0xD1). A parked cpu keeps the
+ * machine ALIVE so the write-through progress log (VMCB dump) stays readable. */
+__declspec(noreturn) static void p_park_cpu(void) {
+    for (;;) {
+        __asm__ volatile("cli\n\thlt");
+    }
+}
+
+/* step205i: dedicated magic-tagged record page. Its PA is logged (host context)
+ * at start; after a failed boot we grep the full memory dump for 'SVPRCD1' and
+ * read the fields — deterministic recovery, no needle-in-haystack. Island-safe:
+ * pure memory writes. */
+static unsigned char *g_svp_rec_page = NULL;
+/* step205j: pure-memory VMEXIT heartbeat, advanced by the handler on EVERY exit
+ * and by the 2nd-pass return. The bare-metal watchdog (reserved core) bugs
+ * checks 0xE2 when it stalls -> full dump with the record page + counters. */
+volatile LONG64 g_svp_hb = 0;
+
+/* step205j: reserved bare-metal watchdog. One core (the highest index) NEVER
+ * enters guest mode and stays native forever, so it can still bug check the
+ * machine when every guest-mode core wedges silently (the 205f..205i freezes
+ * produced NO dump because nothing bug checked). 10s without a heartbeat
+ * (driven by the stress CPUID storm) -> 0xE2 -> full RAM dump containing the
+ * SVPRCD1 record page and all counters. */
+static VOID yghv_svp_watchdog(PVOID ctx) {
+    LARGE_INTEGER delay;
+    LONG64 last = 0;
+    ULONG stall = 0;
+    (void)ctx;
+    delay.QuadPart = -1LL * 10000000LL;   /* 1s */
+    for (;;) {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (g_svp_hb != last) {
+            last = g_svp_hb;
+            stall = 0;
+        } else if (++stall >= 10) {
+            KeBugCheckEx(0xE2, 0x53565052 /* 'SVPR' */,
+                         (ULONG_PTR)g_svp_hb, (ULONG_PTR)last, 0);
+        }
+    }
+}
+
+static void p_record_fatal(uint64_t exitcode, PSVP_VPD Vpd) {
+    volatile ULONG64 *r;
+    if (!g_svp_rec_page) return;
+    r = (volatile ULONG64 *)g_svp_rec_page;
+    r[0] = 0x3131444352505653ULL;    /* memory bytes: 'S','V','P','R','C','D','1',0 */
+    r[1] = exitcode;
+    r[2] = Vpd->GuestVmcb.state.rip;
+    r[3] = Vpd->GuestVmcb.control.exitinfo1;
+    r[4] = Vpd->GuestVmcb.control.exitinfo2;
+    r[5] = Vpd->CpuIndex;
+    r[6] = Vpd->GuestVmcb.control.exitintinfo;
+}
+
 /* VMEXIT island: synchronous CPUID/VMRUN only, zero NT calls, zero I/O. */
 BOOLEAN NTAPI yghv_sv_handle_vmexit(PSVP_VPD Vpd, GUEST_REGS *Regs);
 BOOLEAN NTAPI yghv_sv_handle_vmexit(PSVP_VPD Vpd, GUEST_REGS *Regs) {
@@ -159,13 +233,13 @@ BOOLEAN NTAPI yghv_sv_handle_vmexit(PSVP_VPD Vpd, GUEST_REGS *Regs) {
 
     p_vmload(Vpd->hs.HostVmcbPa);          /* restore host segments/GS (KPCR) */
     Regs->Rax = Vpd->GuestVmcb.state.rax;  /* reflect guest RAX (host overwrote it) */
+    InterlockedIncrement64(&g_svp_hb);     /* step205j: island heartbeat (pure memory) */
 
     switch (exitcode) {
     case SVM_EXIT_CPUID:
         leaf = Regs->Rax;
-        /* step205d: the guest is demonstrably executing — stop intercepting
-         * exceptions so legitimate native page faults flow (VMCB clean bits are
-         * 0, so the control area is re-read on every VMRUN). */
+        /* step205h: the guest is demonstrably executing — drop the entry-window
+         * exception interception so native page faults flow. */
         Vpd->GuestVmcb.control.exception_intercepts = 0;
         if (leaf == SVP_CPUID_INSTALLED) {
             Regs->Rax = SVP_MAGIC; Regs->Rbx = 0; Regs->Rcx = 0; Regs->Rdx = 0;
@@ -190,16 +264,24 @@ BOOLEAN NTAPI yghv_sv_handle_vmexit(PSVP_VPD Vpd, GUEST_REGS *Regs) {
         Vpd->GuestVmcb.control.event_injection =
             (1ULL << 31) | (3ULL << 8) | 13ULL;
         break;
+    case SVM_EXIT_MSR:
+        /* Only the EFER WRITE is intercepted (MSRPM quadrant 0x1800). Inject #GP
+         * so the guest can never clear SVME out from under the hypervisor —
+         * SimpleSvm's exact protection intent. */
+        Vpd->GuestVmcb.control.event_injection =
+            (1ULL << 31) | (3ULL << 8) | 13ULL;
+        break;
     default:
-        /* step205d: ANY guest exception (or unexpected exit) during entry means
-         * broken guest state. Record it memory-only (island-safe — NO file I/O,
-         * see 9.229) and devirtualize THIS cpu at once. A triple fault would
-         * otherwise drop the CPU into shutdown state = the observed silent
-         * hard hang with no dump. NOTE: do NOT touch state.rip here — for
-         * fault-like exits nRIP is invalid, so devirtualizing must resume bare
-         * metal at the FAULTING instruction (state.rip); the OS then raises the
-         * fault observably (bugcheck + dump) instead of jumping to rip 0 and
-         * shutting down silently again. */
+        /* step205f: whitelist handling. ANY guest exception during the entry
+         * window means broken guest state: record it memory-only (island-safe —
+         * NO file I/O, see 9.229), then devirtualize resuming at the FAULTING
+         * instruction (state.rip — nRIP is invalid on fault-like exits) so the
+         * OS raises the fault observably (bugcheck + dump). For ANY other
+         * unexpected exitcode (VMEXIT_INVALID, NPF, INTR, ...) state.rip and
+         * nRIP are untrustworthy — resuming there is what produced the wild
+         * jumps that corrupted unrelated kernel threads (stornvme 0xD1) — so
+         * park THIS cpu instead: the machine stays alive and the write-through
+         * VMCB dump in progress.log stays readable. */
         {
             SVP_SHARED *sh = Vpd->hs.Shared;
             if (sh && InterlockedCompareExchange(&sh->FaultSeen, 1, 0) == 0) {
@@ -209,9 +291,25 @@ BOOLEAN NTAPI yghv_sv_handle_vmexit(PSVP_VPD Vpd, GUEST_REGS *Regs) {
                 sh->FaultInfo1 = Vpd->GuestVmcb.control.exitinfo1;
                 sh->FaultInfo2 = Vpd->GuestVmcb.control.exitinfo2;
             }
+            /* step205i: ALSO mirror the record into the dedicated magic-tagged
+             * page (pure memory, island-safe). After the reboot, the full dump
+             * is searched for the 'SVPRCD1' magic — deterministic record
+             * recovery, no needle-in-haystack scanning. */
+            p_record_fatal(exitcode, Vpd);
         }
-        p_devirt(Vpd, Regs, Vpd->GuestVmcb.state.rip);
-        exit_vm = TRUE;
+        if (exitcode >= SVM_EXIT_EXCEPTION_BASE &&
+            exitcode <  SVM_EXIT_EXCEPTION_BASE + 32) {
+            p_devirt(Vpd, Regs, Vpd->GuestVmcb.state.rip);
+            exit_vm = TRUE;
+        } else {
+            /* step205i: park SILENTLY. The 205g/h boots proved that even a
+             * "terminal" ZwWriteFile from the VMEXIT island deadlocks the whole
+             * box before a single byte reaches the disk (the island thread is
+             * the only one running the island; blocking it wedges the watchdog
+             * too). The record page (above) + the 0x101 dump carry the
+             * evidence instead. */
+            p_park_cpu();   /* noreturn */
+        }
         break;
     }
     return exit_vm;
@@ -223,28 +321,42 @@ static void p_prepare(PSVP_VPD v, PCONTEXT c, uint64_t ncr3) {
     __asm__ volatile("sgdt %0":"=m"(gdtr));
     __asm__ volatile("sidt %0":"=m"(idtr));
 
-    g->control.general1_intercepts  = INTERCEPT_CPUID;
+    g->control.general1_intercepts  = INTERCEPT_CPUID | INTERCEPT_MSR_PROT |
+                                      INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
     g->control.general2_intercepts  = INTR_GEN2(SVM_INTERCEPT_VMRUN);
-    /* step205d: intercept ALL exceptions during the entry window (a guest fault
-     * here means broken guest state; the handler records + devirtualizes). The
-     * first healthy CPUID exit clears this back to 0 so native page faults flow. */
-    g->control.exception_intercepts = 0xFFFFFFFFu;
+    /* step205h: intercept every exception EXCEPT #PF during the ENTRY window.
+     * Lessons across 205c..205g: with NO exception interception (205g) the fatal
+     * fault chain (#GP/#UD -> #DF -> triple fault -> cpu shutdown) is invisible
+     * = the silent hard freeze; with ALL interception (205d/e) we caught the
+     * CS.L bug but ALSO legit #PFs (stornvme 0xD1). Sweet spot: #PF flows
+     * natively (the OS pages constantly), every other fault is captured and
+     * devirtualized observably. The first healthy CPUID exit clears this back
+     * to 0 (VMCB clean bits are 0 -> control area re-read on every VMRUN).
+     * MSRPM intercepts only the EFER write (protect SVME), APM quadrant 0x1800
+     * layout: byte 0x1800 + (0x80/8) = 0x1810, bit 0. */
+    g->control.exception_intercepts = 0xFFFFFFFFu & ~(1u << 14);
+    v->Msrpm[0x1810] |= 0x01;
     g->control.cr_read_intercepts   = 0;
     g->control.cr_write_intercepts  = 0;
     g->control.guest_asid           = 1;
     g->control.tlb_control          = 0;
     g->control.ncr3                 = ncr3;
     g->control.np_enable            = 1;
+    /* step205f: valid, page-aligned, all-zero (permit-all) maps — matches every
+     * proven-good config (upstream SimpleSvm sets MSRPM; YGHV 203 sets MSRPM).
+     * The MSR_PROT/IOIO intercepts stay CLEAR, so these are valid but unused. */
+    g->control.msrpm_base_pa = MmGetPhysicalAddress(v->Msrpm).QuadPart;
+    g->control.iopm_base_pa  = MmGetPhysicalAddress(v->Iopm).QuadPart;
 
     g->state.gdtr_base = gdtr.b; g->state.gdtr_limit = gdtr.l;
     g->state.idtr_base = idtr.b; g->state.idtr_limit = idtr.l;
     g->state.cs_selector = (uint16_t)c->SegCs; g->state.ds_selector = (uint16_t)c->SegDs;
     g->state.es_selector = (uint16_t)c->SegEs; g->state.fs_selector = (uint16_t)c->SegFs;
-    g->state.gs_selector = (uint16_t)c->SegGs; g->state.ss_selector = (uint16_t)c->SegSs;
+    g->state.gs_selector = (uint16_t)c->SegGs; g->state.ss_selector = p_read_ss();
     g->state.cs_attrib = p_seg_attrib((uint16_t)c->SegCs); g->state.cs_limit = p_seg_limit((uint16_t)c->SegCs);
     g->state.ds_attrib = p_seg_attrib((uint16_t)c->SegDs); g->state.ds_limit = p_seg_limit((uint16_t)c->SegDs);
     g->state.es_attrib = p_seg_attrib((uint16_t)c->SegEs); g->state.es_limit = p_seg_limit((uint16_t)c->SegEs);
-    g->state.ss_attrib = p_seg_attrib((uint16_t)c->SegSs); g->state.ss_limit = p_seg_limit((uint16_t)c->SegSs);
+    g->state.ss_attrib = p_seg_attrib(p_read_ss()); g->state.ss_limit = p_seg_limit(p_read_ss());
     g->state.tr_selector = p_tr();
     g->state.cr0 = p_cr0(); g->state.cr2 = p_cr2();
     g->state.cr3 = p_cr3(); g->state.cr4 = p_cr4();
@@ -272,7 +384,12 @@ static NTSTATUS p_virtualize_one(SVP_SHARED *shared) {
 
     __cpuidex(cp, SVP_CPUID_INSTALLED, 0);
     if ((uint32_t)cp[0] == SVP_MAGIC) {     /* already virtualized (guest 2nd pass) */
-        yghv_trace_u64("s205 guest-return cpu", (uint64_t)cpu);  /* normal guest syscall */
+        /* step205j: NO NT call here. 205c..205i never once reached this point's
+         * trace, and the guest-return ZwWriteFile was the ONLY NT call in the
+         * VMRUN->2nd-pass window — the prime freeze suspect. Advance the pure-
+         * memory heartbeat instead; the bare-metal watchdog (below) turns a
+         * stalled heartbeat into a 0xE2 dump. */
+        InterlockedIncrement(&g_svp_hb);
         return STATUS_SUCCESS;
     }
 
@@ -339,8 +456,36 @@ static void p_run_on_each(SVP_SHARED *shared, ULONG n) {
 void yghv_sv205_start(ULONG cores);
 void yghv_sv205_start(ULONG cores) {
     SVP_SHARED shared;
+    HANDLE wd = NULL;
+    ULONG vcores;
     shared.ProcessorsVirtualized = 0; shared.Abort = 0; shared.FaultSeen = 0;
-    p_run_on_each(&shared, cores);
+    /* step205i: record page + log its PA so a failed boot's full dump can be
+     * searched for 'SVPRCD1' deterministically. */
+    g_svp_rec_page = (unsigned char *)MmAllocateContiguousMemory(
+        PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = -1 });
+    if (g_svp_rec_page) {
+        RtlZeroMemory(g_svp_rec_page, PAGE_SIZE);
+        yghv_trace_u64("s205 rec pa",
+                       MmGetPhysicalAddress(g_svp_rec_page).QuadPart);
+    }
+    /* step205j: reserve the HIGHEST core as a bare-metal watchdog that never
+     * enters guest mode; it converts any silent freeze into a 0xE2 dump. */
+    vcores = (cores > 1) ? (cores - 1) : cores;
+    if (cores > 1) {
+        GROUP_AFFINITY wga, wold;
+        PROCESSOR_NUMBER wpn;
+        if (NT_SUCCESS(KeGetProcessorNumberFromIndex(cores - 1, &wpn))) {
+            RtlZeroMemory(&wga, sizeof(wga));
+            wga.Group = wpn.Group; wga.Mask = (KAFFINITY)(1ULL << wpn.Number);
+            RtlZeroMemory(&wold, sizeof(wold));
+            KeSetSystemGroupAffinityThread(&wga, &wold);
+            PsCreateSystemThread(&wd, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                 yghv_svp_watchdog, NULL);
+            KeRevertToUserGroupAffinityThread(&wold);
+        }
+    }
+    yghv_trace_u64("s205 vcores", (uint64_t)vcores);
+    p_run_on_each(&shared, vcores);
     /* step205d: if any core bailed on a guest fault during entry, the record is
      * in memory and we are back in bare-metal context — trace it now (this is
      * what turns the old silent shutdown into a diagnosable run). */

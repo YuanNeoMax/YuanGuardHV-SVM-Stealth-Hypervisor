@@ -4573,3 +4573,301 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
     `p_prepare` 字段，回到 asm 级逐条 diff x64.asm。
 - 状态：205c 代码已提交（89b746c）；机器未加载 205；稳定版未动。等用户再跑一次 run_c6。
 - 提交：本记录。
+
+### 9.236 2026-09-18 205c 实机=蓝屏（205d 设计生效）→ 根因铁证 + 修复（step205e）：CS 属性缺 L 位，guest 掉出 64 位模式
+
+- 用户跑 205d 版 run_c6：**蓝屏而非静默卡死**——205d 的"消灭静默 shutdown"目标达成，
+  证据链完整拿到：
+  - progress.log 全量 VMCB dump（18 字段，逐行 write-through）；
+  - bugcheck **0x1E (0xC0000005, 0x00000000BF95D7C7, 8, 0xBF95D7C7)**：Param0=8 = DEP
+    执行违例；故障地址 = VMCB 里 guest rip `0xFFFFF804BF95D7C7` 的**高 32 位被截断**。
+- **根因（一行）**：`p_seg_attrib` 只返回低访问字节 `(lo>>40)&0xFF`，**漏掉描述符
+  bit52-55 = AVL/L/D/B/G**（应拼入 VMCB 属性 bit8-11）→ CS 属性 dump 值 0x9B 无 L 位
+  → VMRUN 后 CPU 以 **32 位兼容模式**取指 → RIP 截断 → #PF（拦截）→ 205d 按设计记录+
+  devirt 回裸金属（按 faulting state.rip 恢复，该 rip 已被 VMEXIT 存为截断值）→ 再次
+  NX 执行违例 → 0x1E 蓝屏。**全链路与两个独立证据（截断地址、cs=0x9B）闭环。**
+  对照：SimpleSvm `SvGetSegmentAccessRight` 提取完整 16 位属性（源码已核）；YGHV 自家
+  `yg_read_seg_descriptor` 注释同样写明"bits 8-11 = AVL/L/D/B/G (52-55)"。
+- **修复（step205e）**：`p_seg_attrib` 改为 `((lo>>40)&0xFF) | (((lo>>52)&0xF)<<8)`。
+  205e 镜像 `f2716b0e...` 归档；默认回归通过；已删 1GB+ 全量 MEMORY.DMP。
+- 下一次 run_c6 预期：CS.L 修复后 guest 首取指即 64 位长模式 → installed-check CPUID
+  命中拦截 → `guest-return cpu` 逐核出现 → `DriverEntry returns` + 系统存活 = **进入模型
+  打通**。若仍有异常，205d 机制会给出精确 fault exit/rip 记录，不会再静默。
+- 状态：205e 已提交；机器未加载 205；稳定版 `70888311` 未动。
+- 提交：本记录。
+
+### 9.237 2026-09-18 205e 实机判读（用户提供现场）：CS.L 修复生效；新失败=stornvme 0xD1（wild-resume 破坏）；step205f 完整加固
+
+- 用户自行跑 205e 版 run_c6（**教训已固化：本机一切会碰机器的命令只给文本由用户执行**）。
+  只读取证：VMCB `cs=0x29B`（bit9=**L=1** ✓，与内核 CS 描述符 `0x00209B00...` 逐位吻合）
+  → **CS 修复生效，guest 正确进入 64 位长模式**。但 progress 仍无 guest-return/DriverEntry
+  returns；蓝屏换为 **0xD1（DISPATCH 写 0x00000000DFE34000，指令 `stornvme!ProcessCommandInSpecificQueue`）**。
+- 判读：stornvme 真实线程以**被破坏的指针**写队列 → #PF（205d 全异常拦截捕获）→ 205d 的
+  devirt 按 faulting rip 恢复裸金属 → DISPATCH 下同址再炸 → 0xD1。 wild-resume（对不可信
+  state.rip 的跳转）是破坏源头；且异常拦截仍未被"首个 CPUID"清除 = cpu0 guest 未走到
+  cpuid，与"VMRUN 即 INVALID"假说一致——**唯一剩余与已验证配置的差异 = msrpm_base_pa=0**
+  （SimpleSvm/203 均为有效页）。
+- **step205f（完整实现，离线，构建/回归全绿）**：
+  1. VPD 内新增页对齐 **MSRPM(2页)/IOPM(3页) 全零映**（=放行一切 MSR/IO；仍不启用
+     MSR_PROT/IOIO 拦截，仅使基址有效），`p_prepare` 设置两个基址 + `_Static_assert` 对齐；
+  2. **退出白名单**：CPUID 正常处理；异常段(0x40..0x5F)→记录后 devirt 按 **state.rip**
+     （faulting rip）可观测恢复；**其余一切退出码（VMEXIT_INVALID/NPF/INTR/未知）→
+     `p_park_cpu()`（cli;hlt 驻车，noreturn）**——机器保活、VMCB dump 留在 progress.log，
+     彻底消灭 wild-jump；
+  3. 回归：默认/203 构建全绿；205f 镜像 `ceb91474...` 归档（run_c6 直接复用）。
+- 下次 run_c6（由用户执行）判读：guest-return 逐核 + DriverEntry returns + 系统存活 =
+  进入打通；若 park，则机器存活、progress.log 的 VMCB dump 可现场读取，把 log 交回即可；
+  若蓝屏，则 fault 记录 + dump 仍精确。
+- 状态：205f 已提交；镜像归档；机器未加载 205；稳定版未动。
+- 提交：本记录。
+
+### 9.238 2026-09-18 205f 实机判读（用户提供现场）：park 生效但 15s 后 0x101（时钟看门狗杀驻车核）；step205g = 控制区与 SimpleSvm 逐位一致
+
+- 用户自行跑 205f：蓝屏 **0x101 CLOCK_WATCHDOG_TIMEOUT**（Arg3=PRCB）——即某核触发
+  驻车路径（非 CPUID/非异常的意外退出码，最可能 VMEXIT_INVALID），15s 后被时钟看门狗
+  击杀。**park 保活设计部分达成（不再 wild-jump 破坏无关线程、不再是静默 shutdown），
+  但 Windows 不允许一个核永久不服务时钟中断**；且 fault 记录困在内存没进日志。
+- 推论：MSRPM/IOPM 补齐后仍触发意外退出码 → 最后剩余的控制区差异就是：
+  (a) 入口期全异常拦截（205d 引入，SimpleSvm=0），(b) MSR_PROT/EFER 写保护（SimpleSvm 有）。
+- **step205g**（离线，构建/回归全绿，镜像 `0ea299fb...`）：
+  1. `exception_intercepts=0`，`general1 = CPUID|MSR_PROT`，MSRPM 按 APM 正确布局
+     （quadrant 0x1800 = C000_0000-C000_1FFF 写拦截，1 bit/MSR）置 EFER 写位
+     （byte 0x1810 bit0）→ **控制区与上游 SimpleSvm 逐位一致**（NPT 除外）；
+  2. handler 新增 `SVM_EXIT_MSR`：EFER 写 → 注 #GP（保护 SVME，SimpleSvm 同意图）；
+  3. **park 路径驻车前尽力写穿 fault 记录**（终末路径，9.229 的无 I/O 纪律保护的是
+     可恢复路径；此处本就要永久驻车，阻塞写不会更糟，且 0x139 也算证据）——
+     修复"证据困在 RAM"问题；
+  4. 顺带发现并记录：YGHV 旧代码 `svm_prepare_vcpu` 的 VM_CR MSRPM 位计算
+     （`(delta/4)+0x1000, (delta&3)*2`）与 APM 四象限布局不符，v93 结论可能受此影响
+     （待后续复核，不影响本轮）。
+- 下次 run_c6（用户执行）：若仍 park，progress.log 将直接给出 `s205 park exit/rip` ——
+  第一次能在线读到意外退出码与 RIP，据此直击根因；若蓝屏则照旧有 dump+记录。
+- 状态：205g 已提交；镜像归档；机器未加载 205；稳定版未动。
+- 提交：本记录。
+
+### 9.239 2026-09-18 205g 实机判读（用户提供现场）：静默硬冻=重新变盲 + SegSs 不可靠实锤；step205h = 除 #PF 外全异常拦截 + SS 硬件直读
+
+- 用户自行跑 205g：**静默硬冻**（无 dump、无新 bugcheck、progress 停在 cpu0 的 VMCB dump、
+  无 PARK 行）——与 205c 时代同型：无异常拦截时故障链（#GP/#UD→#DF→triple fault→shutdown）
+  无人接=盲。**三轮对照已把异常拦截的最优点钉死**：全拦（205d/e，抓到 CS.L 但合法 #PF
+  误伤→stornvme 0xD1）/全不拦（205g，静默冻）/驻车（205f，0x101）→ **甜点=除 #PF 外全拦**。
+- **新实锤：RtlCaptureContext 的 x64 SegSs 不可靠**——205e/f 读出 `ss=0x0000`、205g 读出
+  `ss=0x493`（=KGDT_R0_DATA 真描述符 `0x004093...`：D/B=1、G=0，1MB 限长，长模式下数据段
+  限长被忽略所以 Windows 用这种条目），同代码跨启动不同值=CONTEXT 字段陈旧/栈垃圾。
+  VMRUN 用 SS 描述符核 CPL，不能喂垃圾 → SS 选择子/属性改为 **`mov %%ss` 硬件直读**。
+- **step205h**（离线，构建/回归全绿，镜像 `f8f6ef67...`）：
+  1. 入口窗口 `exception_intercepts = 0xFFFFFFFF & ~(1<<14)`（除 #PF 全拦）；首个健康
+     CPUID 退出后清 0（恢复原生缺页流）；
+  2. `p_read_ss()`（`mov %%ss`）取 SS 选择子/属性（值读取无帧问题）；
+  3. 保留 MSR_PROT/EFER 写拦截（#GP）、非异常意外退出→park 前写穿记录、VMCB dump。
+- 下次 run_c6（用户执行）：若仍是 #PF 之外的致命故障 → 记录+devirt 可观测蓝屏（exit/rip
+  落日志）；若 park → park exit/rip 落日志；若进通 → guest-return 逐核 + DriverEntry
+  returns。三种路径全部有输出，不再有盲区。
+- 状态：205h 已提交；镜像归档；机器未加载 205；稳定版未动。
+- 提交：本记录。
+
+### 9.240 2026-09-18 205h 实机判读 + 205f dump 考古 + step205i（魔数记录页 = 确定性证据恢复）
+
+- 用户自行跑 205h：**又静默硬冻**（无 dump、log 停在 cpu0 VMCB dump、无 PARK 行；
+  `ss=0x493` 硬件直读已生效且确定，`exc=0xFFFFBFFF` 如设计）。三轮对照定案：
+  **park 路径里 205g/h 新加的 ZwWriteFile 在 VMEXIT 岛上下文直接锁死全机**（岛线程是
+  唯一跑岛的线程，阻塞它则看门狗同死→无 0x101→静默），而 205f 无 trace 的 park 活到
+  0x101。"终末路径阻塞无所谓"推理被证伪，9.229 纪律第二次应验。
+- **205f 全量 dump（1.2GB，0x101 时落盘）考古（只读）**：按 SVP_SHARED 12 字节前缀
+  扫出 4.5 万假阳性；按 exitcode∈{NPF 0x400, INVALID 全FF, INTR 0x60, SHUTDOWN 0x7F,
+  #PF 0x4E} + FaultCpu 0-11 精扫，全部候选 rip 均非内核 VA → **未找到可信记录**。
+  结合 205f 无 park-trace、0x101 在 15s 出现：最可能是 **triple fault→SHUTDOWN（未拦截）
+  →无 VMEXIT→无记录**。教训：靠 RAM 模式扫 dump = 大海捞针。
+- **step205i（离线，构建/回归全绿，镜像 `141f1560...`）**：
+  1. **魔数记录页**：`yghv_sv205_start` 分配专页并在宿主上下文把 PA 写进 progress.log
+     （`s205 rec pa=0x...`）；岛内任何致命路径（异常 devirt 前与 park 前）**纯内存**写
+     `{magic 'SVPRCD1', exitcode, rip, info1, info2, cpu, exitintinfo}`。失败 boot 后
+     `grep 'SVPRCD1' MEMORY.DMP` 一步定位 → 确定性证据恢复，永不大海捞针；
+  2. **park 恢复静默**（删 205g/h 的 park trace——岛内 ZwWriteFile 锁机实锤）；
+  3. **拦截 SHUTDOWN(0x7F)**：triple fault→shutdown 变成可记录+可驻车的 VMEXIT，
+     静默死通道关闭。
+- 205i 的失败循环（若仍失败）：任意致命路径 → 记录页+park → 15s → 0x101 → 全量 dump
+  → grep 'SVPRCD1' → 精确 exitcode/rip。每 boot 必有产出。
+- 状态：205i 已提交；镜像归档；机器未加载 205；稳定版未动。
+- 提交：本记录。
+
+### 9.241 2026-09-18 205i 实机判读 + step205j（裸金属看门狗 = 冻结必然变 dump）
+
+- 用户自行跑 205i：**又静默冻**。`s205 rec pa=0x4201FF000` 已落日志，但无新 dump
+  （无 bugcheck）→ 记录页随断电丢失。c6 脚本日志 mtime 停在 18:03（旧文件）——但
+  progress.log 证明驱动确实启动，即死亡窗口仍在 "首个 CPUID VMEXIT → handler →
+  二次进入 → guest-return trace" 之间；该窗口里唯一的 NT 调用 = guest-return 的
+  ZwWriteFile（与 9.229 同族：这个驱动在 trace 路径上已经三次踩同一类雷）。
+- **结构性缺口定案**：205i 的证据链依赖"致命路径被触发 + 产生 bugcheck dump"，
+  但 205f..205i 的冻结全部**不经过任何白名单致命路径**（无记录/无 park/无 0x101）→
+  冻结 = 无 dump = 证据归零。只要"全核都在 guest/岛里、没有一个核保持原生"，看门狗
+  0x101 也无法执行。
+- **step205j（离线，构建/回归全绿，镜像 `c40f01d4...`）——冻结必然变 dump**：
+  1. **保留最高编号核为裸金属看门狗**（只虚拟化 N-1 个核；该核永不进 guest，
+     永远能 KeBugCheck）；
+  2. handler **每次退出纯内存递增** `g_svp_hb` 心跳（岛内零 NT）；**删掉 guest-return
+     的 ZwWriteFile**（死亡窗口里唯一 NT 调用，头号嫌疑）；
+  3. 看门狗 1s 采样，心跳停 10s → **0xE2 → 全量 dump**（含 SVPRCD1 记录页 + 心跳计数）；
+  4. run_c6 脚本在 `sc start` 后立即拉起 1 线程 yghv_stress 心跳（持续 VMEXIT 喂狗，
+     消除空闲误触发），测试结束清理进程。
+- 205j 之后：任何冻结形态 ≤10s 内变成 0xE2 dump；dump 里 `grep 'SVPRCD1'` + 心跳
+  计数 = 确定性拿到 exitcode/rip。若心跳没断（机器真活着）而系统仍无响应 → 也是
+  有效判据（区分"核死"与"系统活但调度瘫"）。
+- 状态：205j 已提交；镜像归档；机器未加载 205；稳定版未动。
+- 提交：本记录。
+
+### 9.242 2026-09-18 205j 实机判读 + 排除法闭合 + 205k 决胜实验（SimpleSvm 载体 + 我方控制区）
+
+- 用户自行跑 205j：**仍冻**，且 c6 脚本日志停在第一行（21:26:31）——`sc start` 未返回 =
+  死在 DriverEntry 进入循环；`vcores=0xB` ✓、rec pa ✓、看门狗核已保留，但无 0xE2、无
+  dump。解释：0xE2 的转储写入本身被坏死的存储栈卡死，或 wedged 级别连原生核一并拖死。
+- **排除法闭合**：C0（原版 SimpleSvm）600s ✓ → 硅片无罪；203-diag2 在 **同一 g_npt +
+  同一 svm_core_init 环境** 用旧 trampoline 进 guest 跑了 10514 次真实 Windows 退出 →
+  NPT 与驱动环境无罪；**逐指令反汇编对照**：我的 `yghv_sv_launch` 与上游 `SvLaunchVm`
+  逐条一致（仅多一个 203 已证明无害的 clgi）→ launch asm 无罪。**唯一嫌疑人 = 我
+  VMCB 控制区与 SimpleSvm 的三项差异：入口期异常拦截(0xFFFFBFFF)/SHUTDOWN(1)/MSRPM。**
+- **205k 决胜实验（已离线备好，镜像 `8b97cf19...` = `D:\aaaaaavm\SimpleSvm_205k.sys`）**：
+  把我方控制区三项原值装进**上游 SimpleSvm 的进入载体**（thirdparty 打补丁：
+  `InterceptException=0xFFFFBFFF`、`InterceptMisc1|=SHUTDOWN`，其 handler default 对
+  异常 `KeBugCheckEx(0xE2, 0x2050B, exitcode, rip, info1)` 可观测出口）。**一次 boot
+  二分**：静默冻 = 控制区即根因（205l = 我方 port 降到 SimpleSvm-exact 控制区）；
+  0xE2（数秒内，载体的异常出口）= 控制区无罪 → bug 在我 port 的 struct/init 细节。
+  注意：SimpleSvm 无在线卸载，实验后需重启清除（与 C0 同）。
+- 状态：205k 镜像归档；205 系代码维持 205j；机器未加载；稳定版未动。
+- 提交：本记录。
+
+### 9.243 2026-09-18 205k 决胜实验实机：决定性判决——控制区/平台/进入能力全部无罪；嫌疑收敛到"我的 port 副本 vs 上游原码"；缓存类型也已排除
+
+- 用户自行跑 205k（上游 SimpleSvm 载体 + 我方控制区三项）。结果：**成功进入并运行，
+  过一会蓝屏 0xE2（Arg1=0x2050b=我方 tag, Arg2=0x4D, Arg3=0xFFFFF80223809B2D, Arg4=0）**。
+- **解码**：Arg2=0x4D = VMEXIT exitcode 0x4D = **exception 向量 13 = #GP**；Arg3 反汇编
+  = `nt!KiCustomRecurseRoutine4+0xd: mov eax,[rdx]`——**PatchGuard/SEH 的"故意探针"例程**
+  （正常机器上 guest 自己 IDT+SEH 默默吞掉该 #GP）。即：上游载体带着我方控制区
+  **一路跑进了真实 Windows 内核深处**才触发这条良性 #GP，被 205k 的"异常拦截+可观测出口"
+  拦下 → 按设计 bugcheck。**进入完全成功。**
+- **判读（终局排除法）**：
+  1. **控制区无罪**：205k 用的就是我方三项（异常 0xFFFFBFFF + SHUTDOWN + MSRPM），照样进得去
+     → 之前所有"控制区差异"嫌疑（含 205g 不拦异常也冻）全部否定；那条良性 #GP 恰恰证明
+     "拦异常能进入、且进入后正常 OS 会发 #GP"——我的 port 把良性 #GP 当致命去 devirt，
+     是设计错误，但不是"进不去"的原因。
+  2. **平台/硅片无罪**（C0 + 205k 双重）；
+  3. **NPT(g_npt)/驱动环境无罪**（203-diag2 用同一 g_npt 跑 10514 次真实退出）；
+  4. **launch asm 无罪**（反汇编逐指令对照一致，仅多无害 clgi）；
+  5. **缓存类型无罪**（上游 `ExAllocatePoolWithTag(NonPagedPool)` 与我方
+     `MmAllocateContiguousMemory` 均为 cached 非分页，一致）。
+- **剩余唯一嫌疑**：我的 step205 port 的**进入实现副本**（C 侧 p_virtualize_one/p_prepare
+  + asm）与上游原码之间存在**尚未定位的具体差异**——但已逐字段/逐指令 diff 到离线手段
+  穷尽。继续"改我的 port 副本 + boot 试错"ROI 极低（9 次 boot 无进入成功）。
+- **正确的 faith 实现路径（下一步 = step206）**：不再手写 port 副本，而是**把
+  thirdparty/SimpleSvm 原码（已双重验证能进入）整体搬入 YGHV 源码树作为进入基座**：
+  原样复制 x64.asm + SvVirtualizeProcessor/SvPrepareForVirtualization/SvHandleVmExit，
+  仅把其自带 NPT 建表替换为复用 `g_npt.pml4_pa`，handler 保留上游 CPUID 后门语义并预留
+  NPF/VMMCALL 保护扩展点。这是"在验证过的载体上做增量"，与在坏载体上反复 debug 相比可控。
+  step206 门控 `YGHV_BAREMETAL_STEP==206`，默认/既有 step 不受影响；每 boot 仍由用户执行。
+- 状态：205k 结论落档；机器未加载；稳定版 `70888311` 未动；SimpleSvm 服务需重启清除
+  （无在线卸载，同 C0）。
+- 提交：本记录。
+
+### 9.244 2026-10-03 step206-A 实现完成（用户选"搬上游原码进树"）：vendored 逐字上游 SimpleSvm 作为进入载体，三套构建全绿，离线验证签名，待用户一次 boot
+
+- 承 9.243 判决：手抄副本 = bug 源；正确做法 = **不再重写，编译上游原码进我方工程**。
+- **step206-A 集成（三个缝合点，vendored 代码逐字保留）**：
+  1. `hv/svm_simplevm206.cpp/.hpp/_x64.asm` = 上游 SimpleSvm master 的逐字拷贝
+     （含 C0 的两处 ExAllocatePool 兼容补丁与 205k 无关；MIT (c) Satoshi Tanda，
+     版权头原样保留）。缝合仅两处：`DriverEntry`→`Sv206Entry`（避免与 main.c 冲突）、
+     asm 符号 `SvLaunchVm`→`Sv206LaunchVm`；其余零改动。
+  2. `main.c DriverEntry` 顶部：`#if YGHV_BAREMETAL_STEP == 206 → return Sv206Entry(d,r)`
+     ——**先于** yghv 自身 init 序列，行为=C0 的 SimpleSvm.sys 独立加载等价（不碰 SVM
+     初始化/NPT/trace），只是住进我们的镜像。
+  3. `build.bat`：STEP=206 时 ml64 编 asm + MSVC cl 编 cpp（/GS-、26100 SDK include/lib
+     通道，参数与 build_simplesvm 相同经验证），两 obj 条件入链；非 206 完全跳过。
+- **离线验证（全绿）**：默认构建成功且 vendored 标记（宽串 `PowerState`，仅 Sv206Entry
+  引用）=0；STEP=205 =0（回归不受污染）；STEP=206 =1（**硬判据：vendored 码确实入链
+  且门控隔离**）。镜像 `90e0b924...` 归档 `D:\aaaaaavm\yuanguard_hv_step206a_20260918.sys`
+  （注：曾一度构建出带 thirdparty 205k 判据补丁污染的 `6e47719a`，已撤销该补丁重建为
+  干净 206-A；`InterceptException=0xFFFFBFFF`/SHUTDOWN 块与 handler 0x2050b 出口均恢复
+  上游原样——206-A 基线必须 C0 行为等价，否则会把 Windows 的良性 #GP 探针变成本实验的
+  0xE2。diff 证实 vendored 副本与上游仅剩 4 处缝合：include 改名、SvLaunchVm→Sv206LaunchVm、
+  DriverEntry→Sv206Entry、C0 pool 兼容补丁；hpp/asm 逐字一致）。
+  坑实录：SS_INC 误指 19041（无 shared/basetsd.h）→改 26100；/GS 拉入
+  `__security_check_cookie` 未解析→/GS-。
+- **验证脚本 `D:\aaaaaavm\run_c7_step206.ps1`**（用户执行）：清理残留服务→部署→
+  `sc create/start yuang206`→4 轮 CPUID/调度压测 ~7min（C0 同剖面）。**不 sc stop**：
+  上游无在线卸载通道（9.228 quirk），测完重启清除（demand-start 不自加载）。
+- **预期与判读**：
+  - 成功（预期高，= C0 行为等价）：进入 + 7min 压测存活 → **OS-as-guest 进入基座正式
+    进入 YGHV 代码库**；下一步 206-B = NCr3 切 `g_npt`（保持上游逐字，只改这一行）+
+    接 control device/VMMCALL 认证；206-C = 在 handler 的 default/CPUID 扩展点挂
+    NPF 页保护与卸载通道（把 sc stop 补回来）。
+  - 若 206-A 反而冻（C0 单独不冻的话）：说明"住进 yuanguard 镜像"引入了新变量
+    （PE 布局/加载顺序/与既有未用代码交互），届时用"206-A 与 C0 同镜像环境二分"处理。
+- 状态：代码+文档本次提交；机器未加载 206；稳定版 `70888311` 未动；SimpleSvm/yuang203-205
+  残留服务由 run_c7 启动前自动 delete。
+- 提交：本记录。
+
+### 9.245 2026-10-04 step206-A 实机 PASS：OS-as-guest 进入基座正式进入 YGHV 代码库
+
+- 用户执行 `run_c7_step206.ps1`（镜像 `90e0b924`）：**全绿，零蓝屏零冻结**——
+  `sc start 16ms → RUNNING`，**4 轮 CPUID/调度压测（每轮 100s×6 线程，共 ~7min）全部
+  `stress exited: True`，脚本自然跑完**。对比：203/204/205 全灭于 sc start 或秒级冻结。
+- **意义**：这是"YGHV 自有驱动镜像内运行 OS-as-guest 进入"的首次实机成立。9.243 的
+  排除法（手抄副本=bug 源）被正面验证：逐字 vendored 上游代码 + 4 缝合点 = C0 等价行为。
+  此前 12 次 boot 的负结果全部转化为有效定位，无一浪费。
+- **遗留确认**：本轮 206-A 用的是**上游自带 NPT**（SvBuildNestedPageTables，1TB 2MB 页
+  identity），与 yghv 的 g_npt 无关；DriverEntry 早期分派先于 yghv init，所以本轮**未**
+  验证"vendored 进入与 yghv 自身 svm_core/npt 初始化共存"。这是 206-B 的正式内容。
+- **下一步（206-B，离线做，再一次 boot 验证）**：
+  1. 早期分派改为**完整 yghv init 序列之后**（svm_core_init + npt_init 之后调用 Sv206Entry
+     等价入口），验证共存；
+  2. vendored `SvPrepareForVirtualization` 的 `NCr3` 切 `g_npt.pml4_pa`（删
+     SvBuildNestedPageTables 调用或旁路）——自此进入载体使用我方 NPT 管理器；
+  3. handler CPUID 扩展点接 yghv 后门（VMMCALL 认证/状态查询走 svm_dispatch_exit 语义）；
+  4. 卸载通道：接 `sc stop`→逐核 CPUID-unload 后门（SimpleSvm SvDevirtualizeAllProcessors
+     机制，上游本有、我们镜像里也编入了，只是 DriverUnload 在早期分派下未注册到 SCM 停止
+     路径——206-B 一并修好，摆脱"重启清除"）。
+- **状态**：机器当前仍运行在 206-A guest 之下（demand-start，重启即清）；用户可随时重启
+  清除或先留着观察；稳定版 `70888311` 未动；C:\yuanguard_hv_s206.sys 保留（重启后手动删）。
+- 提交：本记录。
+
+### 9.246 2026-10-04 step206-B 离线实现完成：共存分派 + NCr3=g_npt + 在线卸载（待用户一次 boot）
+
+- 承 9.245 计划。门控 `YGHV_206B_COEXIST` / `YGHV_206B_GNPT`（build.bat 透传，
+  主编译 + vendored cl 双通道；**不带门控时 = 206-A 基线逐字不变**，字符串断言
+  `s206b coexist dispatch`/`s206b ncr3` 在 206-A 构建 =0、206-B 构建 =1）。
+- **实现**：
+  1. `main.c`：206 早期分派改为 `#if STEP==206 && !COEXIST`；COEXIST 时分派点移到
+     **yghv 完整 init 之后**（svm_core_init + g_npt 建好 + control device 就绪；
+     跳过 persistent residents——OS 本身就是 guest，合成 resident 无意义）；
+     分派前 `npt_identity_map_range(&g_npt, 0, 512GB)` 把 g_npt 扩到与上游
+     SvBuildNestedPageTables **完全同构**的 identity 覆盖（含 MMIO——上游是
+     0-512GB 全映射，g_npt 原本只映射 RAM ranges，guest 碰 APIC/IOAPIC/PCIe MMIO
+     会 NPF；map 函数对已有项幂等重写同值，安全）；
+  2. `svm_simplevm206.cpp`：GNPT 门控下 `NCr3 = g_npt.pml4_pa` + 旁路
+     `SvBuildNestedPageTables`（MSRPM 仍上游自建）；新增 `Sv206CoopUnload()`
+     （注销电源回调 + `SvDevirtualizeAllProcessors` 逐核 CPUID 后门反虚拟化）；
+     `#error` 强制 GNPT⊂COEXIST（早期分派时 g_npt 未初始化，NCr3=0 必炸）；
+  3. `main.c DriverUnload`：COEXIST 下先调 `Sv206CoopUnload()` 再做 yghv 自身
+     teardown；Sv206Entry 返回后**重新注册 yghv 的 DriverUnload**（上游会覆盖成
+     它自己的半套）。
+- **sc stop quirk 根因推断（本轮解决）**：C0 的 1052/0xC0000010 不是 DriverEntry
+  经 VMRUN 返回的问题（上游 DriverEntry 正常返回），而是 **Win10+ 卸载要求
+  DRVO_LEGACY_DRIVER 标志**——上游没设。yghv 的 DriverEntry 在分派前就设了
+  （main.c:4945），COEXIST 路径保留它 + 重注册 yghv DriverUnload → **206-B 的
+  sc stop 应天然可用**（run_c8 实测验证）。
+- **共存安全离线核实**：`SvIsSvmSupported` 只查 CPUID 特性位 + VM_CR.SVMDIS，
+  不查 EFER.SVME → yghv 先置 SVME 不误判；`svm_core_stop_all_residents` 只动
+  ACTIVE vcpu（residents 未启动=全 OFF，安全跳过）。
+- **构建**：默认 / 206-A（无门控，字符串 0/0 断言基线不变）/ 206-B（1/1）三套全绿；
+  206-B 镜像 `b043bd40...` 归档 `D:\aaaaaavm\yuanguard_hv_step206b_20260918.sys`。
+- **runbook `D:\aaaaaavm\run_c8_step206b.ps1`**：开头带**防呆**——检测到
+  yuang206/SimpleSvm 仍 RUNNING（机器已在别的 VMM 之下，206-B 的 VMRUN 会 #GP）
+  则中止并提示先重启。**流程**：启动 → 3 轮 ×100s 压测 → **`sc stop` 在线卸载
+  验证（本轮关键新看点）** → 卸载后 30s 压测健全性 → 删服务。若 sc stop 成功，
+  **从此不再需要重启清除**。
+- 判读：成功 = OS-as-guest 基座在 YGHV 树内与保护栈共存 + 可装卸 → 进入 206-C
+  （NPF 页保护/VMMCALL 认证挂到 vendored handler 扩展点）；共存崩 → 按
+  progress.log + dump 定位（g_npt 512GB 扩展 / SVME 前置 / residents 跳过三处
+  是仅有的新变量，可二分）。
+- 状态：206-B 代码已提交（上一笔）；机器仍可能运行在 206-A 之下——**run_c8 前
+  需先重启**（脚本会自己检测并提示）；稳定版未动。
+- 提交：本记录。
