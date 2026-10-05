@@ -46,6 +46,7 @@ int yghv_protect_on_npf_write_bare(UINT64 guest_cr3, UINT32 cpl,
 int yghv_protect_arm_page_bare(UINT64 gpa);
 void yghv_protect_reopen_page_bare(UINT64 gpa);
 UINT64 yghv_protect_guest_va_to_pa(UINT64 cr3, UINT64 va);
+UINT64 yghv_protect_control_walk_gpa(void);
 }
 static volatile UINT64 g_S206LastProtectHit = 0;
 /* 9.258 (206-C3): control-plane read of the last protection verdict hit. */
@@ -55,7 +56,7 @@ extern "C" UINT64 yghv_s206_last_hit(void) { return g_S206LastProtectHit; }
 // (bare-metal context, file I/O safe).
 extern "C" void yghv_trace(const char *msg);
 extern "C" void yghv_trace_u64(const char *label, UINT64 v);
-static volatile UINT64 g_S206DenyLog[128] = { 0 };
+static volatile UINT64 g_S206DenyLog[192] = { 0 };
 static volatile ULONG g_S206DenyIdx = 0;
 /* 9.252: NPF-entry telemetry (write-fault NPFs reaching the handler) */
 static volatile UINT64 g_S206NpfLog[96] = { 0 };
@@ -112,11 +113,13 @@ extern "C" void yghv_s206_flush_deny_log(void) {
         return;
     }
     yghv_trace_u64("s206 deny count", (UINT64)g_S206DenyIdx);
-    for (ULONG q = 0; q * 4 < g_S206DenyIdx && q < 32; q++) {
-        yghv_trace_u64("s206 deny cr3", g_S206DenyLog[q * 4]);
-        yghv_trace_u64("s206 deny gpa", g_S206DenyLog[q * 4 + 1]);
-        yghv_trace_u64("s206 deny cpl", g_S206DenyLog[q * 4 + 2]);
-        yghv_trace_u64("s206 deny gva", g_S206DenyLog[q * 4 + 3]);
+    for (ULONG q = 0; q * 6 < g_S206DenyIdx && q < 32; q++) {
+        yghv_trace_u64("s206 deny cr3", g_S206DenyLog[q * 6]);
+        yghv_trace_u64("s206 deny gpa", g_S206DenyLog[q * 6 + 1]);
+        yghv_trace_u64("s206 deny cpl", g_S206DenyLog[q * 6 + 2]);
+        yghv_trace_u64("s206 deny gva", g_S206DenyLog[q * 6 + 3]);
+        yghv_trace_u64("s206 deny rip", g_S206DenyLog[q * 6 + 4]);
+        yghv_trace_u64("s206 deny aux", g_S206DenyLog[q * 6 + 5]);
     }
     g_S206DenyIdx = 0;
 }
@@ -853,11 +856,30 @@ SvHandleVmrun (
  * (CR2=0 + ec P=0), hardware-proven deterministic. A WRONG GVA here would be
  * worse than a fallback: it decides WHICH VA Windows resolves the fault at.
  * Island-safe: pure memory arithmetic + the non-paging PT walk. */
-static int S206DecodeStoreGva(
+/* single guest page-table slot read via the direct map (same as
+ * yghv_protect_guest_va_to_pa's yghv_pt_read; duplicated here so the
+ * decoder can instrument each level without touching shared code). */
+static UINT64 S206ReadGuestPt(UINT64 table_pa, UINT64 index)
+{
+    UINT64 *va;
+    PHYSICAL_ADDRESS pa;
+    if (!table_pa)
+        return 0;
+    pa.QuadPart = (LONGLONG)table_pa;
+    va = (UINT64 *)MmGetVirtualForPhysical(pa);
+    if (!va)
+        return 0;
+    return va[index];
+}
+
+static UINT32 S206DecodeStoreGva(
     _In_ PVIRTUAL_PROCESSOR_DATA VpData,
     _In_ PGUEST_REGISTERS Regs,
-    _Out_ UINT64 *gva)
+    _Out_ UINT64 *gva,
+    _Out_ UINT64 *aux)
 {
+    /* returns 0 on success, else a reason code (recorded in the deny ring's
+     * gva slot as 0xDEAD0000|reason so one run localizes the failure). */
     UINT8 ib[15];
     UINT64 rip = VpData->GuestVmcb.StateSaveArea.Rip;
     UINT64 curCr3 = VpData->HostStackLayout.Padding1;
@@ -869,21 +891,93 @@ static int S206DecodeStoreGva(
     UINT64 baseV = 0, idxV = 0;
 
     *gva = 0;
-    if (curCr3 == 0 || (rip & 0xFFFULL) > 0xFF0ULL)
-        return 0;   /* no CR3 / instruction would cross the page end */
+    if (curCr3 == 0)
+        return 1;                  /* DG_NO_CR3 */
+    if ((rip & 0xFFFULL) > 0xFF0ULL)
+        return 2;                  /* DG_PAGE_BOUNDARY: would cross page end */
 
     {
         UINT64 gpa = yghv_protect_guest_va_to_pa(curCr3, rip);
         PHYSICAL_ADDRESS pa;
         PVOID va;
-        if (!gpa)
-            return 0;
-        pa.QuadPart = (LONGLONG)gpa;
-        va = MmGetVirtualForPhysical(pa);
-        if (!va)
-            return 0;
-        for (i = 0; i < 15; i++)
-            ib[i] = ((volatile UINT8 *)va)[i];
+        if (!gpa) {
+            /* 9.269: walk failed — classify level (11-14), then run the
+             * CONTROL walk: the target's own (cr3, va) pair whose gpa we
+             * already know. Control matches the known gpa => the walk
+             * machinery and the direct map are fine and curCr3 (Padding1)
+             * is the wrong address space (CR3-write emulation drift);
+             * control fails => the machinery itself is broken. aux carries
+             * the control-walk gpa (0 = control walk failed too). */
+            UINT64 *auxOut = aux;
+            static const UINT64 PT_ADDR_MASK = 0x000FFFFFFFFFF000ULL;
+            UINT64 pml4e, pdpte, pde, pte;
+            {
+                /* decisive probe: the PML4 page is mapped RAM by definition;
+                 * if the PA->VA helper returns NULL for it, MmGetVirtualFor
+                 * Physical itself is the broken link (9.250c's unexplained
+                 * self-fetch failure, same shape). aux = the PML4 PA. */
+                PHYSICAL_ADDRESS pml4pa;
+                pml4pa.QuadPart = (LONGLONG)(curCr3 & PT_ADDR_MASK);
+                if (!MmGetVirtualForPhysical(pml4pa)) {
+                    if (auxOut) *auxOut = curCr3 & PT_ADDR_MASK;
+                    return 16;
+                }
+            }
+            pml4e = S206ReadGuestPt(curCr3 & PT_ADDR_MASK, (rip >> 39) & 0x1FF);
+            if (!(pml4e & 1)) {
+                if (auxOut) *auxOut = pml4e;
+                return 11;   /* PML4E not present / read as zero */
+            }
+            pdpte = S206ReadGuestPt(pml4e & PT_ADDR_MASK, (rip >> 30) & 0x1FF);
+            if (!(pdpte & 1)) {
+                if (auxOut) *auxOut = pdpte;
+                return 12;   /* PDPTE not present / read as zero */
+            }
+            if (pdpte & (1ULL << 7)) {
+                *gva = 0;
+                if (auxOut) *auxOut = 0x1B;   /* 1GB page: fetch below */
+                (void)0;
+            } else {
+                pde = S206ReadGuestPt(pdpte & PT_ADDR_MASK, (rip >> 21) & 0x1FF);
+                if (!(pde & 1)) {
+                    if (auxOut) *auxOut = pde;
+                    return 13;   /* PDE not present / read as zero */
+                }
+                if (pde & (1ULL << 7)) {
+                    *gva = 0;
+                    if (auxOut) *auxOut = 0x2B;   /* 2MB page: fetch below */
+                } else {
+                    pte = S206ReadGuestPt(pde & PT_ADDR_MASK, (rip >> 12) & 0x1FF);
+                    if (!(pte & 1)) {
+                        if (auxOut) *auxOut = pte;
+                        return 14;   /* PTE not present / read as zero */
+                    }
+                }
+            }
+            /* entry says present but the shared helper returned 0 — run the
+             * CONTROL walk against the target's known-good (cr3, va) pair;
+             * its result decides machinery-vs-state. */
+            {
+                UINT64 ctrl = yghv_protect_control_walk_gpa();
+                if (auxOut) *auxOut = ctrl;   /* == known gpa => curCr3 wrong */
+                UINT64 pte2 = yghv_protect_guest_va_to_pa(curCr3, rip);
+                if (!pte2)
+                    return 3;      /* DG_WALK_FAIL with control evidence */
+                pa.QuadPart = (LONGLONG)pte2;
+            }
+            va = MmGetVirtualForPhysical(pa);
+            if (!va)
+                return 4;          /* DG_NO_DIRECTMAP */
+            for (i = 0; i < 15; i++)
+                ib[i] = ((volatile UINT8 *)va)[i];
+        } else {
+            pa.QuadPart = (LONGLONG)gpa;
+            va = MmGetVirtualForPhysical(pa);
+            if (!va)
+                return 4;          /* DG_NO_DIRECTMAP */
+            for (i = 0; i < 15; i++)
+                ib[i] = ((volatile UINT8 *)va)[i];
+        }
     }
 
     /* legacy prefixes; FS/GS overrides add the segment base from the SSA */
@@ -891,52 +985,52 @@ static int S206DecodeStoreGva(
         UINT8 b = ib[pos];
         if (b == 0x66 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
             b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26) {
-            if (++pos >= 15) return 0;
+            if (++pos >= 15) return 8;   /* DG_TRUNCATED */
             continue;
         }
         if (b == 0x67)
-            return 0;               /* 16-bit addressing: not worth decoding */
+            return 5;              /* DG_ADDR16: not worth decoding */
         if (b == 0x64 || b == 0x65) {
             segFsGs = (b == 0x64) ? 4 : 5;
-            if (++pos >= 15) return 0;
+            if (++pos >= 15) return 8;   /* DG_TRUNCATED */
             continue;
         }
         break;
     }
     if (ib[pos] >= 0x40 && ib[pos] <= 0x4F) {
         rex = ib[pos];
-        if (++pos >= 15) return 0;
+        if (++pos >= 15) return 8; /* DG_TRUNCATED */
     }
     op = ib[pos++];
-    if (pos >= 15) return 0;
+    if (pos >= 15) return 8;       /* DG_TRUNCATED */
 
     if (op == 0x0F) {
         op2 = ib[pos++];
-        if (pos >= 15) return 0;
+        if (pos >= 15) return 8;   /* DG_TRUNCATED */
         /* TIGHT allowlist of store-capable 0F forms; everything else bails.
            (0F 38/3A take a third opcode byte before modrm -- both kept.) */
         if (op2 == 0x38 || op2 == 0x3A)
-            pos++;                  /* movdiri etc: modrm follows */
+            pos++;                 /* movdiri etc: modrm follows */
         else if (op2 != 0xB0 && op2 != 0xB1 && op2 != 0xC0 && op2 != 0xC1 &&
                  op2 != 0xAB && op2 != 0xB3 && op2 != 0xBB && op2 != 0xBA &&
                  op2 != 0xA4 && op2 != 0xA5 && op2 != 0xAC && op2 != 0xAD &&
                  op2 != 0x11 && op2 != 0x7F && op2 != 0x2B && op2 != 0xE7)
-            return 0;
+            return 6;              /* DG_OPCODE */
     } else if (op != 0x88 && op != 0x89 && op != 0x86 && op != 0x87 &&
                op != 0xC6 && op != 0xC7 && op != 0x80 && op != 0x81 &&
                op != 0x83 && op != 0xF6 && op != 0xF7) {
-        return 0;
+        return 6;                  /* DG_OPCODE */
     }
 
     modrm = ib[pos++];
     mod = (modrm >> 6) & 3;
     rm = modrm & 7;
     if (mod == 3)
-        return 0;                   /* register operand: no store to decode */
+        return 7;                  /* DG_REG_OPERAND: no store to decode */
 
     if (rm == 4) {
         /* SIB byte */
-        if (pos >= 15) return 0;
+        if (pos >= 15) return 8;   /* DG_TRUNCATED */
         sib = ib[pos++];
         scale = (UINT8)(1 << ((sib >> 6) & 3));
         idx = (sib >> 3) & 7;
@@ -944,7 +1038,7 @@ static int S206DecodeStoreGva(
         if (idx != 4)
             idxV = (&Regs->R15)[15 - (idx | ((rex & 0x2) ? 8 : 0))] * scale;
         if (base == 5 && mod == 0) {
-            if (pos + 4 > 15) return 0;
+            if (pos + 4 > 15) return 8;   /* DG_TRUNCATED */
             disp = (INT64)(INT32)(ib[pos] | (ib[pos + 1] << 8) |
                                   (ib[pos + 2] << 16) |
                                   ((UINT32)ib[pos + 3] << 24));
@@ -952,10 +1046,10 @@ static int S206DecodeStoreGva(
         } else {
             baseV = (&Regs->R15)[15 - (base | ((rex & 0x1) ? 8 : 0))];
             if (mod == 1) {
-                if (pos >= 15) return 0;
+                if (pos >= 15) return 8;   /* DG_TRUNCATED */
                 disp = (INT64)(INT8)ib[pos++];
             } else if (mod == 2) {
-                if (pos + 4 > 15) return 0;
+                if (pos + 4 > 15) return 8;   /* DG_TRUNCATED */
                 disp = (INT64)(INT32)(ib[pos] | (ib[pos + 1] << 8) |
                                       (ib[pos + 2] << 16) |
                                       ((UINT32)ib[pos + 3] << 24));
@@ -967,7 +1061,7 @@ static int S206DecodeStoreGva(
         /* 64-bit RIP-relative: EA = next-RIP + disp32. next-RIP needs the
            trailing immediate size, so only known forms pass. */
         UINT32 imm;
-        if (pos + 4 > 15) return 0;
+        if (pos + 4 > 15) return 8;   /* DG_TRUNCATED */
         disp = (INT64)(INT32)(ib[pos] | (ib[pos + 1] << 8) |
                               (ib[pos + 2] << 16) |
                               ((UINT32)ib[pos + 3] << 24));
@@ -980,16 +1074,16 @@ static int S206DecodeStoreGva(
         else if (op == 0xF6) imm = 1;
         else if (op == 0xF7) imm = (rex & 0x8) ? 4 : 0;
         else if (op == 0x0F && op2 == 0xBA) imm = 1;
-        else imm = 0;               /* no trailing immediate forms */
+        else return 9;             /* DG_RIPREL_IMM: unknown imm shape */
         ea = rip + pos + imm + (UINT64)disp;
     } else {
         UINT64 breg = rm | ((rex & 0x1) ? 8 : 0);
         baseV = (&Regs->R15)[15 - breg];
         if (mod == 1) {
-            if (pos >= 15) return 0;
+            if (pos >= 15) return 8;   /* DG_TRUNCATED */
             disp = (INT64)(INT8)ib[pos++];
         } else if (mod == 2) {
-            if (pos + 4 > 15) return 0;
+            if (pos + 4 > 15) return 8;   /* DG_TRUNCATED */
             disp = (INT64)(INT32)(ib[pos] | (ib[pos + 1] << 8) |
                                   (ib[pos + 2] << 16) |
                                   ((UINT32)ib[pos + 3] << 24));
@@ -1006,10 +1100,10 @@ static int S206DecodeStoreGva(
     {
         UINT64 top = ea >> 48;
         if (top != 0 && top != 0xFFFF)
-            return 0;
+            return 10;             /* DG_NONCANONICAL */
     }
     *gva = ea;
-    return 1;
+    return 0;
 }
 
 /*!
@@ -1202,8 +1296,11 @@ SvHandleVmExit (
                      * (0 = decode fell back) so one run validates both the
                      * decoder and the delivery pairing. */
                     UINT64 gva = 0;
-                    int haveGva =
-                        S206DecodeStoreGva(VpData, GuestRegisters, &gva);
+                    UINT64 dAux = 0;
+                    UINT32 dReason =
+                        S206DecodeStoreGva(VpData, GuestRegisters, &gva,
+                                           &dAux);
+                    BOOLEAN haveGva = (dReason == 0);
                     UINT64 e1 = VpData->GuestVmcb.ControlArea.ExitInfo1;
                     VpData->GuestVmcb.StateSaveArea.Cr2 = haveGva ? gva : 0;
                     ec = 0;
@@ -1223,13 +1320,21 @@ SvHandleVmExit (
                      * Sv206CoopUnload brings the cores back to bare metal).
                      * 9.255: stride fix, no-wrap records. 9.263: 4 slots per
                      * entry, +GVA (0 = decode fell back). */
-                    if (g_S206DenyIdx + 4 <= 128) {
+                    /* 9.267: 6 slots/entry. gva = decoded GVA, or
+                     * 0xDEAD0000|reason on fallback (11-14 = walk failed at
+                     * PML4E/PDPTE/PDE/PTE); rip = faulting instruction;
+                     * aux = raw failing PT entry (or large-page tag). */
+                    if (g_S206DenyIdx + 6 <= 192) {
                         g_S206DenyLog[g_S206DenyIdx] = curCr3;
                         g_S206DenyLog[g_S206DenyIdx + 1] = gpa;
                         g_S206DenyLog[g_S206DenyIdx + 2] =
                             VpData->GuestVmcb.StateSaveArea.Cpl;
-                        g_S206DenyLog[g_S206DenyIdx + 3] = gva;
-                        g_S206DenyIdx += 4;
+                        g_S206DenyLog[g_S206DenyIdx + 3] =
+                            haveGva ? gva : (0xDEAD0000ULL | dReason);
+                        g_S206DenyLog[g_S206DenyIdx + 4] =
+                            VpData->GuestVmcb.StateSaveArea.Rip;
+                        g_S206DenyLog[g_S206DenyIdx + 5] = dAux;
+                        g_S206DenyIdx += 6;
                     }
                     break;
                 }

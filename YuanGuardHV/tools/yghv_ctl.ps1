@@ -281,7 +281,7 @@ public static class YghvMem
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr VirtualQueryEx(IntPtr hProcess, IntPtr addr,
+    public static extern bool VirtualQueryEx(IntPtr hProcess, IntPtr addr,
         out MEMORY_BASIC_INFORMATION mbi, uint len);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool ReadProcessMemory(IntPtr h, IntPtr addr,
@@ -306,9 +306,9 @@ public static class YghvMem
         IntPtr addr)
     {
         MEMORY_BASIC_INFORMATION mbi;
-        uint r = VirtualQueryEx(h, addr, out mbi,
+        bool r = VirtualQueryEx(h, addr, out mbi,
             (uint)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION)));
-        if (r == 0)
+        if (!r)
         {
             mbi = new MEMORY_BASIC_INFORMATION();
             mbi.BaseAddress = IntPtr.Zero;
@@ -902,8 +902,8 @@ try {
                 $scanned = 0
                 while ($found -lt $max -and $scanned -lt 100000) {
                     $scanned++
-                    $mbi = [YghvMem]::VirtualQueryEx($h, [IntPtr]$addr)
-                    $rsize = $mbi.RegionSize.ToUInt64()
+                    $mbi = [YghvMem]::VirtualQueryEx($h, [IntPtr][Int64]$addr)
+                    $rsize = [UInt64]$mbi.RegionSize.ToInt64()
                     if ($rsize -eq 0) { break }
                     $state = $mbi.State
                     $prot = $mbi.Protect

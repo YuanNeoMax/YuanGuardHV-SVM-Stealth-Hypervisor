@@ -5354,3 +5354,119 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   裁决细化（区分 cpl=0 attach 写 vs MPW 系统空间写）需 APC/异常派发路径合法性
   分析，不可简单翻转。
 - 提交：本记录。
+
+### 9.264 2026-10-04 run_c17（206c5a/58841e76）：**206-C5 实进程试点 PASS** —— 真实进程保护 + WPM 旁路环形实证
+
+- **三 gate 全 PASS**：gate1 = 真实未修改 notepad.exe（pid=1856）带 armed 堆页
+  （va=0x7320000 → gpa=0x28D8FF000）存活 8s+（误杀免疫）；gate2 = wpm-write
+  `WROTE 8 bytes` + readback=0x5150C4C400000001（写真实落地）；gate3 = 杀目标后
+  看门狗释放槽。压测存活、**sc stop 48ms**、post sanity 0、全程零蓝屏。
+  （前置连修：9.263b VirtualQueryEx 签名 bool、9.263c wrapper bool 接收、
+  9.263d UInt64→IntPtr 需经 Int64、9.263e IntPtr 无 ToUInt64 用 ToInt64。）
+- **WPM 旁路的环形证据（本轮核心产出）**：npf 环 2 条 **cpl=0、
+  cr3=0x1664DD000 = 控制器（攻击者）进程的 CR3 而非目标**、gpa=武装页——
+  MmCopyVirtualMemory 拷贝循环的 2 次内核写全部 NPF 后走 `cpl==0 → ALLOW`
+  （vr 2 条全 ALLOW，1:1 对应）。**跨进程写 = "攻击者 CR3 + cpl 0"，现行裁决
+  无法区分它与内核合法写——旁路定性实证完成**。dbg 恰 2 条 = 2 次 ALLOW 各
+  1 次 #DB：**#DB 在内核上下文触发**（rip=0xfffff805…内核地址，rflags=0x40383
+  TF 置位，DR6=0xFFFF4FF0 纯 TF）——ALLOW→写重执行→#DB→重武装在内核态完整
+  闭环零副作用；TF 窗口暴露 1 条内核指令为已知可接受残留（记录在案）。
+- deny 环空 = 全程零 DENY 零风暴；notepad 未写所选页（ ALLOW 路径零 cpl=3
+  证据留待真实写场景）。addlog va/gpa 对齐；lasthit 链通。
+- **GVA 解码器验证状态**：本轮零 DENY，`s206 deny gva` 未获得样本——解码器+
+  递送配对的实战验证由下一次带 MMF 攻击者的运行（run_c16 重跑）完成：预期
+  gate1 BLOCKED 且 `s206 deny gva` = 攻击者映射的真实 VA（非 0）。
+- **206-C5 关闭**。C6 候选（按优先级）：①内核中介写裁决细化——区分
+  attach-CR3 的 cpl=0 写（WriteProcessMemory 类）与 MPW 系统空间写（系统 CR3）：
+  同为 cpl=0，前者 CR3=目标可加白名单外判据（调用栈/来源进程不可岛内获得，
+  需要新机制——候选：cpl=0 且 CR3==某 target CR3 且非系统 CR3 → 视为 attach
+  写 → DENY；需先证 APC/异常派发不会以目标 CR3 写用户内存）；②真实产品场景
+  （Minecraft/Forge）页选取与目标选择流程化。
+- 提交：本记录。
+
+### 9.265 2026-10-04 run_c16×206c5a 判读：C4 回归三 gate 全绿 + 扩容环实证，**GVA 解码器回退（gva=0）→ 原因码版 206c5b**
+
+- **run_c16 重跑（206c5a/58841e76，用户执行）**：三 gate 全 PASS（BLOCKED/看门狗/
+  LANDED）、126ms 卸载、post sanity 0。扩容环实证：npf 30 条（含恰 1 条攻方
+  cr3=0x1E3EF4000）、vr 30 条 = 29 ALLOW + **恰 1 条 verdict=2（DENY）**、dbg
+  29 条 1:1 对应 ALLOW——单写单 NPF 零自旋再次确认。
+- **GVA 解码器首样本 = 回退**：deny 环 4 槽新步长生效，但 `gva=0x0`——解码器
+  未产出 GVA（递送走 9.261 CR2=0/P=0 兜底，BLOCKED 正常）。同时发现 run_c16 的
+  `First 200` 截断了 deny/addlog 行（npf 90 行 + vr 60 行吃满），已放宽至 500。
+- **原因码版（206c5b/SHA256 9bfed24a，md5 50e39c2a，提交 44918e6）**：解码器改
+  返回原因码（1=无CR3 2=页界 3=走表失败 4=无直接映射 5=16位地址 6=opcode白名单
+  外 7=寄存器操作数 8=截断 9=RIP-rel未知imm 10=非canonical），回退时 deny gva
+  槽记 `0xDEAD0000|reason`；deny 环改 5 槽/条，第 5 槽记**故障 rip**（可反汇编
+  反查指令形态）。run_c16 改部署 206c5b。
+- **候选嫌疑（按先验排序）**：⑥ opcode 白名单外（.NET Framework Marshal.
+  WriteInt64 是 CLR 原生 FCall，MSVC 编译形态未知——可能不是 89/89+REX 简单
+  形态）；③ 自取指走表失败（该链路此前从未独立验证——CR 写路径一直由
+  EXITINFO1 主路径兜底）。一轮 run 即可定位。
+- 提交：本记录。
+
+### 9.266 2026-10-04 run_c16×"206c5b" 判读：实为 default 构建误归档（本记录修正）+ 正确 206c5b（md5 2f74d018）
+
+- **上轮 run_c16 跑的是 default 构建**：驱动日志为 default 合成 guest 测试套件
+  （hook test/resident/heartbeat）、list-targets 含 pid=4（System）2 个内核页、
+  lasthit(0x80F) 返回 Win32 error 1（206 门控 case 不存在于 default）。机器无恙
+  （default 全套自测通过 + 3273ms 卸载 + post sanity 0）。
+- **根因（我的流程失误）**：先 206 构建后 default 回归，default 覆盖
+  `bin/yuanguard_hv.sys`，随后误把 default 归档为
+  `yuanguard_hv_step206c5b_20261004.sys`（md5 50e39c2a 作废）。9.265 记录的
+  镜像哈希作废。
+- **修复 + 流程加固**：重建 206/COEXIST/GNPT 并**归档前标记串验证**（206 构建含
+  `s206b coexist`，不含 default 的 `hook test start`）。正确 206c5b：SHA256
+  `af4d609e…`（md5 `2f74d018`）。此教训并入归档 ritual：**每次归档前必须 grep
+  标记串判定构建变体**（延续 9.253 的串标记实践）。
+- GVA 原因码版内容不变（44918e6 代码即本镜像）。run_c16 仍部署 206c5b 文件名。
+- 提交：本记录。
+
+### 9.271–9.272 2026-10-05 GVA 走表断链根因闭环 + 0xD1 蓝屏判读与修复（镜像 3ba4a461/206c5h）
+
+- **走表断链根因（9.250c 老谜团闭环）**：206c5f 对照实验（ctl0..3 全 0）实证
+  `MmGetVirtualForPhysical` 在本机**选择性失效**——攻击者 PML4 页返回有效指针、
+  目标 PML4 页返回 NULL、PDPTE 读 0。9.250c 自取指失败、GVA 解码器全部走表
+  失败都是它。
+- **206c5g 首修引入 0xD1 蓝屏（责任：把 fail-safe 换成 fail-deadly）**：换
+  算术直接映射 `0xFFFF800000000000+PA` 后，CR 写路径自取指在**每次上下文切换**
+  真的开始读内存——垃圾/陈旧 Padding1 CR3 走表链读出 PA 0x1AD000（恰为 System
+  DTB 值），其直接映射 VA `0xFFFF8000001ADF80` **在本机未映射**（dump
+  100526-7984-01：bugcheck 0xD1，IRQL=2，读，指令在驱动内）→ GIF=0 宿主缺页
+  = 三重故障。**教科书直接映射基址在本机对部分 RAM 不可读。**
+- **206c5h 修复（三重 fail-safe）**：①直接映射基址 boot 时从
+  `MmGetVirtualForPhysical` 对自身代码页推导（16 字节内容比对验证），推导失败
+  = 基址 0 = 全走表退回 NULL 失败（等于 206c5f 前的安全状态）；②RAM 天花板
+  （`MmGetPhysicalMemoryRanges` 求最大端）→ 垃圾 PA → NULL；③全调用方 NULL
+  检查；④**删除 CR 写路径自取指**（EXITINFO1 是 proven 主路径，自取指风险面
+  每次上下文切换、收益为零）。剩余自取指仅在 DENY 解码器（单次、有兜底）。
+- 构建：206 + default 双绿，marker 验证。镜像 SHA256 `9d02371c…`（md5
+  `3ba4a461`）归档 `D:\aaaaaavm\yuanguard_hv_step206c5h_20261005.sys`。
+- **预期（run_c16 重跑）**：gate1-3 照旧 + `deny ctl0`=已知 gpa（对照走表成功
+  = 基址推导成功）+ `deny gva`=非 0 真实 GVA（解码全链通）→ C5 收官。若 ctl0=0
+  但 gva=0xDEAD0004（无直接映射）= 基址推导失败退回安全态，GVA 记为不可实现项。
+- 教训入 ritual：**改共享走表通道必须考虑每上下文切换热路径 + fail-safe；
+  任何"教科书内核布局"先验证再用**。
+- 提交：本记录。
+
+### 9.273 2026-10-05 206c5h 再蓝屏判读 + 整体回退 206c5e（镜像 4a2d7cc4）+ GVA 定性
+
+- **206c5h 再蓝屏**：0xE2 (0x20601, 0x7F, rip=0xFFFFF80367406A93, 0x20) —— SHUTDOWN
+  陷阱抓到 guest 三重故障，崩点 = KiSwapContext 的 CR 舞蹈（9.250e 同形态），
+  日志止于 entry 后（mmf/ioctl 未开始）。**与 206c5e 的 diff 在 deny 之前无任何
+  行为差异**（走表只在 deny 执行、CR 自取指删除为行为等价、init 探针在
+  DriverEntry 完成未崩）→ 无法建立因果，疑似 9.250e 时序竞态复现
+  （CRx 仿真在特定切换时序下的 TLB 一致性假设）或未知交互。
+- **决策：止损回退**。走表通道整条线（9.270–9.272）已烧两块蓝屏，收益仅 GVA
+  精度。源码级 revert 到 206c5e（7eb4d93，最后一次全绿）；重建镜像
+  206c5i（SHA256 `854415f9…`，md5 `4a2d7cc4`，构建非字节确定性故与 3e6e3517
+  异，行为等价）。
+- **GVA 精确重建定性为本机不可实现项**：MmGetVirtualForPhysical 选择性 NULL
+  （206c5f 三重实证）+ 算术直接映射基址不可无故障验证（206c5g 0xD1 实证）。
+  **CR2=0 / ec P=0 兜底（9.261）为最终行为**——DENY 语义（BLOCKED 确定性 AV）
+  完整无损，仅 AV 报告地址为 VA 0。
+- **回退运行的双重目的**：①回归 C4/C5 判据；②若 206c5e 等价源仍复现 0x20601
+  = 时序竞态实锤，需按 9.250e 方向查 CR4 拦截时序（独立课题）；若全绿 = 走表
+  通道残留问题（与 diff 分析矛盾，再查）。
+- 下一步优先级：**C6（WPM 旁路裁决细化）或真实产品目标流程化**——GVA 精度
+  不再是阻塞项。
+- 提交：本记录。
