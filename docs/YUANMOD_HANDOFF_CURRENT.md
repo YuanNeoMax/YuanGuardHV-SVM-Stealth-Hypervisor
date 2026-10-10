@@ -5470,3 +5470,139 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 下一步优先级：**C6（WPM 旁路裁决细化）或真实产品目标流程化**——GVA 精度
   不再是阻塞项。
 - 提交：本记录。
+
+### 9.274 2026-10-05 run_c16×206c5i（回退验证）：**全绿收官** —— 走表通道改动确证为崩溃根因，C4/C5 维持 PASS
+
+- **回退运行全绿**：三 gate PASS（BLOCKED / 看门狗 / LANDED）、158ms 在线卸载、
+  全程零蓝屏。扩容环健康：npf 32 条（cap 满）、vr 32 条 = 31 ALLOW + 恰 1 DENY、
+  dbg 32 条 1:1 对应 ALLOW、deny 恰 1 条（攻方 cr3=0x113A1000）零风暴。
+- **0x20601 竞态假说作废**：206c5e 等价源码全绿 → 崩溃确系 206c5g/h 的走表
+  通道改动所致（具体交互未完全定位——回退后不再追究，该通道已封存）。
+- **最终定版语义**：DENY → 注入 #PF（CR2=0，ec P=0|W|U）→ 确定性 AV（BLOCKED）
+  —— GVA 精确重建判为本机不可实现项（PA→VA 原语不可靠），AV 报告地址为
+  VA 0。保护语义完整：目标写 ALLOW+#DB 重武装、外部写 DENY→AV、看门狗、
+  无目标写落地、在线卸载。
+- **今日总账（2026-10-04 晚–10-05）**：206-C4 PASS（9.262）→ 206-C5 实进程
+  试点 PASS（9.264，WPM 旁路定性实证）→ 环扩容+GVA 尝试（9.263–9.272，两块
+  蓝屏学费：fail-safe 通道改造必须先验证内核布局 + 热路径风险面）→ 回退收官
+  （9.273–9.274）。当前稳定镜像 = **206c5i（md5 4a2d7cc4）**。
+- **下一步（按用户优先级）**：C6 = WPM 旁路裁决细化（候选规则：cpl==0 且
+  CR3==某 target CR3 → 视为内核中介 attach 写 → DENY；前置 = 证明 APC/异常
+  派发不以目标 CR3 写用户内存），或真实产品目标（Minecraft/Forge）流程化。
+- 提交：本记录。
+
+### 9.275–9.276 2026-10-05 C6 v1 影子假写实现 + run_c18 首跑判读（gate1 FAIL→条件修正 206c6b；本地提交未推送）
+
+- **C6 v1（9.275，206c6a/3fd5d59b）**：影子假写——外来内核写命中武装页时
+  `npt_map_page(gpa→scratch, RW)`，写落影子真页无损，TF+#DB（rearm 槽 bit0=1
+  标记）恢复保存的原始 NPT 条目，写者见假成功。默认关（config-fake fn 0x812
+  + ps1 `config-fake` + Java FN_SET_FAKE_MODE），vr 序号 3 = fake，单飞行 +
+  竞态降级 ALLOW。npt_write_entry 新原语。设计要点：对 cpl=0 注入 #PF 必
+  bugcheck 内核，影子是唯一安全的拒绝形态。
+- **run_c18 首跑（用户执行，全程零蓝屏）**：gate2（cpl=3 BLOCKED）/gate3
+  （fake OFF 写落地）/gate4（看门狗）PASS；**gate1 FAIL**——WPM readback =
+  写入值（真落地），vr 环无序号 3，且 npf 环 30 条 cr3 全 = 目标自身
+  0x3D1012000，其中 2 条 cpl=0 = WPM 写。
+- **根因（重要机制修正）**：**MmCopyVirtualMemory 有两种形态**——
+  MiDoPoolCopy（调用方 CR3 + cpl=0，c17 那次）和 KeStackAttachProcess
+  （**目标 CR3 + cpl=0**，c18 这次，npf 环实证）。c17 时我据单样本推断
+  "不 attach"是错的。fake 分支原条件 `!is_target_cr3` 把 attach 形态整个
+  放进了 is_target ALLOW 分支。
+- **修复（9.276，206c6b，SHA256 205b7525…，md5 f0f96f14）**：fake 分支条件
+  放宽为 **cpl==0-only**（覆盖两种形态；APC/异常派发写也落影子——实验旗标
+  默认关 + 每次运行显式 opt-in，可接受）。gate3 的 A/B 语义不变。
+- **用户指令**：**不再主动推送 GitHub，用户说推才推**。9.275/9.276 均为本地
+  提交（0308991/7ee171d/8e7b442）。
+- run_c18 重跑判据：gate1 变 PASS（WPM WROTE + readback=旧目标值 + vr 出现
+  序号 3）+ gate2/3/4 维持 → C6 v1 PASS。gate3 若同时 FAIL = config 开关
+  链路问题（查 0x812 case）。
+- 提交：本记录。
+
+### 9.280 2026-10-05 C6 v2 双 NPT 切换实现（镜像 206c6f/md5 d8df0d94；本地提交未推送；未实机验证）
+
+- **run_c18×206c6e 诊断收官**（挂死 13h 后恢复）：`attempts=7.1亿 ok=7.1亿
+  restores=0 reject=0`——重申修复后每个 NPF 都触发假写，但 **#DB 恢复永不发生
+  = store 永不完成 = Zen3 上 TlbControl=1 不冲刷 NPT（GPA→HPA）翻译**。位翻转
+  类修改（ALLOW 路径）能工作纯属 walk-cache 未缓存该条目的侥幸。**结论：NPT
+  的 PA 变更/权限变更在架构上必须 INVLPGA 或 nCR3 切换，TlbControl 不可靠。**
+- **v2 架构（双 NPT + nCr3 切换）**：
+  1. `npt_mgr_t` 扩展：pdpt_va[512]/pd_va[512]/pt_reg[256] 直接记录表 VA
+     （identity map 仅 p4==0，cache 全覆盖；split PT 逐个登记）——**所有表
+     访问摆脱 MmGetVirtualForPhysical**（9.271-9.273 的选择性失效原语）；
+     npt_cleanup 同步重写（按记录 VA 释放）；g_cache 移除；
+  2. `g_npt_alt`：boot 时（DriverEntry，PASSIVE）npt_init 512GB 恒等克隆
+     （~514 表页 ≈2MB）；
+  3. fake 分支（bare verdict）：cpl=0 → 返回 FAKE（不再动主 NPT）→ cpp 设
+     `NCr3 = g_npt_alt.pml4_pa`——**不同 nCr3 值写入 = APM 架构保证的 NPT
+     TLB 冲刷** → store 落入该页的影子 scratch；
+  4. #DB（下一指令边界）：`NCr3 = g_npt.pml4_pa` 切回主 NPT + fake_restore
+     计数——主 NPT 条目全程 RO 不动，无 disarm/re-arm 记账；
+  5. arm/disarm 镜像：fake 模式下 arm → alt 内 split+scratch 映射
+     （`yghv_protect_fake_scratch_for`，每武装页独立 4KB 影子）；disarm →
+     alt 内恒等 RW；watchdog/stop 路径同函数自动覆盖；
+  6. 每 store 两次有保证的冲刷，拷贝必然收敛（v1 活锁的架构性根除）。
+- 已知限制（v1 遗留，文档化）：①cpl=0 外来写（含 APC/异常派发）全部落影子
+  ——目标进程的合法内核中介写被"假成功"吞掉（实验旗标默认关的代价，产品化
+  需按页/按调用方区分）；②多武装页共享影子窗口时跨核写各自落各自 scratch
+  （每页独立 scratch，无碰撞）；③alt NCr3 窗口内的中断处理跑在 alt 上
+  （恒等部分无差异，武装页写落影子——窗口=1 条指令）。
+- 构建：206 + default 双绿，marker 验证。镜像 SHA256 `319f3d66…`（md5
+  `1f6c71eb`）→ 复编译后 `d8df0d94`（表 VA 重构后终版）归档
+  `D:\aaaaaavm\yuanguard_hv_step206c6f_20261005.sys`。run_c18 哈希门 =
+  D8DF0D94。**本地提交（4a3679c），未推送，未加载测试。**
+- **下一轮（等用户允许加载）**：run_c18 四 gate——预期 gate1 WROTE+readback=
+  旧值+vr 序号 3、gate2 BLOCKED、gate3 A/B、gate4 看门狗；遥测 vr 序号 3 +
+  restores 计数随 fake 周期增长。
+- 提交：本记录。
+
+### 9.281 2026-10-11 206c6f 0x50 判读 + C6 假写路线关闭（回退 206c7a；本地提交未推送）
+
+- **run_c18×206c6f 蓝屏**：0x50（NONPAGED_AREA）@ 00:42:14——启动后 2.5 分钟、
+  config-fake 1 之后、gate1 的第一次 fake NCr3 切换窗口。崩溃 VA =
+  0xFFFFB85C2E03F400（非分页池区段，未页对齐——某 memcpy/store 的数据访问），
+  IRQL 5。**双 NPT 理论正确（nCr3 切换 = 架构保证冲刷），但实现/交互层面仍有
+  无法从 minidump 定位的问题**（无栈 minidump；MEMORY.DMP 被系统因磁盘空间
+  自动删除）。
+- **工程决策：C6 假写路线关闭。** 假写特性累计代价：0xD1 蓝屏、0xE2 蓝屏、
+  两次 13h/0.5h 挂死、0x50 蓝屏——共 4 次机器级事故，收益仅"让 WPM 假成功"。
+  **定性：本平台不可行**（需要内核调试器在场的受控环境才能定位 alt NPT/切换
+  交互问题）。WPM 旁路保持文档化已知限制（README 已记录），真实产品的反
+  WPM 需求交给未来带 KD 的环境。
+- **回退执行**：源码级 checkout 到 aa4fba2（9.274 = C4/C5 全 PASS 稳定态）的
+  全部相关文件（npt_core/npt.h/protect.c/protect.h/svm_simplevm206.cpp/
+  control_ioctl.h/control_device.c/yghv_ctl.ps1/YghvCtl.java/README）——
+  移除 C6 全部代码（fake 机制/0x812/diag/双 NPT/npt VA 重构），保留 C4/C5
+  完整语义 + 环扩容 + 0x810/0x811 跨进程保护。重建 206c7a（SHA256
+  `c4655f13…`，md5 `4f1874e7`）+ default 回归绿 + marker 验证。
+- **当前稳定镜像 = 206c7a（= 206c5i 语义重建）**。run_c16（回归）可用。
+- **下一步**：真实产品目标流程化（Minecraft/Forge 目标选择+页选取，控制面
+  已就绪），或 C6 重新立项（前置 = KD 在场的受控环境）。
+- 提交：本记录。
+
+### 9.282 2026-10-11 kd 转储取证突破 + C6 v3 读路径修复（镜像 206c7b/md5 da50ee8d；本地提交未推送；未加载）
+
+- **取证能力突破（无需第二台机器）**：本机 WDK 自带 kd.exe，对 minidump 跑
+  `!analyze -v`（符号经代理从 MS 服务器拉取）——0x50 转储全栈还原：
+  `KeBugCheckEx ← MiZeroFault ← MiUserFault ← MmAccessFault ← KiPageFault ←
+  memcpy+0xf ← MmCopyVirtualMemory+0x33a ← MiReadWriteVirtualMemory ←
+  **NtReadVirtualMemory** ← KiSystemServiceCopyEnd`，PROCESS_NAME =
+  powershell.exe。**崩溃 = WPM readback（NtReadVirtualMemory 的 memcpy）在
+  系统别名 VA（0xFFFFB85C2E03F400，系统 PTE 区段）上读到 fake NCr3 状态后、
+  cpl=0 read fault 走进"反射 #PF"分支 → 内核态注入 = 0x50。**
+- **结论**：206c6f 的 v2 写路径（NCr3=alt 落影子）**没有问题**——缺的是读
+  路径：cpl=0 的 NPF（读/写都算）在武装页上绝不能注入 #PF。
+- **C6 v3（206c7b，SHA256 见归档）**：①恢复 9.280 v2 双 NPT 全套（9.281 回退
+  临时撤下）；②新增 **cpl=0 read-fault 假读路径**：非写 NPF 且 cpl=0 且命中
+  武装页（`yghv_protect_find_page_bare`，岛内无锁查找）且 fake 模式 →
+  NCr3=alt + TF + rearm|1 → 读返回影子内容（= 写者自己写入的字节——readback
+  假成功幻觉完备：作弊者读回自己写的值，真页数据不变）；③cpl=3 读 fault 与
+  未知页保持反射路径（guest 用户态 #PF 自行处理）。
+- 附带：kd 取证 batch 模板 `C:\aaaaaavm\kd_c6f.bat`（符号路径+代理+logo），
+  后续所有蓝屏先过 kd 再判读。
+- 构建：206 + default 双绿，marker 验证。镜像 md5 `da50ee8d` 归档
+  `D:\aaaaaavm\yuanguard_hv_step206c7b_20261011.sys`。run_c18 哈希门 =
+  DA50EE8D。**本地提交（b2e7203），未推送，未加载。**
+- **下一轮（等用户允许加载）**：run_c18 四 gate。gate1 判据修正：readback =
+  写入值（假读幻觉）或目标旧值（读走主 NPT）均可——**真页不变的判据移至
+  gate2 的 mmf-write current 读数**（必须仍是目标的 0x00C4C4… 序列）。
+- 提交：本记录。
