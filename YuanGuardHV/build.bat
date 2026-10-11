@@ -77,12 +77,17 @@ if "%YGHV_V101_4VEC%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_V101_4VEC=1"
 
 set "LINKS=/nologo /SUBSYSTEM:NATIVE /DRIVER:WDM /ENTRY:DriverEntry /MACHINE:X64"
 set "LINKS=%LINKS% /OPT:NOREF,NOICF"
+rem 9.304: emit a MAP file. Three BSODs this session had to be triaged by hand
+rem (disassembling raw bytes and reading .pdata) because no symbol map existed;
+rem with /MAP, "yghv+0x12e13" resolves to a named function in one lookup.
+set "LINKS=%LINKS% /MAP:"%BIN_DIR%\yuanguard_hv.map""
 set "LINKS=%LINKS% /LIBPATH:"%WDK_ROOT%\Lib\%WDK_VER%\km\x64""
 
 echo   WDK Version: %WDK_VER%
 echo   Compiling...
 
-for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth svm_simplevm_port) do call :compile %%f || goto :error
+rem 2026-10-11 Phase 1: mem_pte added (page-table walk, Engine B foundation).
+for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth svm_simplevm_port mem_pte mem_pa mem_engine mem_scan mem_selfmap) do call :compile %%f || goto :error
 
 echo   svm_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\svm_trampoline.obj" "%HV_DIR%\svm_trampoline.S"
@@ -124,6 +129,11 @@ set "LIB=%SS_LIB%"
     "%BIN_DIR%\protect.obj" ^
     "%BIN_DIR%\control_device.obj" ^
     "%BIN_DIR%\loader_stealth.obj" ^
+    "%BIN_DIR%\mem_pte.obj" ^
+    "%BIN_DIR%\mem_pa.obj" ^
+    "%BIN_DIR%\mem_engine.obj" ^
+    "%BIN_DIR%\mem_scan.obj" ^
+    "%BIN_DIR%\mem_selfmap.obj" ^
     "%BIN_DIR%\svm_simplevm_port.obj" ^
     "%BIN_DIR%\svm_simplevm_port_asm.obj" ^
     "%BIN_DIR%\svm_trampoline.obj" ^

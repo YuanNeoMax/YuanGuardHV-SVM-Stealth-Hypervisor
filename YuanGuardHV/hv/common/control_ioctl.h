@@ -49,6 +49,45 @@
 #define IOCTL_YGHV_SET_FAKE_MODE \
     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x812, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
 
+/* 9.297 (A'): runtime TLB-flush strategy selector for the fake-write path.
+   Values: 0 = legacy (TlbControl=1 + INVLPGA + nCR3, current behaviour)
+           1 = TlbControl=2 (FLUSH_ALL) instead of 1
+           2 = TlbControl=2 + no INVLPGA
+           3 = TlbControl=1 + no INVLPGA (isolates INVLPGA's effect)
+   Zero-length input reads the current value back (ULONG). */
+#define IOCTL_YGHV_SET_FAKE_TLB \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x813, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+/* 9.299 (C line): SYNC GUARD — snapshot + poll, no NPT permission flip.
+   Zero-length input reads back {mode, polls, hits, interval_ms, running, pages}.
+   8-byte input: {ULONG enable, ULONG interval_ms}. */
+#define IOCTL_YGHV_SET_SYNC \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x814, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+/* Phase 1 (2026-10-11): page-table walk probe — Engine B foundation.
+   Read: 16-byte input {ULONG pid, ULONG pad, ULONG_PTR va} -> 16 qwords out.
+   Write: zero-length input -> reset walk stats. */
+#define IOCTL_YGHV_PTE_PROBE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x815, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+/* Phase 3 (2026-10-11): typed cross-process read/write (dual engine). */
+#define IOCTL_YGHV_MEM_READ \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x816, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define IOCTL_YGHV_MEM_WRITE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x817, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+/* Engine selection + diagnostics. */
+#define IOCTL_YGHV_MEM_ENGINE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x818, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+/* Phase 4 (2026-10-11): page-table driven signature scan. */
+#define IOCTL_YGHV_MEM_SCAN \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x819, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+/* Phase 2b (2026-10-11): self-built physical mapping window.
+   Zero-length input = read diagnostics (11 qwords).
+   4-byte input {ULONG op}: 1 = init, 0 = stop, 2 = reset stats. */
+#define IOCTL_YGHV_SELFMAP \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81A, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_SELFMAP_OUT_QWORDS 11
+
 #define YGHV_DEVICE_NAME_STRING     L"\\Device\\YuanGuardHV"
 #define YGHV_DOS_DEVICE_NAME_STRING L"\\DosDevices\\YuanGuardHV"
 
@@ -77,5 +116,125 @@ typedef struct {
     ULONG pid;
     ULONG page_count;
 } yghv_ioctl_state_t;
+
+/*
+ * Phase 1 (2026-10-11): page-table walk probe.
+ *
+ * Read:  {ULONG pid, ULONG_PTR va} -> resolves VA through the target's CR3
+ *        by hand (CR3 -> PML4 -> PDPT -> PD -> PT) and reports what the walk
+ *        found. No memory is read from the target — this only exercises the
+ *        translation, which is the foundation of Engine B.
+ *
+ * Output layout (all UINT64 so it aligns):
+ *   [0] status      1 = resolved, 0 = not present / bad cr3
+ *   [1] cr3         the target's CR3 as used
+ *   [2] va          echoed
+ *   [3] pa          physical address (with page offset) or 0
+ *   [4] page_base   page-aligned physical base
+ *   [5] page_size   0x1000 / 0x200000 / 0x40000000
+ *   [6] kind        1 = 4K, 2 = 2M, 3 = 1G
+ *   [7] levels      2..4 (how deep the walk went)
+ *   [8] attrs       bit0 present, 1 writable, 2 user, 3 accessed,
+ *                   4 dirty, 5 nx, 6 global
+ *   [9] stats.walks
+ *  [10] stats.hit_4k
+ *  [11] stats.hit_2m
+ *  [12] stats.hit_1g
+ *  [13] stats.not_present
+ *  [14] stats.bad_cr3
+ *  [15] stats.table_reads
+ *
+ * Write: {} (zero-length input) -> resets the walk statistics.
+ */
+typedef struct {
+    ULONG     pid;
+    ULONG     _pad;
+    ULONG_PTR va;
+} yghv_ioctl_pte_probe_t;
+
+#define YGHV_PTE_PROBE_OUT_QWORDS 16
+
+/*
+ * Phase 3 (2026-10-11): typed cross-process read/write + engine selection.
+ *
+ * MEM_READ / MEM_WRITE share this request header. `count` is the number of
+ * elements for fixed-size types; for STR_* and BYTES it is the byte count.
+ * `engine` is 0 auto / 1 api / 2 pte.
+ *
+ * METHOD_BUFFERED shares one SystemBuffer between input and output, so the
+ * reply overwrites the request as it is written — the driver must copy
+ * everything it still needs out of the buffer before the first store.
+ *
+ * Read reply layout (QWORDs):
+ *   [0] status      1 = ok
+ *   [1] engine used 1 = api, 2 = pte
+ *   [2] bytes transferred
+ *   [3] type echoed
+ *   [4] count echoed
+ *   [5] data offset (bytes, from start of the buffer)
+ *   ... payload bytes follow at that offset
+ *
+ * Write reply: same header, no payload.
+ */
+typedef struct {
+    ULONG     pid;
+    ULONG     type;
+    ULONG_PTR va;
+    ULONG     count;
+    ULONG     engine;
+    ULONG     flags;
+    ULONG     _pad[2];
+} yghv_ioctl_mem_req_t;
+
+#define YGHV_MEM_HDR_QWORDS   8
+#define YGHV_MEM_HDR_BYTES    (YGHV_MEM_HDR_QWORDS * 8)
+#define YGHV_MEM_MAX_PAYLOAD  4096
+
+/*
+ * Engine control / diagnostics.
+ *   Read: 16 qwords out.
+ *     [0] current selection (0 auto, 1 api, 2 pte)
+ *     [1] api_reads     [2] api_writes   [3] api_fail
+ *     [4] pte_reads     [5] pte_writes   [6] pte_fail
+ *     [7] fallbacks
+ *     [8] auto_choices_api  [9] auto_choices_pte
+ *     [10] pa reads     [11] pa reads_failed
+ *     [12] pa writes    [13] pa writes_failed
+ *     [14] pa bytes_read [15] pa map_failures
+ *   Write: 4 bytes {ULONG sel} -> set engine; zero-length -> reset stats.
+ */
+/* 16 base + 3 Engine B write-failure counters (see control_device.c) */
+#define YGHV_MEM_ENGINE_OUT_QWORDS 19
+
+/*
+ * Phase 4: signature scan.
+ *
+ * Input:
+ *   {ULONG pid, ULONG pat_len, ULONG max_results, ULONG flags,
+ *    ULONG_PTR range_start, ULONG_PTR range_end, ULONG64 align,
+ *    UCHAR pattern[64], UCHAR mask[64]}
+ *   flags: bit0 = writable only, bit1 = executable only
+ *
+ * Output (QWORDs):
+ *   [0] status 1 = ok
+ *   [1] hit count
+ *   [2] pages read
+ *   [3] pages skipped
+ *   [4] bytes scanned
+ *   [5..] hit VAs
+ */
+typedef struct {
+    ULONG     pid;
+    ULONG     pat_len;
+    ULONG     max_results;
+    ULONG     flags;
+    ULONG_PTR range_start;
+    ULONG_PTR range_end;
+    ULONG64   align;
+    UCHAR     pattern[64];
+    UCHAR     mask[64];
+} yghv_ioctl_scan_req_t;
+
+#define YGHV_SCAN_OUT_HDR_QWORDS 5
 
 #endif

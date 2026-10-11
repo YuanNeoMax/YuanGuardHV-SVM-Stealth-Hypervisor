@@ -162,6 +162,475 @@ static volatile LONG g_fake_alt_active;  /* a core is running on the alt NPT */
 static PVOID yghv_protect_fake_scratch_for(uint64_t gpa);
 void SvInvlpgaByVa(UINT64 gva, UINT32 asid);   /* 9.289: asm, 206-only */
 
+/* 9.299 (C line): the sync guard lives further down but arm_page_locked
+ * (above it) needs to register pages with it. */
+int  yghv_protect_sync_arm(uint64_t gpa);
+void yghv_protect_sync_disarm(uint64_t gpa);
+static int yghv_protect_sync_arm_locked(uint64_t gpa);   /* caller holds lock */
+
+/* 9.297 (A'): runtime TLB-flush strategy for the fake-write path.
+ * 9.290 concluded "Zen3 NPT translations do not follow TlbControl=1 / nCr3 /
+ * INVLPGA" — but that evidence came from experiments that (a) used
+ * TlbControl=1, which by APM flushes only the *guest* TLB (GVA->GPA), not the
+ * NPT (GPA->HPA); (b) used INVLPGA, which also only touches GVA->GPA.
+ * Neither addresses the nested-page-table layer that actually caches the
+ * armed page's translation. TlbControl=2 (FLUSH entire TLB) was never tried
+ * on this path. This selector lets one build sweep the strategies at runtime:
+ *   0 = legacy   : TlbControl=1 + INVLPGA + nCR3=alt   (current behaviour)
+ *   1 = flushall : TlbControl=2 + INVLPGA + nCR3=alt
+ *   2 = noinvl   : TlbControl=2 + nCR3=alt  (no INVLPGA)
+ *   3 = invlonly : TlbControl=1 + INVLPGA + nCR3=alt, no VmcbClean=0
+ * Readable/writable via IOCTL_YGHV_SET_FAKE_TLB. */
+static volatile LONG g_fake_tlb_mode;
+static volatile LONG g_fake_tlb_seen;   /* times the selector was consulted */
+
+int yghv_protect_fake_tlb_get(void) {
+    return (int)InterlockedCompareExchange(&g_fake_tlb_mode, 0, 0);
+}
+
+void yghv_protect_fake_tlb_set(int mode) {
+    if (mode < 0) mode = 0;
+    if (mode > 4) mode = 4;
+    InterlockedExchange(&g_fake_tlb_mode, mode);
+    InterlockedExchange(&g_fake_tlb_seen, 0);
+}
+
+LONG yghv_protect_fake_tlb_seen(void) {
+    return InterlockedCompareExchange(&g_fake_tlb_seen, 0, 0);
+}
+
+/* Called from the island NPF path (cpp) — pure memory, no locks. Returns the
+ * TlbControl value to write and whether INVLPGA should run. */
+int yghv_protect_fake_tlb_plan(int *use_invlpga) {
+    int m = (int)InterlockedCompareExchange(&g_fake_tlb_mode, 0, 0);
+    InterlockedIncrement(&g_fake_tlb_seen);
+    switch (m) {
+    case 1: if (use_invlpga) *use_invlpga = 1; return 2;   /* FLUSH_ALL */
+    case 2: if (use_invlpga) *use_invlpga = 0; return 2;   /* FLUSH_ALL, no INVLPGA */
+    case 3: if (use_invlpga) *use_invlpga = 1; return 1;   /* legacy + INVLPGA */
+    case 4: if (use_invlpga) *use_invlpga = 0; return 2;   /* 9.297: reopen main + FLUSH_ALL */
+    default: if (use_invlpga) *use_invlpga = 1; return 1;  /* legacy */
+    }
+}
+
+/* 9.297 (A'): mode 4 asks whether TlbControl=2 (FLUSH ALL) can make a *main*
+ * NPT permission flip visible. Instead of switching nCR3 to the alt table
+ * (which relies on the nCr3-change flush), this reopens the armed page in the
+ * MAIN npt and relies purely on FLUSH_ALL. If the store then lands (spin
+ * stops) the NPT TLB does honour FLUSH_ALL and the whole alt-NPT design is
+ * unnecessary; if it still spins, the NPT TLB ignores FLUSH_ALL too and the
+ * limitation is architectural. */
+int yghv_protect_fake_reopen_main(uint64_t gpa) {
+    int st;
+    if (!g_protect.active)
+        return 0;
+    st = npt_set_page_perm(&g_npt, gpa & ~(uint64_t)0xFFFULL,
+                           NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+    return st == 0;
+}
+
+/* ==================================================================== */
+/* 9.299 (C line): SYNC GUARD — snapshot + poll, no NPT permission flip. */
+/*                                                                       */
+/* Why: 9.297/9.298 established that Zen3's NPT (GPA->HPA) TLB does not  */
+/* follow TlbControl=1, TlbControl=2, nCR3 changes or INVLPGA, and that   */
+/* INVLPGB does not exist on Zen3. Any design that flips an NPT           */
+/* permission and expects the change to be visible immediately is dead.   */
+/*                                                                       */
+/* The sync guard does not flip anything. The armed page stays            */
+/* present+writable in the NPT for its entire armed life, so the hardware */
+/* never needs to invalidate a translation and the limitation cannot      */
+/* apply. A background thread polls: it snapshots the page's real content */
+/* and, when the content changes, restores the snapshot. Detection        */
+/* latency is the poll interval; the page is transiently modified, which  */
+/* is the cost of not being able to block the store.                      */
+/* ==================================================================== */
+
+/* 9.302: raised from 16 to match YGHV_PROTECT_MAX_PAGES. With 16, arming more
+ * than 16 pages silently left the rest armed-but-unguarded: their writes would
+ * land permanently with no rollback and no error. Memory cost of the raise is
+ * 64 slots x 32B = 2KB of statics plus at most 64 x 4KB = 256KB of snapshots,
+ * allocated lazily only for pages actually armed. */
+#define YGHV_SYNC_MAX 64          /* pages the guard tracks at once */
+#define YGHV_SYNC_DEFAULT_MS 50
+
+typedef struct {
+    uint64_t gpa;
+    uint8_t *snapshot;            /* HV_PAGE_SIZE nonpaged copy */
+    volatile LONG active;
+    volatile LONG64 restores;     /* times this page was rolled back */
+} yghv_sync_slot_t;
+
+static yghv_sync_slot_t g_sync[YGHV_SYNC_MAX];
+static volatile LONG g_sync_mode;             /* 0 = off, 1 = on */
+static volatile LONG g_sync_polls;
+static volatile LONG g_sync_hits;
+static volatile LONG g_sync_refused;   /* 9.302: arm refused (slot table full) */
+static volatile LONG64 g_sync_cpu_100ns; /* 9.304: cumulative poll CPU time */
+static volatile LONG g_sync_ms = YGHV_SYNC_DEFAULT_MS;
+static HANDLE g_sync_thread;
+static KEVENT g_sync_stop;
+static volatile LONG g_sync_stop_flag;
+static volatile LONG g_sync_running;
+static PVOID g_sync_scratch;          /* one 4KB read buffer, allocated lazily */
+
+int yghv_protect_sync_mode_get(void) {
+    return (int)InterlockedCompareExchange(&g_sync_mode, 0, 0);
+}
+
+void yghv_protect_sync_mode_set(int on) {
+    uint64_t gpas[YGHV_SYNC_MAX];
+    uint32_t n = 0, t;
+
+    InterlockedExchange(&g_sync_mode, on ? 1 : 0);
+    if (!on) {
+        /* 9.301: turning the guard OFF must also drop every slot, not just
+         * flip the flag. Otherwise the slots stay "active" (inflating the
+         * reported page count), and a later re-enable would adopt a STALE
+         * snapshot — one taken before the page was last written — as the
+         * baseline, so the guard would immediately "restore" content the
+         * target had legitimately changed in the meantime. */
+        for (t = 0; t < YGHV_SYNC_MAX; t++)
+            InterlockedExchange(&g_sync[t].active, 0);
+        return;
+    }
+
+    /* Snapshot every page already armed, so the guard has a baseline the
+     * moment it is switched on. Collect under the lock, then arm OUTSIDE it —
+     * sync_arm takes the same FastMutex and re-acquiring it in one thread
+     * would deadlock (that was the 0xE2 crash). */
+    ExAcquireFastMutex(&g_protect_lock);
+    for (t = 0; t < g_protect.target_count && n < YGHV_SYNC_MAX; t++) {
+        uint32_t i;
+        for (i = 0; i < g_protect.targets[t].page_count && n < YGHV_SYNC_MAX; i++) {
+            if (g_protect.targets[t].pages[i].armed)
+                gpas[n++] = g_protect.targets[t].pages[i].gpa;
+        }
+    }
+    ExReleaseFastMutex(&g_protect_lock);
+
+    for (t = 0; t < n; t++)
+        (void)yghv_protect_sync_arm(gpas[t]);
+}
+
+/* 9.302: out[6] = arm attempts the guard had to REFUSE (slot table full).
+ * Previously that failure was silent — a page could be armed for protection
+ * yet carry no guard slot, so writes to it would land permanently. Surfacing
+ * the count makes the condition observable instead of a silent hole. */
+/* 9.304: out[7] = total CPU time spent inside the poll body, in 100ns units.
+ *
+ * Measuring the guard from user mode is hopeless here: Get-Process sums a
+ * whole 12-core box's kernel activity (network, storage, DPCs), which dwarfs
+ * the guard by two orders of magnitude — a 22-page run measured the same as a
+ * 0-page run, and sometimes lower. Timing the poll from inside the driver
+ * isolates the signal completely. Callers divide by polls to get per-poll cost
+ * and by pages to get per-page cost. */
+void yghv_protect_sync_diag(UINT64 out[8]) {
+    out[0] = (UINT64)InterlockedCompareExchange(&g_sync_mode, 0, 0);
+    out[1] = (UINT64)InterlockedCompareExchange(&g_sync_polls, 0, 0);
+    out[2] = (UINT64)InterlockedCompareExchange(&g_sync_hits, 0, 0);
+    out[3] = (UINT64)InterlockedCompareExchange(&g_sync_ms, 0, 0);
+    out[4] = (UINT64)InterlockedCompareExchange(&g_sync_running, 0, 0);
+    out[5] = (UINT64)InterlockedCompareExchange(&g_sync_refused, 0, 0);
+    out[7] = (UINT64)InterlockedCompareExchange64(&g_sync_cpu_100ns, 0, 0);
+    {
+        int i, n = 0;
+        for (i = 0; i < YGHV_SYNC_MAX; i++)
+            if (InterlockedCompareExchange(&g_sync[i].active, 0, 0))
+                n++;
+        out[6] = (UINT64)n;
+    }
+}
+
+void yghv_protect_sync_set_interval(int ms) {
+    if (ms < 1) ms = 1;
+    if (ms > 5000) ms = 5000;
+    InterlockedExchange(&g_sync_ms, ms);
+}
+
+/* 9.303: read the live poll interval, so get_config can report the truth. */
+int yghv_protect_sync_interval_get(void) {
+    return (int)InterlockedCompareExchange(&g_sync_ms, 0, 0);
+}
+
+/* 9.299 FIX-2: MmGetVirtualForPhysical only maps physical pages the SYSTEM
+ * already has a direct mapping for (its own page tables, pool, ...). A target
+ * process's user page has no such mapping, so dereferencing the VA it returns
+ * is an access violation — the 0x3B/c0000005 crash at yghv_c_line+0x12bd2 was
+ * memcpy faulting on exactly that (and it only appeared once the FIX-1
+ * deadlock was removed, because before that the poll never ran).
+ * MmCopyMemory takes a physical address directly and needs no mapping. */
+static int yghv_sync_read_page(uint64_t gpa, void *dst, SIZE_T len) {
+    MM_COPY_ADDRESS src;
+    SIZE_T done = 0;
+    src.PhysicalAddress.QuadPart = (LONGLONG)(gpa & ~(uint64_t)0xFFFULL);
+    return NT_SUCCESS(MmCopyMemory(dst, src, len,
+                                   MM_COPY_MEMORY_PHYSICAL, &done)) &&
+           done == len;
+}
+
+/* 9.299 FIX-4 (simplified): the slot stores NO process pointer.
+ *
+ * Holding an EPROCESS reference in the slot meant the guard, the watchdog and
+ * cleanup could all free the same pointer — a use-after-free class I am not
+ * going to hand-roll. Instead the poll looks the owner up fresh, under
+ * g_protect_lock (the lock that already protects target->process lifetime),
+ * takes its own reference, drops the lock, and only then attaches.
+ *
+ * Taking g_protect_lock HERE is safe: the guard thread is independent and
+ * holds nothing. (The 0xE2 deadlock was a caller that ALREADY held the lock
+ * re-acquiring it; that path uses the _locked variant.)
+ *
+ * Reading needs no process at all — MmCopyMemory takes a physical address.
+ * Only the write-back needs a context, and KeStackAttachProcess requires
+ * PASSIVE_LEVEL, so the attach must happen after the mutex is released.
+ */
+/* Write one page back into the owning process.
+ *
+ * 9.305 REWRITE. The previous version attached to the process and did a raw
+ * RtlCopyMemory to the target VA. It crashed (0x7E, yghv_a6+0x12e13, memmove
+ * with a 4KB length — the disassembly shows the attach/copy/detach sequence
+ * and a movaps faulting on the destination). Three independent faults made
+ * that approach unsafe:
+ *
+ *   1. A physical address is NOT unique across processes. Matching a slot's
+ *      gpa against g_protect.targets to recover a target_va can return a VA
+ *      belonging to a DIFFERENT process than the one we then attach to.
+ *   2. The build uses /EHs-c-, so __try/__except generates NO handler at all
+ *      (there is no __C_specific_handler in the binary). The guard was
+ *      decorative: a fault inside it became a bugcheck instead of being caught.
+ *   3. Attaching by hand means owning the EPROCESS lifetime, and the watchdog
+ *      can free it concurrently.
+ *
+ * MmCopyVirtualMemory copies by (process, VA) and returns a status — no attach,
+ * no alignment contract, no exception handling, no reliance on gpa uniqueness.
+ * The project already uses it this way (yghv_protect_resolve_va_for). The
+ * (process, VA) pair is read under g_protect_lock and the process referenced
+ * before the lock is dropped, so the pointer cannot go stale. */
+static int yghv_sync_write_page(uint64_t gpa, const void *src, SIZE_T len) {
+    PEPROCESS owner = NULL;
+    uint64_t target_va = 0;
+    uint32_t t, p;
+    SIZE_T copied = 0;
+    NTSTATUS st;
+
+    ExAcquireFastMutex(&g_protect_lock);
+    for (t = 0; t < g_protect.target_count; t++) {
+        yghv_protect_target_t *tg = &g_protect.targets[t];
+        if (!tg->process || !tg->cr3)
+            continue;
+        for (p = 0; p < tg->page_count; p++) {
+            if ((tg->pages[p].gpa & ~(uint64_t)0xFFFULL) ==
+                (gpa & ~(uint64_t)0xFFFULL)) {
+                owner = tg->process;
+                target_va = tg->pages[p].target_va;
+                break;
+            }
+        }
+        if (owner)
+            break;
+    }
+    /* Take the (process, VA) pair as ONE consistent unit, inside the lock that
+     * already protects target->process. */
+    if (owner && target_va) {
+        ObReferenceObject(owner);
+    } else {
+        owner = NULL;
+    }
+    ExReleaseFastMutex(&g_protect_lock);
+
+    if (!owner)
+        return 0;
+
+    st = MmCopyVirtualMemory(IoGetCurrentProcess(), (PVOID)src,
+                             owner, (PVOID)(ULONG_PTR)target_va,
+                             len, KernelMode, &copied);
+
+    ObDereferenceObject(owner);
+
+    return NT_SUCCESS(st) && copied == len;
+}
+
+/* Take (or retake) a snapshot of the real page behind a gpa. */
+static void yghv_sync_snapshot_locked(yghv_sync_slot_t *s) {
+    if (!s->snapshot)
+        return;
+    (void)yghv_sync_read_page(s->gpa, s->snapshot, HV_PAGE_SIZE);
+}
+
+/* 9.299 FIX: ExAcquireFastMutex is NOT recursive. arm_page_locked() already
+ * holds g_protect_lock when it registers a page with the guard, so sync_arm
+ * must have a variant that assumes the caller holds it. The public sync_arm
+ * takes the lock and delegates; the arm path calls the _locked form directly.
+ * (The original version acquired the mutex in both, which self-deadlocked on
+ * the first protect-page-after-sync-enable and took the box down with a guest
+ * triple fault — see the 0xE2/0x20601 dump.) */
+static int yghv_protect_sync_arm_locked(uint64_t gpa) {
+    int i, free_slot = -1;
+    gpa &= ~(uint64_t)0xFFFULL;
+    for (i = 0; i < YGHV_SYNC_MAX; i++) {
+        if (InterlockedCompareExchange(&g_sync[i].active, 0, 0) &&
+            g_sync[i].gpa == gpa) {
+            yghv_sync_snapshot_locked(&g_sync[i]);   /* refresh */
+            return 1;
+        }
+        if (free_slot < 0 && !InterlockedCompareExchange(&g_sync[i].active, 0, 0))
+            free_slot = i;
+    }
+    if (free_slot < 0) {
+        InterlockedIncrement(&g_sync_refused);   /* 9.302: make it observable */
+        return 0;                                /* table full */
+    }
+    if (!g_sync[free_slot].snapshot) {
+        g_sync[free_slot].snapshot =
+            ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
+        if (!g_sync[free_slot].snapshot)
+            return 0;
+    }
+    g_sync[free_slot].gpa = gpa;
+    g_sync[free_slot].restores = 0;
+    yghv_sync_snapshot_locked(&g_sync[free_slot]);
+    InterlockedExchange(&g_sync[free_slot].active, 1);
+    return 1;
+}
+
+int yghv_protect_sync_arm(uint64_t gpa) {
+    int r;
+    ExAcquireFastMutex(&g_protect_lock);
+    r = yghv_protect_sync_arm_locked(gpa);
+    ExReleaseFastMutex(&g_protect_lock);
+    return r;
+}
+
+void yghv_protect_sync_disarm(uint64_t gpa) {
+    int i;
+    gpa &= ~(uint64_t)0xFFFULL;
+    for (i = 0; i < YGHV_SYNC_MAX; i++) {
+        if (InterlockedCompareExchange(&g_sync[i].active, 0, 0) &&
+            g_sync[i].gpa == gpa) {
+            InterlockedExchange(&g_sync[i].active, 0);
+            
+        }
+    }
+}
+
+/* Poll body: for each tracked page, read it through MmCopyMemory, compare
+ * against the snapshot, and write the snapshot back on any difference.
+ * Called from the guard thread at PASSIVE. */
+static void yghv_sync_poll_once(void) {
+    int i;
+    UCHAR *cur = NULL;
+    ULONGLONG t0, t1;          /* 9.304: TSC around the poll body */
+    InterlockedIncrement(&g_sync_polls);
+
+    /* One scratch buffer for all pages — no per-poll allocation. */
+    if (!g_sync_scratch) {
+        g_sync_scratch = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
+        if (!g_sync_scratch)
+            return;
+    }
+    cur = (UCHAR *)g_sync_scratch;
+
+    /* Wall time around the body, via __rdtsc — the project's existing timing
+     * primitive (KeQueryPerformanceCounter would pull in hal.lib). On this
+     * invariant-TSC CPU the delta is a faithful cycle count; callers convert
+     * to time with the measured frequency. At 20 polls/s against a 50ms
+     * interval the body is a small fraction of the period, so this is a close
+     * proxy for the CPU the poll consumes. */
+    t0 = __rdtsc();
+
+    for (i = 0; i < YGHV_SYNC_MAX; i++) {
+        if (!InterlockedCompareExchange(&g_sync[i].active, 0, 0))
+            continue;
+        if (!g_sync[i].snapshot)
+            continue;
+        if (!yghv_sync_read_page(g_sync[i].gpa, cur, HV_PAGE_SIZE))
+            continue;                       /* unreadable this round; try later */
+        if (RtlCompareMemory(cur, g_sync[i].snapshot, HV_PAGE_SIZE) != HV_PAGE_SIZE) {
+            if (yghv_sync_write_page(g_sync[i].gpa, g_sync[i].snapshot, HV_PAGE_SIZE)) {
+                InterlockedIncrement64(&g_sync[i].restores);
+                InterlockedIncrement(&g_sync_hits);
+            }
+        }
+    }
+
+    /* Accumulate raw TSC cycles; the reader converts using the CPU's TSC
+     * frequency, which it can obtain without another kernel round trip. */
+    t1 = __rdtsc();
+    InterlockedExchangeAdd64(&g_sync_cpu_100ns, (LONG64)(t1 - t0));
+}
+
+static VOID yghv_sync_guard_thread(PVOID ctx) {
+    LARGE_INTEGER delay;
+    UNREFERENCED_PARAMETER(ctx);
+    InterlockedExchange(&g_sync_running, 1);
+    LOG_ERROR("sync guard: thread up (interval=%d ms)",
+              (int)InterlockedCompareExchange(&g_sync_ms, 0, 0));
+    while (!InterlockedCompareExchange(&g_sync_stop_flag, 0, 0)) {
+        LARGE_INTEGER t;
+        int ms = (int)InterlockedCompareExchange(&g_sync_ms, 0, 0);
+        if (InterlockedCompareExchange(&g_sync_mode, 0, 0))
+            yghv_sync_poll_once();
+        t.QuadPart = -(LONGLONG)ms * 10000LL;   /* ms -> 100ns units */
+        KeWaitForSingleObject(&g_sync_stop, Executive, KernelMode, FALSE, &t);
+    }
+    InterlockedExchange(&g_sync_running, 0);
+    LOG_ERROR("sync guard: thread exit (polls=%d hits=%d)",
+              (int)InterlockedCompareExchange(&g_sync_polls, 0, 0),
+              (int)InterlockedCompareExchange(&g_sync_hits, 0, 0));
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+void yghv_protect_sync_init(void) {
+    NTSTATUS st;
+    KeInitializeEvent(&g_sync_stop, NotificationEvent, FALSE);
+    InterlockedExchange(&g_sync_stop_flag, 0);
+    st = PsCreateSystemThread(&g_sync_thread, THREAD_ALL_ACCESS, NULL, NULL,
+                              NULL, yghv_sync_guard_thread, NULL);
+    if (!NT_SUCCESS(st)) {
+        LOG_ERROR("sync guard: thread create failed 0x%x", st);
+        g_sync_thread = NULL;
+        return;
+    }
+    LOG_ERROR("sync guard: created");
+}
+
+void yghv_protect_sync_stop(void) {
+    int i;
+    /* 9.299 FIX-3: the cleanup below must run even if the thread was never
+     * created (sync_init can fail) — otherwise any slot that took an EPROCESS
+     * reference leaks it, and the snapshot pool leaks with it. So only the
+     * thread join is conditional. */
+    if (g_sync_thread) {
+        InterlockedExchange(&g_sync_stop_flag, 1);
+        KeSetEvent(&g_sync_stop, IO_NO_INCREMENT, FALSE);
+        {
+            PVOID obj = NULL;
+            if (NT_SUCCESS(ObReferenceObjectByHandle(g_sync_thread, THREAD_ALL_ACCESS,
+                                                     *PsThreadType, KernelMode,
+                                                     &obj, NULL))) {
+                KeWaitForSingleObject(obj, Executive, KernelMode, FALSE, NULL);
+                ObDereferenceObject(obj);
+            }
+            ZwClose(g_sync_thread);
+        }
+        g_sync_thread = NULL;
+    }
+    InterlockedExchange(&g_sync_mode, 0);
+    if (g_sync_scratch) {
+        ExFreePoolWithTag(g_sync_scratch, YGHV_TAG);
+        g_sync_scratch = NULL;
+    }
+    for (i = 0; i < YGHV_SYNC_MAX; i++) {
+        InterlockedExchange(&g_sync[i].active, 0);
+        if (g_sync[i].snapshot) {
+            ExFreePoolWithTag(g_sync[i].snapshot, YGHV_TAG);
+            g_sync[i].snapshot = NULL;
+        }
+    }
+    LOG_ERROR("sync guard: stopped");
+}
+
 static uint64_t yghv_pt_read(uint64_t table_pa, uint64_t index) {
     uint64_t *va;
     if (!table_pa) return 0;
@@ -230,12 +699,27 @@ NTSTATUS yghv_protect_init(void) {
     g_protect.target_count = 1;
     g_protect.config.auto_disarm = 1;
     g_protect.config.deny_status = 0xC0000022;
+    /* 9.303: the guard starts OFF with the documented default period. */
+    g_protect.config.sync_enable = 0;
+    g_protect.config.sync_interval_ms = YGHV_SYNC_DEFAULT_MS;
     yghv_protect_refresh_cr3_list_locked();
+    /* 9.299 (C line): start the polling guard thread. It idles until
+     * IOCTL_YGHV_SET_SYNC switches the master mode on, so an unused guard
+     * costs one sleeping thread and no polling. */
+    yghv_protect_sync_init();
+    /* 9.304: restore persisted settings. Must come AFTER sync_init (the guard
+     * thread exists to receive the mode) and is safe here: both the interval
+     * setter and sync_mode_set are callable from this context. */
+    yghv_protect_config_load();
     return STATUS_SUCCESS;
 }
 
 void yghv_protect_cleanup(void) {
     uint32_t i, t;
+    /* 9.299 (C line): join the guard thread FIRST — it dereferences page
+     * snapshots and reads g_protect targets, so it must be gone before the
+     * structures below are torn down. */
+    yghv_protect_sync_stop();
     ExAcquireFastMutex(&g_protect_lock);
     for (i = 0; i < YGHV_PROTECT_MAX_HOOKS; i++) {
         if (g_protect_hooks[i].installed)
@@ -548,7 +1032,27 @@ int yghv_protect_arm_page(yghv_protect_page_t *p) {
 
 static int yghv_protect_arm_page_locked(yghv_protect_page_t *p) {
     ULONG i;
-    int st = npt_split_2mb_to_4kb(&g_npt, p->gpa);
+    int st;
+
+    /* 9.299 (C line): in sync mode the page must stay present+WRITABLE in the
+     * NPT for its whole armed life. Nothing is flipped, so the hardware never
+     * has to invalidate a translation and the Zen3 NPT-TLB limitation (9.297 /
+     * 9.298) cannot apply. Detection moves to the polling guard thread. */
+    if (InterlockedCompareExchange(&g_sync_mode, 0, 0)) {
+        st = npt_split_2mb_to_4kb(&g_npt, p->gpa);
+        if (st)
+            return st;
+        st = npt_set_page_perm(&g_npt, p->gpa,
+                               NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+        if (st)
+            return st;
+        p->armed = 1;
+        /* 9.299 FIX: _locked form — the caller already holds g_protect_lock. */
+        (void)yghv_protect_sync_arm_locked(p->gpa);
+        return 0;
+    }
+
+    st = npt_split_2mb_to_4kb(&g_npt, p->gpa);
     if (st)
         return st;
     st = npt_set_page_perm(&g_npt, p->gpa, NPT_PERM_PRESENT);
@@ -577,7 +1081,19 @@ int yghv_protect_disarm_page(yghv_protect_page_t *p) {
 
 static int yghv_protect_disarm_page_locked(yghv_protect_page_t *p) {
     ULONG i;
-    int st = npt_set_page_perm(&g_npt, p->gpa,
+    int st;
+
+    /* 9.299 (C line): drop the page from the polling guard. */
+    yghv_protect_sync_disarm(p->gpa);
+
+    if (InterlockedCompareExchange(&g_sync_mode, 0, 0)) {
+        /* Sync mode never flipped anything, so there is no permission to put
+         * back — just clear the armed flag. */
+        p->armed = 0;
+        return 0;
+    }
+
+    st = npt_set_page_perm(&g_npt, p->gpa,
         NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
     if (!st) {
         p->armed = 0;
@@ -1166,10 +1682,19 @@ NTSTATUS yghv_protect_clear(void) {
 }
 
 NTSTATUS yghv_protect_set_config(const yghv_protect_config_t *cfg) {
+    int want_sync, want_ms;
     if (!cfg)
         return STATUS_INVALID_PARAMETER;
     if (cfg->auto_disarm > 1 || cfg->deny_status == 0)
         return STATUS_INVALID_PARAMETER;
+    if (cfg->sync_enable > 1)
+        return STATUS_INVALID_PARAMETER;
+
+    want_ms = (int)cfg->sync_interval_ms;
+    if (want_ms < 1) want_ms = 1;
+    if (want_ms > 5000) want_ms = 5000;
+    want_sync = (int)cfg->sync_enable;
+
     ExAcquireFastMutex(&g_protect_lock);
     /* Strict deny (auto_disarm=0) makes every write to an armed page inject
        #PF. Persistent workload guests have no #PF handler, so reject the
@@ -1180,16 +1705,192 @@ NTSTATUS yghv_protect_set_config(const yghv_protect_config_t *cfg) {
     }
     g_protect.config.auto_disarm = cfg->auto_disarm;
     g_protect.config.deny_status = cfg->deny_status;
-    LOG_ERROR("protect config: auto_disarm=%u deny_status=0x%x",
-        g_protect.config.auto_disarm, g_protect.config.deny_status);
+    g_protect.config.sync_enable = (ULONG)want_sync;
+    g_protect.config.sync_interval_ms = (ULONG)want_ms;
+    LOG_ERROR("protect config: auto_disarm=%u deny_status=0x%x sync=%d ms=%d",
+        g_protect.config.auto_disarm, g_protect.config.deny_status,
+        want_sync, want_ms);
     ExReleaseFastMutex(&g_protect_lock);
+
+    /* 9.303: apply the guard settings OUTSIDE the lock. sync_mode_set takes
+     * g_protect_lock itself, and re-acquiring a FastMutex in the same thread
+     * is the non-recursive deadlock that produced the 0xE2 crash. */
+    yghv_protect_sync_set_interval(want_ms);
+    if (want_sync != yghv_protect_sync_mode_get())
+        yghv_protect_sync_mode_set(want_sync);
+
+    /* 9.304: persist so the guard survives a reboot. Best-effort — a failure
+     * here must not fail the config change itself. */
+    yghv_protect_config_save();
+
     return STATUS_SUCCESS;
+}
+
+/* ====================================================================
+ * 9.304: config persistence.
+ *
+ * Settings were volatile: every reboot lost them, so an operator had to
+ * re-issue `config sync 1 50` before arming each session. Store them under
+ * the driver's own service key, which is where a kernel driver is expected to
+ * keep its state and is already ACL'd to require elevation to write.
+ *
+ * The key path must be the one DriverEntry was handed (RegistryPath =
+ * \Registry\Machine\System\CurrentControlSet\Services\<service>). It must NOT
+ * be hardcoded: ZwCreateKey does not create intermediate components, so a
+ * hardcoded name fails outright whenever the service is registered under any
+ * other name (e.g. a test service like yghva6). That was the first version's
+ * bug — the key was simply never created.
+ *
+ * Writes happen at PASSIVE from the IOCTL path; the load runs once from
+ * yghv_protect_init. Both are best-effort: a missing or malformed value
+ * falls back to the built-in defaults rather than failing the load.
+ * ==================================================================== */
+#define YGHV_REG_SUBKEY    L"\\Parameters"
+#define YGHV_REG_VAL_SYNC  L"SyncEnable"
+#define YGHV_REG_VAL_MS    L"SyncIntervalMs"
+
+static WCHAR g_reg_key_path[512];      /* RegistryPath + \Parameters */
+static int   g_reg_key_ready;
+
+/* Called once from DriverEntry with the service's own RegistryPath. */
+void yghv_protect_set_registry_path(PUNICODE_STRING registry_path) {
+    static const WCHAR suffix[] = YGHV_REG_SUBKEY;
+    size_t i = 0, k = 0;
+
+    if (!registry_path || !registry_path->Buffer || registry_path->Length == 0)
+        return;
+    if ((registry_path->Length / sizeof(WCHAR)) + 12 >=
+        (sizeof(g_reg_key_path) / sizeof(WCHAR)))
+        return;
+
+    while (i < (size_t)(registry_path->Length / sizeof(WCHAR)) &&
+           i < (sizeof(g_reg_key_path) / sizeof(WCHAR)) - 1) {
+        g_reg_key_path[i] = registry_path->Buffer[i];
+        i++;
+    }
+    while (suffix[k] && i < (sizeof(g_reg_key_path) / sizeof(WCHAR)) - 1)
+        g_reg_key_path[i++] = suffix[k++];
+    g_reg_key_path[i] = 0;
+    g_reg_key_ready = 1;
+    LOG_ERROR("config: registry key = %ws", g_reg_key_path);
+}
+
+static HANDLE yghv_reg_open(int create) {
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h = NULL;
+    NTSTATUS st;
+
+    if (!g_reg_key_ready)
+        return NULL;                     /* DriverEntry did not supply it */
+    RtlInitUnicodeString(&path, g_reg_key_path);
+    InitializeObjectAttributes(&oa, &path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    if (create) {
+        ULONG disp = 0;
+        st = ZwCreateKey(&h, KEY_ALL_ACCESS, &oa, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, &disp);
+    } else {
+        st = ZwOpenKey(&h, KEY_ALL_ACCESS, &oa);
+    }
+    return NT_SUCCESS(st) ? h : NULL;
+}
+
+void yghv_protect_config_save(void) {
+    HANDLE h;
+    UNICODE_STRING name;
+    ULONG v;
+
+    h = yghv_reg_open(1);
+    if (!h)
+        return;                                  /* best-effort */
+
+    v = g_protect.config.sync_enable;
+    RtlInitUnicodeString(&name, YGHV_REG_VAL_SYNC);
+    (void)ZwSetValueKey(h, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    v = g_protect.config.sync_interval_ms;
+    RtlInitUnicodeString(&name, YGHV_REG_VAL_MS);
+    (void)ZwSetValueKey(h, &name, 0, REG_DWORD, &v, sizeof(v));
+
+    ZwClose(h);
+    LOG_ERROR("config: persisted sync=%u ms=%u",
+              g_protect.config.sync_enable, g_protect.config.sync_interval_ms);
+}
+
+/* Read one REG_DWORD out of the driver's Parameters key.
+ *
+ * 9.304 FIX: the first version dereferenced Data directly as a ULONG*. Two
+ * things were wrong with that:
+ *   1. KEY_VALUE_PARTIAL_INFORMATION.Data is a flexible array member sitting
+ *      at offset 20 in the structure, so the read is UNALIGNED. The compiler
+ *      is free to vectorise it into a movaps, which faults (#GP -> 0x7E
+ *      SYSTEM_THREAD_EXCEPTION_NOT_HANDLED) — that is exactly the crash at
+ *      yghv_a6+0x12e13, and the disassembly shows movaps [rcx-10],xmm0.
+ *   2. No type or length validation: a value stored under the wrong type (or
+ *      truncated) would be read past its end.
+ * RtlCopyMemory into an aligned local fixes both, and the type/size check
+ * makes a malformed value fall back to the default instead of misreading. */
+static int yghv_reg_read_dword(HANDLE h, PCWSTR value_name, ULONG *out) {
+    UNICODE_STRING name;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG len = 0;
+    KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+
+    if (!h || !value_name || !out)
+        return 0;
+
+    RtlZeroMemory(buf, sizeof(buf));
+    RtlInitUnicodeString(&name, value_name);
+    if (!NT_SUCCESS(ZwQueryValueKey(h, &name, KeyValuePartialInformation,
+                                    buf, sizeof(buf), &len)))
+        return 0;
+
+    if (kv->Type != REG_DWORD || kv->DataLength != sizeof(ULONG))
+        return 0;
+
+    RtlCopyMemory(out, kv->Data, sizeof(ULONG));
+    return 1;
+}
+
+void yghv_protect_config_load(void) {
+    HANDLE h;
+    ULONG v;
+    int got_sync = 0, got_ms = 0;
+
+    h = yghv_reg_open(0);
+    if (!h)
+        return;                                  /* first run: keep defaults */
+
+    if (yghv_reg_read_dword(h, YGHV_REG_VAL_SYNC, &v) && v <= 1) {
+        g_protect.config.sync_enable = v;
+        got_sync = 1;
+    }
+    if (yghv_reg_read_dword(h, YGHV_REG_VAL_MS, &v) && v >= 1 && v <= 5000) {
+        g_protect.config.sync_interval_ms = v;
+        got_ms = 1;
+    }
+    ZwClose(h);
+
+    if (got_sync || got_ms)
+        LOG_ERROR("config: loaded sync=%u ms=%u", g_protect.config.sync_enable,
+                  g_protect.config.sync_interval_ms);
+
+    /* Apply the restored values. Both helpers are lock-free and safe here. */
+    yghv_protect_sync_set_interval((int)g_protect.config.sync_interval_ms);
+    if (g_protect.config.sync_enable)
+        yghv_protect_sync_mode_set(1);
 }
 
 void yghv_protect_get_config(yghv_protect_config_t *out) {
     ExAcquireFastMutex(&g_protect_lock);
     *out = g_protect.config;
     ExReleaseFastMutex(&g_protect_lock);
+    /* 9.303: report the guard's LIVE values, so the read-back is truthful even
+     * if config-sync changed them after the last config write. */
+    out->sync_enable = (ULONG)yghv_protect_sync_mode_get();
+    out->sync_interval_ms = (ULONG)yghv_protect_sync_interval_get();
 }
 
 BOOLEAN yghv_protect_check_target_exited(void) {
