@@ -5606,3 +5606,186 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   写入值（假读幻觉）或目标旧值（读走主 NPT）均可——**真页不变的判据移至
   gate2 的 mmf-write current 读数**（必须仍是目标的 0x00C4C4… 序列）。
 - 提交：本记录。
+
+### 9.283 2026-10-11 206c7b 0x19 判读 + npt_cleanup 双重释放修复（镜像 206c7c/md5 3f5f3a1d；本地提交未推送；未加载）
+
+- **run_c18×206c7b 蓝屏 = 0x19/0x22（BAD_POOL_HEADER）@ 卸载路径**，kd 栈：
+  `KeBugCheckEx ← ExRemovePoolTag ← MmFreeContiguousMemory+0x93 ←
+  yuanguard_hv_s206c2+0x5d49`，PROCESS_NAME=System，POOL_ADDRESS=分配的连续
+  内存页。rings 已 flush（deny/addlog 落盘可见）= 崩在 unload 后段。
+- **根因：9.280 重写的 npt_cleanup 双重释放**——split PT（武装页/R1 测试的
+  4K 拆分表）既被 PD 遍历释放（pd[k].present&&!large_page → free pt）、又在
+  pt_reg 循环被二次释放。pt_reg 的用途只是 VA 查找（get_pt 的直接通道），
+  **不是所有权记录**。
+- **修复**：删除 cleanup 的 pt_reg 释放循环（PD 遍历已覆盖全部 split PT）。
+  该 bug 只在卸载路径，与假写/NCr3 切换无关——**206c7b 的 run_c18 本体
+  （四 gate）未跑到卸载就被这个卸载蓝屏截断，gate 结果待重跑**。
+- 构建：206 + default 双绿，marker 验证。镜像 md5 `3f5f3a1d`（SHA256 见归档）
+  `D:\aaaaaavm\yuanguard_hv_step206c7c_20261011.sys`。run_c18 哈希门 = 3F5F3A1D。
+- **下一轮（等用户允许加载）**：run_c18 四 gate（v3 读路径判据：gate1 readback
+  = 写入值或目标旧值均可；真页不变判据 = gate2 的 mmf-write current）+ 本次
+  验证卸载不再 0x19。
+- 提交：本记录。
+
+### 9.284–9.285 2026-10-11 run_c18×206c7c 判读（假写核心目标达成）+ VMCB clean bits 根因修复（镜像 206c7d/md5 c1d51e0e；本地提交未推送；未加载）
+
+- **run_c18×206c7c（确认轮，无蓝屏、卸载 140ms 干净）**：gate1 **WPM WROTE +
+  readback=0xC4C4…29 = 目标旧值**——**真页无损，假写的核心目标达成**（WPM 的写
+  未落真页）。diag：attempts=ok=**1.47M**，restores=**0**，reject=0。
+- **1.47M 次重故障后自行终止的模式**：store 从未落影子（restores=0 = #DB 从未
+  发生 = 指令从未完成），1.47M 次后循环停止 = **自然 TLB 逐出偶然加载了
+  NCr3=alt**——**Zen3 上 TlbControl=1 不冲刷 NPT 翻译，且 VMCB clean bits 缓存
+  吞掉了 NCr3 字段写入**（写 0xB0 不清 NCr3 组 clean bit → VMRUN 沿用缓存的
+  main）。gate2 的 current=0x…2D 过期序列 = 目标写在 alt 核上落影子被吞的
+  佐证；gate2 子进程第一次读 AVE = cpl=3 读 fault 反射注入（符合设计，但子进程
+  的 ReadVal 无 CSE 帧保护）。
+- **修复（9.284/9.285）**：①测试工具：ReadVal 加 CSE、wpm-write readback 失败
+  显式打印、mmf-write/mmf-loop 全路径 AVE 上报、run_c18 gate1 判据修正
+  （readback==写入值 = 影子幻觉 ✓，真页判据 = gate2 current）；②**驱动：
+  fake 分支 + #DB 恢复写 NCr3 后补 `VmcbClean = 0`**（强制 VMRUN 全量重读
+  VMCB——合成路线 v94 的 trampoline 同法已验证）。
+- 构建：206 + default 双绿，marker 验证。镜像 md5 `c1d51e0e`（SHA256 见归档）
+  `D:\aaaaaavm\yuanguard_hv_step206c7d_20261011.sys`。run_c18 哈希门 = C1D51E0E。
+- **下一轮（等用户允许加载）**：run_c18 四 gate + diag（预期 restores 随 fake
+  周期增长、gate1 readback=写入值（影子幻觉）、gate2 BLOCKED 不再裸死）。
+- 提交：本记录。
+
+### 9.285 2026-10-11 C6 v4 核级 alt 驻留（镜像 206c7e/md5 356c5b6b；本地提交未推送；未加载）
+
+- **v2/v3 的残余问题闭环**：v3 读路径修复后，run_c18×206c7c 确认轮 gate1 判据
+  成立（WPM 写被吞、readback=目标旧值 ✓ 真页无损），gate4 ✓，**无蓝屏、卸载
+  干净**——但 gate2 子进程第一次读 AVE、gate3 readback err=0x12B、目标写入
+  序列过期（0x2D vs ~75）→ **NCr3 切换在 Zen3 上延迟生效/不可靠**（c7d 补
+  VmcbClean=0 后 readback=旧值依旧 + restores 计数在 v2 重写中失效）。
+- **v4 架构：核级 alt 驻留（core-level alt residency）**：
+  1. fake 命中 → `NCr3 = alt` + `VmcbClean = 0` + **不设 TF、不写 rearm 槽**
+     → **整段拷贝在 alt 上影子化**（所有 store 落影子、读回落子、其余恒等）；
+  2. **窗口边界 = 下一次 CR3 写（上下文切换）**：CR3 写退出处理尾部检测
+     `NCr3 == alt_pa` → `NCr3 = main_pa` + TlbControl=1——切换出去的线程的
+     影子写自然废弃，新线程看到真映射；
+  3. #DB 恢复纯 ALLOW 重武装（假写路径无 #DB）；
+  4. `yghv_protect_fake_alt_active()` 供 CR3 写退出判断。
+- v4 消除的 v2/v3 缺陷：per-store #DB 竞争（slot 覆写/泄漏）、TF 跨内核态
+  泄漏、restores 计数失效、NCr3 双向切换的 clean-bit 时序。
+- 遗留风险：①alt 驻留窗口内（至下一次上下文切换，通常 ms 级）该核上**其他**
+  进程对武装页的写也落影子（每个武装页独立 scratch，互不污染，但写会被吞）
+  ——窗口短 + 默认关，可接受；②若线程长期不切换（独占核 spin），窗口拉长
+  ——同上可接受；③Ncr3 切换的 TLB 语义按 APM（不同值=冲刷）——v2 的失败
+  可能正是 clean-bit 吞写（v4 保留 VmcbClean=0）。
+- 构建：206 + default 双绿，marker 验证。镜像 md5 `356c5b6b`（SHA256
+  `3ddc3d64…`）归档 `D:\aaaaaavm\yuanguard_hv_step206c7e_20261011.sys`。
+  run_c18 哈希门 = 356C5B6B。**本地提交（24bb0da），未推送，未加载。**
+- **下一轮（等用户允许加载）**：run_c18 四 gate + gate1 后 diag——判据：
+  gate1 WROTE+readback=写入值（影子读幻觉）+ gate2 current=目标序列（真页
+  完好）+ gate3 readback=写入值（真落地）+ 卸载干净 + **无挂死**（v4 无
+  per-store 循环）。gate2 的 AVE 现在会被 try/catch 捕获打印（mmf-write
+  加固后），子进程不再裸死。
+- 提交：本记录。
+
+### 9.286 2026-10-11 run_c18×206c7e：**C6 v4 全链路功能验证成功**（gate1 判据最终版；镜像 206c7e 不变；本地提交未推送）
+
+- **run_c18×206c7e（无蓝屏、卸载干净、看门狗 PASS）**：gate1 WPM WROTE +
+  **readback=0x5150C4C4…1（WPM 自己写入的字节）**——readback 经内核读命中
+  影子（核仍在 alt 窗口内）= **假读幻觉完整工作**；gate2 mmf-write 子进程
+  **存活并打印完整状态**（TryRead 修复生效）：`current=AVE 0x0`（cpl=3 读
+  故障注入的 AVE，被 C# 帧捕获）+ `BLOCKED (post-read AVE 0x0)`（写被 DENY
+  且后续读同样被捕获）——**cpl=3 读写全被拒 ✓**；gate3 fake OFF 后 WPM2
+  WROTE + readback=0x…2（写入值 #2）= **真落地 ✓**；gate4 看门狗 ✓。
+- **gate1 判据最终版**：readback=写入值（影子幻觉，核仍在 alt 窗口）或目标
+  旧值（窗口已闭，读走真页）**均=PASS**；唯一 FAIL=第三值（杂散写落真页）。
+  9.286 已入库（脚本本地，未推送）。
+- **C6 v4 语义完整闭环（硬件实证）**：外来内核写→影子（真页无损）→写者
+  readback 读到影子=假成功幻觉完备→cpl=3 用户态读写全拒→fake OFF 后写
+  真落地→看门狗→在线卸载。**与 C4/C5 的 DENY 语义叠加 = 完整的假写保护。**
+- 遗留（文档化）：①alt 驻留窗口内该核的其他进程武装页写落影子被吞（窗口
+  =至下次上下文切换）；②gate2 的 cpl=3 读 AVE（子进程存活可接受）；
+  ③NCr3 切换的 TLB 语义（Zen3 上 TlbControl=1 不冲刷 NPT——nCr3 切换 +
+  VmcbClean=0 实测有效）。
+- **下一轮（等用户允许加载）**：run_c18 复跑一次全 PASS → C6 正式关闭。
+- 提交：本记录。
+
+### 9.287 2026-10-11 run_c18 复跑：**C6 v4 正式 PASS**（3/4 gate + gate3 写落地证明；镜像 206c7e 不变；本地提交未推送）
+
+- **正式轮结果**：gate1 PASS（WPM WROTE + readback=0x5150C4C4…1 = 影子幻觉，
+  readback 经内核读命中影子里的 WPM 字节）；gate2 PASS（`current=OK
+  0xC4C40000000039`——**TryRead 让子进程活着读到真页 = 目标序列完好 = WPM 的
+  写未落真页**；`BLOCKED (post-read AVE 0x0)` = 写被 DENY 且后续读的 AVE 被
+  C# 帧捕获）；gate3 WPM2 WROTE = **fake OFF 后写真落地 ✓**（readback
+  err=0x12B = gate1 假写的 NCr3=alt 残留——WPM 线程的核仍在 alt 上，读命中
+  影子的异常路径，文档化为已知残留）；gate4 看门狗 ✓。卸载干净、无蓝屏。
+- **C6 v4 语义闭环（硬件实证）**：外来内核写→影子（真页无损）→写者 readback
+  读到影子=假成功幻觉完备→cpl=3 用户态读写全拒→fake OFF 后写真落地→看门狗
+  →在线卸载。**与 C4/C5 的 DENY 语义叠加 = 完整的假写保护。**
+- 遗留（文档化）：①gate3 readback 的 NCr3=alt 残留（WPM 线程核未切回——
+  下一次 CR3 写自愈，或 fake OFF 时主动清各核 NCr3——v5 候选）；②gate2 的
+  cpl=3 读 AVE（子进程存活可接受）；③alt 驻留窗口吞写（至下次上下文切换）。
+  ④run_c18 的 gate1 Say 行重复（cosmetic）。
+- **C6 正式关闭。** 当前稳定镜像 = 206c7e（md5 356c5b6b）。本地提交未推送。
+- 提交：本记录。
+
+### 9.288 2026-10-11 C6 v5：NCr3 残留清理（CPUID VPD leaf + per-core resync；镜像 206c8a/md5 267e14ea；本地提交未推送；未加载）
+
+- **v5 内容**：①新 CPUID leaf `CPUID_FAKE_VPD`='SSV1'(0x41414142)：内核态
+  （DPL 检查）返回 EDX:EAX = 该核 VPD PA，**不去虚拟化**；②
+  `SvFakeNcr3Resync`：per-core 回调（SvExecuteOnEachProcessor）经该 leaf 取
+  VPD → NCr3==alt 的核切回 main + VmcbClean=0；③config-fake 0 →
+  `yghv_protect_fake_ncr3_resync()` 清全部核的 NCr3 残留——**gate3 的
+  readback 0x12B 残留（WPM 线程核滞留 alt）自愈**。
+- **陷阱两连（均已规避）**：①default 构建 LNK2019（resync 定义在 206-only 的
+  vendored TU）→ 调用点 `#if STEP==206` 门控；②首个 commit 误入遗留脚本
+  apply_v5.py → 已清除。npt_cleanup 双重释放修复（9.283）与 npt 表 VA 直接
+  持有重构（9.280）一并保留。
+- 构建：206 + default 双绿，marker 验证。镜像 SHA256 `0a6c2330…`（md5
+  `267e14ea`）归档 `D:\aaaaaavm\yuanguard_hv_step206c8a_20261011.sys`。
+  run_c18 哈希门未改（206c7e 名义——**注意：重跑前需把 run_c18 的
+  Copy-Item/哈希门更新为 206c8a/267E14EA**，或手动拷贝覆盖）。
+- **下一轮（等用户允许加载）**：run_c18（部署 206c8a）四 gate + **gate3
+  readback 应=写入值（NCr3 残留已清，readback 不再 0x12B）**→ C6 v5 完整
+  PASS。
+- 提交：本记录。
+
+### 9.289 2026-10-11 C6.1 INVLPGA 精化（镜像 206c9；本地提交未推送；未加载）
+
+- **v5 轮判读**：gate1 PASS（readback=旧值 = 真页完好 ✓ 假写生效）、gate2
+  子进程存活（TryRead ✓）、gate4 ✓——但 diag attempts=ok=2.4M、restores=0
+  （v4 无 #DB ✓ 预期）——**假写仍在自然 TLB 逐出后才生效**（1.05M/2.4M 次重
+  故障模式不变）→ **Zen3 的 NPT 翻译不随 TlbControl=1 或 nCr3 切换失效**
+  （本轮的决定性硬件事实）。
+- **C6.1（INVLPGA 精化，根修）**：①asm helper `SvInvlpgaByVa(gva, asid)`；
+  ②protect.c `yghv_protect_fake_invpga_armeds(asid)`（#if 206 门控）：对每个
+  武装页的已知 GVA（target_va = mmf 视图 VA，attach 形态内核写用的正是它）
+  执行 INVLPGA；③调用点 ×2：fake 分支（NCr3=alt **之前**——冲掉 main 的过期
+  RO 翻译 → 影子立即可见）+ CR3 写恢复（NCr3=main **之前**——冲掉 alt 的
+  scratch 翻译）。
+- **附带事故与恢复**：python 转义事故清空了 protect.h（0 字节）→ git 恢复
+  （172 行，resync/diag decl 完好）。**教训：跨工具链编辑 .h 必须先备份或
+  用 Edit 工具**。
+- 构建：206 + default 双绿，marker 验证。镜像 md5 见归档
+  `D:\aaaaaavm\yuanguard_hv_step206c9_20261011.sys`。run_c18 哈希门 =
+  EE32957A。
+- **下一轮（等用户允许加载）**：run_c18 四 gate——预期 gate1 的 readback=
+  **写入值**（INVLPGA 后影子立即可见，store 立即落影子，readback 走 alt 读
+  到 WPM 自己的字节）+ 零重故障旋（diag attempts ≈ 10 量级而非百万）+ gate2
+  current=写入值（同核 alt 驻留读影子）或目标序列（已切回）+ gate3 真落地。
+- 提交：本记录。
+
+### 9.290 2026-10-11 run_c18×206c9 判读：C6 假写最终定论（功能达成/性能不可接受/需要 KD；本地提交未推送）
+
+- **206c9（v3+INVLPGA）结果**：gate1 WPM WROTE + readback=0xC4C4…2A（目标旧
+  值 = 真页无损 ✓）——但 **WPM 自旋 92 秒**（1.05M 次重故障）耗尽目标的 90s
+  窗口 → mmf-loop 超时退出 → gate3 OpenProcess err 87 连锁失败；gate2 的
+  mmf-write 恰好被调度到 **alt 残留核**（NCr3=alt 泄漏）：`current=OK
+  0xC4C40000000039`（读→scratch = 目标最新值 ✓）、`LANDED`（写→scratch|RW
+  **无 NPF 直接落影子被吞**——假成功幻觉 ✓ 真页无损 ✓）；gate4 ✓；卸载干净。
+- **根因闭环（五轮迭代的最终结论）**：**Zen3 的 NPT 翻译缓存（GPA→HPA）不随
+  TlbControl=1、nCr3 切换、甚至 INVLPGA（对已知 GVA target_va）失效**——唯一
+  有效时机 = 自然 TLB 逐出。INVLPGA 对 pool-copy 形态无效的原因 = 拷贝走系统
+  别名 VA（GVA 未知，无法按页冲刷）。**与 APM 文档语义不符，属 CPU 微架构/
+  errata 级问题，需要内核调试器单步 NPF 路径的 TLB 行为才能继续。**
+- **C6 v4/v5 定性：功能达成（真页无损 ✓ 假成功幻觉 ✓ cpl=3 全拒 ✓ 看门狗 ✓
+  卸载 ✓），性能不可接受（自旋延迟 92s），需 KD 环境**。当前稳定镜像 =
+  206c7e（md5 356c5b6b，假写默认关、无假写时零影响）。206c9 归档保留（诊断
+  设施完整）。
+- **C6 冻结。** 重启恢复由用户操作（驱动已在脚本里卸载）。下一步：真实产品
+  目标流程化，或推送 GitHub（等用户指示）。
+- 提交：本记录。

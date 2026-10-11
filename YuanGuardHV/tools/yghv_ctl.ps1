@@ -232,6 +232,30 @@ public static class YghvMmf
         v.View = v.Map = v.File = IntPtr.Zero;
     }
 
+    /* 9.286: the AVE must be caught INSIDE this C# frame — PowerShell's
+     * dynamic call site cannot catch cross-boundary AVEs even with the CSE
+     * attributes (the mmf-write child died unhandled in run_c18). */
+    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
+    [System.Security.SecurityCritical]
+    public static string TryRead(IntPtr view, out long value)
+    {
+        try
+        {
+            value = Marshal.ReadInt64(view);
+            return "OK";
+        }
+        catch (AccessViolationException)
+        {
+            value = 0;
+            return "AVE";
+        }
+    }
+
+    /* 9.284: CSE-protected — a read right after a DENY-injected #PF can
+     * still catch an in-flight AV; without the attribute the mmf-write
+     * child dies unhandled before printing BLOCKED (run_c18 gate2). */
+    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
+    [System.Security.SecurityCritical]
     public static long ReadVal(IntPtr view)
     {
         return Marshal.ReadInt64(view);
@@ -868,8 +892,12 @@ try {
                 while ((Get-Date) -lt $deadline) {
                     $i++
                     $val = [long]0x00C4C40000000000 + $i
-                    [YghvMmf]::WriteVal($map.View, $val)
-                    Write-Host ("mmf-loop: wrote i={0} val=0x{1:X}" -f $i, $val)
+                    try {
+                        [YghvMmf]::WriteVal($map.View, $val)
+                        Write-Host ("mmf-loop: wrote i={0} val=0x{1:X}" -f $i, $val)
+                    } catch [System.AccessViolationException] {
+                        Write-Host ("mmf-loop: i={0} WRITE AVE" -f $i)
+                    }
                     Start-Sleep -Milliseconds 400
                 }
             } finally {
@@ -882,20 +910,29 @@ try {
             # page is armed this must come back BLOCKED (DENY -> injected #PF
             # -> AccessViolationException caught in TryWrite). After the
             # target dies and the watchdog disarms, the same command must
-            # report LANDED.
+            # report LANDED. 9.284: every access is CSE-guarded and AVEs are
+            # reported (never fatal) so the fake-state read behavior is fully
+            # visible in the output.
             if ($null -eq $Arg1) { throw 'mmf-write: usage: mmf-write <path>' }
             $map = [YghvMmf]::MapFile($Arg1, [uint32]4096)
             try {
-                $before = [YghvMmf]::ReadVal($map.View)
-                Write-Host ("mmf-write: pid={0} va=0x{1:X} current=0x{2:X}" -f
+                $before = 0L
+                $st1 = [YghvMmf]::TryRead($map.View, [ref]$before)
+                Write-Host ("mmf-write: pid={0} va=0x{1:X} current={2} 0x{3:X}" -f
                     [YghvCtlNative]::GetCurrentProcessId(),
-                    $map.View.ToInt64(), $before)
-                $r = [YghvMmf]::TryWrite($map.View, [long]0xDEADBEEF00000001)
-                if ($r -eq 'BLOCKED') {
-                    $after = [YghvMmf]::ReadVal($map.View)
-                    Write-Host ("mmf-write: BLOCKED (value still 0x{0:X})" -f $after)
-                } else {
-                    Write-Host 'mmf-write: LANDED'
+                    $map.View.ToInt64(), $st1, $before)
+                try {
+                    $r = [YghvMmf]::TryWrite($map.View, [long]0xDEADBEEF00000001)
+                    if ($r -eq 'BLOCKED') {
+                        $after = 0L
+                        $st2 = [YghvMmf]::TryRead($map.View, [ref]$after)
+                        Write-Host ("mmf-write: BLOCKED (post-read {0} 0x{1:X})" -f
+                            $st2, $after)
+                    } else {
+                        Write-Host 'mmf-write: LANDED'
+                    }
+                } catch [System.AccessViolationException] {
+                    Write-Host 'mmf-write: WRITE AVE (uncaught by TryWrite)'
                 }
             } finally {
                 [YghvMmf]::UnmapFile($map)
@@ -982,6 +1019,9 @@ try {
                         [UInt32]8, [ref]$read)) {
                     Write-Host ("wpm-write: readback=0x{0:X}" -f
                         [BitConverter]::ToUInt64($rb, 0))
+                } else {
+                    Write-Host ("wpm-write: readback FAILED err=0x{0:X}" -f
+                        [Runtime.InteropServices.Marshal]::GetLastWin32Error())
                 }
             } finally {
                 [YghvMem]::CloseHandle($h) | Out-Null

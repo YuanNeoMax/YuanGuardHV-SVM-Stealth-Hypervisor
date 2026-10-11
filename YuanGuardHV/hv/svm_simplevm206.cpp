@@ -47,6 +47,9 @@ int yghv_protect_arm_page_bare(UINT64 gpa);
 void *yghv_protect_find_page_bare(UINT64 gpa);
 int yghv_protect_fake_bare(UINT64 gpa, UINT64 *rearm_out);
 void yghv_protect_fake_restore(UINT64 gpa);
+void yghv_protect_fake_invpga_armeds(UINT32 asid);
+LONG yghv_protect_fake_alt_active(void);   /* 9.289 C6.1 */
+void SvInvlpgaByVa(UINT64 gva, UINT32 asid);         // asm helper
 UINT64 yghv_protect_fake_alt_pa(void);
 UINT64 yghv_protect_fake_main_pa(void);
 void yghv_protect_reopen_page_bare(UINT64 gpa);
@@ -397,6 +400,9 @@ typedef struct _GUEST_CONTEXT
 // SimpleSVM specific constants.
 //
 #define CPUID_UNLOAD_SIMPLE_SVM     0x41414141
+// 9.288 (C6 v5): returns EDX:EAX = the per-core VPD physical address WITHOUT
+// de-virtualizing (kernel-mode only; used by the fake-write NCr3 resync).
+#define CPUID_FAKE_VPD              0x41414142
 #define CPUID_HV_MAX                CPUID_HV_INTERFACE
 
 /*!
@@ -662,6 +668,24 @@ SvHandleCpuid (
         //
         registers[0] = '0#vH';  // Hv#0
         registers[1] = registers[2] = registers[3] = 0;
+        break;
+    case CPUID_FAKE_VPD:
+        //
+        // 9.288 (C6 v5): return EDX:EAX = this core's VPD PA without
+        // de-virtualizing. Kernel mode only (the fake-write resync runs at
+        // APC_LEVEL from yghv's control plane).
+        //
+        if (subLeaf == CPUID_FAKE_VPD)
+        {
+            attribute.AsUInt16 = VpData->GuestVmcb.StateSaveArea.SsAttrib;
+            if (attribute.Fields.Dpl == DPL_SYSTEM)
+            {
+                PHYSICAL_ADDRESS vpdPa;
+                vpdPa = MmGetPhysicalAddress(VpData);
+                registers[3] = static_cast<int>(vpdPa.HighPart);
+                registers[0] = static_cast<int>(vpdPa.LowPart);
+            }
+        }
         break;
     case CPUID_UNLOAD_SIMPLE_SVM:
         if (subLeaf == CPUID_UNLOAD_SIMPLE_SVM)
@@ -1279,18 +1303,36 @@ SvHandleVmExit (
                 }
 
                 if (vr == 1 /* YGHV_NPF_ALLOW */ ||
-                    vr == 3 /* YGHV_NPF_FAKE: shadow remap done, TF +
-                    rearm|1 -> #DB restores the saved entry */)
+                    vr == 3 /* YGHV_NPF_FAKE (C6 v4): the cpp switches this
+                    core's NCr3 to the alt NPT below and the WHOLE copy runs
+                    shadowed until the next CR3 write (context switch) */)
                 {
                     VpData->GuestVmcb.ControlArea.TlbControl = 1;
                     if (vr == 3 /* YGHV_NPF_FAKE */) {
-                        /* C6 v2: switch this core's NCr3 to the alt NPT —
-                         * a DIFFERENT nCr3 value architecturally flushes the
-                         * NPT TLB, so the scratch mapping is visible and the
-                         * store lands in the page's shadow buffer. */
+                        /* C6 v4: switch this core's NCr3 to the alt NPT — a
+                         * DIFFERENT nCr3 value architecturally flushes the
+                         * NPT TLB, so the armed page's scratch mapping is
+                         * visible and the copy's stores land in the shadow.
+                         * 9.285: VmcbClean=0 forces the CPU to reload the
+                         * field (the bare write was cache-swallowed). */
+                        /* 9.289 (C6.1): INVLPGA the armed pages' known
+                         * GVAs first -- Zen3 does not flush NPT translations
+                         * on TlbControl or nCr3 change, so the stale
+                         * gpa->real translation would keep the store
+                         * spinning until a natural TLB eviction. */
+                        yghv_protect_fake_invpga_armeds(
+                            VpData->GuestVmcb.ControlArea.GuestAsid);
                         UINT64 altPa = yghv_protect_fake_alt_pa();
-                        if (altPa)
+                        if (altPa) {
                             VpData->GuestVmcb.ControlArea.NCr3 = altPa;
+                            VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                        }
+                        /* 9.285 (C6 v4): NO TF — the window closes at the
+                         * next CR3 write (context switch), not per store;
+                         * the whole copy runs shadowed on alt. */
+                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
+                        g_S206LastProtectHit = gpa;
+                        break;
                     }
                     VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
                     // 9.254: KEEP the saved RIP. For an NPF exit the trapped
@@ -1495,6 +1537,21 @@ SvHandleVmExit (
                    protection-verdict's current-CR3 slot */
                 VpData->GuestVmcb.StateSaveArea.Cr3 = newCr;
                 VpData->HostStackLayout.Padding1 = newCr;
+                /* 9.289 (C6 v4): a context switch ends the fake window --
+                 * if this core is on the alt NPT, switch back to main. The
+                 * switched-out thread's shadow writes are simply discarded,
+                 * and the incoming thread sees the real mappings. */
+                if (yghv_protect_fake_alt_active() &&
+                    VpData->GuestVmcb.ControlArea.NCr3 ==
+                        yghv_protect_fake_alt_pa()) {
+                    /* 9.289 (C6.1): drop the alt's stale scratch
+                     * translations for the armed pages before switching. */
+                    yghv_protect_fake_invpga_armeds(
+                        VpData->GuestVmcb.ControlArea.GuestAsid);
+                    VpData->GuestVmcb.ControlArea.NCr3 =
+                        yghv_protect_fake_main_pa();
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                }
             } else if (crIdx == 4) {
                 /* CR4 write: update VMCB state (VMRUN loads it). Native TLB
                    flush semantics are replaced by TlbControl=1 below. */
@@ -1542,9 +1599,11 @@ SvHandleVmExit (
                  * saved real NPT entry instead of plain re-arm. */
                 if (slot & 1ULL) {
                     /* C6 v2: switch NCr3 back to main (different value =
-                     * architectural NPT TLB flush) before resuming. */
+                     * architectural NPT TLB flush) before resuming.
+                     * 9.285: VmcbClean=0 (see the FAKE branch). */
                     VpData->GuestVmcb.ControlArea.NCr3 =
                         yghv_protect_fake_main_pa();
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
                     VpData->GuestVmcb.ControlArea.TlbControl = 1;
                     yghv_protect_fake_restore(slot & ~1ULL);
                 } else {
@@ -2204,6 +2263,51 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 _IRQL_requires_min_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 _Check_return_
+/* 9.288 (C6 v5): per-core NCr3 residue clear — runs on each core via
+ * SvExecuteOnEachProcessor at the config-fake disable time. The core's VPD
+ * is obtained via the CPUID_FAKE_VPD leaf (no de-virtualization). */
+static
+NTSTATUS
+SvFakeNcr3Resync (
+    _In_opt_ PVOID Context
+    )
+{
+    int registers[4];   // EAX, EBX, ECX, and EDX
+    UINT64 high, low;
+    PVIRTUAL_PROCESSOR_DATA vpData;
+
+    UNREFERENCED_PARAMETER(Context);
+
+    __cpuidex(registers, CPUID_FAKE_VPD, CPUID_FAKE_VPD);
+    if (registers[2] != '1VSS')
+    {
+        goto Exit;
+    }
+    high = registers[3];
+    low = registers[0] & MAXUINT32;
+    vpData = reinterpret_cast<PVIRTUAL_PROCESSOR_DATA>(high << 32 | low);
+    if (vpData->GuestVmcb.ControlArea.NCr3 ==
+        yghv_protect_fake_alt_pa())
+    {
+        vpData->GuestVmcb.ControlArea.NCr3 =
+            yghv_protect_fake_main_pa();
+        vpData->GuestVmcb.ControlArea.VmcbClean = 0;
+    }
+Exit:
+    return STATUS_SUCCESS;
+}
+
+extern "C"
+VOID
+yghv_protect_fake_ncr3_resync (
+    VOID
+    )
+{
+    NT_VERIFY(NT_SUCCESS(SvExecuteOnEachProcessor(SvFakeNcr3Resync,
+                                                  nullptr,
+                                                  nullptr)));
+}
+
 static
 NTSTATUS
 SvDevirtualizeProcessor (
