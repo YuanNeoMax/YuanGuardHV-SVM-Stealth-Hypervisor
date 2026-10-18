@@ -262,3 +262,313 @@ MmInitializeMdl(假VA) → 手工填PFN → MmMapLockedPagesSpecifyCache
 2. **MDL 的 `map` 与 `unmap` 必须成对**；需要长期映射时用 `MmMapLockedPagesWithReservedMapping`（不是 SpecifyCache）
 3. **永远不要手工改写 PTE** —— PFN 引用计数由内存管理器拥有
 4. 崩溃码 `0x1A` + `P1=0x1240` = **PFN 数据库损坏**（比访问违规更严重，有数据损坏风险）
+---
+
+## 十四、NPT 表项的 flags 必须完整（第九次教训：0x0A / IRQL_NOT_LESS_OR_EQUAL）
+
+**事故**：`npt-remap` 实验导致 `0x0A`（P1=页对齐用户地址，P2=IRQL 2）。
+
+**根因**：`npt_map_page(m, g, spa, flags)` 内部：
+```c
+pt[p0].all = (spa & ~0xFFF) | (flags & 0xFFF) | (flags & (1ULL<<63));
+```
+**不在 `flags` 里的位全部被丢弃。** 传 `NPT_PERM_PRESENT | NPT_PERM_WRITABLE`
+（0x3）会丢掉 bit2(user) 和 bit5(accessed) → NPT 层触发 #NPF →
+岛内 handler 用 `MmGetVirtualForPhysical`（对用户页返回野指针）→ 0x0A。
+
+**正确**：用 `NPT_4K_PAGE_FLAGS`（0x27 = present|writable|user|accessed），
+与 `npt_split_2mb_to_4kb` 内部的 `common` 掩码同理。
+
+**规则**：
+1. 调用任何 `npt_map_page` 前，确认 flags 含完整属性集，**不要只传权限位**
+2. `npt_get_pt` / `npt_get_pd` 用 `MmGetVirtualForPhysical`，实质 **PASSIVE-only**
+   → 加 `KeAreAllApcsDisabled()` 检查
+3. **`0x0A` 的 P2 直接就是 IRQL**，不需要 kd 分析
+4. **kd 在本机不可用**（两次事故：管道损坏、挂起）→ 只用 dump 参数 + 代码审查
+---
+
+## 十五、★ kd 用**本地符号**完全可用（第十次教训：误判导致 2 次无谓崩溃）
+
+**误判**：以为 kd 在这台机器上不可用（两次挂起后放弃）。
+**真相**：挂起的是**符号服务器联网**，不是 kd。
+
+```bash
+# 可用（本地 38 个内核符号，90 秒内稳定返回）
+kd -z <dmp> -y C:\symbols -c "k; q"        # 栈回溯
+kd -z <dmp> -y C:\symbols -c "r; q"        # 寄存器
+kd -z <dmp> -y C:\symbols;C:\ -c "u yghv_g16+0x19d17; q"   # 反汇编
+kd -z <dmp> -y C:\symbols -c "dt nt!_CONTEXT 0xffffab8c...; q"   # 异常上下文
+
+# 会挂起（符号服务器超时）
+kd -z <dmp> -y "srv*C:\symbols*https://msdl.microsoft.com/download/symbols" -c "!analyze -v; q"
+```
+
+**关键技巧**：
+1. **`-y C:\symbols`**（本地）而不是 `srv*...`
+2. **短命令**：`k` / `r` / `u` / `dt`，不要 `!analyze -v`
+3. **超时保护**：`Start-Job` + `Wait-Job -Timeout 90`
+4. **反汇编自己的驱动**：把镜像放回 `C:\<svcname>.sys`，
+   然后 `-y C:\symbols;C:\` + `u <drvname>+0x<RVA>`
+5. **拿异常时的寄存器**：0x3B 的 P3 是 CONTEXT 地址，
+   `dt nt!_CONTEXT <P3>` 能看到故障现场的 Rcx/Rdx/R11 等
+
+**代价**：这个误判让我白崩了 2 次（9.311 之后纯靠猜）。
+
+**规则**：崩溃后**第一件事**是用本地符号 kd 取证，
+不要猜，也不要因为一次工具失败就放弃工具。
+---
+
+## 十六、★ direct map **不覆盖全部物理内存**（第十一次教训）
+
+**Phase 6（9.310）曾断言"直接映射路径打通"。这个结论只在低地址成立。**
+
+```
+kd 证据（2026-10-17 22:59, 0x50 PAGE_FAULT_IN_NONPAGED_AREA）
+  base = 0xFFFFF77FFA8A1000   （由 KUSER_SHARED_DATA VA-PA 推出）
+  P1   = 0xFFFFF783504B8000 = base + 0x355C17000   (13.34 GB)
+  yghv_pa_write+0x6A -> memcpy+0x17
+```
+
+| PA 范围 | direct map 可用 |
+|---|---|
+| 低地址（如 KUSER_SHARED_DATA 87 MB） | ✅ 9.310 验证通过 |
+| 13+ GB | ❌ 0x50 |
+
+**原因**：Windows x64 的 direct map 不保证覆盖 `[0, RAM_SIZE)` 全区间，
+中间存在未映射/MMIO 区域。
+
+**规则**：
+1. **不要用 direct map 写任意 PA** —— 只对**已知在低地址**的帧可用
+2. 写 PA 用 **MDL 路径**（`MmMapLockedPagesSpecifyCache`），Phase 2-7 全验证
+3. 若要用 direct map，必须先做**范围检查**（但我们没有可靠的上界）
+4. **Phase 6 的岛内读也应视为"仅低地址可用"**
+
+**为什么 MDL 更可靠**：MDL 让内存管理器按 PFN 建映射，
+不依赖 direct map 的覆盖范围。
+
+---
+
+## 十七、★ 五次崩溃后仍未解决的问题（Tier 4.4）
+
+**现象**：目标页在进程正常运行时是可写的私有页；bp 撤销其 NPT 写权限后，
+无论走 MDL 还是 direct map，写同一物理帧都失败（0x3B / 0x50 各一次以上）。
+
+**四个假设全部证伪**（每个一次崩溃）：
+1. `GuestPaOfGhcb` 未设 → 设了还崩
+2. Engine A 走 guest NPT → 拒绝非 PTE 还崩
+3. `npt_set_page_perm` 打到 2MB PDE → 先 split 还崩
+4. 假 VA 的 MDL 不可写 → 换 direct map 崩得不一样
+
+**未建模的交互**：NPT 权限撤销 ↔ 宿主对该帧的写能力。
+
+**结论**：在建立这个模型之前，**不要重新启用 Tier 4.4**。
+试错的代价是每次一个重启。
+---
+
+## 十八、★ 分阶段返回码：一次运行定位失败原因（第十二次教训）
+
+**问题**：`bp_add` 返回 0，但不知道是哪个守卫拒绝。只能靠猜 → 每次猜错崩一次。
+
+**做法**：让失败路径返回**不同的负值**，每个值对应一个守卫：
+
+```c
+if (KeAreAllApcsDisabled())              return -1;  /* IRQL */
+if (yghv_mem_engine_get() != PTE)        return -2;  /* engine */
+if (!yghv_protect_npt_split_4k(page))    return -3;  /* split */
+if (!yghv_protect_npt_set_perm(page,..)) return -4;  /* perm */
+/* table full */                          return -5;
+```
+
+IOCTL 层用 `out[0] = (UINT64)(INT64)ok;` 原样传出，PS 层写成 switch 打印。
+
+**效果**：第一次运行就打印出
+`mem-bp: add FAILED (stage -2: engine is not PTE)`，
+直接指向 bug，而不是靠又崩一次来缩小范围。
+
+**规则**：**任何有多重前置检查的操作，失败时必须报告"哪一步"**，
+不要只返回 bool。诊断成本 >> 代码成本。
+
+---
+
+## 十九、★ 引擎选择被每次读写重置（9.326，潜伏极久的 bug）
+
+```c
+/* control_device.c，注释写得很清楚： */
+/* "Engine 0 means use the current selection — do NOT overwrite it with AUTO,
+ *  or a mem-engine <sel> set earlier would be undone by the very next
+ *  read/write." */
+if (req_engine <= YGHV_ENGINE_PTE_SELFMAP)        /* ← 0 也满足！ */
+    yghv_mem_engine_set((yghv_engine_t)req_engine);
+```
+
+`req_engine` 默认 0，`0 <= 3` 恒真 → **每次 mem-read/write 都 set(AUTO)**，
+把先前 `mem-engine pte` 的选择清掉。
+
+**潜伏原因**：所有旧测试都在**每次 write 前重新设一次引擎**，
+所以从未暴露。只有"设一次 → 中间夹一次读 → 再检查选择"的路径才会踩到。
+
+**修复**：`if (req_engine != YGHV_ENGINE_AUTO && req_engine <= SELFMAP)`
+
+**教训**：**注释和代码不一致时，信注释的意图，检查代码的条件**。
+这个 bug 的注释完全正确，代码却与它相反，而注释被写在那里恰恰说明
+作者知道这个陷阱 —— 只是条件写错了。
+---
+
+## 二十、★★ OS-as-guest 决定了"什么能隐藏"（第十三次崩溃的教训）
+
+**这是本项目最重要的一条结构约束，它决定了一整类设计的可行性。**
+
+```asm
+; 第 13 次崩溃（0x3B）
+yghv_guard_find+0x15:  cmp qword ptr [g_guard...], rcx   ; 读自己的数组 -> 崩
+```
+
+`arm_core` 隐藏了 frame-table 所页，而 `.bss` 把两者放同一页：
+```
+g_frame  RVA 0x34A40  page 0x34000
+g_guard  RVA 0x34FE0  page 0x34000
+```
+
+**机制**：
+> 本 build 是 OS-as-guest。只有 VMRUN 循环内和 VMEXIT 处理器里跑 **HOST 模式**
+> （不查 NPT）。普通驱动线程（IOCTL、系统 worker）跑 **GUEST 模式**，
+> 指针解引用走 guest VA → 页表 → GPA → NPT → SPA。
+>
+> **隐藏一个页 = 从 NPT 摘掉它 => 隐藏驱动自己在 guest 模式要读的页 = 把驱动自己摘掉。**
+
+**可隐藏 vs 不可隐藏**：
+
+| 对象 | 谁能访问 | 能否隐藏 |
+|---|---|---|
+| VMCB / host stack / MSRPM / IOPM | 只 host 模式的 VMEXIT | ✅ 能（main.c 已在做） |
+| NPT 表自身 | host 模式（用记录的直接 VA） | ✅ 能 |
+| **bp / frame / view 表** | **IOCTL 用普通 C 读写** | ❌ **不能** |
+| 断点目标帧、外来进程页 | guest | ✅ 能 |
+
+**规则**：**隐藏前先问"这个页是谁在读"。如果读它的是 guest 模式的驱动代码，
+隐藏它就是隐藏自己。这类对象只能做检测（哈希），不能做隐藏。**
+
+---
+
+## 二十一、★ 地址类型与边界：五个崩溃同一类根因
+
+第 13/14 次崩溃 + 三次哈希误报，**全部是 VA/PA 或边界没想清楚**：
+
+| 错误 | 后果 |
+|---|---|
+| 把物理地址传给要 VA 的 `mem-write` | `0x1A`（MM 试图让 bogus VA 常驻） |
+| 把 VA 传给要 PA 的 `hash_region` | hash 一个随机帧 → 未篡改却报 changed |
+| 从页中偏移起 hash `0x1000` 字节 | 越过页边界，hash 到相邻无关全局 |
+| hash 整页 | 把 `g_guard` 自己算进去，它边跑边变 |
+
+**根治方法是消掉整类自由度，而不是逐个打补丁：**
+
+```c
+/* 对我们已持有地址的对象 —— 直接在 VA 上读精确字节 */
+int yghv_guard_add_va(const void *va, uint32_t len, const char *tag, int hide);
+```
+
+读 VA 上的 `len` 字节：不需要 VA→PA、不需要页内偏移推理、不会读到相邻对象。
+
+**`yghv_pa_read` 保留给没有 VA 的帧**（断点目标、外来进程的页）。
+
+**规则**：**每个接收地址的函数都要在签名/注释里写清楚它要的是 VA 还是 PA。**
+本项目的 `mem-write` 要 VA，`pa-io` 要 PA —— 用错一个是蓝屏。
+---
+
+## 二十二、★ 岛内 IRQL 契约：为什么"返回 0"可能是最坏的返回值
+
+**第 15 次崩溃的直接机制，以及它后来又抓到的两个同类缺陷。**
+
+### 症状与机制
+
+```c
+int yghv_protect_npt_remap_flags(...) {
+    if (KeAreAllApcsDisabled()) return 0;   /* PASSIVE 门槛 */
+    ...
+}
+```
+
+NPF/VMEXIT 处理器运行在 **DISPATCH_LEVEL + GIF=0** —— **那正是"APC 全关"**。
+
+于是从岛内调用它：**每一次都返回 0**。
+
+**为什么这是最坏的失败模式：**
+
+> 函数在孤立情况下是**正确的**，返回值是**貌似合理的**。
+> 调用方无法区分「因为上下文不对而拒绝」和「无事可做」。
+> 于是：页没被恢复、诱饵没被装上、落下不可解的访问违例 → `0x3B` → 重启。
+> 而**没有一行日志，没有一次报错**。
+
+### 三个因此被发现的缺陷
+
+| 缺陷 | 潜伏期 | 症状 |
+|---|---|---|
+| guard ALLOW 用 `remap_flags` | 本次 | `0x3B` 崩溃（第 15 次） |
+| `yghv_bp_rearm_bare` 自身带门槛 | **4.4 起** | 断点页从不重装，只是"不再命中" |
+| #DB 重隐藏用 `remap_flags` | 本次 | 页从不重新隐藏，无任何症状 |
+
+**第二个最值得注意**：函数叫 `_bare`，被岛内调用，身体却写 `if (KeAreAllApcsDisabled()) return 0;`。**名字说是岛内安全，身体拒绝在岛内运行。**
+
+### 规则
+
+1. **带 `KeAreAllApcsDisabled()` 门槛的函数 = PASSIVE-only，岛内绝不可调用。**
+   岛内需要时写一个 `*_bare` 版本（只做 NPT 算术 / 纯内存操作）。
+2. **`*_bare` 命名是承诺**：名字带 `_bare` 的函数体内不得出现任何 IRQL 门槛。
+3. **新加岛内入口必须登记进 `tests/irql_contract_check.ps1` 的 `$islandEntries`**，
+   否则检查会漏（这是已知缺口）。
+4. **每个接收地址的函数都要在签名/注释里写清要 VA 还是 PA。**
+
+### 检查
+
+`tests/irql_contract_check.ps1`（规则 3 / 3b / 4）与 `tests/page_layout_check.ps1`。
+
+**规则 4 是支点**：找不到某个已登记岛内入口的函数体 → 直接 FAIL。
+**一个看不见代码的检查，它的 PASS 是谎言。**
+---
+
+## 二十三、★ 把"必须记得"变成"不可能忘"
+
+**用户指出的两个手工一致性问题，和修法。**
+
+### 问题一：五处独立 hide，可能只做一半
+
+```c
+// 重构前：两条语句，新增点可以只做前一半
+g_guard[x].hidden = 1;
+g_guard[x].hide_mode = YGHV_HIDE_UNMAP;
+```
+
+**这就是 9.350 hang 的结构性原因** —— `#DB` 重隐藏设了标志却用了错的机制。
+
+```c
+// 重构后：唯一入口，mode 是必填参数，两半不可分离
+int yghv_guard_do_hide(int slot, uint64_t gpa, int mode);
+```
+
+**度量**：隐藏位置 5 → 1；裸 `.hidden` 赋值 5 → 0。
+
+### 问题二：岛内入口清单手工维护
+
+清单漏登记 = 检查静默失察。
+
+**修法**：从**命名约定**自动推导。代码库已有约定：岛内安全函数一律带 `_bare`
+（"无 IRQL 门槛"正是这个名字为真的原因）。
+
+```
+重构前：14 条手工
+重构后：10 条自动推导 + 7 条显式（VMEXIT 调度器 + 谓词，命名天然无 _bare）
+```
+
+**负向验证**：注入一个**全新的** `yghv_guard_newthing_bare` 并让它带 PASSIVE 门槛
+→ 检查**自动抓到**，无需任何人登记。
+
+**这就是"忘记登记"这个失效模式被消除的证据。**
+
+### 通用规则
+
+1. **需要人在每个新位置重复遵守的规则，不是机制，是愿望。**
+   修法是让位置数变成 1，或从已有命名/结构自动推导。
+2. **每个新加的检查规则必须做负向测试** —— 注入它要抓的 bug，必须报 FAIL。
+   注入它要防的失明，必须报 BLIND。
+3. **结构化重构后必须做运行时验证** —— 证明行为不变，而不是假设。

@@ -49,6 +49,34 @@ public class YghvCtl {
     /* Phase 2b (2026-10-11): self-built physical mapping window
        (mem-selfmap); declared for IOCTL parity. */
     private static final int FN_SELFMAP = 0x81A;
+    /* Phase 7 (2026-10-11): guard cooperation (mem-coop). */
+    private static final int FN_MEM_COOP = 0x81B;
+    /* Phase 4b (2026-10-11): reverse scan (mem-scan-rev). */
+    private static final int FN_MEM_SCAN_REV = 0x81C;
+    /* Phase 6 (2026-10-11): island direct-map access (mem-island). */
+    private static final int FN_ISLAND = 0x81D;
+    /* Tier 4 prerequisite (2026-10-11): NPT remap experiment. */
+    private static final int FN_NPT_REMAP = 0x81E;
+    /* Tier 4.1/4.3 (2026-10-11): split view + aliasing. */
+    private static final int FN_VIEW = 0x81F;
+    /* Tier 4.6 (2026-10-17): NPF watchpoints. */
+    private static final int FN_WATCH = 0x820;
+    /* Tier 4.2 (2026-10-17): O(1) snapshot/rollback. */
+    private static final int FN_TIME = 0x821;
+    /* Tier 4.7 (2026-10-17): cache behaviour control. */
+    private static final int FN_CACHE = 0x822;
+    /* Tier 4.4 (2026-10-17): instruction-level breakpoints. */
+    private static final int FN_BP = 0x823;
+    /* Tier 4.5 (2026-10-17): frame ownership takeover. */
+    private static final int FN_FRAME = 0x824;
+    /* Tier 7.2/7.7 (2026-10-18): graceful degradation counters. */
+    private static final int FN_FAIL = 0x825;
+    /* Tier 7.1/7.3 (2026-10-18): self-hiding + integrity self-check. */
+    private static final int FN_GUARD = 0x826;
+    /* 9.338: direct physical-frame access. */
+    private static final int FN_PA = 0x827;
+    /* Tier 7.4/7.5/7.6: exit timing, escape attempts, attack surface. */
+    private static final int FN_SENTRY = 0x828;
 
     private static native long openHandle();
     private static native void closeHandle(long handle);

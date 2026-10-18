@@ -6,6 +6,18 @@
 #include "mem_engine.h"   /* Phase 3: dual-engine typed access */
 #include "mem_pa.h"       /* Phase 2: physical frame primitives */
 #include "mem_selfmap.h"  /* Phase 2b: self-built mapping window */
+#include "mem_coop.h"     /* Phase 7: guard cooperation */
+#include "mem_island.h"   /* Phase 6: island (direct-map) access */
+#include "mem_view.h"     /* Tier 4.1/4.3: split view + aliasing */
+#include "mem_watch.h"    /* Tier 4.6: NPF watchpoints */
+#include "mem_time.h"     /* Tier 4.2: O(1) snapshot/rollback */
+#include "mem_cache.h"    /* Tier 4.7: cache behaviour control */
+#include "mem_bp.h"       /* Tier 4.4: instruction-level access control */
+#include "mem_frame.h"    /* Tier 4.5: frame ownership takeover */
+#include "yghv_fail.h"     /* Tier 7.2/7.7: graceful degradation */
+#include "yghv_crypto.h"   /* 9.342: SHA-256 */
+#include "yghv_guard.h"    /* Tier 7.1/7.3: self-hiding + integrity */
+#include "yghv_sentry.h"   /* Tier 7.4/7.5/7.6: timing/escape/surface */
 #include "debug.h"
 
 NTKERNELAPI PEPROCESS IoGetRequestorProcess(PIRP Irp);
@@ -561,7 +573,15 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * it with AUTO, or a mem-engine <sel> set earlier in the session
              * would be undone by the very next read/write. Only an explicit
              * 1/2/3 in the request overrides for this call. */
-            if (req_engine <= YGHV_ENGINE_PTE_SELFMAP)
+            /* 9.326 FIX: the condition used to be `req_engine <= SELFMAP`,
+             * which is true for 0 as well — so every read and write carrying
+             * the default (0) called set(AUTO) and silently undid an earlier
+             * `mem-engine pte`. That is why bp_add saw a non-PTE engine right
+             * after the user selected one: a single baseline read reset it.
+             * AUTO must mean "keep what is selected", exactly as the comment
+             * above says. */
+            if (req_engine != YGHV_ENGINE_AUTO &&
+                req_engine <= YGHV_ENGINE_PTE_SELFMAP)
                 yghv_mem_engine_set((yghv_engine_t)req_engine);
 
             if (is_read) {
@@ -781,6 +801,843 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             }
             if (op == 2) {
                 yghv_selfmap_stats_reset();
+                status = STATUS_SUCCESS;
+                break;
+            }
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_CACHE: {
+        /* Tier 4.7: cache behaviour control.
+         * Zero-length input = diagnostics.
+         * 32-byte input {ULONG op, pad, ULONG_PTR a, b, c}:
+         *   op 0 = set(gpa, mode)    op 1 = set_alt(gpa, mode)
+         *   op 2 = reset(gpa) */
+        if (in_len == 0 && out_len >= 6 * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_cache_stats_t cs;
+            yghv_cache_stats_get(&cs);
+            out[0] = 1;
+            out[1] = 0;
+            out[2] = cs.tracked;
+            out[3] = cs.sets;
+            out[4] = cs.resets;
+            out[5] = cs.failures;
+            info = 6 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            ULONG_PTR a = (ULONG_PTR)in[1];
+            ULONG_PTR b = (ULONG_PTR)in[2];
+            int ok = 0;
+
+            switch (op) {
+            case 0: ok = yghv_cache_set((uint64_t)a, (uint32_t)b); break;
+            case 1: ok = yghv_cache_set_alt((uint64_t)a, (uint32_t)b); break;
+            case 2: ok = yghv_cache_reset((uint64_t)a); break;
+            case 3: {
+                /* 9.329: read the NPT entry back and report the real bits.
+                 * "The call returned success" is not evidence that PWT/PCD
+                 * landed in the table — that was the only proof Tier 4.7 had. */
+                int pwt = 0, pcd = 0;
+                uint64_t raw = 0;
+                ok = yghv_cache_verify((uint64_t)a, &pwt, &pcd, &raw);
+                out[0] = (UINT64)(ok ? 1 : 0);
+                out[1] = (UINT64)pwt;
+                out[2] = (UINT64)pcd;
+                out[3] = raw;
+                info = 32;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            default: ok = 0; break;
+            }
+            if (op != 3) {
+                out[0] = (UINT64)(ok ? 1 : 0);
+                info = 8;
+            }
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_SENTRY: {
+        /* Tier 7.4/7.5/7.6: what is being attempted against us, how slow our
+         * exits are, and what we currently expose. */
+        UINT64 *out = (UINT64 *)buf;
+        ULONG op = 0;
+        if (in_len >= 32)
+            op = (ULONG)((UINT64 *)buf)[0];
+
+        if (op == 1) {
+            yghv_sentry_surface_entry_t se[YGHV_SENTRY_MAX_SURFACE];
+            uint32_t n, i;
+            n = yghv_sentry_surface_list(se, YGHV_SENTRY_MAX_SURFACE);
+            out[0] = n;
+            for (i = 0; i < n && (1 + (i + 1) * 3) <= (out_len / sizeof(UINT64)); i++) {
+                UINT64 *e = &out[1 + i * 3];
+                RtlCopyMemory(&e[0], se[i].name, 16);
+                e[2] = (se[i].is_ioctl ? 1ULL : 0ULL) | ((UINT64)se[i].count << 8);
+            }
+            info = (ULONG)(8 + (SIZE_T)n * 3 * sizeof(UINT64));
+            if (info > out_len)
+                info = out_len;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (op == 2) {
+            yghv_sentry_reset();
+            out[0] = 1;
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (out_len >= YGHV_SENTRY_OUT_QWORDS * sizeof(UINT64)) {
+            yghv_sentry_escape_stats_t es;
+            yghv_sentry_timing_t tt;
+            int i;
+            yghv_sentry_escape_stats_get(&es);
+            yghv_sentry_timing_get(&tt);
+            for (i = 0; i < 6; i++)
+                out[i] = es.escapes[i];
+            out[6] = es.escapes_total;
+            out[7] = es.last_kind;
+            out[8] = es.last_detail;
+            out[9] = es.last_a;
+            out[10] = es.last_b;
+            out[11] = tt.exits;
+            out[12] = tt.worst_cycles;
+            out[13] = tt.total_cycles;
+            info = YGHV_SENTRY_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_BUFFER_TOO_SMALL;
+        break;
+    }
+    case IOCTL_YGHV_PA: {
+        /* 9.338: physical frame read/write. PASSIVE (pa_write uses an MDL). */
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            uint64_t pa = (uint64_t)in[1];
+
+            if (op == 0) {
+                uint32_t len = (uint32_t)in[2];
+                uint32_t off = (uint32_t)in[3];
+                uint32_t want;
+                if (len == 0 || len > 256)
+                    len = 256;
+                want = len;
+                if ((SIZE_T)(8 + want) > out_len)
+                    want = (uint32_t)(out_len - 8);
+                if (yghv_pa_read(pa + off, (void *)(out + 1), want)) {
+                    out[0] = (UINT64)want;
+                    info = (ULONG)(8 + want);
+                    status = STATUS_SUCCESS;
+                } else {
+                    out[0] = 0;
+                    info = 8;
+                    status = STATUS_UNSUCCESSFUL;
+                }
+                break;
+            }
+            if (op == 1) {
+                uint64_t v = (uint64_t)in[2];
+                out[0] = (UINT64)(yghv_pa_write(pa, &v, sizeof(v)) ? 1 : 0);
+                info = 8;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            if (op == 2) {
+                uint32_t len = (uint32_t)in[2];
+                if (len > 0 && len <= 4096 && in_len >= (ULONG)(24 + len)) {
+                    out[0] = (UINT64)(yghv_pa_write(pa, (uint8_t *)&in[3], len) ? 1 : 0);
+                } else {
+                    out[0] = 0;
+                }
+                info = 8;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            out[0] = 0;
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_GUARD: {
+        /* Tier 7.1/7.3: which pages are hidden from the guest, and whether
+         * any of them changed since they were armed. */
+        if (in_len == 0 && out_len >= 8 * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_guard_stats_t gs;
+            yghv_guard_stats_get(&gs);
+            out[0] = gs.guarded;
+            out[1] = gs.hidden;
+            out[2] = gs.verified;
+            out[3] = gs.changed;
+            out[4] = gs.probes;
+            out[5] = gs.hide_fail;
+            out[6] = gs.hash_fail;
+            /* 9.343: the reserved slot carries the SHA-256 self-test outcome.
+             * A hash that is silently wrong makes every "unchanged" answer a
+             * lie, so a reader can check it here instead of assuming it. */
+            out[7] = (UINT64)yghv_crypto_selftest_cached();
+            info = 8 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            ULONG_PTR a = (ULONG_PTR)in[1];
+            ULONG_PTR b = (ULONG_PTR)in[2];
+            ULONG_PTR c = (ULONG_PTR)in[3];
+
+            switch (op) {
+            case 0: {
+                char tag[YGHV_GUARD_TAG_LEN];
+                int i;
+                for (i = 0; i < YGHV_GUARD_TAG_LEN - 1; i++) {
+                    char ch = (char)((in_len >= 64 && (ULONG)(4 + i/8) < (in_len/8))
+                                     ? ((char *)&in[4 + i/8])[i % 8] : 0);
+                    tag[i] = ch;
+                    if (!ch) break;
+                }
+                tag[YGHV_GUARD_TAG_LEN - 1] = 0;
+                out[0] = (UINT64)(INT64)yghv_guard_add((uint64_t)a, tag,
+                                                       (int)b, (int)c);
+                info = 8;
+                break;
+            }
+            case 1:
+                out[0] = (UINT64)(yghv_guard_remove((uint64_t)a) ? 1 : 0);
+                info = 8;
+                break;
+            case 2:
+                out[0] = (UINT64)yghv_guard_verify_all();
+                info = 8;
+                break;
+            case 3: {
+                yghv_guard_info_t gi[8];
+                uint32_t n, i;
+                n = yghv_guard_list(gi, 8);
+                out[0] = (UINT64)n;
+                /* 9.342: 10 qwords per entry — gpa, checks, changes, hidden,
+                 * armed, hash_off|hash_len, digest[4], tag[2]. */
+                for (i = 0; i < n && (1 + (i + 1) * 10) <= (out_len / sizeof(UINT64)); i++) {
+                    UINT64 *e = &out[1 + i * 10];
+                    e[0] = gi[i].gpa;
+                    e[1] = gi[i].checks;
+                    e[2] = gi[i].changes;
+                    e[3] = gi[i].hidden;
+                    e[4] = ((UINT64)gi[i].hash_off << 32) | (UINT64)gi[i].hash_len;
+                    RtlCopyMemory(&e[5], gi[i].digest, 32);
+                    RtlCopyMemory(&e[9], gi[i].tag, 8);
+                }
+                info = (ULONG)(8 + (SIZE_T)n * 10 * sizeof(UINT64));
+                break;
+            }
+            case 4:
+                out[0] = (UINT64)yghv_guard_arm_core();
+                info = 8;
+                break;
+            case 5: {
+                /* 9.343 #3: pages in [a, a+b) with NO guard entry. A change to
+                 * one of those is invisible, so "we watch everything we care
+                 * about" becomes a measured statement. */
+                uint32_t n;
+                n = yghv_guard_uncovered((uint64_t)a, (uint32_t)b,
+                                         (uint64_t *)&out[1],
+                                         (out_len > 8)
+                                             ? (uint32_t)((out_len - 8) / sizeof(UINT64))
+                                             : 0);
+                out[0] = (UINT64)n;
+                info = (ULONG)(8 + (SIZE_T)((n + 1) > ((out_len - 8) / sizeof(UINT64))
+                                            ? ((out_len - 8) / sizeof(UINT64))
+                                            : (n + 1)) * sizeof(UINT64));
+                if (info > out_len)
+                    info = out_len;
+                break;
+            }
+            case 6: {
+                /* 9.343 #1: hide the Tier-4 tables for real, now that our own
+                 * access is served by the RIP-whitelist ALLOW loop. */
+                uint32_t hid = 0;
+                hid = yghv_guard_hide_core();
+                out[0] = (UINT64)hid;
+                info = 8;
+                break;
+            }
+            default:
+                out[0] = 0;
+                info = 8;
+                break;
+            }
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_FAIL: {
+        /* Tier 7.2/7.7: how many abnormal conditions we survived vs. died on. */
+        if (out_len >= 8 * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_fail_stats_t fs;
+            yghv_fail_stats_get(&fs);
+            out[0] = fs.total;
+            out[1] = fs.degraded;
+            out[2] = fs.fatal;
+            out[3] = fs.last_reason;
+            out[4] = fs.last_a;
+            out[5] = fs.last_b;
+            out[6] = fs.last_c;
+            out[7] = 0;
+            info = 8 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+    case IOCTL_YGHV_FRAME: {
+        /* Tier 4.5: frame ownership takeover (retained copy survives release). */
+        if (in_len == 0 && out_len >= 8 * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_frame_stats_t fs;
+            yghv_frame_stats_get(&fs);
+            out[0] = 1;
+            out[1] = 0;
+            out[2] = fs.active;
+            out[3] = fs.reserved;
+            out[4] = fs.released;
+            out[5] = fs.bytes;
+            out[6] = fs.failures;
+            out[7] = 0;
+            info = 8 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            ULONG_PTR a = (ULONG_PTR)in[1];
+            ULONG_PTR b = (ULONG_PTR)in[2];
+            int rc = 0;
+
+            switch (op) {
+            case 0:
+                rc = yghv_frame_reserve((uint64_t)a, (uint32_t)b);
+                out[0] = (UINT64)(INT64)rc;   /* slot, or -1 */
+                info = 8;
+                break;
+            case 1:
+                rc = yghv_frame_release((int)a);
+                out[0] = (UINT64)(rc ? 1 : 0);
+                info = 8;
+                break;
+            case 2: {
+                /* read(slot, off) — the payload goes into out[1..], with the
+                 * byte count in out[0]. Works after the owner is gone. */
+                uint32_t want = (uint32_t)((out_len - 8) / 1);
+                uint32_t got;
+                if (want > 4096)
+                    want = 4096;
+                got = yghv_frame_read((int)a, (void *)(out + 1), want,
+                                      (uint32_t)b);
+                out[0] = (UINT64)got;
+                info = (ULONG)(8 + got);
+                break;
+            }
+            case 3: {
+                yghv_frame_info_t fi[8];
+                uint32_t n, i;
+                n = yghv_frame_list(fi, 8);
+                out[0] = (UINT64)n;
+                for (i = 0; i < n && (i + 1) * 4 + 1 <= (out_len / sizeof(UINT64)); i++) {
+                    out[1 + i*4 + 0] = fi[i].gpa;
+                    out[1 + i*4 + 1] = fi[i].seq;
+                    out[1 + i*4 + 2] = fi[i].len;
+                    out[1 + i*4 + 3] = fi[i].captured;
+                }
+                info = (ULONG)(8 + (SIZE_T)n * 4 * sizeof(UINT64));
+                break;
+            }
+            default:
+                out[0] = 0;
+                info = 8;
+                break;
+            }
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_BP: {
+
+        /* Tier 4.4: instruction-level access control.
+         * Zero-length input = diagnostics.
+         * 32-byte input {ULONG op, pad, ULONG_PTR a(gpa), b(rip), c(kinds)}:
+         *   op 0 = add   op 1 = remove   op 2 = drain(a = max qwords) */
+        if (in_len == 0 && out_len >= 10 * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_bp_stats_t bs;
+            yghv_bp_stats_get(&bs);
+            out[0] = 1;
+            out[1] = 0;
+            out[2] = bs.count;
+            out[3] = bs.hits;
+            out[4] = bs.recorded;
+            out[5] = bs.refusals;
+            out[6] = bs.npf;      /* 9.327: mode breakdown */
+            out[7] = bs.int3;
+            out[8] = bs.dr;
+            out[9] = bs.missed;
+            /* 9.327: what the driver last received in bp_add_ex — compared
+             * against the PowerShell-side print to catch offset mistakes. */
+            out[10] = g_dbg_args[0];
+            out[11] = g_dbg_args[1];
+            out[12] = g_dbg_args[2];
+            out[13] = g_dbg_args[3];
+            info = 14 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            ULONG_PTR a = (ULONG_PTR)in[1];
+            ULONG_PTR b = (ULONG_PTR)in[2];
+            ULONG_PTR c = (ULONG_PTR)in[3];
+            int ok = 0;
+
+            switch (op) {
+            case 0:
+                /* 9.327: pass the stage code through (a negative value names
+                 * the guard that refused). PowerShell prints it.
+                 * `mode` 0 means NPF, the previously-implied default; a
+                 * 48-byte request additionally carries (va, mode). */
+                {
+                    uint32_t mode = (in_len >= 48) ? (uint32_t)in[5] : 0;
+                    if (mode == 0)
+                        mode = YGHV_BP_MODE_NPF;
+                    ok = yghv_bp_add_ex((uint64_t)a,
+                                        (in_len >= 48) ? (uint64_t)in[4] : 0,
+                                        (uint64_t)b, (uint32_t)c, mode);
+                }
+                out[0] = (UINT64)(INT64)ok;
+                info = 8;
+                break;
+            case 1:
+                ok = yghv_bp_remove((uint64_t)a, (uint64_t)b);
+                out[0] = (UINT64)(ok ? 1 : 0);
+                info = 8;
+                break;
+            case 3:
+                /* 9.327: clear every breakpoint of one mode (a = mode, 0 = all).
+                 * Returns how many were removed. */
+                {
+                    int ncleared = yghv_bp_clear_mode((uint32_t)a);
+                    out[0] = (UINT64)(ncleared > 0 ? (UINT64)ncleared : 0);
+                }
+                info = 8;
+                break;
+            case 2: {
+                uint32_t maxq, got;
+                uint64_t *tmp;
+                if (out_len < 8) {
+                    ok = 0;
+                    break;
+                }
+                maxq = (uint32_t)((out_len - 8) / sizeof(UINT64));
+                if (a && a < maxq)
+                    maxq = (uint32_t)a;
+                if (maxq == 0)
+                    maxq = 1;
+                tmp = (uint64_t *)ExAllocatePoolWithTag(
+                    NonPagedPoolNx, (SIZE_T)maxq * sizeof(uint64_t), 'BPDR');
+                if (tmp) {
+                    got = yghv_bp_drain(tmp, maxq);
+                    out[0] = (UINT64)got;
+                    if (got)
+                        RtlCopyMemory(out + 1, tmp, (SIZE_T)got * sizeof(UINT64));
+                    info = (ULONG)(8 + (SIZE_T)got * sizeof(UINT64));
+                    ExFreePoolWithTag(tmp, 'BPDR');
+                } else {
+                    out[0] = 0;
+                    info = 8;
+                }
+                ok = 1;
+                break;
+            }
+            default:
+                out[0] = 0;
+                info = 8;
+                break;
+            }
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_WATCH: {
+
+        /* Tier 4.6: NPF watchpoints. op 2 drains the event ring into the
+         * output buffer (header: [0]=count, [1]=dropped). */
+        if (in_len == 0 && out_len >= 6 * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_watch_stats_t ws;
+            yghv_watch_stats_get(&ws);
+            out[0] = ws.pages;
+            out[1] = ws.total_hits;
+            out[2] = ws.recorded;
+            out[3] = ws.dropped;
+            out[4] = ws.seq;
+            out[5] = 0;
+            info = 6 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            ULONG_PTR a = (ULONG_PTR)in[1];
+            ULONG_PTR b = (ULONG_PTR)in[2];
+            int ok = 0;
+
+            switch (op) {
+            case 0: ok = yghv_watch_add((uint64_t)a, (uint32_t)b); break;
+            case 1: ok = yghv_watch_remove((uint64_t)a); break;
+            case 2: {
+                uint32_t maxev, got;
+                yghv_watch_event_t *ev;
+                if (out_len <= YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64)) {
+                    ok = 0;
+                    break;
+                }
+                maxev = (uint32_t)((out_len - YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64)) /
+                                   (4 * sizeof(UINT64)));
+                if (a && a < maxev)
+                    maxev = (uint32_t)a;
+                ev = (yghv_watch_event_t *)ExAllocatePoolWithTag(
+                    NonPagedPoolNx, (SIZE_T)maxev * sizeof(*ev), 'WCHG');
+                if (ev) {
+                    got = yghv_watch_drain(ev, maxev);
+                    out[0] = (UINT64)got;
+                    out[1] = 0;
+                    if (got) {
+                        UINT64 *dst = out + YGHV_WATCH_OUT_HDR_QWORDS;
+                        uint32_t i;
+                        for (i = 0; i < got; i++) {
+                            dst[i*4+0] = ev[i].cr3;
+                            dst[i*4+1] = ev[i].rip;
+                            dst[i*4+2] = ev[i].gpa;
+                            dst[i*4+3] = (UINT64)ev[i].kind |
+                                         ((UINT64)ev[i].cpl << 8);
+                        }
+                        info = (ULONG)(YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64) +
+                                       (SIZE_T)got * 4 * sizeof(UINT64));
+                    } else {
+                        info = YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64);
+                    }
+                    ExFreePoolWithTag(ev, 'WCHG');
+                    status = STATUS_SUCCESS;
+                    break;
+                }
+                ok = 0;
+                break;
+            }
+            case 3: yghv_watch_stats_reset(); ok = 1; break;
+            default: ok = 0; break;
+            }
+            if (op != 2) {
+                out[0] = (UINT64)(ok ? 1 : 0);
+                info = 8;
+            }
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_TIME: {
+        /* Tier 4.2: O(1) snapshot / rollback.
+         * Zero-length input = diagnostics (same convention as the others). */
+        if (in_len == 0 && out_len >= YGHV_TIME_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_time_stats_t ts;
+            yghv_time_stats_get(&ts);
+            out[0] = 1;
+            out[1] = 0;
+            out[2] = ts.pages;
+            out[3] = ts.snapshots;
+            out[4] = ts.switches;
+            out[5] = ts.failures;
+            info = YGHV_TIME_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = (ULONG)in[0];
+            ULONG_PTR a = (ULONG_PTR)in[1];
+            ULONG_PTR b = (ULONG_PTR)in[2];
+            int ok = 0;
+            int cur = -1;
+
+            switch (op) {
+            case 0: ok = yghv_time_track((uint64_t)a); break;
+            case 1: ok = yghv_time_untrack((uint64_t)a); break;
+            case 2: cur = yghv_time_snapshot((uint64_t)a); ok = (cur >= 0); break;
+            case 3: ok = yghv_time_goto((uint64_t)a, (uint32_t)b); break;
+            case 4: cur = yghv_time_current((uint64_t)a); ok = (cur >= 0); break;
+            default: ok = 0; break;
+            }
+            {
+                yghv_time_stats_t ts;
+                yghv_time_stats_get(&ts);
+                out[0] = (UINT64)(ok ? 1 : 0);
+                out[1] = (UINT64)cur;
+                out[2] = ts.pages;
+                out[3] = ts.snapshots;
+                out[4] = ts.switches;
+                out[5] = ts.failures;
+            }
+            info = YGHV_TIME_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_VIEW: {
+
+        /* Tier 4.1/4.3: split-view + cross-process aliasing.
+         * Every op is PASSIVE (they call npt remap, which needs it). */
+        if (in_len == 0 && out_len >= YGHV_VIEW_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_view_stats_t vs;
+            yghv_view_stats_get(&vs);
+            out[0] = (UINT64)(yghv_view_ready() ? 1 : 0);
+            out[1] = yghv_view_main_pa();
+            out[2] = yghv_view_alt_pa();
+            out[3] = vs.pages;
+            out[4] = vs.observers;
+            out[5] = vs.switches_to_alt;
+            out[6] = vs.switches_to_main;
+            out[7] = vs.failures;
+            info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= sizeof(yghv_ioctl_view_t)) {
+            yghv_ioctl_view_t *req = (yghv_ioctl_view_t *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG op = req->op;
+            ULONG_PTR a = req->a, b = req->b, c = req->c;
+            int ok = 0;
+
+            switch (op) {
+            case 0: ok = yghv_view_init(); break;
+            case 1: yghv_view_stop(); ok = 1; break;
+            case 2: ok = yghv_view_add((uint64_t)a, (uint64_t)b, (uint64_t)c); break;
+            case 3: ok = yghv_view_remove((uint64_t)a); break;
+            case 4: ok = yghv_view_add_observer((uint64_t)a); break;
+            case 5: ok = yghv_view_remove_observer((uint64_t)a); break;
+            case 6: out[0] = yghv_view_pick_ncr3((uint64_t)a); ok = 1; break;
+            default: ok = 0; break;
+            }
+            if (op != 6)
+                out[0] = (UINT64)(ok ? 1 : 0);
+            info = 8 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_NPT_REMAP: {
+        /* Tier 4 prerequisite: rewrite one NPT entry to a different frame.
+         *
+         * Safe by construction: an NPT entry is hardware metadata owned by
+         * this driver (the tables come from npt_alloc_table), not a guest
+         * PTE — so this does NOT touch the PFN reference counts that 9.307
+         * corrupted. The open question is only whether the CPU observes the
+         * change, which is the TLB problem 9.297/9.298 measured for
+         * permission flips. */
+        if (in_len >= sizeof(yghv_ioctl_npt_remap_t) &&
+            out_len >= 3 * sizeof(UINT64)) {
+            yghv_ioctl_npt_remap_t *req = (yghv_ioctl_npt_remap_t *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG_PTR gpa = req->gpa;
+            ULONG_PTR spa = req->spa;
+            ULONG mode = req->mode;
+            uint64_t prev = 0;
+            int ok;
+
+            ok = yghv_protect_npt_remap((uint64_t)gpa, (uint64_t)spa,
+                                        (mode == 1) ? 1 : 0, &prev);
+            out[0] = (UINT64)(ok ? 1 : 0);
+            out[1] = prev;
+            out[2] = (UINT64)spa;
+            info = 3 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_BUFFER_TOO_SMALL;
+        break;
+    }
+    case IOCTL_YGHV_ISLAND: {
+        /* Phase 6 (2026-10-11): island-context access via the direct map.
+         *   in_len == 0                        -> 8 qwords of diagnostics
+         *   in_len >= 32 {va_a,pa_a,va_b,pa_b} -> discover + validate base
+         *   in_len >= 16 {pa,len}              -> island read probe */
+        if (in_len == 0 && out_len >= YGHV_ISLAND_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_island_stats_t is;
+            yghv_island_stats_get(&is);
+            out[0] = (UINT64)(yghv_island_ready() ? 1 : 0);
+            out[1] = is.base;
+            out[2] = is.reads;
+            out[3] = is.writes;
+            out[4] = is.refusals;
+            out[5] = is.probes;
+            out[6] = 0;
+            out[7] = 0;
+            info = YGHV_ISLAND_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= 4 * sizeof(UINT64)) {
+            UINT64 *in = (UINT64 *)buf;
+            int ok = yghv_island_init(in[0], in[1], in[2], in[3]);
+            info = 0;
+            status = ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            break;
+        }
+        if (in_len >= 2 * sizeof(UINT64) && out_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 pa = in[0];
+            UINT64 len = in[1];
+            UINT64 *out = (UINT64 *)buf;
+            UCHAR tmp[32];
+            SIZE_T n = (SIZE_T)(len > sizeof(tmp) ? sizeof(tmp) : len);
+            int ok;
+            if (n == 0)
+                n = 8;
+            ok = yghv_island_read(pa, tmp, n);
+            out[0] = (UINT64)(ok ? 1 : 0);
+            out[1] = (UINT64)n;
+            if (ok)
+                RtlCopyMemory((UCHAR *)buf + 16, tmp, n);
+            info = (ULONG)(16 + (ok ? n : 0));
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_MEM_SCAN_REV: {
+        /* Phase 4b (2026-10-11): reverse scan — every VA mapping a frame. */
+        if (in_len >= sizeof(yghv_ioctl_scan_rev_t) &&
+            out_len >= YGHV_SCAN_REV_OUT_HDR_QWORDS * sizeof(UINT64)) {
+            yghv_ioctl_scan_rev_t *req = (yghv_ioctl_scan_rev_t *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG  req_pid = req->pid;
+            ULONG  req_max = req->max_results;
+            ULONG_PTR req_pa = req->target_pa;
+            ULONG_PTR req_s = req->range_start;
+            ULONG_PTR req_e = req->range_end;
+            PEPROCESS proc = NULL;
+            NTSTATUS lst;
+            uint32_t max_va, found;
+            uint64_t *hits;
+            uint64_t visited = 0;
+
+            max_va = (ULONG)((out_len - YGHV_SCAN_REV_OUT_HDR_QWORDS * sizeof(UINT64)) /
+                             sizeof(UINT64));
+            if (req_max && req_max < max_va)
+                max_va = req_max;
+            if (max_va == 0) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+
+            lst = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)req_pid, &proc);
+            if (!NT_SUCCESS(lst) || !proc) {
+                out[0] = 0; out[1] = 0; out[2] = 0;
+                info = YGHV_SCAN_REV_OUT_HDR_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            hits = (uint64_t *)ExAllocatePoolWithTag(
+                NonPagedPoolNx, (SIZE_T)max_va * sizeof(uint64_t), 'TSRV');
+            if (hits) {
+                found = yghv_mem_scan_reverse(proc, (uint64_t)req_pa,
+                                              (uint64_t)req_s, (uint64_t)req_e,
+                                              hits, max_va, &visited);
+                out[0] = 1;
+                out[1] = (UINT64)found;
+                out[2] = visited;
+                if (found)
+                    RtlCopyMemory(out + YGHV_SCAN_REV_OUT_HDR_QWORDS, hits,
+                                  (SIZE_T)found * sizeof(uint64_t));
+                info = (ULONG)(YGHV_SCAN_REV_OUT_HDR_QWORDS * sizeof(UINT64) +
+                               (SIZE_T)found * sizeof(uint64_t));
+                ExFreePoolWithTag(hits, 'TSRV');
+            } else {
+                out[0] = 0; out[1] = 0; out[2] = 0;
+                info = YGHV_SCAN_REV_OUT_HDR_QWORDS * sizeof(UINT64);
+            }
+            ObDereferenceObject(proc);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_BUFFER_TOO_SMALL;
+        break;
+    }
+    case IOCTL_YGHV_MEM_COOP: {
+        /* Phase 7 (2026-10-11): guard cooperation diagnostics.
+         *   in_len == 0            -> read 5 qwords
+         *   in_len >= 4 {ULONG op} -> 2 = reset stats */
+        if (in_len == 0 && out_len >= YGHV_COOP_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_coop_stats_t cs;
+            yghv_coop_stats_get(&cs);
+            out[0] = cs.notifies;
+            out[1] = cs.guarded_hits;
+            out[2] = cs.unguarded;
+            out[3] = cs.rollbacks_avoided;
+            out[4] = 0;
+            info = YGHV_COOP_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (in_len >= sizeof(ULONG)) {
+            ULONG op = *(ULONG *)buf;
+            if (op == 2) {
+                yghv_coop_stats_reset();
                 status = STATUS_SUCCESS;
                 break;
             }

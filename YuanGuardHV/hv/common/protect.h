@@ -172,6 +172,27 @@ void yghv_protect_config_save(void);
 void yghv_protect_config_load(void);
 int  yghv_protect_sync_arm(uint64_t gpa);
 void yghv_protect_sync_disarm(uint64_t gpa);
+int  yghv_protect_sync_resnapshot(uint64_t gpa);   /* Phase 7: cooperative write */
+int  yghv_protect_sync_is_guarded(uint64_t gpa);   /* Phase 7: guard query */
+/* Tier 4 prerequisite: remap one GPA to a different SPA (returns 1 on ok). */
+/* NPT table bases (0 when the table is not built). Used by the split-view
+   module to program VMCB ControlArea.NCr3. */
+UINT64 yghv_protect_fake_main_pa(void);
+/* Tier 4.6: change one page's NPT permission (PASSIVE only). */
+int yghv_protect_npt_split_4k(uint64_t gpa);
+/* 9.329: read one NPT leaf entry back (verifies a change landed). */
+int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry);
+/* 9.330: remap with caller-supplied NPT flags (cache attributes). */
+int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt, uint64_t flags);
+/* 9.336 (Tier 7.1): remove one page from the guest identity map. */
+int yghv_protect_npt_unmap_page(uint64_t gpa);
+int yghv_protect_npt_set_perm(uint64_t gpa, uint64_t perm);
+/* Tier 4.4: re-arm an instruction-level breakpoint page (PASSIVE). */
+int yghv_bp_rearm_bare(uint64_t gpa);
+UINT64 yghv_protect_fake_alt_pa(void);
+
+int  yghv_protect_npt_remap(uint64_t gpa, uint64_t spa, int use_alt,
+                            uint64_t *prev_spa);
 void yghv_protect_sync_init(void);
 void yghv_protect_sync_stop(void);
 uint64_t yghv_protect_control_walk_gpa(void);

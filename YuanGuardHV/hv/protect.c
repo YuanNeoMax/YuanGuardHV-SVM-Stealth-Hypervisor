@@ -166,6 +166,8 @@ void SvInvlpgaByVa(UINT64 gva, UINT32 asid);   /* 9.289: asm, 206-only */
  * (above it) needs to register pages with it. */
 int  yghv_protect_sync_arm(uint64_t gpa);
 void yghv_protect_sync_disarm(uint64_t gpa);
+int  yghv_protect_sync_resnapshot(uint64_t gpa);   /* Phase 7 */
+int  yghv_protect_sync_is_guarded(uint64_t gpa);   /* Phase 7 */
 static int yghv_protect_sync_arm_locked(uint64_t gpa);   /* caller holds lock */
 
 /* 9.297 (A'): runtime TLB-flush strategy for the fake-write path.
@@ -266,6 +268,7 @@ static volatile LONG g_sync_mode;             /* 0 = off, 1 = on */
 static volatile LONG g_sync_polls;
 static volatile LONG g_sync_hits;
 static volatile LONG g_sync_refused;   /* 9.302: arm refused (slot table full) */
+static volatile LONG64 g_sync_resnaps; /* Phase 7: cooperative re-snapshots */
 static volatile LONG64 g_sync_cpu_100ns; /* 9.304: cumulative poll CPU time */
 static volatile LONG g_sync_ms = YGHV_SYNC_DEFAULT_MS;
 static HANDLE g_sync_thread;
@@ -512,6 +515,66 @@ void yghv_protect_sync_disarm(uint64_t gpa) {
             
         }
     }
+}
+
+/*
+ * Phase 7 (2026-10-11): cooperative write support.
+ *
+ * The guard restores a page whenever its content drifts from the snapshot.
+ * A write from Engine B lands on the PHYSICAL FRAME, so the poll sees drift
+ * and undoes it — meaning an ordinary write to a guarded page does not
+ * stick. That is the intended behaviour against a host-side writer, but it
+ * also blocks US.
+ *
+ * This entry point lets our own writer say "this change is deliberate": the
+ * snapshot is retaken (making the new content the baseline) so the poll has
+ * nothing to restore. Protection stays armed.
+ *
+ * Returns 1 if the gpa is guarded and the snapshot was refreshed, 0 if the
+ * page is not guarded (the caller should just write normally).
+ *
+ * Call it BEFORE the write: retaking afterwards would read the page twice
+ * and could race the poll.
+ */
+int yghv_protect_sync_resnapshot(uint64_t gpa) {
+    int i;
+    int hit = 0;
+    gpa &= ~(uint64_t)0xFFFULL;
+
+    /* FastMutex is NOT recursive (9.299), and this runs from the IOCTL path
+     * where nothing else is held — the same discipline public sync_arm uses. */
+    ExAcquireFastMutex(&g_protect_lock);
+    for (i = 0; i < YGHV_SYNC_MAX; i++) {
+        if (InterlockedCompareExchange(&g_sync[i].active, 0, 0) &&
+            g_sync[i].gpa == gpa) {
+            yghv_sync_snapshot_locked(&g_sync[i]);
+            InterlockedIncrement64(&g_sync_resnaps);
+            hit = 1;
+            break;
+        }
+    }
+    ExReleaseFastMutex(&g_protect_lock);
+    return hit;
+}
+
+/*
+ * Query only: is this gpa currently guarded?
+ *
+ * Deliberately does NOT take g_protect_lock — it is called from the write
+ * path, and taking the mutex there would serialize every write behind the
+ * guard. The slot table is a plain array of volatile fields, so a racy read
+ * is safe: a false positive only means we re-snapshot a page that was about
+ * to be disarmed anyway.
+ */
+int yghv_protect_sync_is_guarded(uint64_t gpa) {
+    int i;
+    gpa &= ~(uint64_t)0xFFFULL;
+    for (i = 0; i < YGHV_SYNC_MAX; i++) {
+        if (InterlockedCompareExchange(&g_sync[i].active, 0, 0) &&
+            g_sync[i].gpa == gpa)
+            return 1;
+    }
+    return 0;
 }
 
 /* Poll body: for each tracked page, read it through MmCopyMemory, compare
@@ -2568,4 +2631,275 @@ uint64_t yghv_protect_get_hook_stub_va(uint8_t hook_id) {
     if (hook_id >= YGHV_PROTECT_MAX_HOOKS)
         return 0;
     return (uint64_t)g_hook_stub_pages[hook_id];
+}
+
+/*
+ * Tier 4 prerequisite (2026-10-11): remap one GPA to a different SPA and
+ * report the previous mapping.
+ *
+ * This exists to ANSWER A QUESTION, not to ship a feature: 9.297/9.298
+ * proved that NPT *permission* flips do not take effect on this CPU, and a
+ * remap changes the same GPA->SPA translation the CPU may have cached. Until
+ * we know whether a remap is observed, split-view (4.1), cross-process
+ * aliasing (4.3) and frame takeover (4.5) all rest on an unverified premise.
+ *
+ * Safe to call ONLY at PASSIVE: npt_map_page reaches npt_get_pt, which calls
+ * MmGetVirtualForPhysical — and 9.299 measured that returning a bogus pointer
+ * for user-owned pages. Dereferencing it at DISPATCH is exactly the 0x0A we
+ * took on 10-17 (P1 = page-aligned user address, P2 = IRQL 2). The IRQL check
+ * below makes that path unreachable rather than relying on the caller.
+ */
+int yghv_protect_npt_remap(uint64_t gpa, uint64_t spa, int use_alt,
+                           uint64_t *prev_spa) {
+    npt_mgr_t *m = use_alt ? &g_npt_alt : &g_npt;
+    int st;
+
+    /*
+     * 9.311: refuse above PASSIVE. npt_alloc_table uses
+     * MmAllocateContiguousMemory (DISPATCH-capped at best) and npt_get_pt
+     * uses MmGetVirtualForPhysical (returns garbage for user pages), so this
+     * whole path is PASSIVE-only in practice. KeAreAllApcsDisabled() is TRUE
+     * only when the IRQL is actually raised to APC or above — the same probe
+     * mem_engine.c uses (KeGetCurrentIrql lowers to __readcr8, which these
+     * WDK libs do not export).
+     */
+    if (KeAreAllApcsDisabled())
+        return 0;
+
+    /*
+     * ===== 9.311 FIX: the flags argument must carry the FULL attribute set =====
+     *
+     * The first version passed NPT_PERM_PRESENT | NPT_PERM_WRITABLE (0x3).
+     * npt_map_page() writes:
+     *
+     *     pt[p0].all = (spa & ~0xFFF) | (flags & 0xFFF) | (flags & (1<<63));
+     *
+     * so anything not in `flags` is DROPPED — including the user bit (2) and
+     * the accessed bit (5) that NPT_4K_PAGE_FLAGS carries. The remapped entry
+     * therefore lost its original attributes, and the machine bugchecked
+     * 0x0A (IRQL_NOT_LESS_OR_EQUAL, P1 = a page-aligned USER address,
+     * P2 = IRQL 2) on the next guest access through it.
+     *
+     * npt_split_2mb_to_4kb() avoids this by carrying a `common` mask of the
+     * original bits; calling npt_map_page() directly bypasses that. Use the
+     * same full set here. (We cannot read the OLD entry's exact bits without
+     * widening npt_core's static helpers, and NPT_4K_PAGE_FLAGS is what a
+     * normal 4K NPT entry carries, so this is the correct baseline.)
+     *
+     * A remap also must NOT drop NX: a page that was non-executable becoming
+     * executable is a silent security change, and the reverse can fault.
+     */
+    st = npt_map_page(m, gpa, spa, NPT_4K_PAGE_FLAGS);
+    if (NT_SUCCESS(st) && prev_spa)
+        *prev_spa = 0;                  /* caller reads the "before" itself */
+
+    return NT_SUCCESS(st) ? 1 : 0;
+}
+/*
+ * Tier 4.6 (2026-10-17): change one page's NPT permission in the MAIN table.
+ *
+ * This is the mechanism behind watchpoints. Registering a watch in a table
+ * alone does nothing — the page keeps its normal permission, no #NPF is ever
+ * raised, and the handler never runs. The watch only exists once the NPT
+ * entry stops permitting the access.
+ *
+ * `perm` is a NPT_PERM_* set. Passing 0 removes PRESENT entirely (any access
+ * faults); passing NPT_PERM_PRESENT keeps reads working and faults writes.
+ *
+ * PASSIVE only: npt_set_page_perm reaches npt_get_pt -> MmGetVirtualForPhysical,
+ * which 9.299 measured returning a bogus pointer for user-owned pages. Same
+ * rule as yghv_protect_npt_remap (9.311).
+ */
+/*
+ * Tier 4.4/4.6 (2026-10-17): split a 2MB large page into 4K entries before
+ * touching one page's permission.
+ *
+ * npt_set_page_perm() targets `&pd[p1]` when the containing entry is a large
+ * page, so a permission change there applies to the whole 2MB region. Callers
+ * that want ONE page protected must split first — the same order
+ * yghv_protect_arm_page_bare() has always used.
+ *
+ * PASSIVE only (npt_split_2mb_to_4kb allocates a page table).
+ */
+int yghv_protect_npt_split_4k(uint64_t gpa) {
+    if (KeAreAllApcsDisabled())
+        return 0;
+    return NT_SUCCESS(npt_split_2mb_to_4kb(&g_npt, gpa)) ? 1 : 0;
+}
+
+int yghv_protect_npt_set_perm(uint64_t gpa, uint64_t perm) {
+    int st;
+
+    if (KeAreAllApcsDisabled())
+        return 0;
+
+    /*
+     * 9.313 FIX: do NOT OR the whole attribute set into `perm`.
+     *
+     * NPT_4K_PAGE_FLAGS is present|writable|user|accessed (0x27), so
+     * `perm | NPT_4K_PAGE_FLAGS` always re-adds WRITABLE — which silently
+     * cancelled the very permission removal a watchpoint depends on. The
+     * first run of the 4.6 test captured zero events for exactly this
+     * reason: the watch was registered, the NPT write bit was never dropped,
+     * and no #NPF was ever raised.
+     *
+     * What must be carried is only the ATTRIBUTE bits that are not
+     * permissions — user (2) and accessed (5) — while the caller keeps full
+     * control of present (0) and writable (1).
+     */
+    {
+        uint64_t attrs = NPT_4K_PAGE_FLAGS &
+                         ~((uint64_t)NPT_PERM_PRESENT | (uint64_t)NPT_PERM_WRITABLE);
+        st = npt_set_page_perm(&g_npt, gpa, perm | attrs);
+    }
+    return NT_SUCCESS(st) ? 1 : 0;
+}
+/*
+ * Tier 4.4 (2026-10-17): re-arm an instruction-level breakpoint page.
+ *
+ * The #DB handler calls yghv_protect_arm_page_bare(), which only knows pages
+ * registered in g_protect. A breakpoint page is not there, so that call
+ * silently does nothing and the page stays writable forever after the first
+ * hit — the breakpoint would fire once and then never again.
+ *
+ * This is the matching re-arm. The NPF handler sets rearm_gpa for a bp page,
+ * the #DB handler sees the g_protect lookup fail, and calls this instead.
+ */
+int yghv_bp_rearm_bare(uint64_t gpa) {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    int st;
+
+    if (!page)
+        return 0;
+
+    /*
+     * 9.347 FIX: this function lied in its name.
+     *
+     * It was called "_bare" and called from the island (#DB re-arm after an
+     * ALLOWed write), but it began with
+     *
+     *     if (KeAreAllApcsDisabled()) return 0;        (PASSIVE-only)
+     *
+     * and a #DB VMEXIT handler runs at DISPATCH with GIF=0, which IS "all APCs
+     * disabled". So the re-arm returned 0 every time it was reached from the
+     * island: the breakpoint page was NEVER put back, silently, and the only
+     * symptom was a breakpoint that stopped matching. It reported success by
+     * returning a value the caller read as "nothing to do".
+     *
+     * The fix is the same one the guard needed (9.344): use the island-safe NPT
+     * primitives directly, exactly as yghv_protect_arm_page_bare() does. A split
+     * is required first so a 2MB mapping's leaf can be touched at all.
+     *
+     * This was found by tests/irql_contract_check.ps1 — a check written after
+     * the 15th crash, which then caught a second instance of the same mistake
+     * that had been latent in Tier 4.4 since it was written.
+     */
+    st = npt_split_2mb_to_4kb(&g_npt, page);
+    if (st)
+        return st;
+
+    /*
+     * 9.349 FIX: carry the ATTRIBUTE bits, exactly as yghv_protect_npt_set_perm()
+     * has done since 9.313.
+     *
+     * This called npt_set_page_perm(&g_npt, page, NPT_PERM_PRESENT) — PRESENT
+     * only, with the USER and ACCESSED bits dropped. NPT checks the USER bit for
+     * every guest access at CPL > 0: without it, the CPU raises #NPF on EVERY
+     * access to that page, not just writes. The handler re-arms the page, the
+     * access faults again, and the machine loops forever.
+     *
+     * Measured: the first run with 9.348's island-safe version hung in the
+     * breakpoint step (mmf-write did not return within 30s) while the machine
+     * itself stayed alive — 35 minutes of uptime, no bugcheck. A hang, not a
+     * crash, and caused by one missing bit.
+     *
+     * 9.313 removed exactly this class of attribute loss from the PASSIVE path;
+     * the island-safe path I added had reintroduced it.
+     */
+    {
+        uint64_t attrs = NPT_4K_PAGE_FLAGS &
+                         ~((uint64_t)NPT_PERM_PRESENT | (uint64_t)NPT_PERM_WRITABLE);
+        return NT_SUCCESS(npt_set_page_perm(&g_npt, page,
+                                            NPT_PERM_PRESENT | attrs)) ? 1 : 0;
+    }
+}
+/*
+ * 9.329: read one NPT leaf entry (the MAIN table).
+ *
+ * Tier 4.7 set PWT/PCD and was "verified" only by the call returning success —
+ * which says nothing about the bits. This is the readback that lets a test
+ * assert on the table itself.
+ */
+int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry) {
+    if (!entry || KeAreAllApcsDisabled())
+        return 0;
+    return NT_SUCCESS(npt_get_entry(&g_npt, gpa & ~(uint64_t)0xFFFULL, entry))
+           ? 1 : 0;
+}
+/*
+ * 9.330: same remap, but the caller supplies the flags.
+ *
+ * 9.311 hardcoded NPT_4K_PAGE_FLAGS inside yghv_protect_npt_remap() to fix an
+ * attribute-loss crash — correct at the time, but it made the flags parameter
+ * unreachable. Tier 4.7 then computed a PWT/PCD attribute set and handed it to
+ * a function that ignored it: the set call reported OK, the table never
+ * changed, and only the readback added in 9.329 exposed it
+ * (verify: PWT=0 PCD=0 after "set OK").
+ *
+ * Callers that want cache attributes use this entry point. Callers that just
+ * want an identity/real remap keep using the simple form, which supplies the
+ * full default attribute set exactly as before.
+ */
+int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt,
+                                 uint64_t flags) {
+    npt_mgr_t *m = use_alt ? &g_npt_alt : &g_npt;
+
+    if (KeAreAllApcsDisabled())
+        return 0;
+    if (use_alt && !g_npt_alt_ready)
+        return 0;
+
+    /*
+     * 9.331: carry the CURRENT entry's status bits over.
+     *
+     * Building the flag set from a constant alone loses whatever the hardware
+     * put there. Measured: a page whose entry read 0x...067 (present|write|
+     * user|accessed|DIRTY) came back as 0x...027 after a cache-attribute set
+     * and reset — the dirty bit was gone. Dirty is hardware-maintained, but
+     * discarding it silently makes the entry describe a state that never
+     * happened, and the next thing that reads it may act on that.
+     *
+     * Only status bits travel (dirty, accessed, user); present/write/cache/NX
+     * stay under the caller's control.
+     */
+    {
+        uint64_t old = 0;
+        uint64_t keep = NPT_4K_PAGE_FLAGS &
+                        ~((uint64_t)NPT_PERM_PRESENT | (uint64_t)NPT_PERM_WRITABLE);
+        uint64_t base;
+
+        if (NT_SUCCESS(npt_get_entry(m, gpa, &old)))
+            keep |= old & ((1ULL << 6) | (1ULL << 5));   /* dirty | accessed */
+
+        base = keep & ~((uint64_t)NPT_PERM_PRESENT | (uint64_t)NPT_PERM_WRITABLE);
+        return NT_SUCCESS(npt_map_page(m, gpa, spa, flags | base)) ? 1 : 0;
+    }
+}
+/*
+ * 9.336 (Tier 7.1): remove one page from the guest's identity map.
+ *
+ * Distinct from yghv_protect_npt_set_perm(page, 0): that clears PRESENT through
+ * npt_set_page_perm, which is the same entry shape a breakpoint uses. Hiding
+ * wants the leaf entry GONE, so the guest's walk finds nothing at all rather
+ * than a non-present entry it might treat as a demand-fault candidate.
+ *
+ * npt_exclude_pa() already does exactly this (split first, then clear), and is
+ * what main.c's own exclude pass uses — so this wrapper only owns the PASSIVE
+ * check and the main-table selection.
+ */
+int yghv_protect_npt_unmap_page(uint64_t gpa) {
+    if (KeAreAllApcsDisabled())
+        return 0;
+    return NT_SUCCESS(npt_exclude_pa(&g_npt, gpa & ~(uint64_t)0xFFFULL))
+           ? 1 : 0;
 }

@@ -87,6 +87,139 @@
 #define IOCTL_YGHV_SELFMAP \
     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81A, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
 #define YGHV_SELFMAP_OUT_QWORDS 11
+/* Phase 7 (2026-10-11): guard cooperation diagnostics.
+   Zero-length input = read 5 qwords; 4-byte input {ULONG op}: 2 = reset. */
+#define IOCTL_YGHV_MEM_COOP \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81B, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_COOP_OUT_QWORDS 5
+/* Phase 4b (2026-10-11): reverse scan — find VAs that map a physical frame.
+   Input:  {ULONG pid, ULONG max_results, ULONG_PTR target_pa,
+            ULONG_PTR range_start, ULONG_PTR range_end}
+   Output: [0] status, [1] count, [2] pages_visited, [3..] VAs */
+#define IOCTL_YGHV_MEM_SCAN_REV \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81C, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+typedef struct {
+    ULONG     pid;
+    ULONG     max_results;
+    ULONG_PTR target_pa;
+    ULONG_PTR range_start;
+    ULONG_PTR range_end;
+} yghv_ioctl_scan_rev_t;
+#define YGHV_SCAN_REV_OUT_HDR_QWORDS 3
+/* Phase 6 (2026-10-11): island (direct-map) access.
+   Zero-length input = read 8 qwords of diagnostics.
+   32-byte input {ULONG64 va_a, pa_a, va_b, pa_b} = init with two probes.
+   16-byte input {ULONG64 pa, ULONG64 len} = island read probe. */
+#define IOCTL_YGHV_ISLAND \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81D, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_ISLAND_OUT_QWORDS 8
+/* Tier 4.1/4.3 (2026-10-11): split-view + cross-process aliasing.
+   Zero-length input = 8 qwords of diagnostics.
+   40-byte input {ULONG op, pad, ULONG_PTR a, b, c}:
+     op 0 init / 1 stop / 2 split(gpa,real,decoy) / 3 unsplit(gpa)
+     op 4 add-observer(cr3) / 5 remove-observer(cr3) / 6 pick(cr3) */
+#define IOCTL_YGHV_VIEW \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81F, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_VIEW_OUT_QWORDS 8
+typedef struct {
+    ULONG     op;
+    ULONG     _pad;
+    ULONG_PTR a;
+    ULONG_PTR b;
+    ULONG_PTR c;
+} yghv_ioctl_view_t;
+/* Tier 4.6 (2026-10-17): NPF watchpoints (debug-register superset).
+   Zero-length input = 6 qwords diagnostics.
+   32-byte input {ULONG op, pad, ULONG_PTR a, b, c}:
+     op 0 add(gpa,kinds) / 1 remove(gpa) / 2 drain(a=max) / 3 reset */
+#define IOCTL_YGHV_WATCH \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x820, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_WATCH_OUT_HDR_QWORDS 2
+/* Tier 4.2 (2026-10-17): time-dimension control (O(1) snapshot/rollback).
+   32-byte input {ULONG op, pad, ULONG_PTR a, b, c}:
+     op 0 track(gpa) / 1 untrack(gpa) / 2 snapshot(gpa)
+     op 3 goto(gpa, version) / 4 current(gpa) */
+#define IOCTL_YGHV_TIME \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x821, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_TIME_OUT_QWORDS 6
+/* Tier 4.7 (2026-10-17): cache behaviour control (NPT PWT/PCD).
+   Zero-length input = 6 qwords diagnostics.
+   32-byte input {ULONG op, pad, ULONG_PTR a, b, c}: op 0 set(gpa,mode),
+   1 set_alt(gpa,mode), 2 reset(gpa). */
+#define IOCTL_YGHV_CACHE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x822, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+/* Tier 4.4 (2026-10-17): instruction-level access control.
+   Zero-length input = 6 qwords diagnostics.
+   32-byte input {ULONG op, pad, ULONG_PTR gpa, rip, kinds}: op 0 add,
+   1 remove, 2 drain(a = max qwords). */
+/* Tier 4.5 (2026-10-17): frame ownership takeover.
+   Zero-length input = 8 qwords diagnostics.
+   32-byte input {ULONG op, pad, ULONG_PTR a, b, c}:
+     op 0 reserve(gpa, len)   op 1 release(slot)
+     op 2 read(slot, off)     -> out[0..] = bytes
+     op 3 list                -> out[0] = count, then per item 5 qwords */
+/* Tier 7.2/7.7 (2026-10-18): failure isolation / graceful degradation.
+   Zero-length input = 8 qwords:
+     total, degraded, fatal, last_reason, last_a, last_b, last_c, reserved
+   A rising `fatal` means the machine needed a bugcheck; `total - fatal` is how
+   many abnormal conditions the guest survived. */
+/* Tier 7.1/7.3 (2026-10-18): self-hiding + integrity self-check.
+   Zero-length input = 8 qwords: guarded, hidden, verified, changed, probes,
+                                hide_fail, hash_fail, reserved
+   32-byte input {ULONG op, pad, a, b, c}:
+     op 0 add(a=gpa, b=hide, c=hash, tag in in[4..7])
+     op 1 remove(a=gpa)
+     op 2 verify all      -> out[0] = changed count
+     op 3 list            -> out[0] = count, then 6 qwords per entry
+     op 4 arm core        -> out[0] = pages guarded */
+/* 9.338 (2026-10-18): direct physical-frame access.
+   Tier 1/2 have always had this internally (yghv_pa_read / yghv_pa_write) but
+   it was never exposed, so a test wanting to touch a frame had to misuse
+   mem-write by handing it a PHYSICAL address as if it were a VA. That mistake
+   is what crashed the machine twice:
+     0x3B  Engine A faults because the "VA" is not mapped (13th)
+     0x1A  the memory manager tries to make that bogus VA resident (14th)
+   A dedicated entry point removes the need to abuse another one.
+
+   32-byte input {ULONG op, pad, ULONG_PTR a(pa), b(value|len), c(off)}:
+     op 0 = read  (a=pa, b=len, c=off)  -> out[0]=got, then the bytes
+     op 1 = write (a=pa, b=u64 value)   -> out[0]=ok
+     op 2 = write bytes from in[4..]   -> in[1]=pa, in[2]=len */
+/* Tier 7.4/7.5/7.6 (2026-10-18): exit-latency self-measurement, escape attempts,
+   and the current attack surface. 32-byte input {ULONG op, pad, a, b}:
+     op 0 stats   -> 14 qwords: escapes[6], total, last_kind, last_detail,
+                                 last_a, last_b, exits, worst_cycles, total_cycles
+     op 1 surface -> out[0]=count, then 3 qwords per entry (name[2], is_ioctl)
+     op 2 reset   */
+#define IOCTL_YGHV_SENTRY \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x828, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_SENTRY_OUT_QWORDS 14
+#define IOCTL_YGHV_PA \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x827, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define IOCTL_YGHV_GUARD \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x826, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_GUARD_OUT_QWORDS 8
+#define IOCTL_YGHV_FAIL \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x825, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_FAIL_OUT_QWORDS 8
+#define IOCTL_YGHV_FRAME \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x824, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_FRAME_OUT_QWORDS 8
+#define IOCTL_YGHV_BP \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x823, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+/* Tier 4 prerequisite (2026-10-11): NPT remap experiment.
+   Rewrites one GPA's NPT entry to point at a different SPA, then reports
+   whether the guest actually observes the change.
+   Input:  {ULONG gpa, ULONG spa, ULONG mode}   (mode 0 = main NPT, 1 = alt)
+   Output: [0] status 1=ok, [1] previous spa, [2] new spa */
+#define IOCTL_YGHV_NPT_REMAP \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81E, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+typedef struct {
+    ULONG_PTR gpa;
+    ULONG_PTR spa;
+    ULONG     mode;
+    ULONG     _pad;
+} yghv_ioctl_npt_remap_t;
 
 #define YGHV_DEVICE_NAME_STRING     L"\\Device\\YuanGuardHV"
 #define YGHV_DOS_DEVICE_NAME_STRING L"\\DosDevices\\YuanGuardHV"

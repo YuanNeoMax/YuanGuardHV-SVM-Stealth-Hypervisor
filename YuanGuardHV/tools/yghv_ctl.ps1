@@ -1384,9 +1384,16 @@ try {
 
             $maxR = 32
             if ($null -ne $Arg3) { $maxR = [uint32]::Parse($Arg3) }
+            # Flags: bit0 writable, bit1 executable, bit2 dirty-only.
+            # Arg4/Arg5 take a letter set: 'w', 'x', 'd', or a combination
+            # ('wx', 'd', ...). 'x' alone keeps meaning "executable only", so
+            # the letters are matched explicitly instead of "anything not x".
             $flags = 0
-            if ($null -ne $Arg4 -and "$Arg4" -ne '' -and "$Arg4" -ne 'x') { $flags = $flags -bor 1 }
-            if ($null -ne $Arg5 -and "$Arg5" -ne '' -and "$Arg5" -ne 'x') { $flags = $flags -bor 2 }
+            $f4 = if ($null -ne $Arg4) { "$Arg4".ToLower() } else { '' }
+            $f5 = if ($null -ne $Arg5) { "$Arg5".ToLower() } else { '' }
+            if ($f4 -match 'w') { $flags = $flags -bor 1 }
+            if ($f4 -match 'x' -or $f5 -match 'x') { $flags = $flags -bor 2 }
+            if ($f4 -match 'd' -or $f5 -match 'd') { $flags = $flags -bor 4 }
 
             # Optional explicit range: mem-scan <pid> <pat> <max> <fl> <ex> <start> <end>
             $rStart = [uint64]0
@@ -1452,6 +1459,935 @@ try {
                                     -InBytes ([BitConverter]::GetBytes([uint32]$op)) `
                                     -OutputLength 8
             Write-Host ("mem-selfmap: {0} OK" -f "$Arg1")
+        }
+                                        'mem-cache' {
+            # Tier 4.7 (2026-10-17): cache behaviour control (NPT PWT/PCD).
+            #
+            # PWT/PCD live in the NPT entry, so they are set per GPA and the
+            # guest sees them on every access through that entry. Modes:
+            #   0 writeback (default)  1 write-through  2 uncached  3 uncacheable-strong
+            #
+            # HONEST: this changes the GUEST's behaviour too — uncached memory
+            # is dramatically slower for the guest, and a target that measures
+            # its own throughput can detect it. This is not a stealth feature.
+            # "Per-observer" needs the split-view mechanism: set the mode in
+            # the ALT table and register an observer (mem-view).
+            # usage: mem-cache [set <gpa> <mode> | setalt <gpa> <mode> | reset <gpa>]
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x822)) -OutputLength 48
+                Write-Host ("mem-cache: tracked={0} sets={1} resets={2} failures={3}" -f `
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                    [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]0
+            switch ($v) {
+                'set'     { $op = 0 }
+                'setalt'  { $op = 1 }
+                'reset'   { $op = 2 }
+                'verify'  { $op = 3 }
+                default   { throw 'mem-cache: use set|setalt|reset|verify' }
+            }
+            if ($null -eq $Arg2) { throw 'mem-cache: needs a hex_gpa' }
+            $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+            if ($op -eq 0 -or $op -eq 1) {
+                if ($null -eq $Arg3) { throw 'mem-cache set: needs a mode (0-3)' }
+                $b = [uint64]::Parse($Arg3)
+            }
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+            if ($op -eq 3) {
+                # 9.329: read the NPT entry back. "The call returned success"
+                # is not evidence that PWT/PCD landed in the table.
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x822)) -InBytes $req -OutputLength 32
+                if ([BitConverter]::ToUInt64($out,0)) {
+                    Write-Host ("mem-cache verify: gpa=0x{0:X}  PWT={1}  PCD={2}  entry=0x{3:X}" -f `
+                        $a, [BitConverter]::ToUInt64($out,8), [BitConverter]::ToUInt64($out,16),
+                        [BitConverter]::ToUInt64($out,24))
+                } else {
+                    Write-Host 'mem-cache verify: entry not found'
+                }
+                return
+            }
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x822)) -InBytes $req -OutputLength 8
+            Write-Host ("mem-cache: {0} {1}" -f $v, $(if([BitConverter]::ToUInt64($out,0)){'OK'}else{'FAILED'}))
+        }
+        'pa-io' {
+            # 9.338 (2026-10-18): direct physical-frame access.
+            #
+            # WHY THIS EXISTS: mem-write takes a VIRTUAL address and walks the
+            # page tables. A test that wanted to touch a physical frame had no
+            # entry point and handed a PHYSICAL address to mem-write instead —
+            # which crashed the machine twice:
+            #     0x3B  Engine A faults, the "VA" is not mapped
+            #     0x1A  the memory manager then tries to make it resident
+            # Rather than keep abusing an interface, this one says what it does.
+            #
+            # usage:
+            #   pa-io read <hex_pa> [len] [off]
+            #   pa-io write <hex_pa> <u64 value>
+            if ($null -eq $Arg1 -or $null -eq $Arg2) { throw 'pa-io: usage: pa-io read <hex_pa> [len] [off] | pa-io write <hex_pa> <value>' }
+            $v = "$Arg1".ToLower()
+            $pa = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint64]$pa).CopyTo($req, 8)
+            if ($v -eq 'read') {
+                $len = 64; $off = 0
+                if ($null -ne $Arg3) { $len = [int]::Parse($Arg3) }
+                if ($null -ne $Arg4) { $off = [int]::Parse($Arg4) }
+                [BitConverter]::GetBytes([uint64]$len).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]$off).CopyTo($req, 24)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x827)) -InBytes $req -OutputLength 264
+                $got = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("pa-io read: 0x{0:X} -> {1} byte(s)" -f $pa, $got)
+                if ($got -gt 0) {
+                    $n = [Math]::Min(32, [int]$got)
+                    Write-Host ("  " + (($out[8..(8+$n-1)] | ForEach-Object { $_.ToString('X2') }) -join ' '))
+                }
+                return
+            }
+            if ($v -eq 'write') {
+                if ($null -eq $Arg3) { throw 'pa-io write: usage: pa-io write <hex_pa> <value>' }
+                $val = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16)
+                [BitConverter]::GetBytes([uint64]1).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$val).CopyTo($req, 16)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x827)) -InBytes $req -OutputLength 8
+                Write-Host ("pa-io: write 0x{0:X} <- 0x{1:X} : {2}" -f $pa, $val, $(if([BitConverter]::ToUInt64($out,0)){'OK'}else{'FAILED'}))
+                return
+            }
+            throw 'pa-io: use read|write'
+        }
+        'sys-crypto' {
+            # Tier 7.3 (9.342): SHA-256 self-test.
+            #
+            # The integrity monitor's whole claim is "this object did not
+            # change". If the hash itself is silently wrong, that claim is
+            # false in the worst way: it says "unchanged" forever. These are
+            # the published FIPS 180-4 vectors (empty, "abc", and a 56-byte
+            # multi-block case that exercises the padding-into-a-new-block
+            # path), checked at runtime rather than trusted.
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -OutputLength 64
+            $ok = [BitConverter]::ToUInt64($out, 56)
+            Write-Host ("sys-crypto: SHA-256 selftest " + $(if($ok -eq 1){'PASS (fips-180-4 vectors match)'}else{'FAIL — hashes are NOT trustworthy'}))
+        }
+        'sys-sentry' {
+            # Tier 7.4/7.5/7.6 (2026-10-18): three sides of one subject — how
+            # the hypervisor behaves when someone is looking at it or attacking.
+            #
+            # 7.4 WHAT A GUEST CAN MEASURE ABOUT US
+            #   Time-based detection is the probe a guest can always run on
+            #   itself: rdtsc around a hypervisor call, cpuidex leaf 1 /
+            #   0x40000000. The cost of a VMEXIT is what leaks. This keeps a
+            #   running worst case so a regression that makes us slow — and
+            #   therefore loud — is visible here first.
+            #   HONEST LIMIT: this measures and reports. Hiding the cost needs
+            #   TSC scaling, which Tier 5 (5.1) owns and is a much larger change.
+            #
+            # 7.5 WHAT IS BEING TRIED ON US
+            #   Every value reaching an emulation path is untrusted: MSR index,
+            #   port number, CR value, VMCB field. Rejections are recorded with
+            #   context instead of being silently clamped.
+            #
+            # 7.6 WHAT WE EXPOSE
+            #   The cheapest defence is not having the feature. This lists what
+            #   is currently intercepted and which IOCTLs are accepted, so "what
+            #   can be attacked" is a list that can be read rather than a claim.
+            #
+            # usage:
+            #   sys-sentry                    counters + timing
+            #   sys-sentry surface            current intercept/IOCTL inventory
+            #   sys-sentry reset
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -OutputLength 112
+                $names = @('msr-index','io-port','cr-value','vmcb-field','ioctl-arg','guarded-page')
+                $tot = [BitConverter]::ToUInt64($out,48)
+                Write-Host ("sys-sentry: escapes={0}" -f $tot)
+                for ($i=0; $i -lt 6; $i++) {
+                    $v = [BitConverter]::ToUInt64($out, $i*8)
+                    if ($v -gt 0) { Write-Host ("  {0,-14} {1}" -f $names[$i], $v) }
+                }
+                if ($tot -gt 0) {
+                    $lk = [BitConverter]::ToUInt64($out,56)
+                    Write-Host ("  last: {0} detail=0x{1:X} a=0x{2:X} b=0x{3:X}" -f `
+                        $(if($lk -lt 6){$names[[int]$lk]}else{"kind=$lk"}), `
+                        [BitConverter]::ToUInt64($out,64), [BitConverter]::ToUInt64($out,72),
+                        [BitConverter]::ToUInt64($out,80))
+                }
+                $exits = [BitConverter]::ToUInt64($out,88)
+                Write-Host ("  exit timing: measured={0} worst={1} cycles  avg={2}" -f `
+                    $exits, [BitConverter]::ToUInt64($out,96), `
+                    $(if($exits -gt 0){[Math]::Round([BitConverter]::ToUInt64($out,104) / $exits, 0)}else{0}))
+                if ($exits -eq 0) {
+                    Write-Host "  (no exit measurements yet — the VMEXIT path records them)"
+                }
+                return
+            }
+            $v = "$Arg1".ToLower()
+            if ($v -eq 'reset') {
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64]2).CopyTo($req, 0)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 8
+                Write-Host 'sys-sentry: counters reset'
+                return
+            }
+            if ($v -eq 'surface') {
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64]1).CopyTo($req, 0)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 256
+                $n = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("sys-sentry surface: {0} entry(s)" -f $n)
+                for ($i = 0; $i -lt $n; $i++) {
+                    $o = 8 + $i*24
+                    $nm = -join (0..11 | ForEach-Object { $ch = $out[$o + $_]; if ($ch -ne 0) { [char]$ch } })
+                    $meta = [BitConverter]::ToUInt64($out, $o + 16)
+                    $kind = if ($meta -band 1) { 'ioctl' } else { 'intercept' }
+                    Write-Host ("  {0,-10} {1,-16} hits={2}" -f $kind, $nm.Trim(), ($meta -shr 8))
+                }
+                return
+            }
+            throw 'sys-sentry: use surface|reset'
+        }
+        'sys-guard' {
+            # Tier 7.1/7.3 (2026-10-18): self-hiding + integrity self-check.
+            #
+            # THE EXPOSURE this answers: our tables are ordinary physical pages
+            # below 4GB (MmAllocateContiguousMemory). The NPT identity-maps
+            # physical memory for the guest, so a guest walking its own address
+            # space can read AND WRITE them — an NPT entry, a breakpoint slot, a
+            # frame reservation. Nothing detected it and nothing stopped it.
+            #
+            # Two answers, and they are complementary:
+            #
+            #   hide  (7.1)  remove the page's leaf entry from the guest's
+            #                identity map. The guest's access raises #NPF and we
+            #                deliver an access violation, so the range simply is
+            #                not there. Our own code never uses the guest
+            #                mapping (tables use the recorded direct VA, 9.280),
+            #                so this costs us nothing.
+            #                HONEST LIMIT: the address space is now
+            #                discontinuous. A guest that compares its memory
+            #                descriptors against what it can touch sees holes.
+            #
+            #   hash  (7.3)  FNV-1a over the page at arm time, re-checked on
+            #                demand. Hiding is not perfect, so assume someone
+            #                gets through: a changed hash names the page.
+            #
+            # usage:
+            #   sys-guard                     diagnostics
+            #   sys-guard arm                 hash the Tier-4 tables (no hide)
+            #   sys-guard add <hex_pa> [hide] [hash] [tag]
+            #   sys-guard del <hex_pa>
+            #   sys-guard verify              re-hash everything; count changes
+            #   sys-guard hidecore            hide them too (RIP-whitelist ALLOW loop)
+            #   sys-guard uncovered <hex> <len>  pages with no guard entry
+            #   sys-guard list
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -OutputLength 64
+                Write-Host ("sys-guard: guarded={0} hidden={1} verified={2} changed={3}" -f `
+                    [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8),
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24))
+                Write-Host ("  probes={0}  hide_fail={1}  hash_fail={2}" -f `
+                    [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40),
+                    [BitConverter]::ToUInt64($out,48))
+                if ([BitConverter]::ToUInt64($out,24) -gt 0) {
+                    Write-Host '  WARNING: a guarded page changed since it was armed'
+                }
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]1; $c=[uint64]1
+            $tag = 'user'
+            switch ($v) {
+                'add'    { $op = 0 }
+                'del'    { $op = 1; $b=[uint64]0; $c=[uint64]0 }
+                'verify' { $op = 2 }
+                'list'   { $op = 3 }
+                'arm'    { $op = 4 }
+                'uncovered' { $op = 5 }
+                'hidecore'  { $op = 6 }
+                default  { throw 'sys-guard: use arm|hidecore|add|del|verify|list|uncovered' }
+            }
+            if ($op -eq 0) {
+                if ($null -eq $Arg2) { throw 'sys-guard add: usage: sys-guard add <hex_pa> [hide] [hash] [tag]' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                if ($null -ne $Arg3) { $b = [uint64]::Parse($Arg3) }
+                if ($null -ne $Arg4) { $c = [uint64]::Parse($Arg4) }
+                if ($null -ne $Arg5) { $tag = "$Arg5" }
+            } elseif ($op -eq 1) {
+                if ($null -eq $Arg2) { throw 'sys-guard del: usage: sys-guard del <hex_pa>' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+            } elseif ($op -eq 5) {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'sys-guard uncovered: usage: sys-guard uncovered <hex_start> <len>' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                $b = [uint64]::Parse($Arg3)
+            }
+            $req = New-Object byte[] 64
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+            [BitConverter]::GetBytes([uint64]$c).CopyTo($req, 24)
+            if ($op -eq 0) {
+                $tb = [Text.Encoding]::ASCII.GetBytes($tag)
+                $n = [Math]::Min($tb.Length, 15)
+                [Array]::Copy($tb, 0, $req, 32, $n)
+            }
+            if ($op -eq 3) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req -OutputLength 256
+                $n = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("sys-guard list: {0} page(s)" -f $n)
+                for ($i = 0; $i -lt $n; $i++) {
+                    $o = 8 + $i*48
+                    $tg = -join (5..12 | ForEach-Object { if($out[$o+40+($_-5)] -ne 0){[char]$out[$o+40+($_-5)]}else{''} })
+                    Write-Host ("  [{0}] pa=0x{1:X} hidden={2} checks={3} changes={4} tag={5}" -f `
+                        $i, [BitConverter]::ToUInt64($out,$o), [BitConverter]::ToUInt64($out,$o+32),
+                        [BitConverter]::ToUInt64($out,$o+16), [BitConverter]::ToUInt64($out,$o+24), $tg)
+                }
+                return
+            }
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req -OutputLength 8
+            $rc = [BitConverter]::ToInt64($out, 0)
+            switch ($op) {
+                0 { if ($rc -ge 0) { Write-Host ("sys-guard: add OK slot={0}" -f $rc) }
+                    else { Write-Host ("sys-guard: add FAILED rc={0}" -f $rc) } }
+                1 { Write-Host ("sys-guard: del {0}" -f $(if($rc -gt 0){'OK'}else{'FAILED'})) }
+                2 { Write-Host ("sys-guard: verify -> {0} page(s) changed" -f $rc) }
+                4 { Write-Host ("sys-guard: armed {0} page(s)" -f $rc) }
+                6 { Write-Host ("sys-guard: hid {0} page(s)" -f $rc) }
+            }
+            if ($op -eq 5) {
+                # 9.343 #3: pages in [start, start+len) with no guard entry.
+                # Reported separately because it uses the 256-byte output form.
+                $out5 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req -OutputLength 256
+                $n5 = [BitConverter]::ToUInt64($out5, 0)
+                Write-Host ("sys-guard uncovered: {0} page(s) in [0x{1:X}, +{2}) have no guard entry" -f $n5, $a, $b)
+                $show = [Math]::Min($n5, 6)
+                for ($i = 0; $i -lt $show; $i++) {
+                    Write-Host ("  0x{0:X}" -f [BitConverter]::ToUInt64($out5, 8 + $i*8))
+                }
+                if ($n5 -gt $show) { Write-Host ("  ... and {0} more" -f ($n5 - $show)) }
+                return
+            }
+        }
+        'sys-health' {
+            # Tier 7.2/7.7 (2026-10-18): failure isolation / graceful degradation.
+            #
+            # Before this existed, every abnormal condition ended in
+            # KeBugCheckEx — a feature hitting an unexpected state and the
+            # machine being broken looked identical, and the price was a reboot
+            # each time (12 of them in one day).
+            #
+            # Now an unexpected condition is DEGRADED first: unknown VMEXIT is
+            # recorded and skipped, an unexpected CR write is dropped, a stalled
+            # watchdog is reported. A bugcheck happens only when the framework
+            # says nothing safe is left.
+            #
+            # total    = abnormal conditions seen
+            # fatal    = of those, how many could not be survived
+            # degraded = 1 once anything was degraded
+            if ($null -ne $Arg1 -and "$Arg1" -eq 'reset') {
+                $req = New-Object byte[] 32
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x825)) -OutputLength 64 | Out-Null
+                Write-Host 'sys-health: counters are per-boot; nothing to reset yet'
+                return
+            }
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x825)) -OutputLength 64
+            $tot  = [BitConverter]::ToUInt64($out, 0)
+            $deg  = [BitConverter]::ToUInt64($out, 8)
+            $fat  = [BitConverter]::ToUInt64($out, 16)
+            $lr   = [BitConverter]::ToUInt64($out, 24)
+            $la   = [BitConverter]::ToUInt64($out, 32)
+            $lb   = [BitConverter]::ToUInt64($out, 40)
+            $lc   = [BitConverter]::ToUInt64($out, 48)
+            $names = @('unknown-vmexit','unexpected-cr','watchdog-stall','npf-unresolved','table-full')
+            $nm = if ($lr -lt 5) { $names[[int]$lr] } else { "reason=$lr" }
+            Write-Host ("sys-health: degraded={0} total={1} fatal={2}" -f $deg, $tot, $fat)
+            if ($tot -gt 0) {
+                Write-Host ("  last: {0}  a=0x{1:X} b=0x{2:X} c=0x{3:X}" -f $nm, $la, $lb, $lc)
+                Write-Host ("  survived={0}  died={1}" -f ($tot - $fat), $fat)
+            } else {
+                Write-Host '  no abnormal conditions recorded'
+            }
+        }
+        'mem-frame' {
+            # Tier 4.5 (2026-10-17): frame ownership takeover.
+            #
+            # Reserve copies a frame's content into a private nonpaged buffer
+            # that ONLY we hold. The content then survives:
+            #   - the owner process exiting (the frame returns to the PFN free list)
+            #   - the frame being handed to a different process
+            #   - the original page being reused for something else
+            #
+            # That is the property the host kernel cannot give you: once a
+            # frame is freed, Windows may recycle it at any moment, so reading
+            # it "later" is a race you lose. Our own copy makes "later" unbounded.
+            #
+            # NOT claimed: intercepting the free path, or serving forged
+            # content to whoever gets the frame next. For the second half use
+            # mem-view (Tier 4.1): register the new owner as an observer.
+            #
+            # usage:
+            #   mem-frame                            diagnostics
+            #   mem-frame reserve <hex_gpa> [len]    copy the frame, keep it
+            #   mem-frame read <slot> [off] [len]    read the retained bytes
+            #   mem-frame list                       what is retained
+            #   mem-frame release <slot>
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x824)) -OutputLength 64
+                Write-Host ("mem-frame: active={0} reserved={1} released={2} bytes={3} fail={4}" -f `
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                    [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40),
+                    [BitConverter]::ToUInt64($out,48))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]0
+            switch ($v) {
+                'reserve' { $op = 0 }
+                'release' { $op = 1 }
+                'read'    { $op = 2 }
+                'list'    { $op = 3 }
+                default   { throw 'mem-frame: use reserve|read|list|release' }
+            }
+            if ($op -eq 0) {
+                if ($null -eq $Arg2) { throw 'mem-frame reserve: usage: mem-frame reserve <hex_gpa> [len]' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                $b = 4096
+                if ($null -ne $Arg3) { $b = [uint64]::Parse($Arg3) }
+            } elseif ($op -eq 1) {
+                if ($null -eq $Arg2) { throw 'mem-frame release: usage: mem-frame release <slot>' }
+                $a = [uint64]::Parse($Arg2)
+            } elseif ($op -eq 2) {
+                if ($null -eq $Arg2) { throw 'mem-frame read: usage: mem-frame read <slot> [off] [len]' }
+                $a = [uint64]::Parse($Arg2)
+                if ($null -ne $Arg3) { $b = [uint64]::Parse($Arg3) }
+            }
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+
+            if ($op -eq 0 -or $op -eq 1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x824)) -InBytes $req -OutputLength 8
+                $rc = [BitConverter]::ToInt64($out, 0)
+                if ($op -eq 0) {
+                    if ($rc -ge 0) { Write-Host ("mem-frame: reserve OK slot={0}" -f $rc) }
+                    else { Write-Host 'mem-frame: reserve FAILED' }
+                } else {
+                    Write-Host ("mem-frame: release {0}" -f $(if($rc -gt 0){'OK'}else{'FAILED'}))
+                }
+                return
+            }
+            if ($op -eq 3) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x824)) -InBytes $req -OutputLength 264
+                $n = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("mem-frame list: {0} reservation(s)" -f $n)
+                for ($i = 0; $i -lt $n; $i++) {
+                    $o = 8 + $i*32
+                    Write-Host ("  [{0}] gpa=0x{1:X} seq={2} len={3} alive={4}" -f `
+                        $i, [BitConverter]::ToUInt64($out,$o), [BitConverter]::ToUInt64($out,$o+8),
+                        [BitConverter]::ToUInt64($out,$o+16), [BitConverter]::ToUInt64($out,$o+24))
+                }
+                return
+            }
+            # read
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x824)) -InBytes $req -OutputLength 4136
+            $got = [BitConverter]::ToUInt64($out, 0)
+            Write-Host ("mem-frame read: {0} byte(s)" -f $got)
+            if ($got -gt 0) {
+                $n = [Math]::Min(64, [int]$got)
+                $hex = ($out[8..(8+$n-1)] | ForEach-Object { $_.ToString('X2') }) -join ' '
+                Write-Host ("  {0}" -f $hex)
+            }
+        }
+        'mem-bp' {
+            # Tier 4.4 (2026-10-17): instruction-level access control, three mechanisms.
+            #
+            #   npf   page's NPT permission revoked. No code byte changes, no DR
+            #         register touched -> invisible to the target. PAGE granularity,
+            #         one VMEXIT per access.
+            #   int3  0xCC written at the instruction. True instruction granularity,
+            #         no per-access exit cost. The code byte REALLY changes (a target
+            #         that checksums its own code sees it).
+            #   dr    one of the four hardware debug registers. Exact per address,
+            #         free until it fires, but only four slots. The guest's DR access
+            #         is intercepted, so the target sees our shadow bank, not the real
+            #         breakpoint.
+            #
+            # usage:
+            #   mem-bp                                 diagnostics (mode breakdown)
+            #   mem-bp add <gpa> <rip|0> [kinds]       NPF mode (default)
+            #   mem-bp int3 <gpa> <hex_va> [kinds]     INT3 mode (needs the VA's PA)
+            #   mem-bp dr <hex_va> [kinds]             DR mode
+            #   mem-bp del <gpa> <rip|0>               remove one
+            #   mem-bp clear [1|2|4]                   remove all / one mode
+            #   mem-bp drain [max]                     drain the hit ring
+            # kinds: r (read), w (write), x (execute); default w for npf, x for int3/dr
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 112
+                Write-Host ("mem-bp: count={0}  hits={1} recorded={2} refusals={3} missed={4}" -f `
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                    [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40),
+                    [BitConverter]::ToUInt64($out,72))
+                Write-Host ("  by mode: npf={0}  int3={1}  dr={2}" -f `
+                    [BitConverter]::ToUInt64($out,48), [BitConverter]::ToUInt64($out,56),
+                    [BitConverter]::ToUInt64($out,64))
+                Write-Host ("  last add raw: gpa=0x{0:X} va=0x{1:X} rip=0x{2:X} kinds={3} mode={4}" -f `
+                    [BitConverter]::ToUInt64($out,80), [BitConverter]::ToUInt64($out,88),
+                    [BitConverter]::ToUInt64($out,96),
+                    ([BitConverter]::ToUInt64($out,104) -band 0xFFFFFFFF),
+                    ([BitConverter]::ToUInt64($out,104) -shr 32))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]0; $k=[uint64]0; $va=[uint64]0; $mode=[uint64]0
+            $defk = 'w'
+            switch ($v) {
+                'add'   { $op = 0; $mode = 1 }
+                'int3'  { $op = 0; $mode = 2; $defk = 'x' }
+                'dr'    { $op = 0; $mode = 4; $defk = 'x' }
+                'del'   { $op = 1 }
+                'drain' { $op = 2 }
+                'clear' { $op = 3 }
+                default { throw 'mem-bp: use add|int3|dr|del|drain|clear' }
+            }
+
+            if ($op -eq 0) {
+                if ($mode -eq 4) {
+                    if ($null -eq $Arg2) { throw 'mem-bp dr: usage: mem-bp dr <hex_va> [kinds]' }
+                    $va = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                    if ($null -ne $Arg3) { $defk = "$Arg3" }
+                } elseif ($mode -eq 2) {
+                    if ($null -eq $Arg3) { throw 'mem-bp int3: usage: mem-bp int3 <hex_gpa> <hex_va> [kinds]' }
+                    $a  = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                    $va = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16)
+                    if ($null -ne $Arg4) { $defk = "$Arg4" }
+                } else {
+                    if ($null -eq $Arg2) { throw 'mem-bp add: usage: mem-bp add <hex_gpa> <rip|0> [kinds]' }
+                    $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                    if ($null -ne $Arg3) { $b = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16) }
+                    if ($null -ne $Arg4) { $defk = "$Arg4" }
+                }
+                $ks = "$defk".ToLower(); $k = 0
+                if ($ks -match 'r') { $k = $k -bor 1 }
+                if ($ks -match 'w') { $k = $k -bor 2 }
+                if ($ks -match 'x') { $k = $k -bor 4 }
+                if ($k -eq 0) { $k = 2 }
+                if ($mode -eq 1) { $b = $b } else { $b = $va }
+            } elseif ($op -eq 1) {
+                if ($null -eq $Arg2) { throw 'mem-bp del: usage: mem-bp del <hex_gpa> <rip|0>' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                if ($null -ne $Arg3) { $b = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16) }
+            } elseif ($op -eq 3) {
+                if ($null -ne $Arg2) { $a = [uint64]::Parse($Arg2) }
+            } elseif ($op -eq 2) {
+                $a = 48
+                if ($null -ne $Arg2) { $a = [uint64]::Parse($Arg2) }
+            }
+
+            if ($env:YGHV_BP_DEBUG) { Write-Host ("  DBG op=$op gpa=0x{0:X} rip=0x{1:X} kinds={2} va=0x{3:X} mode={4}" -f $a,$b,$k,$va,$mode) }
+            $req = New-Object byte[] 48
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+            [BitConverter]::GetBytes([uint64]$k).CopyTo($req, 24)
+            [BitConverter]::GetBytes([uint64]$va).CopyTo($req, 32)
+            [BitConverter]::GetBytes([uint64]$mode).CopyTo($req, 40)
+
+            if ($op -eq 2) {
+                $outLen = 8 + [int]$a * 8
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -InBytes $req -OutputLength $outLen
+                $got = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("mem-bp drain: {0} qword(s)" -f $got)
+                $names = @{ 1='NPF'; 2='INT3'; 4='DR' }
+                for ($i = 0; $i -lt $got; $i += 6) {
+                    $rip = [BitConverter]::ToUInt64($out, 8 + $i*8)
+                    $gpa = [BitConverter]::ToUInt64($out, 8 + ($i+1)*8)
+                    $kd  = [BitConverter]::ToUInt64($out, 8 + ($i+2)*8)
+                    $cr3 = [BitConverter]::ToUInt64($out, 8 + ($i+3)*8)
+                    $hva = [BitConverter]::ToUInt64($out, 8 + ($i+4)*8)
+                    $seq = [BitConverter]::ToUInt64($out, 8 + ($i+5)*8)
+                    $kind = $kd -band 0xFF
+                    $cpl  = ($kd -shr 8) -band 0xFF
+                    $md   = ($kd -shr 16) -band 0xFF
+                    $ks = @(); if ($kind -band 1) { $ks += 'R' }
+                    if ($kind -band 2) { $ks += 'W' }; if ($kind -band 4) { $ks += 'X' }
+                    Write-Host ("  #{0} {1,-4} {2} cpl={3} rip=0x{4:X} va=0x{5:X} gpa=0x{6:X} cr3=0x{7:X}" -f `
+                        $seq, $names[[int]$md], ($ks -join ''), $cpl, $rip, $hva, $gpa, $cr3)
+                }
+                return
+            }
+            $out2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -InBytes $req -OutputLength 8
+            $rc = [BitConverter]::ToInt64($out2, 0)
+            $stage = switch ($rc) {
+                1  { 'OK' }
+                -1 { 'FAILED (stage -1: wrong IRQL, must be PASSIVE)' }
+                -2 { 'FAILED (stage -2: engine is not PTE - run mem-engine pte first)' }
+                -3 { 'FAILED (stage -3: could not split 2MB page to 4K)' }
+                -4 { 'FAILED (stage -4: could not set NPT permission)' }
+                -5 { 'FAILED (stage -5: breakpoint table full)' }
+                -6 { 'FAILED (stage -6: bad mode or arguments)' }
+                -7 { 'FAILED (stage -7: INT3 needs a VA)' }
+                -8 { 'FAILED (stage -8: no DR slot free)' }
+                -9 { 'FAILED (stage -9: could not patch the instruction byte)' }
+                -10 { 'FAILED (stage -10: kinds is 0)' }
+                0  { 'FAILED (stage 0: bad arguments)' }
+                default { "FAILED (rc=$rc)" }
+            }
+            if ($op -eq 0) { Write-Host ("mem-bp: {0} {1}" -f $v, $stage) }
+            else {
+                if ($rc -gt 0) { Write-Host ("mem-bp: {0} OK ({1})" -f $v, $rc) }
+                else { Write-Host ("mem-bp: {0} FAILED" -f $v) }
+            }
+        }
+        'mem-watch' {
+            # Tier 4.6 (2026-10-17): NPF watchpoints — the debug-register superset.
+            #
+            # x86 gives a debugger FOUR hardware breakpoints (DR0-DR3), and
+            # software breakpoints need int3 (a code byte the target can see).
+            # This takes the page's NPT permission away instead: any access
+            # raises #NPF, the island handler records (CR3, RIP, GPA, kind,
+            # CPL) into a ring, and the ring is drained here. Unlimited
+            # watchpoints, no code modified, DR registers untouched.
+            #
+            # Granularity is per-PAGE, not per-byte: a watch reports any
+            # access to the page. (x86 NPT has no finer execute fault.)
+            # usage:
+            #   mem-watch                      diagnostics
+            #   mem-watch add <hex_gpa> <r|w|rw>
+            #   mem-watch del <hex_gpa>
+            #   mem-watch drain [max]
+            #   mem-watch reset
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x820)) -OutputLength 48
+                Write-Host ("mem-watch: pages={0} hits={1} recorded={2} dropped={3} seq={4}" -f `
+                    [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8),
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                    [BitConverter]::ToUInt64($out,32))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]0
+            switch ($v) {
+                'add'   { $op = 0 }
+                'del'   { $op = 1 }
+                'drain' { $op = 2 }
+                'reset' { $op = 3 }
+                default { throw 'mem-watch: use add|del|drain|reset' }
+            }
+            if ($op -eq 0) {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'mem-watch add: usage: mem-watch add <hex_gpa> <r|w|rw>' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                $k = "$Arg3".ToLower()
+                $b = 0
+                if ($k -match 'r') { $b = $b -bor 1 }
+                if ($k -match 'w') { $b = $b -bor 2 }
+                if ($k -match 'x') { $b = $b -bor 4 }
+                if ($b -eq 0) { $b = 3 }
+            } elseif ($op -eq 1) {
+                if ($null -eq $Arg2) { throw 'mem-watch del: usage: mem-watch del <hex_gpa>' }
+                $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+            } elseif ($op -eq 2) {
+                $a = 32
+                if ($null -ne $Arg2) { $a = [uint64]::Parse($Arg2) }
+            }
+
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+
+            if ($op -eq 2) {
+                $outLen = 16 + [int]$a * 32
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x820)) -InBytes $req -OutputLength $outLen
+                $got = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("mem-watch drain: {0} event(s)" -f $got)
+                for ($i = 0; $i -lt $got; $i++) {
+                    $o = 16 + $i*32
+                    $cr3  = [BitConverter]::ToUInt64($out, $o)
+                    $rip  = [BitConverter]::ToUInt64($out, $o+8)
+                    $gpa  = [BitConverter]::ToUInt64($out, $o+16)
+                    $kd   = [BitConverter]::ToUInt64($out, $o+24)
+                    $kind = $kd -band 0xFF
+                    $cpl  = ($kd -shr 8) -band 0xFF
+                    $ks = @()
+                    if ($kind -band 1) { $ks += 'R' }
+                    if ($kind -band 2) { $ks += 'W' }
+                    if ($kind -band 4) { $ks += 'X' }
+                    Write-Host ("  [{0}] {1} cr3=0x{2:X} rip=0x{3:X} gpa=0x{4:X} cpl={5}" -f `
+                        $i, ($ks -join ''), $cr3, $rip, $gpa, $cpl)
+                }
+                return
+            }
+            $out2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x820)) -InBytes $req -OutputLength 8
+            Write-Host ("mem-watch: {0} {1}" -f $v, $(if([BitConverter]::ToUInt64($out2,0)){'OK'}else{'FAILED'}))
+        }
+        'mem-time' {
+            # Tier 4.2 (2026-10-17): time-dimension control — O(1) snapshot/rollback.
+            #
+            # Keep several physical copies of one page and switch between them
+            # by rewriting ONE NPT entry. Rollback costs a store, not a 4KB
+            # copy, so a page can be reverted instantly and repeatedly.
+            #
+            # The host cannot express this: in the host one VA has exactly one
+            # content, so "version 0 and version 1 both exist for this
+            # address" is not representable. Only the translation layer can.
+            # usage:
+            #   mem-time                       diagnostics
+            #   mem-time track <hex_gpa>
+            #   mem-time untrack <hex_gpa>
+            #   mem-time snapshot <hex_gpa>    capture current content as new version
+            #   mem-time goto <hex_gpa> <ver>  O(1) switch to that version
+            #   mem-time current <hex_gpa>
+            if ($null -eq $Arg1) {
+                # Zero-length input: the driver treats that as "read diagnostics".
+                # (Note: the parameter is -InBytes; an unknown name is silently
+                # ignored by PowerShell and the call goes out with no input.)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x821)) -OutputLength 48
+                Write-Host ("mem-time: pages={0} snapshots={1} switches={2} failures={3}" -f `
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                    [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]0
+            switch ($v) {
+                'track'    { $op = 0 }
+                'untrack'  { $op = 1 }
+                'snapshot' { $op = 2 }
+                'goto'     { $op = 3 }
+                'current'  { $op = 4 }
+                default    { throw 'mem-time: use track|untrack|snapshot|goto|current' }
+            }
+            if ($null -eq $Arg2) { throw 'mem-time: needs a hex_gpa' }
+            $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+            if ($op -eq 3) {
+                if ($null -eq $Arg3) { throw 'mem-time goto: usage: mem-time goto <hex_gpa> <ver>' }
+                $b = [uint64]::Parse($Arg3)
+            }
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x821)) -InBytes $req -OutputLength 48
+            $ok  = [BitConverter]::ToUInt64($out, 0)
+            $cur = [BitConverter]::ToInt64($out, 8)
+            Write-Host ("mem-time: {0} {1}  current={2} pages={3} snapshots={4} switches={5}" -f `
+                $v, $(if($ok){'OK'}else{'FAILED'}), $cur,
+                [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                [BitConverter]::ToUInt64($out,32))
+        }
+        'mem-view' {
+            # Tier 4.1/4.3 (2026-10-11): split-view memory + cross-process aliasing.
+            #
+            # 4.1: the SAME guest-physical page shows different content
+            #      depending on who reads it — the target sees its real frame,
+            #      a registered observer sees a decoy frame.
+            # 4.3: process A's VA points at process B's frame, established
+            #      unilaterally (no IPC, no handle, neither process told).
+            #
+            # Both reduce to one primitive, and 9.311 measured that it works
+            # on this CPU: rewriting an NPT entry so a GPA resolves to a
+            # different SPA IS observed. (9.297/9.298's "NPT ignores software
+            # flushes" was about PERMISSION flips — a different mechanism.)
+            #
+            # Selection is per-CORE (VMCB is per-VCPU), not per-access.
+            # usage:
+            #   mem-view                                   diagnostics
+            #   mem-view init | stop
+            #   mem-view split <hex_gpa> <hex_real> <hex_decoy>
+            #   mem-view unsplit <hex_gpa>
+            #   mem-view observer <hex_cr3>
+            #   mem-view unobserver <hex_cr3>
+            #   mem-view pick <hex_cr3>                    which NPT that CR3 gets
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
+                Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
+                    [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8), [BitConverter]::ToUInt64($out,16))
+                Write-Host ("  pages={0} observers={1} to_alt={2} to_main={3} failures={4}" -f `
+                    [BitConverter]::ToUInt64($out,24), [BitConverter]::ToUInt64($out,32),
+                    [BitConverter]::ToUInt64($out,40), [BitConverter]::ToUInt64($out,48),
+                    [BitConverter]::ToUInt64($out,56))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            $op = -1; $a=[uint64]0; $b=[uint64]0; $c2=[uint64]0
+            switch ($v) {
+                'init'        { $op = 0 }
+                'stop'        { $op = 1 }
+                'split'       { $op = 2 }
+                'unsplit'     { $op = 3 }
+                'observer'    { $op = 4 }
+                'unobserver'  { $op = 5 }
+                'pick'        { $op = 6 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick' }
+            }
+            if ($null -ne $Arg2) { $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16) }
+            if ($null -ne $Arg3) { $b = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16) }
+            if ($null -ne $Arg4) { $c2 = [Convert]::ToUInt64(("$Arg4" -replace '^0[xX]',''),16) }
+
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
+            [BitConverter]::GetBytes([uint64]$c2).CopyTo($req, 24)
+
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -InBytes $req -OutputLength 64
+            if ($op -eq 6) {
+                Write-Host ("mem-view: cr3=0x{0:X} -> ncr3=0x{1:X}" -f $a, [BitConverter]::ToUInt64($out,0))
+            } else {
+                Write-Host ("mem-view: {0} {1}" -f $v, $(if([BitConverter]::ToUInt64($out,0)){'OK'}else{'FAILED'}))
+            }
+        }
+        'npt-remap' {
+            # Tier 4 prerequisite (2026-10-11): rewrite one NPT entry so a GPA
+            # points at a different frame, then let the caller observe whether
+            # the guest actually sees the change.
+            #
+            # This answers a question rather than shipping a feature. 9.297/
+            # 9.298 proved NPT *permission* flips are not observed on this CPU;
+            # a remap changes the same GPA->SPA translation the CPU may have
+            # cached, so split-view (4.1), cross-process aliasing (4.3) and
+            # frame takeover (4.5) all rest on whether this works.
+            #
+            # usage: npt-remap <hex_gpa> <hex_spa> [alt]
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'npt-remap: usage: npt-remap <hex_gpa> <hex_spa> [alt]'
+            }
+            $gpa = [Convert]::ToUInt64(("$Arg1" -replace '^0[xX]',''), 16)
+            $spa = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''), 16)
+            $mode = 0
+            if ($null -ne $Arg3 -and "$Arg3" -eq 'alt') { $mode = 1 }
+
+            $req = New-Object byte[] 24
+            [BitConverter]::GetBytes([uint64]$gpa).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$spa).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint32]$mode).CopyTo($req, 16)
+
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81E)) `
+                                    -InBytes $req -OutputLength 24
+            $ok   = [BitConverter]::ToUInt64($out, 0)
+            $prev = [BitConverter]::ToUInt64($out, 8)
+            $new  = [BitConverter]::ToUInt64($out, 16)
+            Write-Host ("npt-remap: gpa=0x{0:X} prev=0x{1:X} -> spa=0x{2:X} ok={3} mode={4}" -f
+                        $gpa, $prev, $new, $ok, $(if($mode){'alt'}else{'main'}))
+        }
+        'mem-island' {
+            # Phase 6 (2026-10-11): island (direct-map) access.
+            #
+            # The NPF handler runs at DISPATCH with GIF=0 and cannot call any
+            # of the transfer primitives: MmCopyMemory is APC_LEVEL max,
+            # MmMapLockedPagesSpecifyCache and MmMapIoSpace are PASSIVE, and
+            # MmGetVirtualForPhysical only maps system pages. What is left is
+            # the kernel's direct map — reading a frame becomes a plain load
+            # at (base + pa), which works at any IRQL.
+            #
+            # The base is not exported, so it is derived from two (VA, PA)
+            # pairs that must agree, then cached.
+            #   mem-island                          read diagnostics
+            #   mem-island init <va_a> <pa_a> <va_b> <pa_b>
+            #   mem-island read <hex_pa> [len]      island read probe
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81D)) -OutputLength 64
+                $rdy = [BitConverter]::ToUInt64($out, 0)
+                $base = [BitConverter]::ToUInt64($out, 8)
+                Write-Host ("mem-island: ready={0} base=0x{1:X}" -f $rdy, $base)
+                Write-Host ("  reads={0} writes={1} refusals={2} probes={3}" -f `
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
+                    [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            if ($v -eq 'init') {
+                if ($null -eq $Arg5) { throw 'mem-island init: usage: mem-island init <va_a> <pa_a> <va_b> <pa_b>' }
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64][Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64][Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16)).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64][Convert]::ToUInt64(("$Arg4" -replace '^0[xX]',''),16)).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64][Convert]::ToUInt64(("$Arg5" -replace '^0[xX]',''),16)).CopyTo($req, 24)
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81D)) -InBytes $req | Out-Null
+                Write-Host 'mem-island: base discovered and validated'
+                return
+            }
+            if ($v -eq 'read') {
+                if ($null -eq $Arg2) { throw 'mem-island read: usage: mem-island read <hex_pa> [len]' }
+                $pa = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                $len = 8
+                if ($null -ne $Arg3) { $len = [uint32]::Parse($Arg3) }
+                $req = New-Object byte[] 16
+                [BitConverter]::GetBytes([uint64]$pa).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$len).CopyTo($req, 8)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81D)) -InBytes $req -OutputLength 64
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                $n  = [BitConverter]::ToUInt64($out, 8)
+                if (-not $ok) { Write-Host ("mem-island read: REFUSED pa=0x{0:X}" -f $pa); return }
+                $hex = (16..(16+$n-1) | ForEach-Object { '{0:X2}' -f $out[$_] }) -join ' '
+                Write-Host ("mem-island read: pa=0x{0:X} n={1} bytes={2}" -f $pa, $n, $hex)
+                return
+            }
+            throw 'mem-island: usage: mem-island [init ...|read <pa> [len]]'
+        }
+        'mem-scan-rev' {
+            # Phase 4b (2026-10-11): reverse scan — find the VAs mapping a frame.
+            # Forward scan asks "what is at this VA"; this asks "who points at
+            # this frame". Engine A cannot express the second question: it has
+            # no physical-address interface to search with.
+            # usage: mem-scan-rev <pid> <hex_pa> [max] [start] [end]
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'mem-scan-rev: usage: mem-scan-rev <pid> <hex_pa> [max] [start] [end]'
+            }
+            $tpid = [uint32]::Parse($Arg1)
+            $tpa  = [Convert]::ToUInt64(($Arg2 -replace '^0[xX]',''), 16)
+            $maxR = 32
+            if ($null -ne $Arg3) { $maxR = [uint32]::Parse($Arg3) }
+            $rs = [uint64]0
+            $re = [uint64]0
+            if ($null -ne $Arg4 -and "$Arg4" -ne '') { $rs = [Convert]::ToUInt64(("$Arg4" -replace '^0[xX]',''),16) }
+            if ($null -ne $Arg5 -and "$Arg5" -ne '') { $re = [Convert]::ToUInt64(("$Arg5" -replace '^0[xX]',''),16) }
+
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes($tpid).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint32]$maxR).CopyTo($req, 4)
+            [BitConverter]::GetBytes([uint64]$tpa).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$rs).CopyTo($req, 16)
+            [BitConverter]::GetBytes([uint64]$re).CopyTo($req, 24)
+
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81C)) `
+                                    -InBytes $req -OutputLength (24 + $maxR * 8)
+            $ok   = [BitConverter]::ToUInt64($out, 0)
+            $hits = [BitConverter]::ToUInt64($out, 8)
+            $vis  = [BitConverter]::ToUInt64($out, 16)
+            if (-not $ok) { Write-Host 'mem-scan-rev: FAILED'; return }
+            Write-Host ("mem-scan-rev: pa=0x{0:X} hits={1} pages_visited={2}" -f $tpa, $hits, $vis)
+            for ($i = 0; $i -lt $hits; $i++) {
+                $va = [BitConverter]::ToUInt64($out, 24 + $i*8)
+                Write-Host ("  va=0x{0:X}" -f $va)
+            }
+        }
+        'mem-coop' {
+            # Phase 7 (2026-10-11): guard cooperation diagnostics.
+            # A write to a page the sync guard protects is normally undone by
+            # its next poll (the poll compares against a snapshot and restores
+            # on any difference). The coop path tells the guard the change is
+            # deliberate and refreshes its baseline first, so our write
+            # persists while protection stays armed. This reports how often
+            # that happened.
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81B)) -OutputLength 40
+                Write-Host ("mem-coop: notifies={0} guarded={1} unguarded={2} rollbacks_avoided={3}" -f `
+                    [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8),
+                    [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24))
+                return
+            }
+            if ("$Arg1" -eq 'reset') {
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81B)) `
+                                 -InBytes ([BitConverter]::GetBytes([uint32]2)) | Out-Null
+                Write-Host 'mem-coop: stats reset'
+                return
+            }
+            throw 'mem-coop: usage: mem-coop [reset]'
         }
         'scan-pid' {
             # 206-C5 pilot helper: enumerate a foreign process's committed

@@ -54,6 +54,20 @@ set "INCLUDES=%INCLUDES% /I"%HV_DIR%\pool""
 
 set "CFLAGS=/nologo /O2 /kernel /GR- /EHs-c- /Zl /GS-"
 set "CFLAGS=%CFLAGS% -Wno-microsoft -Wno-unknown-pragmas -Wno-ignored-attributes -Wno-visibility -Wno-pragma-pack"
+rem 9.349: make ONLY the silently-wrong-behaviour warnings fatal.
+rem
+rem hide_core() was declared uint32_t, counted the pages it hid, then fell off its
+rem end with no return, so it returned whatever the register held. Measured on the
+rem first clean-boot run: "hid 0 page(s)" while the counters showed hidden=3.
+rem
+rem The compiler DID warn (-Wreturn-type), but this build emits 208 warnings from
+rem cl.exe's kernel-intrinsic set and the real one was invisible among them.
+rem Making every warning fatal is not possible (those 208 are not defects).
+rem Making the ones that mean "this code has no defined behaviour" fatal is:
+rem such a value cannot be a warning to skim past, because the caller receives
+rem something arbitrary that looks plausible.
+set "CFLAGS=%CFLAGS% -Werror=return-type"
+set "CFLAGS=%CFLAGS% -Werror=implicit-function-declaration"
 set "CFLAGS=%CFLAGS% /D_KERNEL_MODE /D_AMD64_ /DNTDDI_VERSION=0x0A000005 /DYGHV_DEBUG_LOG"
 if "%YGHV_BAREMETAL_NO_RESIDENT%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_NO_RESIDENT=1"
 if not "%YGHV_BAREMETAL_STEP%"=="" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
@@ -87,7 +101,7 @@ echo   WDK Version: %WDK_VER%
 echo   Compiling...
 
 rem 2026-10-11 Phase 1: mem_pte added (page-table walk, Engine B foundation).
-for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth svm_simplevm_port mem_pte mem_pa mem_engine mem_scan mem_selfmap) do call :compile %%f || goto :error
+for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth svm_simplevm_port mem_pte mem_pa mem_engine mem_scan mem_selfmap mem_coop mem_island mem_view mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_sentry) do call :compile %%f || goto :error
 
 echo   svm_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\svm_trampoline.obj" "%HV_DIR%\svm_trampoline.S"
@@ -134,6 +148,18 @@ set "LIB=%SS_LIB%"
     "%BIN_DIR%\mem_engine.obj" ^
     "%BIN_DIR%\mem_scan.obj" ^
     "%BIN_DIR%\mem_selfmap.obj" ^
+    "%BIN_DIR%\mem_coop.obj" ^
+    "%BIN_DIR%\mem_island.obj" ^
+    "%BIN_DIR%\mem_view.obj" ^
+    "%BIN_DIR%\mem_watch.obj" ^
+    "%BIN_DIR%\mem_time.obj" ^
+    "%BIN_DIR%\mem_cache.obj" ^
+    "%BIN_DIR%\mem_bp.obj" ^
+    "%BIN_DIR%\mem_frame.obj" ^
+    "%BIN_DIR%\yghv_fail.obj" ^
+    "%BIN_DIR%\yghv_guard.obj" ^
+    "%BIN_DIR%\yghv_crypto.obj" ^
+    "%BIN_DIR%\yghv_sentry.obj" ^
     "%BIN_DIR%\svm_simplevm_port.obj" ^
     "%BIN_DIR%\svm_simplevm_port_asm.obj" ^
     "%BIN_DIR%\svm_trampoline.obj" ^

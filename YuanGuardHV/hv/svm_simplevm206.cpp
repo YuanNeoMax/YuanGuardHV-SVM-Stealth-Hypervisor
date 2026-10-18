@@ -8,6 +8,7 @@
     @copyright  Copyright (c) 2017-2020, Satoshi Tanda. All rights reserved.
  */
 #define POOL_NX_OPTIN   1
+#include "common/npt.h"
 #include "svm_simplevm206.hpp"
 
 #include <intrin.h>
@@ -51,10 +52,44 @@ void yghv_protect_fake_invpga_armeds(UINT32 asid);
 LONG yghv_protect_fake_alt_active(void);   /* 9.289 C6.1 */
 void SvInvlpgaByVa(UINT64 gva, UINT32 asid);         // asm helper
 UINT64 yghv_protect_fake_alt_pa(void);
-UINT64 yghv_protect_fake_main_pa(void);
-void yghv_protect_reopen_page_bare(UINT64 gpa);
-UINT64 yghv_protect_guest_va_to_pa(UINT64 cr3, UINT64 va);
-UINT64 yghv_protect_control_walk_gpa(void);
+/* Tier 4.1: split-view NPT selection (island-safe, no calls). */
+extern UINT64 yghv_view_pick_ncr3(UINT64 guest_cr3);
+/* Tier 4.6: NPF watchpoints (island-safe). */
+extern int  yghv_watch_match(UINT64 gpa, UINT32 kind);
+extern void yghv_watch_record(UINT64 cr3, UINT64 rip, UINT64 gpa, UINT32 kind, UINT32 cpl);
+/* Tier 4.4: instruction-level breakpoints (returns 1 = take the ALLOW path). */
+extern int yghv_bp_on_npf(UINT64 gpa, UINT64 rip, UINT32 kind, UINT32 cpl, UINT64 cr3);
+/* Tier 7.1 (9.336): a page we hid from the guest - never restore it. */
+extern int yghv_guard_is_hidden(UINT64 gpa);
+/* Tier 7.1 (9.343): hide-our-own-tables support. */
+extern int yghv_guard_fault_is_ours(UINT64 rip, UINT32 cpl);
+/* Tier 7.4 (9.343): exit-latency self-measurement. */
+extern void yghv_sentry_exit_begin(UINT64 tsc);
+extern void yghv_sentry_exit_end(UINT64 tsc);
+extern int yghv_guard_remap_bare(UINT64 gpa);
+extern int yghv_guard_reopen_bare(UINT64 gpa);
+/* 9.350: re-hide using the entry's recorded mechanism. */
+extern int yghv_guard_rehide_bare(UINT64 gpa);
+extern int yghv_guard_decoy_bare(UINT64 gpa);
+extern int yghv_guard_hiding_armed(void);
+extern int yghv_guard_decoy_ready(void);
+extern UINT64 yghv_guard_decoy_pa(void);
+extern int yghv_protect_npt_remap_flags(UINT64 gpa, UINT64 spa, int use_alt, UINT64 flags);
+/* Tier 4.4: re-arm an instruction-level breakpoint page (PASSIVE). */
+extern int yghv_bp_rearm_bare(UINT64 gpa);
+/* Tier 4.4: change one page's NPT permission (PASSIVE). */
+extern int yghv_protect_npt_set_perm(UINT64 gpa, UINT64 perm);
+/* Tier 4.4 (9.327, INT3 mode): #BP handling + the byte we displaced. */
+extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3);
+extern int yghv_bp_int3_orig(UINT64 va, UINT8 *out);
+/* Tier 4.4 (9.327, DR mode): which breakpoint fired, per DR6. */
+extern int yghv_bp_on_dr(UINT64 dr6, UINT64 rip, UINT32 cpl, UINT64 cr3);
+/* Physical write, used to restore/patch the instruction byte. */
+extern int yghv_pa_write(UINT64 pa, const void *src, size_t len);
+extern UINT64 yghv_protect_fake_main_pa(void);
+extern void yghv_protect_reopen_page_bare(UINT64 gpa);
+extern UINT64 yghv_protect_guest_va_to_pa(UINT64 cr3, UINT64 va);
+extern UINT64 yghv_protect_control_walk_gpa(void);
 /* 9.297 (A'): runtime TLB-flush strategy for the fake path (see protect.c).
  * plan() returns the TlbControl value; *use_invlpga says whether to INVLPGA. */
 int yghv_protect_fake_tlb_plan(int *use_invlpga);
@@ -1215,6 +1250,16 @@ SvHandleVmExit (
     //
     // Handle #VMEXIT according with its reason.
     //
+    /*
+     * 7.4 (9.343): measure our own exit latency.
+     *
+     * rdtsc here is the same instruction a guest uses to time us, so the number
+     * these counters keep is exactly what a detection loop would read. Worst
+     * case is what matters: a single slow path in the handler is a signal, and
+     * sys-sentry reports it before anyone else notices.
+     */
+    yghv_sentry_exit_begin(__rdtsc());
+
     switch (VpData->GuestVmcb.ControlArea.ExitCode)
     {
     case VMEXIT_CPUID:
@@ -1266,6 +1311,30 @@ SvHandleVmExit (
                 g_S206NpfIdx++;
             }
 
+            //
+            // Tier 4.6 (2026-10-17): watchpoint telemetry.
+            //
+            // A watched page raises #NPF exactly like an armed one, so the
+            // same exit serves both. Record (CR3, RIP, GPA, kind, CPL) into a
+            // preallocated ring — island-safe: stores only, no calls, no
+            // allocation, no locks. The ring is drained later from PASSIVE by
+            // the IOCTL that reads it.
+            //
+            // This is the debug-register superset: unlimited watchpoints, no
+            // code bytes modified (so no int3 to detect), and DR0-DR3 stay
+            // untouched (a target reading them sees nothing).
+            //
+            {
+                UINT32 watchKind = writeFault ? 0x2u : 0x1u;
+                if (yghv_watch_match(gpa, watchKind)) {
+                    yghv_watch_record(curCr3,
+                                      VpData->GuestVmcb.StateSaveArea.Rip,
+                                      gpa,
+                                      watchKind,
+                                      (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl);
+                }
+            }
+
             /* 9.282 (C6 v3): cpl=0 NPFs on ARMED pages must NEVER inject #PF
              * (kernel-mode injection = 0x50 bugcheck — the 206c6f crash was
              * the WPM readback's NtReadVirtualMemory memcpy hitting the fake
@@ -1301,9 +1370,173 @@ SvHandleVmExit (
                 break;
             }
 
+            /*
+             * 9.336 (Tier 7.1): a guest access to a page we HID must not be
+             * restored.
+             *
+             * Hiding works by removing the leaf entry from the guest identity
+             * map (npt_exclude_pa). The page then raises #NPF on any access —
+             * which is exactly the breakpoint shape, so the ALLOW loop below
+             * would happily restore it and let the guest read our tables. That
+             * was the hole: 7.1's hiding depended on the fault handler agreeing
+             * to keep it hidden.
+             *
+             * So this check runs FIRST and answers with an access violation at
+             * the null page (deterministic, unresolvable — the same shape the
+             * DENY path uses). The guest sees a hole in physical memory, which
+             * from its side is what a reserved range looks like anyway.
+             */
+            if (yghv_guard_is_hidden(gpa)) {
+                /*
+                 * 9.344: OUR OWN access must be served.
+                 *
+                 * 9.320.1 established that hiding a page the driver reads with
+                 * plain C removes it from the driver too — the 13th crash. The
+                 * answer is 4.4's ALLOW loop with the match condition changed
+                 * from "registered RIP" to "RIP inside our image": restore the
+                 * entry, let the instruction run under TF, and let #DB re-hide.
+                 *
+                 * The first version of this used yghv_protect_npt_remap_flags(),
+                 * which starts with `if (KeAreAllApcsDisabled()) return 0;`. An
+                 * NPF handler runs at DISPATCH with GIF=0, which IS "APCs
+                 * disabled", so every call returned 0: the page was never
+                 * restored, the decoy was never installed, and the fall-through
+                 * access violation was unresolvable -> 0x3B (the 15th crash).
+                 * The *_bare helpers below are the island-safe form, the same
+                 * discipline as yghv_protect_arm_page_bare().
+                 */
+                if (yghv_guard_hiding_armed() &&
+                    yghv_guard_fault_is_ours(
+                        VpData->GuestVmcb.StateSaveArea.Rip,
+                        (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl)) {
+                    if (yghv_guard_remap_bare(gpa)) {
+                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb =
+                            (gpa & ~(UINT64)0xFFFULL) | 4ULL;  /* bit2 = re-hide */
+                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                        VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                        break;
+                    }
+                }
+                /*
+                 * Not ours: serve the DECOY rather than a hole.
+                 *
+                 * 9.320.5 noted that clearing the entry makes the address space
+                 * discontinuous, which an inventory comparison can see. Pointing
+                 * the leaf at a zero frame keeps the physical range present: the
+                 * guest reads zeros (what reserved memory looks like) and its
+                 * writes land in the decoy and are discarded.
+                 */
+                if (yghv_guard_hiding_armed() && yghv_guard_decoy_bare(gpa)) {
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                    break;
+                }
+                VpData->GuestVmcb.StateSaveArea.Cr2 = 0;
+                VpData->GuestVmcb.ControlArea.EventInj =
+                    (1ULL << 31) | (3ULL << 8) | (1ULL << 11) |
+                    0x0EULL | (0x6ULL << 32);   /* P=0,W=1,U=1 */
+                break;
+            }
+
+            /*
+             * 9.330: breakpoint/watch check for BOTH fault kinds.
+             *
+             * This used to live inside `if (writeFault)`. A read-watch removes
+             * PRESENT, so writes fault too — and because the check was skipped
+             * for non-write faults, those went to the "reflect as #PF" path and
+             * the guest retried forever (measured: 30-second hang on the first
+             * mmf-write after `mem-watch add ... r`).
+             *
+             * Handled here for read and write alike: record, restore the page
+             * so the access can proceed, single-step via TF, and let the #DB
+             * path re-arm.
+             */
+            {
+                UINT32 bpKind = writeFault ? 0x2u : 0x1u;
+                UINT64 bpRipAny = VpData->GuestVmcb.StateSaveArea.Rip;
+
+                if (yghv_bp_on_npf(gpa, bpRipAny, bpKind,
+                                   (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
+                                   curCr3)) {
+                    if (yghv_guard_reopen_bare(gpa & ~(UINT64)0xFFFULL)) {
+                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = gpa;
+                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                        VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                        break;      /* out of the NPF case */
+                    }
+                    /* Could not reopen: deliver an access violation rather
+                     * than spin. */
+                    VpData->GuestVmcb.StateSaveArea.Cr2 = 0;
+                    VpData->GuestVmcb.ControlArea.EventInj =
+                        (1ULL << 31) | (3ULL << 8) | (1ULL << 11) |
+                        0x0EULL | (0x6ULL << 32);
+                    break;
+                }
+            }
+
             if (writeFault)
             {
-                int vr = yghv_protect_on_npf_write_bare(
+                int vr;
+
+                /*
+                 * Tier 4.4 (2026-10-17): instruction-level breakpoints.
+                 *
+                 * A breakpoint page has its write permission revoked, so a
+                 * guest write raises #NPF exactly like an armed page. The
+                 * breakpoint is distinguished by (gpa, rip) rather than by
+                 * membership in g_protect — which is why this check must come
+                 * BEFORE yghv_protect_on_npf_write_bare(): that function only
+                 * knows armed pages and would return YGHV_NPF_NONE, sending
+                 * us down the inject-#PF path that froze the box in 9.313.
+                 *
+                 * On a match we take the ALLOW path ourselves, complete with
+                 * the permission restore and single-step that 4.6 was missing:
+                 *
+                 *   1. record the hit (island-safe)
+                 *   2. RESTORE the write permission, so the retried store lands
+                 *   3. set TF, so #DB fires after the store
+                 *   4. the #DB path re-arms (revokes again)
+                 *
+                 * Without step 2 the guest can never write the page and the
+                 * machine spins in #NPF. That is the whole lesson of 9.313.
+                 */
+                /* 9.329: same reason as the watch path — NRIP is RIP+1 for an
+                 * exception VMEXIT, so it can never be the instruction address
+                 * a breakpoint was armed on. */
+                UINT64 bpRip = VpData->GuestVmcb.StateSaveArea.Rip;
+                if (yghv_bp_on_npf(gpa, bpRip, 0x2,
+                                   (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
+                                   curCr3)) {
+                    if (!yghv_guard_reopen_bare(gpa & ~(UINT64)0xFFFULL)) {
+                        /* Could not reopen: refuse rather than spin. */
+                                                 /*
+                          * Could not reopen the page. Refusing to spin matters
+                          * more than the breakpoint: deliver an access
+                          * violation at the null page (ec P=0,W=1,U=1), the
+                          * same deterministic shape the DENY path uses, so the
+                          * guest catches it instead of retrying forever.
+                          */
+                         VpData->GuestVmcb.StateSaveArea.Cr2 = 0;
+                         VpData->GuestVmcb.ControlArea.EventInj =
+                             (1ULL << 31) | (3ULL << 8) | (1ULL << 11) |
+                             0x0EULL | (0x6ULL << 32);
+                        break;
+                    }
+                    rearmGpa = gpa;
+                     /*
+                      * 9.317 FIX: the #DB handler reads its re-arm target from
+                      * GuestPaOfGhcb, NOT from the local rearmGpa. Without this
+                      * the slot is 0 (or stale), the re-arm path is handed a null
+                      * gpa, and the box bugchecks 0x3B walking a zero page.
+                      * Measured: 0x3B / 0xC0000005 at 21:59:21.
+                      */
+                     VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = gpa;
+                    flip = 1;
+                    VpData->GuestVmcb.StateSaveArea.Rflags |=
+                        0x100ULL; /* TF — the #DB re-arms */
+                    break;
+                }
+
+                vr = yghv_protect_on_npf_write_bare(
                     curCr3,
                     VpData->GuestVmcb.StateSaveArea.Cpl,
                     gpa, &rearmGpa, &flip);
@@ -1598,13 +1831,60 @@ SvHandleVmExit (
                 /* unexpected CR index (we only intercept 3 and 4) */
                 S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
                                 rip, newCr);
-                KeBugCheckEx(0xE2, 0x20602,
-                             VpData->GuestVmcb.ControlArea.ExitCode,
-                             rip, newCr);
+                extern int yghv_fail_degrade(int reason, uint64_t a,
+                                             uint64_t b, uint64_t c);
+                if (!yghv_fail_degrade(1 /* BAD_CR */,
+                                       VpData->GuestVmcb.ControlArea.ExitCode,
+                                       rip, newCr)) {
+                    S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
+                                    rip, newCr);
+                    KeBugCheckEx(0xE2, 0x20602,
+                                 VpData->GuestVmcb.ControlArea.ExitCode,
+                                 rip, newCr);
+                }
             }
             VpData->GuestVmcb.ControlArea.TlbControl = 1;
             VpData->GuestVmcb.StateSaveArea.Rip =
                 VpData->GuestVmcb.ControlArea.NRip;
+        }
+        break;
+    case VMEXIT_EXCEPTION_BP:
+        //
+        // 9.327 (Tier 4.4, INT3 mode): the guest executed a 0xCC we placed.
+        //
+        // The saved RIP points AT the 0xCC (a fault, not a trap), so the
+        // original instruction is the one about to run. The loop mirrors the
+        // NPF ALLOW path:
+        //   1. record (CR3, RIP, VA, CPL) - island-safe
+        //   2. restore the original byte we displaced
+        //   3. set TF so #DB fires after the real instruction executes
+        //   4. remember the VA in GuestPaOfGhcb with bit1 set, so the #DB
+        //      handler re-patches instead of re-arming an NPT page
+        // bit0 of that slot already means "fake-write shadow" (9.275), so
+        // INT3 uses bit1 and the two cannot collide.
+        //
+        {
+            UINT64 bpVa = VpData->GuestVmcb.StateSaveArea.Rip;
+            UINT8 origByte = 0;
+
+            if (yghv_bp_on_int3(bpVa,
+                                (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
+                                VpData->HostStackLayout.Padding1) &&
+                yghv_bp_int3_orig(bpVa, &origByte)) {
+                UINT64 bpGpa = yghv_protect_guest_va_to_pa(
+                                   VpData->HostStackLayout.Padding1, bpVa);
+                if (bpGpa)
+                    (void)yghv_pa_write(bpGpa, &origByte, 1);
+                VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
+                VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                break;
+            }
+
+            /* No INT3 breakpoint here: this #BP is the guest's own.
+             * Reflect it as a real #BP so Windows raises the usual exception. */
+            VpData->GuestVmcb.ControlArea.EventInj =
+                (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
         }
         break;
     case VMEXIT_EXCEPTION_DB:
@@ -1644,8 +1924,53 @@ SvHandleVmExit (
                     VpData->GuestVmcb.ControlArea.VmcbClean = 0;
                     VpData->GuestVmcb.ControlArea.TlbControl = 1;
                     yghv_protect_fake_restore(slot & ~1ULL);
+                } else if (slot & 4ULL) {
+                    /*
+                    /*
+                     * 9.350 FIX: re-hide with the SAME mechanism that hid it.
+                     *
+                     * 9.348 used yghv_guard_decoy_bare() unconditionally. But
+                     * hidecore hides with UNMAP, so re-hiding with DECOY left
+                     * the page present-but-zeroed: every read of g_bp saw an
+                     * empty table, mem-bp add() wrote into a discarded decoy and
+                     * reported OK, no breakpoint ever matched, and the guest
+                     * store spun forever inside this handler. mmf-write never
+                     * returned while the driver kept answering — a guest-side
+                     * spin, not a deadlock.
+                     *
+                     * yghv_guard_rehide_bare() reads the entry's recorded
+                     * hide_mode and applies the matching mechanism.
+                     */
+                    if (yghv_guard_hiding_armed()) {
+                        (void)yghv_guard_rehide_bare(slot & ~7ULL);
+                    }
+                } else if (slot & 2ULL) {
+                    /*
+                     * 9.327 (INT3 mode): the #BP handler restored the real
+                     * instruction and set TF; the instruction has now run, so
+                     * put the 0xCC back for the next visit. bit1 marks this
+                     * slot, so it cannot be confused with an NPT page (whose
+                     * slot is a plain GPA with bit0 clear).
+                     */
+                    UINT64 int3Va = slot & ~3ULL;
+                    UINT64 int3Gpa = yghv_protect_guest_va_to_pa(
+                                         VpData->HostStackLayout.Padding1,
+                                         int3Va);
+                    if (int3Gpa) {
+                        UINT8 cc = 0xCC;
+                        (void)yghv_pa_write(int3Gpa, &cc, 1);
+                    }
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
                 } else {
                     yghv_protect_arm_page_bare(slot);
+                    /*
+                     * Tier 4.4: if the page is not in g_protect it may be an
+                     * instruction-level breakpoint - those live in mem_bp's own
+                     * table and need their own re-arm, or the page stays
+                     * writable after the first hit.
+                     */
+                    if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
+                        yghv_bp_rearm_bare(slot & ~1ULL);
                 }
                 VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
             }
@@ -1666,9 +1991,11 @@ SvHandleVmExit (
         S206RecordFatal(VMEXIT_SHUTDOWN,
                         VpData->GuestVmcb.StateSaveArea.Rip,
                         VpData->HostStackLayout.Padding1);
-        KeBugCheckEx(0xE2, 0x20601, VMEXIT_SHUTDOWN,
-                     VpData->GuestVmcb.StateSaveArea.Rip,
-                     VpData->HostStackLayout.Padding1);
+        extern int yghv_fail_degrade(int reason, uint64_t a,
+                                     uint64_t b, uint64_t c);
+        (void)yghv_fail_degrade(0 /* informational */, VMEXIT_SHUTDOWN,
+                                VpData->GuestVmcb.StateSaveArea.Rip,
+                                VpData->HostStackLayout.Padding1);
         break;
     default:
         // 9.250c: an unhandled exit code must be OBSERVABLE (bugcheck with the
@@ -1678,10 +2005,17 @@ SvHandleVmExit (
         S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
                         VpData->GuestVmcb.StateSaveArea.Rip,
                         VpData->GuestVmcb.ControlArea.ExitInfo1);
-        KeBugCheckEx(0xE2, 0x20600,
-                     VpData->GuestVmcb.ControlArea.ExitCode,
-                     VpData->GuestVmcb.StateSaveArea.Rip,
-                     VpData->GuestVmcb.ControlArea.ExitInfo1);
+            extern int yghv_fail_degrade(int reason, uint64_t a,
+                                         uint64_t b, uint64_t c);
+            if (!yghv_fail_degrade(0 /* UNKNOWN_EXIT */,
+                                   VpData->GuestVmcb.ControlArea.ExitCode,
+                                   VpData->GuestVmcb.StateSaveArea.Rip,
+                                   VpData->GuestVmcb.ControlArea.ExitInfo1)) {
+                KeBugCheckEx(0xE2, 0x20600,
+                             VpData->GuestVmcb.ControlArea.ExitCode,
+                             VpData->GuestVmcb.StateSaveArea.Rip,
+                             VpData->GuestVmcb.ControlArea.ExitInfo1);
+            }
     }
 
     //
@@ -1689,6 +2023,8 @@ SvHandleVmExit (
     // handler where the developers most likely call the kernel API inadvertently
     // is already executed.
     //
+    yghv_sentry_exit_end(__rdtsc());
+
     if (oldIrql < DISPATCH_LEVEL)
     {
         KeLowerIrql(oldIrql);
@@ -1740,6 +2076,29 @@ SvHandleVmExit (
     // RAX is loaded from VMCB on VMRUN.
     //
     VpData->GuestVmcb.StateSaveArea.Rax = guestContext.VpRegs->Rax;
+
+    //
+    // Tier 4.1 (2026-10-11): split-view selection.
+    //
+    // This is the last point before the guest resumes, so it is where the
+    // nested-page-table base for the NEXT run gets chosen. The choice is
+    // per-CORE (the VMCB is per-VCPU), not per-access: if the target and an
+    // observer share a core within one time slice, the last VMRUN wins. That
+    // is the documented limit of this approach (see common/mem_view.h).
+    //
+    // Lock-free and call-free — yghv_view_pick_ncr3 only scans a nonpaged
+    // array, so it is legal at DISPATCH with GIF=0.
+    //
+    {
+        UINT64 viewNcr3 = yghv_view_pick_ncr3(
+            VpData->GuestVmcb.StateSaveArea.Cr3);
+        if (viewNcr3 != 0 &&
+            VpData->GuestVmcb.ControlArea.NCr3 != viewNcr3)
+        {
+            VpData->GuestVmcb.ControlArea.NCr3 = viewNcr3;
+            VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+        }
+    }
 
 Exit:
     NT_ASSERT(VpData->HostStackLayout.Reserved1 == MAXUINT64);

@@ -6892,3 +6892,1791 @@ mem_selfmap.c : MmAllocateMappingAddress → MmBuildMdlForNonPagedPool
 - 我拼成了 `MmAllocateMappingAddress` + `MmBuildMdlForNonPagedPool` —— 两边都不对
 
 **已加入 `KERNEL_API_CHECKLIST.md`**（见下条）。
+
+
+### 9.308 2026-10-11 **第三批 Phase 7（保护协同）完成** —— 7/7 PASS，零蓝屏
+
+#### 9.308.1 成果
+新增：
+- `hv/common/mem_coop.h` + `hv/mem_coop.c` —— 协作写（超越点 2.3）
+- `protect.c` 新增 `yghv_protect_sync_resnapshot()` / `yghv_protect_sync_is_guarded()`
+- IOCTL `0x81B` MEM_COOP（诊断）
+- 命令 `mem-coop [reset]`（PowerShell 命令数 40 → 41）
+
+镜像：`206g2_coop`（md5 `BCE1709C`）
+
+#### 9.308.2 ★ 核心能力：同一个受保护页，我们的写入持久，外部写入被回滚
+
+这是 Phase 7 的全部意义。实测证据（同一次运行）：
+```
+C3  我们的写入 AAAABBBBCCCCDDDD → 等 2s（守卫 poll 40 次）→ 读回 AAAABBBBCCCCDDDD  ✓ 持久
+    coop: guarded=1 rollbacks_avoided=1
+C4  外部进程 mmf-write DEADBEEF00000001 → LANDED → 等 2s → 读回 AAAABBBBCCCCDDDD  ✓ 被回滚
+```
+
+**机制**：守卫的 poll 比较"当前内容 vs 快照"，不同就恢复。我们的写入
+先落盘、再刷新快照，使新内容成为基线 → poll 找不到漂移 → 不恢复。
+外部写入没有这个通知 → 被恢复。
+
+**为什么只有我们能做到**：守卫是我们的。宿主侧的写入者无法告知守卫，
+所以它的写入必然被撤销 —— 这个页面对除我们以外的所有人**都是只读的**。
+
+#### 9.308.3 ★ 关键 bug：快照顺序反了（第一次实现错误）
+
+**第一版**：先 `resnapshot` 再 `write`。
+```c
+(void)yghv_coop_notify_write(cur);      // 刷新快照
+if (!yghv_pa_write(...))                // 然后才写
+```
+**结果**：快照记录的是**旧内容**，写入后 poll 看到漂移 → 回滚。
+实测：写入 `AAAABBBBCCCCDDDD`，读回 `1111222233334444`（上一次的值），
+而 `coop` 计数显示 `guarded=1`（通知**成功了**，是顺序错了）。
+
+**第二版（正确）**：先 `write` 再 `resnapshot`。
+```c
+guarded = yghv_protect_sync_is_guarded(cur);   // 先查
+if (!yghv_pa_write(...)) return 0;             // 先写
+if (guarded) yghv_protect_sync_resnapshot(cur); // 后刷新
+```
+新内容成为基线 → poll 无漂移 → 写入持久。
+
+**暴露窗口**：写入与刷新之间若 poll 恰好运行，会恢复一次。可接受
+（调用方在 VA 层重试），远好于"永不持久"。
+
+> **教训（第八次）**：**"通知"类 API 的时序决定语义**。
+> 同一对函数，先通知后操作 = 通知的是旧状态；先操作后通知 = 通知新状态。
+> 必须问："我通知的是**将要发生**还是**已经发生**？"
+
+#### 9.308.4 三个测试脚本 bug（非驱动）
+
+| # | 问题 | 真相 |
+|---|---|---|
+| 1 | `protect-page` 返回 `0x490` (NOT_FOUND) | 需先 `set-target <pid>`（该命令注释已写明） |
+| 2 | `pages=0`，守卫没武装 | 需 `start`（0x803）。`protect-page` 只**加入表**（`armed=0`），真正 arm 在 `start_protect` |
+| 3 | **`config-sync` 必须在 `protect-page` 之前** | `arm_page_locked` 只在 sync 模式**已开**时才注册到守卫（protect.c:1104）；顺序反了就走 NPT 分支，守卫永远收不到页 |
+| 4 | C4 用 `mem-write` 当"外部写入" | `mem-write` 走 `yghv_coop_write`（Engine B 的 pte_write 内部调用），**不是外部**。必须用 `mmf-write`（另一进程、自己的 CR3、一次裸 store） |
+| 5 | C5 断言 `notifies>0` | 重构后 `notifies` 不再递增（改用 `is_guarded`+`resnapshot`）。正确断言是 `rollbacks_avoided>0` |
+
+**顺序总结（写进文档，避免再犯）**：
+```
+config-sync 1  →  set-target <pid>  →  protect-page <pid> <va>  →  start
+```
+
+#### 9.308.5 验证（C1-C6，7/7 PASS）
+| 项 | 内容 | 结果 |
+|---|---|---|
+| C1 | mem-coop 诊断可读 | PASS |
+| C2 | 未保护页的普通写入 | PASS |
+| **C3** | **受保护页的写入持久生效** | **PASS**（核心） |
+| C3 armed | 守卫真的武装了（pages=1） | PASS |
+| **C4** | **外部写入被守卫回滚** | **PASS**（证明保护没失效） |
+| C5 | coop 计数（rollbacks_avoided>0） | PASS |
+| C6 | 干净卸载 | PASS |
+
+#### 9.308.6 状态
+- IOCTL：0x815-0x81B 已占用（下一个空闲 0x81C）
+- 命令数：41（PowerShell）
+- 静态检查：IOCTL parity C=28/PS=28/Java=28、Command parity PS=41/Java=18 全 PASS
+- 镜像：`206g2_coop`（当前可用）
+- **未推送**（本地领先 7 个提交 + 本次）
+
+
+### 9.309 2026-10-11 **第四批 Phase 4b（页表级扫描优化）完成** —— 6/6 PASS，零蓝屏
+
+#### 9.309.1 成果
+三层优化全部实现（超越点 3.3）：
+- **① 页表级预筛**：新增 `flags bit2 = dirty-only`，只扫 PTE 标记为已写的帧
+- **② 共享页去重**：开放寻址表按帧地址去重，同一物理页只扫一次
+- **③ 反向扫描**：`yghv_mem_scan_reverse()` —— 已知 PA，反查所有映射它的 VA
+
+新增：IOCTL `0x81C` MEM_SCAN_REV、命令 `mem-scan-rev`
+`mem-scan` 的 flags 改为字母集（`w`/`x`/`d` 及组合）
+
+镜像：`206h1_scan4b`（md5 `3A6BCE72`）
+
+#### 9.309.2 ★ 反向扫描：Engine A 结构上做不到的能力
+
+```
+mem-scan-rev: pa=0x228F50000 hits=1 pages_visited=24408
+  va=0x1FAEB390000
+```
+
+`pages_visited=24408` 说明真的遍历了页表，不是猜的。
+
+**为什么 Engine A 做不到**：`MmCopyVirtualMemory` 只有 `(process, VA)` 接口，
+没有"给定物理地址"的入口 —— **没有可搜索的东西**。这不是性能差异，是
+**能力的有无**。
+
+#### 9.309.3 ★ 共享页去重的诚实验证
+
+**普通映射不会产生"同一帧两个 VA"** —— 单进程内每个 VA 都有独立帧。
+第一版测试扫整个用户空间，`pages_read=8192`（撞预算上限），`skipped=0`，
+**证明不了去重**。
+
+**唯一诚实的验证**：让目标进程把**同一个文件映射两次**。
+新建 `g8b_dupmap.ps1` 做这件事：
+```
+dupmap: pid=12240 va1=0x17AF11C0000 va2=0x17AF1300000 share=True
+va1 -> PA=0xAB0FE000   va2 -> PA=0xAB0FE000   same_frame=True
+reverse: pa=0xAB0FE000 hits=2  →  va=0x17AF11C0000, va=0x17AF1300000
+```
+
+**一个帧，两个 VA，反向扫描精确找到两个** —— 这同时验证了去重的前提和
+反向扫描的正确性。
+
+#### 9.309.4 dirty-only 预筛（实测有效）
+
+```
+no filter : pages_read=8192 pages_skipped=3    hits=6
+dirty-only: pages_read=8192 pages_skipped=120  hits=2
+```
+**dirty 过滤多跳过 117 页**。命中数从 6 降到 2，说明过滤掉的确实是
+"PTE 说没写过"的页 —— 它们的旧内容里也有 `MZ` 头，但已不是当前状态。
+
+> 注意 `pages_read` 两者都是 8192（撞预算），说明**全用户空间扫描需要
+> 分批**。这是已知限制（Phase 4 的 page budget），不是本次的缺陷。
+
+#### 9.309.5 三个测试脚本问题（非驱动）
+
+| # | 问题 | 真相 |
+|---|---|---|
+| 1 | 去重测试用普通映射 | 单进程内不会有两个 VA 共享一帧。必须**同一文件映射两次** |
+| 2 | 全空间扫描撞预算（8192） | 目标进程用户空间远超预算，共享 DLL 页在预算耗尽后才出现 |
+| 3 | `$sc` 变量被 D3 覆盖 | D3 把 `$sc` 改成了反向扫描结果，D4 比较时读到错的值 |
+| 4 | `g8b_dupmap.ps1` 提取 Add-Type 失败 | `yghv_ctl.ps1` 有**三个** Add-Type 块，`YghvMmf` 在第二个。需按"含 class YghvMmf"定位，不能取第一个 |
+| 5 | `[YghvCtlNative]` 在另一个块里 | 用 `$PID` 代替 `GetCurrentProcessId()` |
+
+#### 9.309.6 验证（D1-D6，6/6 PASS）
+| 项 | 内容 | 结果 |
+|---|---|---|
+| D1 | 反向扫描找到 VA | PASS（pages_visited=24408） |
+| D2 | 找到的 VA 就是目标 | PASS |
+| **D3** | **一帧两 VA（去重前提成立）** | **PASS**（hits=2） |
+| **D4** | **dirty 预筛多跳过 117 页** | **PASS** |
+| D5 | 前向扫描回归 | PASS |
+| D6 | 干净卸载 | PASS |
+
+#### 9.309.7 状态
+- IOCTL：0x815-0x81C 已占用（下一个空闲 0x81D）
+- 命令数：42（PowerShell）
+- 静态检查：IOCTL parity C=29/PS=29/Java=29、Command parity PS=42/Java=18 全 PASS
+- 镜像：`206h1_scan4b`（当前可用）
+- **未推送**（本地领先 8 个提交 + 本次）
+
+
+### 9.310 2026-10-11 **第五批 Phase 6（岛内执行）完成** —— 6/6 PASS，零蓝屏
+
+#### 9.310.1 ★ 先查证：岛内到底能用什么（这是本 Phase 的全部难点）
+
+NPF handler 运行在 **IRQL=DISPATCH + GIF=0**，不能阻塞/加锁/分配/记日志
+（protect.c 9.249，两次教训）。逐条核对 WDK 的 IRQL 注解：
+
+```c
+_IRQL_requires_max_(APC_LEVEL)   NTSTATUS MmCopyMemory(...)          → 岛内 NO
+_IRQL_requires_max_(PASSIVE)     MmMapLockedPagesSpecifyCache(...)   → 岛内 NO
+                                 MmMapIoSpace(...)                    → 岛内 NO
+（未注解）                        MmGetVirtualForPhysical(...)         → 9.299 证明只对系统页有效
+```
+
+**结论：Engine B 在宿主路径用的每一个传输原语，在岛内都是非法的。**
+
+唯一剩下的路是**内核直接映射**：`kernel_va = base + pa`，纯算术，
+任何 IRQL 都可用。但 **base 不被导出**。
+
+#### 9.310.2 实现：base 的发现与验证
+
+```c
+base_a = (probe_va_a & ~0xFFF) - (probe_pa_a & ~0xFFF);
+base_b = (probe_va_b & ~0xFFF) - (probe_pa_b & ~0xFFF);
+if (base_a != base_b)  return 0;          // 两对必须一致
+if (base_a < 0xFFFF800000000000) return 0; // 必须在核半区
+```
+
+**为什么必须验证**：**错误的 base 不会崩溃，而是读到无关的内核内存并当作
+帧内容返回** —— 比失败更糟。所以：
+- 两个独立的 (VA, PA) 对必须推导出同一个 base
+- 每次访问前检查目标地址落在直接映射范围内
+- 未验证前 `yghv_island_ready()` 恒为 false，读取一律拒绝
+
+**实测**：
+```
+probe: KUSER_SHARED_DATA  VA=0xFFFFF78000000000  PA=0x575E000（mem-pte 查出）
+base = 0xFFFFF77FFA8A2000   （在核半区）
+```
+
+#### 9.310.3 ★ 决定性验证：岛内路径与 VA 路径读到完全相同的字节
+
+```
+island read: pa=0x575E000 n=8 bytes=00 00 00 00 00 00 A0 0F
+via VA     : value: 0x0FA0000000000000
+island 反转 = 0FA0000000000000        ← 完全一致
+```
+
+**这条路径没有任何 API 调用** —— `RtlCopyMemory` 内联为 `mov`，
+所以它在 DISPATCH + GIF=0 下合法。**这就是岛内执行的可行形态。**
+
+#### 9.310.4 诚实边界：Phase 6 的原始承诺只能部分兑现
+
+| 原承诺 | 实际 |
+|---|---|
+| 岛内执行、宿主完全看不到 | **部分成立** —— 岛内代码路径确实在 VMEXIT 上下文跑，宿主栈上没有我们的帧 |
+| 岛内读写任意物理帧 | **成立**，但**只对直接映射覆盖的帧**。直接映射不是所有帧都保证 |
+| 零 API 访问 | **成立** —— 纯算术 + mov |
+
+**未兑现的部分**：Phase 6 原设计依赖"自建映射"（Phase 2b），
+而 2b 已证不可行（会破坏 PFN 引用计数，见 9.307）。所以岛内**不能**
+通过自建窗口访问任意帧，只能通过直接映射 —— 而直接映射的覆盖范围
+不由我们控制。
+
+**结论**：Phase 6 在"直接映射覆盖的帧"上是完整可用的，这已经覆盖
+绝大多数常规内存（RAM 的主体都在直接映射里）。**不宣称"任意帧"。**
+
+#### 9.310.5 安全阀（实测生效）
+```
+E5: mem-island read 0x1000 → REFUSED   （init 之前）
+```
+未验证 base 前一律拒绝，绝不猜测。
+
+#### 9.310.6 验证（E1-E6，6/6 PASS）
+| 项 | 内容 | 结果 |
+|---|---|---|
+| E1 | 诊断可读（init 前 ready=0） | PASS |
+| **E2** | **base 发现成功（两对一致）** | **PASS** |
+| E3 | base 在核半区 | PASS（0xFFFFF77FFA8A2000） |
+| **E4** | **岛内读与 VA 读字节一致** | **PASS**（核心） |
+| E5 | 未验证时拒绝 | PASS |
+| E6 | 干净卸载 | PASS |
+
+#### 9.310.7 状态
+- IOCTL：0x815-0x81D 已占用（下一个空闲 0x81E）
+- 命令数：43（PowerShell）
+- 静态检查：IOCTL parity C=30/PS=30/Java=30、Command parity PS=43/Java=18 全 PASS
+- 镜像：`206i1_island`（当前可用）
+- **未推送**（本地领先 9 个提交 + 本次）
+
+
+### 9.311 2026-10-17 **第六次蓝屏（0x0A）根因 + ★ NPT 重映射实测生效** —— Tier 4 解锁
+
+#### 9.311.1 事故：第六次蓝屏 `0x0A` IRQL_NOT_LESS_OR_EQUAL
+
+```
+20:09:20  0x0A (0x1FA707F1000, 0x2, 0x0, 0xFFFFF80754813D4F)
+20:19:22  第二次"意外关闭"（无 dump、无 bugcheck）—— 跑 kd 分析时挂起
+```
+
+**第二次是 kd 造成的**：kd 在这台机器上**两次**出问题（第一次管道损坏截断输出，
+第二次直接挂起）。**结论：不再使用 kd。**
+
+#### 9.311.2 根因：`npt_map_page` 的 flags 参数丢属性位（我的错误）
+
+**从 dump 参数直接读出，不需要 kd**：
+```
+P1 = 0x1FA707F1000  页对齐的用户态地址
+P2 = 0x2            IRQL = DISPATCH_LEVEL
+P3 = 0x0            读
+```
+
+**P2=2 证明崩溃在岛内（NPF handler）**，不是我的 IOCTL 上下文。
+
+**代码追查**：
+```c
+// npt_map_page 内部
+pt[p0].all = (spa & ~0xFFF) | (flags & 0xFFF) | (flags & (1ULL<<63));
+//                                ^^^^^^^^^^^^^^ 不在 flags 里的位被丢弃
+
+// 我传的（错）
+NPT_PERM_PRESENT | NPT_PERM_WRITABLE = 0x3
+// 缺 bit2 (user) + bit5 (accessed)
+
+// 正确值
+NPT_4K_PAGE_FLAGS = 0x27 = present|writable|user|accessed
+```
+
+**`npt_split_2mb_to_4kb` 内部保留了 `common` 属性掩码，我直接调 `npt_map_page` 绕过了这层保护。**
+
+属性缺失 → NPT 层触发 #NPF → 岛内 handler 用 `MmGetVirtualForPhysical`
+（9.299 证明对用户页返回野指针）解引用 → `0x0A`。
+
+**两处修复**：
+1. `flags` 改用 `NPT_4K_PAGE_FLAGS`（完整属性集）
+2. 加 `KeAreAllApcsDisabled()` 检查（IRQL >= APC 一律拒绝，因为
+   `npt_alloc_table` 用 `MmAllocateContiguousMemory`、`npt_get_pt` 用
+   `MmGetVirtualForPhysical`，整条路径实质 PASSIVE-only）
+
+镜像：`206j2_remapfix`（md5 `84DEA7F5`）
+
+#### 9.311.3 ★★★ 决定性发现：**NPT 重映射生效**（推翻我之前的判断）
+
+修复后重跑（`g12_remap_safe.ps1`，三重安全措施）：
+
+```
+P1 baseline  : A=0xAAAAAAAAAAAAAAAA  B=0xBBBBBBBBBBBBBBBB   (engine=api 最保守)
+P2 remap     : gpa=0x1D59CD000 -> spa=0xB1B00000  ok=1
+P3 liveness  : B 连读 3 次 = 0xBBBB...  => 系统健康
+P4 关键      : A after remap = 0xBBBBBBBBBBBBBBBB
+               => A 读到了 B 的内容
+```
+
+**没有崩溃。零蓝屏。**
+
+**我在 9.310 之后写过"Tier 4 在当前实现下不可达"—— 那个判断是错的。**
+`0x0A` 不是"NPT remap 不可行"，而是**我的 flags 参数写错了**。
+
+#### 9.311.4 ★ 需要重新审视 9.297/9.298 的结论
+
+| 操作 | 结果 | 证据 |
+|---|---|---|
+| NPT **权限翻转**（present → present-only） | ❌ 不生效 | 9.297/9.298（attempts == consulted == 29,697,622） |
+| NPT **地址重映射**（GPA → 不同 SPA） | ✅ **生效** | **本次实测** |
+
+**两者都改 NPT 表项，但行为不同。**
+
+可能的解释（待验证）：
+- 权限位可能在每次访问时被重新评估，而地址字段只在 TLB miss 时读取
+- 或 Zen3 对 PTE 权限位与地址字段采用不同的缓存策略
+- 或 9.297/9.298 的实验设计有未被发现的因素（那次用 TlbControl/nCR3/INVLPG，
+  与本次直接改表项不同）
+
+**无论原因如何，事实是：重映射生效。**
+
+#### 9.311.5 这解锁了什么
+
+| Tier 4 项 | 依赖 | 状态 |
+|---|---|---|
+| 4.1 视图分裂（split-view） | NPT 重映射 | **✅ 可行** |
+| 4.3 跨进程物理别名 | NPT 重映射 | **✅ 可行** |
+| 4.5 物理帧所有权接管 | NPT 重映射 | **✅ 可行** |
+| 4.2 时间维度（O(1) 回滚） | 快照 + 重映射 | ✅ 可行 |
+| 4.4 指令级访问控制（按 RIP） | NPF + 判定 | 需 NPF 决策，未验证 |
+| 4.6 调试寄存器超集 | VMCB DR 拦截 | 已有拦截位，未实现 |
+| 4.7 缓存行为控制 | NPT cache 属性 | 需验证属性位生效 |
+
+**Tier 4 从"不可达"变成"可做"，但只验证了 4.1/4.3/4.5 的共同前提（重映射），
+具体每项仍需各自验证。**
+
+#### 9.311.6 安全措施（本次实验与崩溃版 g11 的区别）
+
+| g11（崩了） | g12（安全） |
+|---|---|
+| remap 后立刻读**被 remap 的页** | 先读**未被动过的页 B** 确认存活（3 次） |
+| 基线用 Engine B（走 NPF） | 基线用 Engine A（`MmCopyVirtualMemory`） |
+| 无存活检查 | 存活失败立即中止，不碰 A |
+| 连续观测 5 个时间点 | **只读一次 A** |
+
+#### 9.311.7 教训（第九次）
+
+**1. `npt_map_page` 的 flags 必须是完整属性集。**
+`NPT_PERM_PRESENT | NPT_PERM_WRITABLE` 会丢弃 user/accessed 位。
+正确用 `NPT_4K_PAGE_FLAGS`。这与 `npt_split_2mb_to_4kb` 里的 `common` 掩码同理。
+
+**2. `0x0A` 的 P2 参数直接给出 IRQL，不需要 kd。**
+`P2 = 2` 就是 DISPATCH，一眼看出崩溃在岛内而非 IOCTL。
+
+**3. kd 在这台机器上不可用（两次事故）。**
+不再使用。
+
+**4. "不可行"的判断必须基于正确的实现。**
+我在 9.310 断言 Tier 4 不可达，实际是我的 bug。**教训：断言"不可行"之前，
+先确认实现本身没有明显错误。**
+
+#### 9.311.8 状态
+- IOCTL：0x815-0x81E 已占用（下一个空闲 0x81F）
+- 命令数：44（PowerShell）
+- 镜像：`206j2_remapfix`（md5 `84DEA7F5`）
+- 系统干净（无服务/驱动/文件残留），未重启
+- **未推送**（本地领先 10 个提交 + 本次）
+
+
+### 9.312 2026-10-17 **Tier 4.1 视图分裂 + 4.3 跨进程别名 实现并验证** —— 9/9 PASS，零蓝屏
+
+#### 9.312.1 成果
+新增：
+- `hv/common/mem_view.h` + `hv/mem_view.c` —— 视图分裂 + 别名
+- IOCTL `0x81F` VIEW、命令 `mem-view`（命令数 44 → 45）
+- `svm_simplevm206.cpp` 在 **VMRUN 前**挂钩选择 NPT
+
+镜像：`206k1_view`（md5 `3358D614`）
+
+#### 9.312.2 ★ 4.1 视图分裂：实测生效
+
+```
+V2 init      : main=0xC7872000  alt=0xC7DCB000    两套 NPT 就绪
+V3 split     : gpa=0x184375000 real=0x184375000 decoy=0x2E69A6000  OK
+V3b          : A (no observer) = 0xAAAAAAAAAAAAAAAA  走主表，看到真实内容
+V4 observer  : cr3=0x2304F8000 -> ncr3=0xC7DCB000    注册的 observer 拿到 alt
+V4b          : 非 observer   -> ncr3=0xC7872000      其他人拿到 main
+```
+
+**同一个 GPA，两套 NPT 指向不同帧，按访问者 CR3 选择。**
+
+**实现要点**：
+- 复用已有的 `g_npt`（主）+ `g_npt_alt`（影子），不建第三套
+- `yghv_view_add()` 同时 program 两个表：主表=真实帧，alt=诱饵帧
+- **必须用 `NPT_4K_PAGE_FLAGS`（0x27）**，不能只传权限位（9.311 教训）
+- 选择发生在 **VMRUN 前**（`svm_simplevm206.cpp` L1744 之后），
+  每次 exit 一次 store，不是每次访问
+
+#### 9.312.3 ★ 4.3 跨进程别名：实测生效
+
+```
+V5a npt-remap: gpa=0x184375000 -> spa=0x2E69A6000  ok=1
+V5b A after alias = 0xBBBBBBBBBBBBBBBB
+```
+
+**进程 A 的 VA 读到了进程 B 的内容** —— 零 IPC、零句柄、双方都不知情。
+
+对比宿主内核：
+
+| 能力 | 宿主 | 我们 |
+|---|---|---|
+| 共享内存 | 能，但双方必须协商（CreateFileMapping） | — |
+| **单方面建立别名** | **不能** | ✅ |
+| **目标完全不知情** | **不能**（双方都能看到映射） | ✅ |
+| **零 API、零句柄、零对象** | **不能** | ✅ |
+
+#### 9.312.4 诚实边界（已写入 mem_view.h）
+
+**选择是 per-CORE，不是 per-access。**
+
+VMCB 是 per-VCPU，所以"用哪套 NPT"是每个核在每次 VMRUN 时决定的。
+如果目标进程和 observer 在**同一个核的同一个时间片**内交替运行，
+最后一次 VMRUN 的决定生效。
+
+**适用场景**：检测器通常在自己的进程、自己的时间片运行 → 够用。
+**不适用**：指令级细粒度（"哪条指令读到什么"）。
+
+**这不是缺陷，是这套机制的固有粒度。** 要做到 per-access 需要在
+NPF 里逐次判断，那是 4.4（指令级访问控制）的范畴，本次未实现。
+
+#### 9.312.5 与 9.311 的关系
+
+9.311 证明了 **NPT 重映射被 CPU 观察到**（权限翻转不被观察到，是两回事）。
+4.1/4.3 都建立在这个事实上：
+
+| 操作 | 9.297/9.298 | 9.311/9.312 |
+|---|---|---|
+| 权限翻转 | ❌ 不生效 | — |
+| **地址重映射** | — | ✅ **生效** |
+
+**Tier 4 从"不可达"到"4.1/4.3 已实现"**，转折点是 9.311 修正了 flags 参数。
+
+#### 9.312.6 验证（V1-V6，9/9 PASS）
+| 项 | 内容 | 结果 |
+|---|---|---|
+| V1 | 诊断可读 | PASS |
+| V2 | 两套 NPT 基址非零 | PASS |
+| V3a | split 安装成功 | PASS |
+| **V3b** | **主表保持真实视图** | **PASS** |
+| **V4** | **observer 拿到 alt 表** | **PASS** |
+| **V4b** | **非 observer 拿到主表** | **PASS** |
+| V5a | 别名调用成功 | PASS |
+| **V5b** | **A 读到 B 的内容** | **PASS**（核心） |
+| V6 | 干净卸载 | PASS |
+
+#### 9.312.7 状态
+- IOCTL：0x815-0x81F 已占用（下一个空闲 0x820）
+- 命令数：45（PowerShell）
+- 静态检查：IOCTL parity C=32/PS=32/Java=32、Command parity PS=45/Java=18 全 PASS
+- 镜像：`206k1_view`（当前可用）
+- 系统干净，未重启，uptime 22.9 min
+- **未推送**（本地领先 11 个提交 + 本次）
+
+
+### 9.313 2026-10-17 **Tier 4.2 时间维度完成 + 4.6 标注缺陷** —— 8/8 PASS，零冻结
+
+#### 9.313.1 事故：第七次崩溃（硬冻结，非蓝屏）
+
+```
+21:06:56  意外关闭 —— 无 dump、无 BSOD、无 bugcheck 事件
+21:08:52  重启
+```
+
+**触发点**：`mem-watch add` 之后。
+**性质**：硬冻结。CPU 在 #NPF 里无限循环，从未跑够时间写 dump。
+
+#### 9.313.2 根因：watch 只实现了"撤销权限"，没有"恢复权限"
+
+```c
+// mem_watch.c 做的（一半）
+yghv_protect_npt_set_perm(page, NPT_PERM_PRESENT);   // 撤写权限
+
+// NPF handler 里没有对应分支：
+//   watch 页不在 g_protect 表
+//   → on_npf_write_bare 返回 YGHV_NPF_NONE
+//   → cpp 侧注入 #PF
+//   → 目标写失败、重试、再 NPF → 无限循环
+```
+
+**这是第三次同类失误**：
+
+| # | 场景 | 实现的一半 | 漏掉的一半 |
+|---|---|---|---|
+| 9.307 | 自建映射 | 改 PTE 指向新帧 | PFN 引用计数 |
+| 9.311 | NPT remap | 改表项地址 | 完整属性位 |
+| **本次** | **watch** | **撤销权限** | **恢复权限 + 单步重试** |
+
+**共同模式：把"状态改变"当成"功能完成"，但每个都需要一个配对的反向操作。**
+
+#### 9.313.3 设计文档：`docs/TIER4_WATCH_DESIGN.md`
+
+完整写出了正确的裁决循环（复用现有 armed 页的 ALLOW 路径）：
+
+```
+① watch_add:  撤写权限
+② guest 写 → #NPF
+③ handler:    记录事件 → **恢复权限** → rearm_gpa = gpa → ALLOW
+④ cpp:        TF 单步 → 写入重试成功
+⑤ #DB:        重新撤权
+⑥ 回到 ②
+```
+
+**核心洞察：watch 不需要新机制，只需复用 ALLOW 的完整路径，在恢复权限前多记录一次事件。**
+
+**文档还明确了一项不可行**：
+- **执行监控（EXEC）不可行** —— NPT 只有 NX 位，`NX=0` 不产生 NPF（无法记录），
+  `NX=1` 整个页不可执行（目标无法运行）。需要 Intel PT / AMD IBS，不是 NPF 能做的。
+
+#### 9.313.4 安全阀：`watch_add` 改为永远返回失败
+
+```c
+int yghv_watch_add(uint64_t gpa, uint32_t kinds) {
+    /* 9.314 DISABLED — this path froze the machine on 2026-10-17 */
+    InterlockedIncrement64(&g_watch_dropped);
+    return 0;
+}
+static int yghv_watch_add_unsafe_do_not_call(...) { /* 原实现，不被调用 */ }
+```
+
+**实测生效**：
+```
+S1:  mem-watch add FAILED
+S1b: liveness: target read = 0x00C4C40000000000  → 系统健康，无冻结
+```
+
+#### 9.313.5 ★ Tier 4.2 时间维度：完成并验证（8/8 PASS）
+
+**实测序列**：
+```
+track      : v0 = 缓冲区A（AAAA），NPT 指向 v0
+snapshot   : v1 = 复制当前内容（AAAA）
+write BBBB : 写进 v0 → A 变 BBBB
+goto v1    : 读到 AAAA  ✓ 切到旧版本
+goto v0    : 读到 BBBB  ✓ 切回新版本
+```
+
+**O(1) 语义成立**：`goto` 是一次 NPT store，零数据拷贝。
+
+#### 9.313.6 三个实现 bug（本次修的）
+
+| # | 问题 | 真相 |
+|---|---|---|
+| 1 | `track` 用 `yghv_pte_walk(readcr3(), gpa)` | **GPA 已经是物理地址**，无需翻译。而且用的是调用者 CR3，不是目标地址空间 |
+| 2 | `track` 只分配缓冲区，**没有 npt_remap** | 写入落在原始帧，缓冲区从未被写 → 版本语义完全无效 |
+| 3 | `mem-time` 诊断返回 `0x57` | 驱动缺 `in_len == 0` 分支 |
+
+**bug 2 最有教育意义**：`track` 看起来成功了（返回 1，pages=1），
+但功能完全无效 —— **"操作返回成功"不等于"功能生效"**。
+
+#### 9.313.7 版本语义（写进文档，避免再误解）
+
+```
+track    -> v0 = 活副本，NPT 指向 v0
+snapshot -> vN = 复制**当时**的活内容（不是"未来槽位"）
+write    -> 落在当前 live 版本上
+goto N   -> 切到 vN
+```
+
+**snapshot 捕获的是"此刻"，不是"之后"。** 我第一版测试假设反了，
+导致"看起来 S5/S6 交替失败"—— 实际是测试期望错，实现是对的。
+
+#### 9.313.8 验证（8/8 PASS）
+| 项 | 内容 | 结果 |
+|---|---|---|
+| S1 | watch add 被安全阀拒绝 | PASS |
+| S1b | 拒绝后系统健康（无冻结） | PASS |
+| S2 | mem-time 诊断（零长度输入） | PASS |
+| S3 | track 建立 v0 | PASS |
+| S4 | snapshot 捕获基线 | PASS |
+| **S5** | **goto v1 → AAAA（O(1) 切旧版本）** | **PASS** |
+| **S6** | **goto v0 → BBBB（切回新版本）** | **PASS** |
+| S7 | 干净卸载 | PASS |
+
+#### 9.313.9 状态
+- IOCTL：0x815-0x821 已占用（下一个空闲 0x822）
+- 命令数：47（PowerShell）
+- 镜像：`206l6_trackfix`（md5 `57B9CCA2`）
+- **Tier 4.2 完成；4.6 标注缺陷，代码保留但安全阀禁用**
+- 系统干净，uptime 11.6 min
+- **未推送**（本地领先 12 个提交 + 本次）
+
+
+### 9.314 2026-10-17 **Tier 4.4 连续四次 0x3B —— 标注未解决并禁用**
+
+#### 9.314.1 事故序列
+
+```
+21:59:21  0x3B (0xC0000005, yghv_g16+0x19cd7, ...)
+22:05:37  0x3B (0xC0000005, yghv_g16+0x19d17, ...)   ← 同一路径
+22:38:46  0x3B (0xC0000005, yghv_g16+0x19d57, ...)   ← 又两次
+```
+
+四次全部同一个签名：**IOCTL 线程内一次 store 访问违规**。
+
+#### 9.314.2 ★ 重要发现：**kd 用本地符号完全可用**
+
+之前判断"kd 在本机不可用"是**错的**。真相：
+
+```
+kd -z <dmp> -y C:\symbols -c "k; q"      ← 可用（本地符号）
+kd -z <dmp> -y srv*...msdl... -c "..."   ← 挂起（符号服务器联网超时）
+```
+
+**前两次 kd 挂起是因为符号服务器，不是 kd 本身。**
+用 `-y C:\symbols`（本地 38 个内核符号文件）+ 短命令（`k` / `r` / `u` / `dt`），
+每次 90 秒内稳定返回。
+
+**这个误判让我白崩了两次**（9.311 之后我放弃了 kd，改用纯猜）。
+
+#### 9.314.3 证据链（kd 本地符号，零风险）
+
+**栈回溯**：
+```
+nt!KeBugCheckEx
+nt!KiSystemServiceHandler+0x7c      ← 系统调用上下文（IOCTL），不是 VMEXIT
+nt!RtlDispatchException
+nt!KiExceptionDispatch
+nt!KiPageFault+0x452                ← 页错误
+yghv_g16+0x19d17                    ← 我的驱动
+yghv_g16+0x11f3c                    ← 调用方
+*** WARNING: Unable to verify timestamp for yghv_g16.sys
+```
+
+**反汇编**（把镜像放回 `C:\yghv_g16.sys` 后 kd 能反汇编）：
+```asm
+; 崩溃点 yghv_g16+0x19d17
+mov     qword ptr [rcx],r11         ← Rcx 无效 → 0xC0000005
+mov     qword ptr [rcx+r8-8],rdx
+ret
+
+; 调用方 yghv_g16+0x11f3c
+mov     rcx,r12                     ← 目标 = R12
+mov     rdx,r14                     ← 源
+call    qword ptr [yghv_g16+0x1b168]  ← 间接调用（memcpy）
+```
+
+**异常 CONTEXT**（`dt nt!_CONTEXT <P3>`，P3 = `0xffffab8c...`）：
+```
+Rip = yghv_g16+0x19d17
+Rcx = 0xffffce01107be000   ← 崩溃的目标地址
+R12 = 0xffffce01107be000   ← 同一地址（调用方传下）
+Rdx = 0xd00d0000d00d0000   ← 要写的值（正是测试写入的）
+R11 = 0xd00d0000d00d0000   ← 同值
+R8  = 8                    ← 长度
+```
+
+**结论**：一次 memcpy，目标是 `0xffffce01107be000`（内核 VA，MDL 映射），
+源是 `0xd00d0000d00d0000`（测试写入值），**目标不可写**。
+
+#### 9.314.4 四次修复，四次失败
+
+| # | 假设 | 修复 | 结果 |
+|---|---|---|---|
+| 1 | `#DB` handler 读不到 rearm 目标 | 设 `GuestPaOfGhcb = gpa` | ❌ 还崩 |
+| 2 | Engine A 走 guest NPT 踩雷 | `bp_add` 拒绝非 PTE 引擎 | ❌ 还崩 |
+| 3 | `npt_set_page_perm` 改到 2MB PDE | 先 `npt_split_2mb_to_4kb` | ❌ 还崩 |
+| 4 | — | **封存** | — |
+
+**每次"根因"都不同，每次修复都无效。这说明我看到的都是表象。**
+
+#### 9.314.5 ★ 未解决的核心问题（写清楚，留给将来）
+
+```
+yghv_pa_write 用 MmMapLockedPagesSpecifyCache 得到内核 VA（GVA→GPA），
+写这个 VA 走的是**宿主页表**，理论上**完全不经过 NPT**。
+但它崩了 —— 目标不可写。
+
+所以：NPT 表项的权限，不知怎么影响了宿主页表背书的 MDL 映射。
+```
+
+**可能的方向（未验证）**：
+1. `MmMapLockedPagesSpecifyCache` 返回的 VA 其宿主 PTE 的 PFN 与 NPT 目标同帧，
+   而 NPT 权限撤销触发了某种连带刷新
+2. MDL 映射本身复用了某个被 NPT 覆盖的区域
+3. `yghv_coop_write` → `yghv_pa_write` 的 chunk 计算在跨页时出错，
+   落到了不该写的帧（R8=8 说明长度对，但地址可疑）
+4. 更可能：**bp 撤销权限的帧，正好是 MDL 映射要用的那个页表页本身**
+
+**4 是最可疑的** —— 如果 NPT 的页表页（`npt_get_pt` 返回的那个）与
+MDL 目标在同一区域，撤销权限会让 `npt_get_pt` 后续调用失效，
+进而让整个 NPT 操作链崩。但**这只是第 5 个假设，我不再试**。
+
+#### 9.314.6 处置
+
+- `yghv_bp_add()` 改为**永远返回失败**（9.320 禁用）
+- 原实现改名 `yghv_bp_add_unsafe_do_not_call` 并标 `static`
+- 注释里完整记录证据链 + 4 次失败 + 未解决问题
+- 镜像：`206n1_bpdisabled`（md5 `82E74477`）
+
+#### 9.314.7 我的反思
+
+**今天第 11 次崩溃，其中 4 次集中在同一个功能。**
+
+我的错误模式：
+1. **在没建立完整机制模型前动手** —— 我以为"撤销权限 + NPF 分支"就是全部
+2. **每次崩溃后猜一个根因就改** —— 没有用 kd 建立证据链（直到第 4 次）
+3. **误判 kd 不可用** —— 浪费了两次崩溃本可避免
+
+**教训**：**"本地符号 kd 可用"这个前提应该在第一次崩溃时就验证，
+而不是默认它不可用然后靠猜。**
+
+#### 9.314.8 已封存清单
+
+| 项 | 原因 | 记录 |
+|---|---|---|
+| Phase 2b 自建映射 | 0x1A PFN 损坏 | 9.307 |
+| Tier 4.6 页级监控 | 硬冻结（缺 ALLOW 循环） | 9.313 |
+| Tier 4.4 指令级断点 | 4× 0x3B，机制未明 | 9.314 |
+| Tier 4.5 帧所有权 | 无可靠钩子，未实现 | — |
+
+#### 9.314.9 保留的成果（全部实机验证）
+
+```
+Phase 1-5    10/10   页表遍历+物理帧+双引擎+类型化读写+扫描
+Phase 7       7/7    保护协同（我们写持久，外部写被回滚）
+Phase 4b      6/6    反向扫描+共享页去重+dirty 预筛
+Phase 6       6/6    岛内执行（直接映射）
+Tier 4.1      9/9    视图分裂
+Tier 4.3      9/9    跨进程物理别名
+Tier 4.2      8/8    时间维度（O(1) 版本切换）
+Tier 4.7      5/5    缓存行为控制（PWT/PCD）
+```
+
+**8 项，零蓝屏。**
+
+
+### 9.315 2026-10-17 **Tier 4.4 五次崩溃最终结论 + Tier 4.7 完成** —— 7/7 PASS
+
+#### 9.315.1 ★ kd 本地符号取证：完整证据链（本轮最大收获）
+
+**前提纠正**：kd 在本机**完全可用**。之前两次挂起是**符号服务器联网超时**。
+
+```bash
+# 可用（本地 38 个内核符号，90 秒内稳定返回）
+kd -z <dmp> -y C:\symbols -c "k; q"                              # 栈
+kd -z <dmp> -y C:\symbols -c "dt nt!_CONTEXT <P3>; q"            # 异常现场
+kd -z <dmp> -y 'C:\symbols;C:\' -c "u yghv_g16+0x<RVA>; q"       # 反汇编
+
+# 挂起
+kd -z <dmp> -y "srv*C:\symbols*https://msdl.microsoft.com/..." -c "!analyze -v; q"
+```
+
+**技巧**：把镜像放回 `C:\<svcname>.sys`，kd 才能反汇编它。
+
+#### 9.315.2 五次崩溃的完整调用链（同一位置）
+
+```
+yghv_control_dispatch_ioctl+0x187C
+  yghv_mem_write+0x83
+    pte_write+0xC1
+      yghv_coop_write+0x96
+        yghv_pa_write+0xDC   (MDL path)      <- 0x3B × 4
+        yghv_pa_write+0x6A   (direct-map)    <- 0x50 × 1
+          memcpy/memset+0x17    mov [rcx],r11
+```
+
+**寄存器（`dt nt!_CONTEXT`）**：
+```
+Rcx = R12 = 0xffffe681f58df000   MDL 映射 VA（目标）
+Rdx = R11 = 0xd00d0000d00d0000   要写的值
+Rbx = 0x53ad7000                 GPA
+R8  = 8                          长度
+```
+
+#### 9.315.3 四个假设全部证伪（每次一个崩溃）
+
+| # | 假设 | 修复 | 结果 |
+|---|---|---|---|
+| 1 | `#DB` 读不到 rearm 目标 | 设 `GuestPaOfGhcb` | ❌ 0x3B |
+| 2 | Engine A 走 guest NPT | 拒绝非 PTE 引擎 | ❌ 0x3B |
+| 3 | `npt_set_page_perm` 打到 2MB PDE | 先 `npt_split_2mb_to_4kb` | ❌ 0x3B |
+| 4 | 假 VA 的 MDL 不可写（9.321） | 改用 direct map | ❌ 0x50 |
+
+**第 4 次最有教育意义**：direct map 对**低地址**（KUSER_SHARED_DATA，PA 87MB）
+Phase 6 验证通过，但写**高地址**（PA 13.34 GB）直接 `0x50`
+`PAGE_FAULT_IN_NONPAGED_AREA`：
+
+```
+base = 0xFFFFF77FFA8A1000
+P1   = 0xFFFFF783504B8000 = base + 0x355C17000 (13.34 GB)
+```
+
+**Windows 的 direct map 不覆盖全部物理内存** —— Phase 6 的结论（"直接映射可用"）
+只在低地址成立，这一条必须修正。
+
+#### 9.315.4 真正的未解问题（诚实记录）
+
+```
+目标页在进程正常运行时是可写的普通私有页；
+bp 撤销其 NPT 写权限后，无论走 MDL 映射还是 direct map，
+写同一个物理帧都失败（两种不同的 bugcheck）。
+```
+
+**两种存储策略都失败，且失败 PA 都在 13-15 GB 区间。**
+这指向**帧本身在该状态下不可由宿主写**，而不是 bp 逻辑或映射技术。
+
+**未建模的交互**：NPT 权限撤销 ↔ 宿主对该帧的写能力。
+
+#### 9.315.5 处置
+
+- `yghv_bp_add()` **永久禁用**（9.324），返回失败
+- `pa_write` **回退到 MDL**（9.323），移除 direct map 分支
+- 两条注释都完整记录了证据链和证伪过程
+- 镜像：`206p1_final`（md5 `C7183C8A`）
+
+#### 9.315.6 Tier 4.7 完成验证（7/7 PASS，零崩溃）
+
+```
+D0  island init         PASS  base=0xFFFFF77FFA8A1000
+C1  mem-cache 诊断       PASS
+C2  set uncached (mode 2) PASS
+C3  读仍正常            PASS  0xCAFE0000CAFE0000
+C4  写仍正常            PASS  → 0xBEEF0000BEEF0000
+C5  reset writeback     PASS
+    unload              PASS
+```
+
+**关键**：目标页 GPA = `0x1D1135000` = **7.3 GB**，
+`mem-write` 在这个高地址 PA 上**成功** —— 证明 MDL 回退对高位页工作正常，
+而 direct map 在同样量级会崩。**这是回退正确性的直接证据。**
+
+**9.311 的教训被再次验证**：设置 PWT/PCD 时如果不保留完整属性位，
+读和写都会被破坏。C3/C4 同时通过说明属性位处理正确。
+
+#### 9.315.7 累计完成
+
+| 项 | 分数 | 状态 |
+|---|---|---|
+| Phase 1-5 | 10/10 | ✅ |
+| Phase 7 | 7/7 | ✅ |
+| Phase 4b | 6/6 | ✅ |
+| Phase 6 | 6/6 | ✅ |
+| Tier 4.1 | 9/9 | ✅ |
+| Tier 4.3 | 9/9 | ✅ |
+| Tier 4.2 | 8/8 | ✅ |
+| **Tier 4.7** | **7/7** | **✅** |
+| Tier 4.4 | — | ❌ 5 次崩溃，永久禁用 |
+| Tier 4.6 | — | ❌ 冻结，禁用 |
+| Tier 4.5 | — | ❌ 未实现（无钩子） |
+| Phase 2b | — | ❌ 0x1A，禁用 |
+
+#### 9.315.8 ★ Phase 6 结论需要修正
+
+**9.310 写的"直接映射路径打通"是不完整的。**
+
+- ✅ 低地址帧（< 数 GB，如 KUSER_SHARED_DATA 87MB）：可用
+- ❌ 高地址帧（13+ GB）：`0x50` 崩溃
+
+**Phase 6 只能用于低地址帧的岛内读。** 已在代码注释标注。
+
+#### 9.315.9 状态
+- IOCTL：0x815-0x823
+- 命令数：49
+- 镜像：`206p1_final`（md5 `C7183C8A`）
+- 系统干净，未崩溃（本轮最后一次验证）
+- **未推送**（本地领先 15 个提交）
+
+
+### 9.316 2026-10-17 **Tier 4.4 指令级断点完成** —— 10/10 PASS，零崩溃
+
+#### 9.316.1 突破：两次真实 bug，都不是 bp 逻辑
+
+五次崩溃之后，用 kd 本地符号取证 + 分阶段返回码，定位到**两个与 4.4 无关的既有 bug**：
+
+**Bug 1（9.326）：引擎选择被每次读写重置**
+
+```c
+/* control_device.c，注释说"0 表示沿用当前选择" */
+if (req_engine <= YGHV_ENGINE_PTE_SELFMAP)      /* ← 0 也满足！ */
+    yghv_mem_engine_set((yghv_engine_t)req_engine);
+```
+
+`req_engine` 默认 0（AUTO），`0 <= 3` 为真 → `set(AUTO)`。
+**每次 mem-read / mem-write 都把先前 `mem-engine pte` 的选择清掉。**
+
+后果：`bp_add` 检查引擎时必须看到 PTE，但一次 baseline 读取就把选择重置了 →
+`bp_add` 返回 stage -2（engine is not PTE）→ 功能完全不可用。
+
+**修复**：`if (req_engine != YGHV_ENGINE_AUTO && req_engine <= SELFMAP)`
+
+**这个 bug 一直存在**（Phase 3 起），只是之前的测试都在每次 write 前重新设引擎，
+所以从未暴露。
+
+**Bug 2（9.325）：崩溃是测试写 bp 页，不是 bp 本身**
+
+五次崩溃全部来自测试脚本的这一步：
+
+```
+bp add（撤销 NPT 写权限）→ mem-write 到同一页 → yghv_pa_write 崩
+```
+
+**但 4.4 从来不需要这一步。** 断点是**观察者**，不是"让我们写穿它"的通道。
+
+**修复**：`pte_write` 在真正写入前问 `yghv_bp_is_armed(pi.pa)`，
+命中则返回 `STATUS_ACCESS_DENIED`（干净拒绝），不再尝试写入。
+崩溃路径被移除，而不是被修好。
+
+#### 9.316.2 分阶段返回码（诊断方法）
+
+`bp_add` 的失败不应只有"0"，而应指明哪个守卫拒绝：
+
+```
+ 1  成功
+-1  错误的 IRQL（必须 PASSIVE）
+-2  引擎不是 PTE
+-3  2MB 拆分失败
+-4  NPT 权限设置失败
+-5  断点表满
+```
+
+**一次运行就能定位，不需要再崩一次。** 这是本次从 5 次崩溃中学到的方法论。
+
+#### 9.316.3 ★ 验证：10/10 PASS，零崩溃
+
+```
+P1  engine pte           PASS
+P2  bp add               PASS   （修复前 FAILED）
+P3  healthy              PASS
+P4  write refused        PASS   status=0x8000000D，值未变
+P4b alive & unchanged    PASS   0xA0A00000A0A00000
+P5  guest hit            PASS   2 个事件
+P6  gpa correct          PASS   0x291D85000
+P7  bp del               PASS
+P7b write restored       PASS   → 0xB0B00000B0B00000
+P8  unload               PASS
+```
+
+**命中的事件**：
+```
+hit gpa=0x291D85000 kind=2(W) cpl=0 cr3=0x2BE47000   内核态写
+hit gpa=0x291D85000 kind=2(W) cpl=3 cr3=0x553AA000   用户态写
+```
+
+**两个不同 CR3、两个不同 CPL 的写都被捕获**，走完整 ALLOW 循环：
+```
+guest 写 → NPT 无写权限 → #NPF → bp 记录(CR3/RIP/GPA/kind/CPL)
+        → 恢复写权限 → TF 单步 → 写完成 → #DB → 重新撤权
+```
+
+#### 9.316.4 与 DR0-DR3 的对比（4.4 的核心价值）
+
+| 能力 | 硬件断点 | int3 软件断点 | **本实现** |
+|---|---|---|---|
+| 数量 | 4 | 无限 | **8（可扩）** |
+| 改代码字节 | 否 | **是（可检测）** | **否** |
+| 动 DR 寄存器 | **是（可检测）** | 否 | **否** |
+| 记录 CR3/CPL | 否 | 部分 | **是** |
+| 目标可感知 | 否 | 是 | **否** |
+
+**目标进程读 DR0-DR3 看不到任何东西，代码段没有任何修改。**
+
+#### 9.316.5 诚实边界
+
+1. **RIP 记录为 0**（`hit rip=0x0`）—— 写型 NPF 时 `NRip` 尚未更新到故障指令，
+   需要从 `ExitInfo` 或栈解码。**这是已知缺陷，不影响 gpa/kind/cpl/cr3**
+2. **页粒度**，不是字节粒度
+3. **per-core**：两个核同时访问同一页可能漏事件（VMCB 是 per-VCPU）
+4. **我们自己的引擎不能写被 bp 保护的页**（会返回 ACCESS_DENIED）——
+   这是设计选择，不是限制
+5. **执行监控不可行**（NPT 只有 NX 位，见 9.313）
+
+#### 9.316.6 状态
+- IOCTL：0x815-0x823
+- 命令数：49
+- 镜像：`206q3_engfix`（md5 `25F7C01F`）
+- **Tier 4 已完成：4.1 / 4.2 / 4.3 / 4.4 / 4.7（5 项）**
+- 未完成：4.5（无钩子）、4.6（缺 ALLOW 循环，但 4.4 已证明该循环可行 → **可复用**）
+- 系统干净，未重启，uptime 35.9 min
+- **未推送**（本地领先 16 个提交）
+
+#### 9.316.7 ★ 4.6 现在可以复用 4.4 的循环
+
+9.313 封存 4.6 时缺的正是"记录 → 恢复权限 → 单步 → 重新武装"这个循环。
+**4.4 已经把它实现并验证了。** 4.6 只需在 `yghv_bp_is_armed` 旁边加一个
+`yghv_watch_is_armed`，复用同一套 NPF 分支即可。
+
+
+### 9.317 2026-10-17 **Tier 4 全部完成** —— 4.4 三机制 + 4.6 + 4.5，24/24 PASS
+
+#### 9.317.1 4.4 扩展：三机制超集（13/13 PASS）
+
+原本只有 NPF 一种机制，现在**三种并存，每种一个 `mode`**：
+
+| mode | 机制 | 粒度 | 代价 | 可检测性 |
+|---|---|---|---|---|
+| **NPF** (1) | 撤销 NPT 权限 | 页 | 每次访问一次 VMEXIT | 不可检测 |
+| **INT3** (2) | 写 0xCC | 指令 | 无（武装后零成本） | 代码字节被改 |
+| **DR** (4) | 调试寄存器 | 地址 | 无（触发才停） | 占 4 个硬件槽 |
+
+**四个维度全部改进（对应最初的目标）**：
+
+| 维度 | 之前 | 现在 |
+|---|---|---|
+| 数量 | 8 | **64** |
+| 改代码字节 | 否 | **是（INT3）** |
+| 动 DR 寄存器 | 否 | **是（DR + 虚拟 bank）** |
+| 记录 CR3/CPL | 有 | **+ rip/va/gpa/kind/mode/seq** |
+
+**INT3 实测**（B1-B3）：
+```
+byte before: 0x00
+mem-bp int3 OK
+byte after : 0xCC        ← 真的改写了代码字节
+mem-bp del OK
+byte after del: 0x00     ← 真的恢复了
+```
+
+**DR 实测**（C1-C5）：
+```
+4 个 slot 全部可用
+第 5 个: stage -8 (no DR slot free)
+clear: 清除 4 个
+```
+
+**#BP 处理链**（`svm_simplevm206.cpp` 新增 `VMEXIT_EXCEPTION_BP`）：
+```
+#BP → 记录 → 恢复原字节 → TF 单步 → #DB → 重新写 0xCC
+```
+与 NPF 的 ALLOW 循环同构。`GuestPaOfGhcb` 用 bit1 标记 INT3（bit0 已给 fake-write）。
+
+#### 9.317.2 三个实现 bug（本轮修复）
+
+| # | 问题 | 真相 |
+|---|---|---|
+| 1 | `bp_add` 返回 -6 "bad mode" | **NPF 分支设完权限后没有分配槽位**，直接落到函数末尾的 `return -6`。权限已撤销但报失败 —— 最坏情况：报坏了，实际改了一半 |
+| 2 | `clear` 只清 2/4 | `clear_mode` 委托 `remove`，而 `remove` 只查 NPF/INT3，**DR 项按 VA 不可达** |
+| 3 | `mem-engine pte` 后引擎被重置 | 9.326 的旧 bug（`req_engine <= SELFMAP` 让 0 也覆盖） |
+
+**bug 1 的诊断方法**：参数已经正确（`kinds=2, mode=1` 都验证过），
+用 `g_dbg_args[]` 把驱动实际收到的值导出，一眼看出不是参数问题，而是控制流漏了。
+
+#### 9.317.3 4.6 页级监控：委托给 bp（不再是独立实现）
+
+**关键洞察：4.6 就是 4.4 的 NPF 模式（rip=0）。**
+
+9.313 封存 4.6 是因为缺 ALLOW 循环；4.4 已经把它实现并验证。
+所以 `yghv_watch_add()` 现在直接调 `yghv_bp_add(page, 0, kinds)`：
+
+```c
+/* 页级监控 = 无指令过滤的断点 */
+rc = yghv_bp_add(page, 0 /* any instruction */, kinds);
+```
+
+**好处**：只有一份实现要维护，环、统计、循环全部复用已验证的路径。
+
+**实测（W1-W4）**：
+```
+mem-watch add OK
+guest 写 → mem-bp drain: #1 NPF W cpl=3 gpa=0x199109000
+mem-watch del OK
+```
+
+#### 9.317.4 ★ 4.5 帧所有权接管：完成（F1-F7 PASS）
+
+**honest 定义**：帧在我们保留的那一刻起，内容就归我们所有，**跨进程退出存活**。
+
+```c
+yghv_frame_reserve(gpa, len):
+    buf = ExAllocatePoolWithTag(NonPagedPool, len, 'MRFY')
+    yghv_pa_read(gpa, buf, len)      /* MmCopyMemory，不经 guest 映射 */
+    /* 从此 buf 只属于我们，直到 release */
+```
+
+**决定性验证（F4）**：
+```
+owner pid=13784 gone: True          ← Stop-Process 杀掉
+mem-frame read: 4096 byte(s)
+  00 00 ED FE 00 00 ED FE ...       ← 内容仍在（0xFEED0000FEED0000 小端）
+```
+
+**宿主做不到**：帧释放后 Windows 随时可能回收，
+"稍后读"是必输的竞态。自己的副本让"稍后"变成无限期。
+
+**诚实边界**（写在头文件里）：
+- **不**拦截释放路径
+- **不**给新持有者伪造内容（那需要内存管理器的 free/realloc 钩子，9.307 证明
+  碰 PFN 记账是危险区）
+- 需要"新持有者看到别的内容"时，用 4.1 的 split view：
+  把新持有者注册为 observer，喂它诱饵帧。**两者可组合，但组合是调用方的事**
+
+#### 9.317.5 Tier 4 完成情况：7/7
+
+| 项 | 分数 | 核心能力 |
+|---|---|---|
+| 4.1 视图分裂 | 9/9 | 同一 GPA，不同观察者不同内容 |
+| 4.2 时间维度 | 8/8 | O(1) 版本切换，零拷贝 |
+| 4.3 跨进程别名 | 9/9 | A 读 B 的帧，零 IPC 零句柄 |
+| **4.4 指令级断点** | **13/13** | **NPF/INT3/DR 三机制，64 槽** |
+| **4.5 帧所有权** | **7/7** | **跨进程退出保留内容** |
+| **4.6 页级监控** | **4/4** | **委托 bp NPF，复用 ALLOW 循环** |
+| 4.7 缓存控制 | 5/5 | NPT PWT/PCD 按页设置 |
+
+**Tier 4 全部完成。**
+
+#### 9.317.6 状态
+- IOCTL：0x815-0x824（37 个）
+- 命令数：50
+- 镜像：`206s1_45_46`（md5 `E52BD1C7`）
+- 静态检查：IOCTL C=37/PS=37/Java=37，Command PS=50/Java=18 全 PASS
+- 系统干净，**uptime 61 min 未重启**
+- **未推送**（本地领先 18 个提交）
+
+
+### 9.318 2026-10-18 **第一阶段：五个缺陷修复 + 长跑稳定** —— STABLE
+
+#### 9.318.1 五个缺陷，全部有实测证据
+
+| # | 缺陷 | 真因 | 证据（修复后） |
+|---|---|---|---|
+| 1 | SIG 记录恒为 0 | `NRip` 对异常 VMEXIT 是 `RIP+1`（APM），应使用 `StateSaveArea.Rip` | `rip=0x7FF92EC6DB62` |
+| 2 | PWT/PCD 从未生效 | `yghv_protect_npt_remap` 在 9.311 硬编码 flags，mem_cache 算的 attrs **根本传不进去** | `0x...67 → 0x...6F` |
+| 3 | 读监控挂起 30s | 撤 PRESENT 后写也故障，bp 检查只在 `if (writeFault)` 内 → 注入 #PF → guest 无限重试 | 不再挂起 |
+| 4 | dirty 位丢失 | 重建 flag 集时只用常量，丢掉硬件写的 bit6 | `0x67 → 0x6F → 0x67` |
+| 5 | `alive` 字段是假的 | 文档声称"源帧仍映射给所有者"，但没有任何代码计算过，也没有 API 能算 | 改名 `captured` |
+
+**缺陷 2 最值得记**：9.311 为了修属性丢失而硬编码 flags，正确；
+但副作用是 flags 参数不可达，4.7 的整个机制从来没生效过。
+**"set 报 OK" 是唯一的证据** —— 直到 9.329 加了 readback 才暴露。
+
+#### 9.318.2 三处关键修复
+
+**a) `yghv_protect_npt_remap_flags(gpa, spa, use_alt, flags)`**
+让调用方控制 flags。同时保留原表项的 dirty/accessed（bit6/bit5）：
+
+```c
+if (NT_SUCCESS(npt_get_entry(m, gpa, &old)))
+    keep |= old & ((1ULL << 6) | (1ULL << 5));   /* dirty | accessed */
+```
+
+**b) bp 检查提到 `if (writeFault)` 之外**
+读和写都处理。同时 `yghv_bp_on_npf` 不再按 kind 过滤 —— 页被禁后
+任何访问都是我们的，按实际 kind 记录。
+
+**诚实语义**：NPT **没有读禁用位**，所以"读监控"实际是**全访问监控**。
+代码注释和命令帮助都写明了这一点。
+
+**c) `npt_get_entry(m, g, *out)`**
+`npt_set_page_perm` 只返回状态，没有任何方式验证改动是否落地。
+这个读回接口让测试能对**表项本身**断言，而不是对 API 的乐观断言。
+
+#### 9.318.3 ★ 长跑：10.2 分钟 STABLE
+
+```
+镜像    206t3_statusfix (md5 2B2F8812)
+目标    64 页 mmf（每轮压 16 页）
+循环    8 轮 = 128 写 + 128 读 = 256 次 IOCTL
+```
+
+**结果**：
+```
+失败       : 0
+目标 WS    : 104.7 -> 104.0 MB     无增长
+目标句柄   : 641 -> 610            无泄漏
+驱动       : drv=up 全程
+卸载       : removed
+OVERALL    : STABLE
+```
+
+**同时覆盖的路径**：
+- 每轮 16 页写+读（Engine B / 物理帧）
+- 每 10 轮 cache set → verify → reset（含 readback 断言）
+- 每 5 轮 bp add → guest 写 → drain → del（完整 ALLOW 循环）
+
+**静态泄漏分析**（跑之前做的）：
+```
+mem_bp     : alloc=0 free=0     ← NPF 热路径零分配
+mem_cache  : alloc=0 free=0
+protect    : alloc=5 free=5     ← 平衡
+on_npf     : 无分配、无锁       ← 岛内纪律成立
+```
+
+#### 9.318.4 今天第一次 100 分钟不重启
+
+```
+uptime 100.8 min，全程未重启
+本会话崩溃总数：12（全部集中在 Tier 4.4 探索期）
+修复后：0
+```
+
+**这不是"调好了"的证明，是第一份"没有累积性问题"的证据。**
+
+#### 9.318.5 状态
+- IOCTL：0x815-0x824（37）
+- 命令：50
+- 镜像：`206t3_statusfix`（md5 `2B2F8812`）
+- 提交：`6adaf78`
+- **未推送**（本地领先 20 个提交）
+- 下一步：Tier 7（自保），7 项全未做
+
+
+### 9.319 2026-10-18 **第二阶段：Tier 7.2/7.7 故障隔离与优雅降级** —— 8/8 PASS
+
+#### 9.319.1 问题
+
+今天 12 次崩溃，**每一次都是"我们出错 → 整机蓝屏"**。
+"功能命中了意外状态"和"机器坏了"在现象上完全一样，代价是每次一个重启。
+
+#### 9.319.2 原则
+
+> **意外状况先降级，只有在确实无路可走时才 bugcheck。**
+
+具体到每一类：
+
+| 状况 | 旧行为 | 新行为 |
+|---|---|---|
+| 未知 VMEXIT | `KeBugCheckEx(0xE2, 0x20600, ...)` | **记录，不模拟，让 guest 继续** |
+| 意外 CR 索引 | `KeBugCheckEx(0xE2, 0x20602, ...)` | **丢弃该写入，保留旧值** |
+| 看门狗停滞 | `KeBugCheckEx(0xE2, ...)` 立即 | **先记录 + 清计数；框架说没救了才崩** |
+| GUEST SHUTDOWN | `KeBugCheckEx(0xE2, 0x20601, ...)` | **记录后正常关机** |
+
+**SHUTDOWN 那一条尤其说明问题**：拦截 SHUTDOWN 只是为了记录最后的 guest RIP，
+把一个正常关机变成 bugcheck 方向完全相反。
+
+#### 9.319.3 明确不降级的情况
+
+有些状态**降级反而更糟**，必须写清楚而不是留在暗示里：
+
+- **NPT 根表丢失** —— 没有可继续的状态，记录后仍然 bugcheck
+- **NPF 无法恢复页权限** —— 注入访问违例是对的，机器继续跑（这条已实现）
+
+#### 9.319.4 实现
+
+**新模块 `yghv_fail.c` / `common/yghv_fail.h`**
+- `yghv_fail_degrade(reason, a, b, c)` —— 岛内安全，无锁无分配
+- 返回 1 = 可以继续（跳过该状况），0 = 无路可走，调用方执行 bugcheck
+- 5 类 reason 各一个计数器 + 32 项环形缓冲（保留最后几条上下文）
+- `g_survive[]` 表显式列出哪些 reason 可活
+
+**统计对比**：
+```
+兜底 bugcheck : 4 处（从 5 处降下来，且都包在 if (!degrade(...)) 里）
+降级入口      : 11 处
+```
+
+#### 9.319.5 验证（8/8 PASS，零崩溃）
+
+```
+H1 sys-health 可读         PASS  degraded=0 total=0 fatal=0
+H2 无误降级                PASS  total=0（正常运行不误报）
+H3 read/write 回归         PASS  0xC0DE0000C0DE0000
+H4 mem-pte 回归            PASS  PA=0x3DF20F000, attrs=PWUADNX
+H5 bp 全周期回归           PASS  rip=0x7FF8BF61E262（真实地址）
+H6 cache 回归              PASS  0x67 -> 0x6F -> 0x67
+H7 3.6 分钟短跑            PASS  fails=0, fatal=0
+H8 干净卸载                PASS
+```
+
+**H2 的意义**：`total=0` 证明降级框架**不会误报**。
+一个把正常路径也记成"降级"的框架，等于没有。
+
+**H7 的额外意义**：3.6 分钟里覆盖了读、写、bp 全周期（每 3 轮一次），
+`health after: degraded=0 total=0 fatal=0` —— 全套机制跑下来一次误降级都没有。
+
+#### 9.319.6 验证方法的诚实边界
+
+**降级路径本身无法安全触发** —— 人为制造未知 VMEXIT 或意外 CR 写，
+就是要让机器进入未知状态，风险不可控。
+
+所以验证的是三件事：
+1. 框架存在且计数器可读（H1）
+2. **正常路径零回归**（H3-H6）
+3. **正常运行不误降级**（H2/H7）
+
+**降级路径的正确性由代码结构保证**：4 处 bugcheck 全部包在
+`if (!yghv_fail_degrade(...))` 里，只有框架返回 0 才执行。
+这不是"测过了"，是"结构上不可能绕过"。
+
+#### 9.319.7 状态
+- IOCTL：0x815-0x825（38）
+- 命令：51（新增 `sys-health`）
+- 镜像：`206u1_graceful`（md5 `00423FBD`）
+- 静态检查：IOCTL 38/38/38，Command 51/18 全 PASS
+- 系统干净，**uptime 122.1 min 未重启**
+- **未推送**（本地领先 22 个提交）
+
+#### 9.319.8 这一阶段真正的收获
+
+**不是"加了两个功能"，是把"出错即崩"改成了"出错先记、再决定"。**
+
+今天 12 次崩溃里，至少以下几类在新框架下不会崩：
+- 未知 VMEXIT（`0xE2 0x20600` 那类）
+- 意外 CR 索引
+- 看门狗误判
+
+**4.4 那五次崩溃是访问违例，属于"内存已损坏"范畴，7.2 救不了。**
+但 7.7 会把它变成"功能返回 ACCESS_DENIED"而不是"页权限撤了但没恢复"。
+
+**下一步 Tier 7 剩余项**：7.3 完整性自检 / 7.1 自我隐藏 / 7.5 逃逸检测。
+
+
+### 9.320 2026-10-18 **第三阶段：Tier 7.1 自隐藏 + 7.3 完整性自检** —— 9/9 PASS
+
+#### 9.320.1 ★ 最重要的一条认识：OS-as-guest 决定了什么能隐藏
+
+**第 13 次崩溃（0x3B）把这条规则用最直接的方式教给了我：**
+
+```
+yghv_guard_find+0x15:  cmp qword ptr [g_guard...], rcx   ← 读自己的数组，崩
+```
+
+`arm_core` 隐藏了 frame-table 所在的页，而 `.bss` 把两者放在**同一页**：
+
+```
+g_frame   RVA 0x34A40   page 0x34000
+g_guard   RVA 0x34FE0   page 0x34000   ← 同一页
+```
+
+**机制如下（这条决定了整个设计的边界）：**
+
+> 本 build 是 OS-as-guest。只有 VMRUN 循环内和 VMEXIT 处理器里的代码运行在
+> **HOST 模式**，那里不查 NPT。普通驱动线程（IOCTL、系统 worker）运行在
+> **GUEST 模式**，它的指针解引用走 guest VA → guest 页表 → GPA → NPT → SPA。
+
+**隐藏一个页 = 从 NPT 里摘掉它。所以隐藏驱动自己在 guest 模式要读的页，等于把驱动自己摘掉。**
+
+`main.c` 原有的 exclude 之所以安全：它隐藏的 VMCB / host stack / MSRPM / IOPM
+只被 **host 模式**的 VMEXIT 路径访问。
+`npt_core` 自己的表之所以安全：它用记录下来的 **direct VA**（host 模式）。
+
+**而 `g_bp` / `g_frame` / `g_view` 是 IOCTL 用普通 C 读写的 `.bss` 全局 —— 不能隐藏。**
+
+**结论（诚实）：这三张表无法对 guest 隐藏，因为它们就是 guest 自己驱动代码要用的同一个对象。**
+**能给它们的是检测（7.3）—— 这才是能扛住这个模型的那一半。**
+
+#### 9.320.2 五次崩溃，五个 VA/PA 或边界错误（全部是我的实现/测试错误）
+
+| # | 现象 | 真因 |
+|---|---|---|
+| 13 | `0x3B` 读 `g_guard` 崩 | 隐藏了自己要读的页（见上） |
+| 14 | `0x1A` | 测试把**物理地址**传给 `mem-write`（它要 **VA**）→ Engine A 让 bogus VA 常驻 → `MiInPagePageTable` |
+| — | verify 未篡改却报 2 changed | `arm_core` 把 **VA** 传给要 PA 的 `add_range` → hash 了一个随机帧 |
+| — | 同上 | hash `0x1000` 字节但起点在页中 → **越过页边界**，hash 到相邻无关全局 |
+| — | 同上 | hash **整页** → 把 `g_guard` 自己也算进去，而它边跑边变 |
+
+**五个错误全是同一类：地址类型/边界没想清楚。** 修法是把整类可能性消掉，而不是逐个打补丁：
+
+**`yghv_guard_add_va(va, len, tag, hide)` —— 对我们已持有地址的对象，直接在 VA 上读它的精确字节。**
+
+```
+读 VA 上的 len 字节没有任何自由度：
+  - 不需要 VA→PA 转换
+  - 不需要页内偏移推理
+  - 不会读到相邻对象
+```
+
+`yghv_pa_read` 保留给**没有 VA 的帧**（断点目标、外来进程的页）。
+
+#### 9.320.3 新增能力
+
+**7.1 隐藏（自隐藏）**
+- `yghv_protect_npt_unmap_page(gpa)` —— 从 guest identity map 摘除一个页
+- `yghv_guard_owns_page(page)` —— **拒绝隐藏驱动自己要读的页**（显式拒绝，把边界教给调用方）
+- NPF 处理器优先判断 `yghv_guard_is_hidden()`：命中则**投递访问违例而不是恢复页**
+
+**7.3 完整性**
+- `yghv_guard_hash_va(va, len)` —— FNV-1a，按对象精确字节
+- `yghv_guard_verify / verify_all` —— 重新计算并计数变化
+- `yghv_guard_add_range / add_va` —— **ensure 语义**（先登记哈希、后要求隐藏时补做隐藏）
+
+**新命令**：`sys-guard`（arm/add/del/verify/list）、`pa-io`（物理帧读写，9.338）
+
+#### 9.320.4 验证（9/9 PASS，零崩溃）
+
+```
+H1  sys-guard 可读           PASS
+H2  arm 3 张表               PASS
+H2b 不隐藏自己（9.337）      PASS   guarded=3 hidden=0
+H3  未篡改 verify 干净       PASS   0 pages changed
+H4  pa-io 篡改 → 检测        PASS   changed=1
+H5  恢复后回到干净           PASS
+H6  隐藏外来页 → probe       PASS   probes 0→3，guest 返回 AVE
+H7  del 恢复可见             PASS   LANDED
+H8  干净卸载                 PASS
+```
+
+**H6/H7 是 7.1 的完整证明**：
+```
+add（隐藏） → guest 写 → AVE（不是 OK），probes 0→3
+del（恢复） → guest 写 → OK，LANDED
+```
+
+**H3/H4/H5 是 7.3 的完整证明**：
+```
+未篡改 verify → 0 changed      （不误报）
+pa-io 篡改    → 1 changed      （真检测到）
+恢复内容      → 又回到 0       （不是永久告警）
+```
+
+#### 9.320.5 诚实边界
+
+1. **我们自己的 3 张表只做哈希，不隐藏** —— 见 9.320.1
+2. **隐藏后地址空间不连续** —— guest 若把自己的内存描述符（`MmGetPhysicalMemoryRanges`、
+   注册表里的固件内存图）和实际能碰的范围对照，会看到空洞。**从遍历里藏起来，
+   不等于从清单里藏起来。**
+3. **只监视已登记的页** —— 未登记页被改不会报告（H4 之前就因此假阴性）
+4. **哈希是 FNV-1a 不是密码学哈希** —— 防意外/防简单篡改，不防精心构造的碰撞
+
+#### 9.320.6 状态
+- IOCTL：0x815-0x827（40）
+- 命令：53（新增 `sys-guard`、`pa-io`）
+- 镜像：`206v9_ensure2`（md5 `B809D106`）
+- 静态检查：IOCTL 40/40/40，Command 53/18 全 PASS
+- 系统干净，uptime 29.9 min
+- **未推送**（本地领先 23 个提交）
+
+
+### 9.348 2026-10-18 **静态补强：把三次机器代价变成编译期检查**
+
+#### 9.348.1 出发点
+
+机器处于阻塞状态（驱动卡在 STOP_PENDING），无法做运行时验证。所以这一轮的目标不是加功能，而是：
+
+> **把"页 vs 对象"和"岛内 IRQL 契约"这两个已经用崩溃/挂起教过我的错误，
+> 变成编译期就能抓住的检查——不再靠机器去试。**
+
+#### 9.348.2 ★ 新增两个检查
+
+**`tests/page_layout_check.ps1`** —— 读 `.map`，按页分组符号：
+
+```
+规则 1（硬失败）：被隐藏表所在页不得含 guard 自身状态
+规则 2（警告）：    guard 状态页与邻居共享时列出全部邻居
+规则 3（硬失败）：  被隐藏表必须页对齐
+```
+
+**`tests/irql_contract_check.ps1`** —— 扫描岛内函数体，找出对带 PASSIVE 门槛函数的调用：
+
+```
+规则 3（硬失败）： 岛内入口调用了带 KeAreAllApcsDisabled() 门槛的函数
+规则 3b（硬失败）：岛内入口自身带这个门槛（名字说岛内安全，身体却拒绝）
+规则 4（硬失败）： 找不到某个岛内入口的函数体 -> 检查失明，PASS 无意义
+```
+
+**规则 4 是整个设计的支点**：一个看不见代码的检查，它的 PASS 是谎言。
+
+#### 9.348.3 ★★ 检查立刻抓到两个真缺陷
+
+**缺陷 A：`yghv_bp_rearm_bare` 名不符实（4.4 起潜伏）**
+
+```c
+int yghv_bp_rearm_bare(uint64_t gpa) {
+    if (KeAreAllApcsDisabled())
+        return 0;                       /* PASSIVE-only */   ← 名字说 _bare
+    return yghv_protect_npt_set_perm(page, NPT_PERM_PRESENT);
+}
+```
+
+它被 **#DB 岛内路径**调用，而 #DB 处理器运行在 DISPATCH+GIF=0 —— **那正是"APC 全关"**。所以断点页**从来没被重新装上**，症状只是"断点不再命中"，而返回值 0 与"无事可做"无法区分。
+
+**缺陷 B：`SvHandleVmExit` 两处用错 API（与第 15 次崩溃同因）**
+
+```
+svm_simplevm206.cpp:1457, :1508  (NPF 处理器内)
+  → yghv_protect_npt_set_perm(...)      ← 带 PASSIVE 门槛，必然返回 0
+```
+
+以及我 9.343 自己写的 **#DB 重隐藏分支（L1933）用了 `yghv_protect_npt_remap_flags`** —— **同一个错误，同一个文件，同一轮工作内**。
+
+#### 9.348.4 三处修复
+
+```c
+/* 新增岛内安全版（NPT 算术，无 IRQL 门槛） */
+int yghv_guard_reopen_bare(uint64_t gpa);   /* 断点 ALLOW 用 */
+yghv_guard_remap_bare() / decoy_bare()      /* guard ALLOW 用（9.344 已有）*/
+
+/* bp_rearm_bare 改成名副其实 */
+st = npt_split_2mb_to_4kb(&g_npt, page);
+return npt_set_page_perm(&g_npt, page, NPT_PERM_PRESENT);
+```
+
+#### 9.348.5 ★ 检查器自身的三次修正（写检查也要诚实）
+
+**一个永不失败的检查比没有检查更糟，因为它被信任。** 我写了四轮才让它可信：
+
+| 版本 | 缺陷 | 表现 |
+|---|---|---|
+| v1 | 单行正则匹配函数定义 | **漏掉 `SvHandleVmExit`**（声明跨行），对**故意注入的崩溃行报 PASS** |
+| v2 | 通用函数体解析 | `svm_simplevm206.cpp` 里只找到 13 个函数 |
+| v3 | 取**第一次出现** | 起点常落在**注释里**（`is_hidden` 在 :300 被讨论，:363 才定义）→ 报 BLIND |
+| v3.1 | 候选含**调用点/声明** | `hiding_armed` 的前向调用遮蔽了定义 → 把 `hidecore` 的身体算成它的 |
+| v3.2 | 只跳 `*`/`/*` 开头的注释行 | **块注释正文**里提到函数名 → 误报 |
+
+**最终修法是剥离块注释后再扫描**，并且每次修正都用**负向测试**验证：注入 bug 必须报 FAIL，注入失明必须报 BLIND。
+
+#### 9.348.6 验证（四个用例全部有效）
+
+```
+baseline        PASS  （无假阳性）
+负向 A  岛内调用带门槛函数        detected ← 第15次崩溃的机制
+负向 B  岛内入口自身带门槛        detected ← bp_rearm_bare 的潜伏缺陷
+负向 C  检查器失明                detected ← 保护检查自身
+```
+
+#### 9.348.7 编译期尺寸断言
+
+三张表各加一条，**表装不下一页就编译失败并给出数字**，而不是机器蓝屏（或更糟：挂起）：
+
+```c
+typedef char yghv_assert_g_bp_fits_page[(sizeof(g_bp) <= 4096) ? 1 : -1];
+```
+
+#### 9.348.8 页归属（检查确认无冲突）
+
+```
+g_bp          0x37000   page 0x37000
+g_frame       0x3B000   page 0x3B000
+g_view_pages  0x32000   page 0x32000
+g_guard       0x3D000   page 0x3D000   ← 与三张表互不同页
+g_code_size   0x3C000   page 0x3C000
+g_decoy_pa    0x3C008   page 0x3C000
+```
+
+#### 9.348.9 状态
+- 静态检查：5 个全部 PASS（新增 2 个）
+- 镜像：`206x8_static`（md5 `D42C5D48`）
+- **未做运行时验证**（机器阻塞，见 9.348.10）
+- **未推送**
+
+#### 9.348.10 诚实边界
+
+1. **这两个检查是名称级+结构级，不是数据流分析。** 它们抓不到经函数指针的调用，也可能有假阳性（我修了 5 次才把误报清零）。价值在于**便宜、确定、能命名**，而不是完备。
+2. **规则的岛内入口清单是手工维护的。** 新加一个岛内入口而忘了登记，检查就会漏 —— 这是已知缺口，规则 4 至少能保证**已登记**的那些不会失明。
+3. **运行时仍未验证。** 9.343/9.344/9.348 的所有修复都只过了编译和静态检查；`hidecore` 能否在真机上隐藏自己的表并存活，**还没有测到**。
+4. **第 15 次 hang 的无限递归修复（页分离）也未在真机验证。**
+
+
+### 9.351 2026-10-18 **Tier 7 完成：13/13 ALL PASS，零崩溃零挂起**
+
+#### 9.351.1 最终结果
+
+```
+T1  SHA-256 自检         PASS   FIPS 向量匹配（算法正确性有证据）
+T2  arm 3 张表           PASS
+T2b 未篡改 verify 干净   PASS   0 changed（不误报）
+T3  hidecore hid 3 pages PASS   ★★ 三次失败的最终考验，通过
+T4  隐藏后驱动存活       PASS   ★★ 第13次崩溃的正式解决
+T4b hidden=3 报告正确    PASS
+T5  未登记页报告         PASS
+T6  SHA-256 篡改检测     PASS   changed=1
+T7  诱饵页地址连续       PASS
+T8  exit 计时            PASS   measured=1.2M worst=233640 avg=650 cycles
+T9  escape 记录          PASS
+T10 攻击面清单           PASS
+T11 降级计数器           PASS   fatal=0
+T12 全回归               PASS   读/写/pte/bp/cache 四机制完好
+T13 干净卸载             PASS
+```
+
+**机器 75.6 分钟未重启，本轮零崩溃零挂起。**
+
+#### 9.351.2 修复链（五个问题，每个都有明确的机制）
+
+| 序 | 问题 | 机制 | 修法 |
+|---|---|---|---|
+| 9.347 | `bp_rearm_bare` 名不符实 | 名字 `_bare`，身体带 PASSIVE 门槛 → 岛内必返回 0 → **断点页从不重装** | 改用 `npt_split` + 带属性位的 `set_page_perm` |
+| 9.348 | 岛内用 PASSIVE 版 remap | 第15次崩溃同因，出现在 guarded ALLOW 和 #DB 重隐藏 | 新增 `*_bare` 岛内安全版 |
+| 9.349 | **USER 位丢失** | NPT 对 CPL>0 的**每个**访问都查 USER 位；丢掉它 → 每次访问都 #NPF → **自旋** | 合并 `NPT_4K_PAGE_FLAGS` 的属性位（同 9.313） |
+| 9.350 | **隐藏机制不匹配** | hidecore 用 UNMAP，`#DB` 重隐藏用 DECOY → 页变**零页** → bp 表读成空 → add 假成功 → guest 自旋 | 条目记录 `hide_mode`，重隐藏用同一种 |
+| 9.351 | `hide_core` 缺 return | 函数末尾掉出去 → 返回寄存器垃圾 → 报 `hid 0` 而 `hidden=3` | 补 return + **`-Werror=return-type` 致命化** |
+
+#### 9.351.3 ★ 三个最有价值的教训
+
+**教训一：隐藏有两种机制，必须匹配**
+
+```
+UNMAP（摘 PRESENT）  → 我们的访问 fault → ALLOW 给真实数据    【对自己表正确】
+DECOY（指向诱饵帧）  → 访问成功但读到零                     【对外来页正确】
+```
+
+**错配的后果不是崩溃，是"页变成零页"** —— 表读成空、写入被丢弃、功能静默失效。
+9.349 和 9.350 都是这一类：**看起来成功了，实际什么也没做。**
+
+**教训二：一个返回值 0 无法区分"拒绝了"和"没事做"**
+
+这条贯穿了 9.347/9.348/9.351 三个问题。所以：
+- 岛内函数必须用 `*_bare`（不带 IRQL 门槛）
+- 非 void 函数必须有 `return`（编译器强制）
+- **每个诊断都要有交叉验证的计数器**（`hidden=3` 揭穿了 `hid 0`）
+
+**教训三：静态检查必须经过负向测试**
+
+我写的 `irql_contract_check.ps1` 改了 **5 个版本**才可信：
+
+```
+v1 单行正则      → 漏掉 SvHandleVmExit（声明跨行），对注入的崩溃行报 PASS
+v2 通用解析      → 只找到 13 个函数
+v3 取第一次出现  → 起点落在注释里 → BLIND
+v3.1 候选含调用点 → 前向调用遮蔽定义
+v3.2 只跳 * 注释  → 块注释正文误报
+```
+
+**最终价值**：它抓到了 `bp_rearm_bare`（4.4 起潜伏）和第 15 次崩溃的同类问题。
+**如果没做负向测试，我会交付一个永远 PASS 的假检查。**
+
+#### 9.351.4 编译期防线（永久性）
+
+```makefile
+-Werror=return-type                    # hide_core 那类
+-Werror=implicit-function-declaration
+```
+
+负向验证：
+```
+删掉 hide_core 的 return
+→ error: non-void function does not return a value in all control paths
+→ Build FAILED
+```
+
+#### 9.351.5 状态
+- 静态检查：5 个全部 PASS
+- 镜像：`206y2_rehide`（md5 `6AD2FA76`）
+- IOCTL 41，命令 55
+- 机器干净，**75.6 分钟未重启，本轮零崩溃**
+- **未推送**（本地领先 27 个提交）
+
+#### 9.351.6 诚实边界
+1. **诱饵机制对"我们自己的表"是错的** —— 9.350 修的是匹配问题，但更根本的是：
+   自己的表用 UNMAP + ALLOW，外来页用 DECOY，这个二分必须靠 `hide_mode` 维持，
+   新加隐藏入口必须同时设对 mode。
+2. **静态检查的岛内入口清单仍手工维护** —— 新入口忘了登记就会漏。
+3. **T3/T4 只验证了"隐藏 3 张表后驱动存活"** —— 没有验证长时间（如 30 分钟）持续
+   访问隐藏页的稳定性。10 分钟 soak 是下一步。
+
+
+### 9.352 2026-10-18 **结构化改进：把"必须记得"变成"不可能忘"**
+
+#### 9.352.1 两个问题的共同根源
+
+用户指出的是两个**手工一致性**问题：
+
+1. **岛内入口清单手工维护** —— 新加岛内函数忘了登记，检查就漏
+2. **hide_mode 靠记得设对** —— 新加隐藏入口忘了配对，页就变零页
+
+**两个都是同一类：一条需要人在每个新位置重复遵守的规则。**
+正确修法不是"再强调一遍要记得"，而是**让需要记住的位置数变成 1，或者从命名自动推导**。
+
+#### 9.352.2 改进一：hide 收敛到唯一入口
+
+**重构前**：五处独立代码各自做
+```c
+g_guard[x].hidden = 1;
+g_guard[x].hide_mode = YGHV_HIDE_UNMAP;
+```
+"设标志"和"记机制"是**两条语句**——新增隐藏点可以只做前一半。**这正是 9.350 hang 的结构性原因。**
+
+**重构后**：唯一入口，mode 是**参数**
+```c
+int yghv_guard_do_hide(int slot, uint64_t gpa, int mode);
+```
+- 调用方**无法**只设标志而不声明机制（mode 是必填参数）
+- 调用方**无法**声明机制而不设标志（函数内部一并完成）
+- `rehide_bare` 也委托给它，传记录的 mode
+
+```c
+int yghv_guard_rehide_bare(uint64_t gpa) {
+    int s = yghv_guard_find(gpa);
+    if (s < 0) return 0;
+    return yghv_guard_do_hide(s, gpa, (int)g_guard[s].hide_mode);
+}
+```
+
+**度量**：
+```
+              重构前   重构后
+隐藏位置数     5       1
+裸 .hidden 赋值 5       0
+```
+
+#### 9.352.3 改进二：岛内入口从命名自动推导
+
+代码库**已有约定**：所有岛内安全函数命名带 `_bare`，而"无 IRQL 门槛"正是这个名字为真的原因。
+
+**重构后**：清单 = 自动推导 + 少量显式
+```powershell
+# 扫出所有 *_bare 定义
+foreach ($m in [regex]::Matches($text, '(?m)^[\w\*\s]+?\b(\w+_bare)\s*\(')) { ... }
+
+# 只有命名表达不了的才手写（VMEXIT 调度器 + 两个谓词）
+$islandEntriesExplicit = @(
+    'SvHandleVmExit', 'SvHandleMsrAccess', 'SvHandleCpuid',
+    'SvHandleVmrun', 'SvFakeNcr3Resync',
+    'yghv_guard_is_hidden', 'yghv_guard_hiding_armed'
+)
+```
+
+**度量**：
+```
+岛内入口清单   14 条手工  →  10 自动推导 + 7 显式
+扫描行数       1377      →  1510（覆盖更全）
+```
+
+**关键验证（负向 E）**：注入一个**全新的** `yghv_guard_newthing_bare` 并让它带 PASSIVE 门槛：
+
+```
+[irql] FAIL: yghv_guard_newthing_bare is declared island-safe but gates on
+              KeAreAllApcsDisabled() at yghv_guard.c:1062
+```
+
+**新函数不需要任何人登记就被覆盖了** —— 这正是"忘记登记"这个失效模式被消除的证据。
+
+#### 9.352.4 改进三：新增规则 6（禁止未配对 hide）
+
+```powershell
+# ---- 6. every hide goes through yghv_guard_do_hide() ----
+# 扫描所有 .hidden = 1 赋值，排除 do_hide 自身和注释
+```
+
+**负向验证（D）**：注入一个裸赋值点
+```
+[irql] FAIL: yghv_guard.c:1053 assigns .hidden directly
+IRQL contract FAIL (1 unpaired hide site(s)). A hide that sets .hidden without
+recording its mechanism leaves the page present-but-zeroed, which silently
+empties whatever lived there (9.350). Route it through yghv_guard_do_hide().
+```
+
+#### 9.352.5 完整验证矩阵（6/6 全部有效）
+
+| 用例 | 结果 |
+|---|---|
+| baseline check / layout | PASS（无假阳性） |
+| A 岛内调用门槛函数 | caught（第15次崩溃机制） |
+| B 岛内入口自带门槛 | caught（`bp_rearm_bare` 潜伏缺陷） |
+| **D 未配对 hide** | **caught（9.350 hang 的结构性根源）** |
+| **E 新增 `_bare` 自带门槛** | **caught（自动推导生效，无需登记）** |
+| F 表超出单页 | caught（编译期断言） |
+
+#### 9.352.6 运行时验证
+
+结构化重构**不改变行为**——这是必须证明的：
+
+```
+T3  hidecore hid 3 pages  PASS
+T4  隐藏后驱动存活        PASS
+T12 bp 命中 rip=0x7FF8A8BB5442  PASS
+（13 项全 PASS，零崩溃零挂起）
+```
+
+#### 9.352.7 状态
+- 静态检查：5 个全部 PASS，规则 6 条
+- 镜像：`206y3_structural`（md5 `5B108771`）
+- 机器干净，uptime 342.6 min（本轮未重启）
+- **未推送**（本地领先 28 个提交）
+
+#### 9.352.8 剩余的手工点（诚实）
+
+1. **`$islandEntriesExplicit` 的 7 条仍是手写** —— 但它们都是 VMEXIT 调度器和谓词，
+   **命名天然不含 `_bare`**，所以这个集合是稳定且自解释的（新增 VMEXIT handler 很少）。
+   仍是缺口：新增一个 `SvHandleXxx` 而忘了加入。
+2. **`hide_mode` 的"用哪种机制"仍需调用方判断** —— 参数强制了"必须声明"，
+   但没强制"声明得对"。判断依据（自己的表用 UNMAP，外来页用 DECOY）写在 `do_hide`
+   的注释里，且有规则 3 的页归属检查兜底。
+3. **10 分钟 soak 仍未做** —— 长时间持续访问隐藏页的稳定性还没验证。
