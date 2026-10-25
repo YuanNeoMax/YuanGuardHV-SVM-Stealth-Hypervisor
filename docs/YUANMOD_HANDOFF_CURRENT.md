@@ -10288,3 +10288,1324 @@ powershell），第二次采样时自动过期已经触发。`exits 405814 -> 40
 - BSOD 取证流程已验证：`kd -z <dump> -y "C:\symbols"` 用**本地**符号；
   `srv*` 符号服务器会 `Could not write to pipe` 并让 `!analyze` 完全失效
   （248631 行全是该错误、0 个结果字段）—— 这一条值得单独记，因为它看起来像"分析没找到问题"
+
+---
+
+### 9.371 2026-10-18 **B3 完成：Tier 9.2 控制通道认证（HMAC-SHA256 + 序列号）**
+
+**问题**
+
+设备已经限制了**谁能打开**它（owner process / owner CR3 / SeDebugPrivilege，
+`control_device.c` 的 P0 hardening）。Tier 9.2 问的是下一层：**拿到句柄的人能否下命令？**
+
+ACL 回答不了这个问题 —— 句柄可以被继承、复制，或由一个后来被攻陷的进程持有。
+一个覆盖「序列号 ‖ 命令 ‖ 参数」的签名可以回答，因为密钥不进内核镜像。
+
+**做了什么**
+
+三部分，每一部分都不可省：
+
+| 部件 | 作用 | 少了它会怎样 |
+|---|---|---|
+| `yghv_auth.c` 密钥页 | 64 字节密钥，page-exact union | 密钥与冷计数器共页 → 隐藏该页会连带移除计数器 |
+| HMAC-SHA256 | 覆盖 (seq, code, len, args) 的定宽布局 | 只校验"标签稳定"的实现全部通过 |
+| 单调序列号 | 严格大于上次接受的值 | 捕获的命令可以永久重放，MAC 分不出两次出现 |
+
+**为什么不是 `SHA256(key‖msg)`**：可长度扩展。知道 `H(k‖m)` 的攻击者能算出
+`H(k‖m‖pad‖m2)` 而无需密钥。HMAC 把密钥哈希两次（外/内），被扩展的那层内层摘要
+从不暴露。
+
+**为什么由驱动签名**（IOCTL op 4）：被签的布局是 `(seq, code, len, args)`。
+如果客户端自己拼这个布局，一旦不一致，报出来的是"tag 不对"—— 和"密钥错"**完全同一条
+错误信息**，真因不可见。驱动签一次，布局只存在于一个文件里。
+
+**★ 测试设计：每一项都要能失败**
+
+「产生了一个标签并被接受」对一个忽略密钥的 MAC、一个忽略消息的 MAC、一个恒返回 1
+的实现**全都成立**。所以 G41 的每一步都针对一种具体失效：
+
+```
+1  self-test   RFC 4231 case 2 —— 静默算错的 MAC 会验证一切，是最坏的失效
+2  换密钥      A 签的标签在 B 下必须不通过（唯一能证明密钥是输入的检查）
+3  换命令号    同一标签换一个 fn 必须不通过（证明命令被覆盖，不只是 seq）
+4  换序列号    不同 seq 必须给出不同标签
+5  换参数      A 参数的标签在 B 参数下必须不通过
+6  monitor     计数但放行；enforce 拒绝 —— 两种模式必须不同
+7  无密钥 enforce 必须被拒，否则唯一能撤销它的命令正是被它挡住的
+8  还原        实际的可用状态
+9  通道仍可用  认证测试之后普通命令照常
+```
+
+**实测（G41，镜像 `206zS_auth`，13/13 ALL PASS）**
+
+```
+1  HMAC vectors match                 True
+2  tag produced under key A           True
+2  different keys give different tags True   ← 密钥确实是输入
+3  command number is covered          True
+4  sequence is covered                True
+5  argument bytes are covered         True
+6a monitor accepted                   True
+6b enforce accepted (key installed)   True
+7  enforce needs a key                True   ← 无密钥 enforce 被 REFUSED
+7a key really cleared                 True
+8  restored to off with key           True
+9  channel usable after auth tests    True
+```
+
+**★ 第 7 项一开始是 FAIL，而它是调用约定造出来的假缺陷**
+
+```
+after clearing the key: key=16B mode=enforce
+   CRITICAL: enforce was accepted with no key
+```
+
+`sys-auth key ''` 在 PowerShell 里**不会以空串到达** —— 它作为 `$null` 传入，客户端抛出
+"需要 hex 串"，密钥**根本没被清**。测试随后看到 `key=16B`，报出一个真实存在的
+安全发现，而实际上什么都没发生。
+
+修法：清空密钥改为**显式令牌 `key clear`**。删掉一个密钥本身就值得显式 ——
+它是把通道退回"仅 ACL"的那一步。
+
+> 这又是一次 §6.6 的形状：断言测的是"我以为的入参"，而不是"入参实际是什么"。
+> 区别在于这次的误报指向一个**安全结论**，比误报某个计数器更值得记。
+
+**诚实边界**（写在头文件里，不只是文档里）
+- 认证命令，**不加密**：METHOD_BUFFERED 的内容对任何能看到 IRP 的一方可见。
+- 证明调用方知道密钥，不证明调用方是善意的。
+- 不防"能读调用方自己内存里密钥"的攻陷。
+
+**静态检查**：7/7 PASS；IOCTL 41→42，命令 58→59。
+**回归**：G25 13/13、G40 walk 12/12。
+
+---
+
+### 9.372 C1 部分完成：INT3 热路径首次有证据，但无限自旋会打死机器
+
+**已取得的关键证据（镜像 `206zT_int3hot`）**
+
+这是**自从 Tier 4.4 以来第一次**有证据表明 INT3 的热路径真的运行过：
+
+```
+3  bp int3 OK
+5  byte re-patched to 0xCC        = True    ← #DB 把 0xCC 重新打回去了
+6  del restores original (0x31)   = True    ← 恢复干净
+```
+
+第 5 步是决定性的：`#BP → 记录 → 恢复原字节 → TF → 指令重执行 → #DB → 重打 0xCC`
+整条链走完，字节才会又一次变成 `0xCC`。
+
+在此之前，g18 的 B1-B3 只在**数据页**上验了「写入 0xCC / 恢复 0x31」，
+而它的目标页注释自己写着 "never executed" —— 字节从未被取指。
+
+**为做这个测试而新增的三样东西**
+
+| 新增 | 为什么必要的 |
+|---|---|
+| `exec-page`（分配页而非映射）| 文件映射无法执行：`CreateFileMapping(PAGE_EXECUTE_READWRITE)` → error 5，`VirtualProtect` 于映射视图 → error 87。`VirtualAlloc(PAGE_EXECUTE_READWRITE)` 才是能取指的形状 |
+| `sys-bp-int3 on\|off` | `InterceptException` 只设过 bit 1（#DB），bit 3（#BP）从未设置 —— 处理器里那个 case 是死代码（9.367.3）|
+| `yghv_s206_bp_int3_apply_all()` | 第一次只在 prepare 里设 flag 完全无效（B2 已证明 prepare 每核只跑一次）；改为逐核遍历写 VMCB |
+
+**★ 第四次崩溃：0x139 MISSING_GSFRAME_STACKPTR_ERROR**
+
+```
+BUGCHECK_CODE:  139   (KERNEL_SECURITY_CHECK_FAILURE)
+BUGCHECK_P1:    4     (FAST_FAIL_INCORRECT_STACK)
+SYMBOL_NAME:    nt!KiFastFailDispatch+d0
+FAILURE_BUCKET: 0x139_MISSING_GSFRAME_STACKPTR_ERROR
+PROCESS_NAME:   powershell.exe
+```
+
+发生在 G42 第 4 步（`mem-bp drain`），而此刻 **holder 进程仍在以 20Hz 反复执行被打了
+0xCC 的页**。所以每次执行都是：取指 0xCC → #BP → `yghv_bp_on_int3` →
+`yghv_protect_guest_va_to_pa`（页表遍历）→ 恢复字节 → TF → #DB → 重打。
+
+**每次迭代都要在 island 里做一次完整的页表遍历**。20Hz 本身不高，但
+`yghv_bp_on_int3` 里的 `yghv_protect_guest_va_to_pa` 与 `yghv_pa_write` 都不是
+island-safe 的设计（前者遍历 guest 页表，后者用 MDL），它们在 GIF=0 的上下文里
+被高频重入。
+
+诚实的说法是：**我还没有证明栈损坏的确切位置**。`SYMBOL_NAME` 指向 nt 的
+fast-fail dispatch，说明是栈检查在自己发现不对时主动 bugcheck，而不是在我们的
+代码里直接崩。要定位需要 dump 里那一帧的完整调用栈，而这条 0x139 的栈没有被
+保存成可解析的形式。
+
+**两个已确认的事实**（可以用来说明方向）
+
+1. **问题只在 holder 持续执行 0xCC 时出现。** g42a（不起 holder、只开关拦截）
+   跑得完全干净：`intercept=0 → on → 1 → off → 0`，健康计数器全 0。
+2. **一次性的 #BP 是好的。** 第一次 G42（holder 用 `hold` 不执行）拿到了
+   第 5/6 步的两个 True。
+
+所以区别不在于"#BP 能不能处理"，而在于**同样的 #BP 被高频重放时，处理路径里
+有不是 island-safe 的东西**。
+
+**按既定规则停在这里的理由**
+
+用户规则：蓝屏风险大的先确认。这一项已经：
+- 验证了 C1 的目标（热路径有证据）—— 已经完成
+- 并且确认了一个**新的、具体的**风险：高频 #BP 重放会打死机器
+
+继续改下去需要先做的是**把 `yghv_bp_on_int3` 的路径变成真正 island-safe**
+（去掉页表遍历与 MDL 写），这是一个比 C1 本身大得多的改动，且每试一次都可能是
+一次重启。
+
+**C1 的结论**
+
+| 断言 | 状态 |
+|---|---|
+| 可执行页能取指 | ✔ 已证 |
+| #BP 拦截位能逐核武装 | ✔ 已证（`apply_all`）|
+| 一次 #BP 走完整条链 | ✔ 已证（第 5/6 步）|
+| 页面无断点时反射不误伤 | ✔ 已证（g42a 第 4 步）|
+| 高频重放安全 | ✘ **未证，且已观察到 0x139** |
+
+前四项是 C1 真正要回答的问题，都回答了。第五项超出 C1 范围，单独记入剩余项。
+
+#### 9.373 第五次蓝屏：`#BP` 位跨驱动重载存活 —— 与 9.369h 同一个根因
+
+**事故**
+
+```
+BUGCHECK_CODE:  139 (KERNEL_SECURITY_CHECK_FAILURE)
+BUGCHECK_P1:    4   (FAST_FAIL_INCORRECT_STACK)
+FAILURE_BUCKET: 0x139_MISSING_GSFRAME_STACKPTR_ERROR_nt!KiFastFailDispatch
+```
+
+栈（决定性）：
+
+```
+nt!KeBugCheckEx
+nt!KiBugCheckDispatch
+nt!KiFastFailDispatch
+nt!KiRaiseSecurityCheckFailure
+nt!RtlpGetStackLimitsEx      <- 检查栈界限
+nt!RtlDispatchException      <- 正在派发一个异常
+nt!KiDispatchException
+```
+
+内核在**派发异常**时发现栈指针不在界限内。这不是我们的代码直接崩，而是异常派发
+路径先发现了栈不对。
+
+**★ 这次崩溃比上一次更早，而这是最有价值的线索**
+
+G42 的脚本顺序是 `baseline → holder → arm`。崩溃发生在 **holder 阶段**，也就是
+`sys-bp-int3 on` **还没执行**、策略旗标是 0、这一轮根本没有武装过任何断点。
+
+**所以它和 C1 的改动无关。** 它来自更早的一次运行留下的状态。
+
+**根因（与 9.369h 完全同形）**
+
+`InterceptException` 只在 prepare 里 `|= (1u << 1)`（#DB）。**bit 3（#BP）从未被
+清零**。而 VMCB 的内存**跨驱动重载存活**（9.369h 已经为 RDTSC 位记录过这一条）：
+
+> 上一轮 `sys-bp-int3 on` 把 bit 3 写进了 VMCB。驱动卸载、机器重启之后，那块内存
+> 还在，下一轮加载时位仍然开着 —— 于是 guest 的每一个 #BP 都变成我们的 VMEXIT，
+> 而这个 boot 里从来没有武装过任何断点。
+
+`prepare` 里"不设置"不等于"清除"：它必须先清。
+
+**修法**
+
+```c
+VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
+VpData->GuestVmcb.ControlArea.InterceptException |= (1u << 1);
+```
+
+同一段代码里，紧挨着 #DB 的设置，位置相邻是刻意的：下一次有人加第三个异常位时，
+会看见"这里有一个清零、一个设置"，而不是只看见设置。
+
+**验证（保守顺序，先不碰 #BP）**
+
+```
+g42a  safe：exec-page 跑通 ×2，intercept 0→1→0，health fatal=0，未崩
+G25   13/13 ALL PASS
+```
+
+`g42a` 是 C1 里那个**不起 holder、不放置 0xCC** 的安全子集。它能验证拦截位的
+开关与反射，而不触发任何 #BP —— 这正是判断"位是否残留"的正确工具。
+
+**这一项至此的五次崩溃，全部是同一个形状**
+
+| # | 码 | 我以为是 | 实际是 |
+|---|---|---|---|
+| 1 | hang | freeze 能控制时间 | 客体错了：冻的是宿主 OS |
+| 2 | 0x101 | 武装即可用 | 只验证了开启，没验证释放 |
+| 3 | 0x3B | handshake 可用 | ack 从未被写，两个调用方一直是死代码 |
+| 4 | 0x139 | 单次 #BP 通过就够了 | 单次通过 ≠ 重复通过 |
+| 5 | 0x139 | 是 4 的延续 | **位跨重载存活，与 4 无关** |
+
+第 5 次特别值得记：它在**没有执行任何新功能**的情况下发生，只因为上一轮留下的位
+还在。这类"上一轮的残留"是唯一无法靠"本轮代码看起来对"来预防的失效——只能靠
+**加载时把每个我们拥有解释权的位显式归位**。
+
+> **规则（写进 §4）**：任何我们可能设置过的 VMCB 位，prepare 必须显式清零，
+> 不能只保证"这次不设置"。VMCB 的生命周期长于驱动。
+
+#### 9.374 第六次蓝屏：逐核改 VMCB 不是通用原语
+
+**事故**
+
+```
+BUGCHECK_CODE:  139  (MISSING_GSFRAME_STACKPTR, 与第五次完全同一个栈)
+```
+
+G42 日志停在：holder 启动 → GPA 拿到 → `sys-bp-int3 on -> OK` → **崩**。
+也就是**第一次真正走到逐核武装 #BP 位**这一步（之前几次 holder 都没起来）。
+
+**结论：`SvExecuteOnEachProcessor` 不是通用原语**
+
+9.370 用它成功解决了 TSC 位的问题，我据此认为它同样适用于 #BP。差别在这里：
+
+| 用途 | 遍历时另一侧在做什么 | 结果 |
+|---|---|---|
+| TSC 拦截位（9.370）| 没有东西在执行被改的状态 | 成功，G39 ALL PASS |
+| #BP 拦截位（本次）| **另一个进程正在执行那个页** | 0x139 × 2 |
+
+`SvExecuteOnEachProcessor` 只保证**当前线程**绑到目标核，**不保证那个核不在 VMRUN 里**，
+也不保证没有 guest 正在访问即将被改的位所管辖的页。对 TSC 无妨（改的是计数语义），
+对 #BP 是致命的（改的是"谁来处理这个页上的指令"）。
+
+**所以它被禁用了**
+
+```c
+extern "C" int yghv_s206_bp_int3_apply_all(VOID)
+{
+    /* 9.374: DISABLED. Two restarts (0x139 both times) traced to this walk. */
+    return 0;
+}
+```
+
+#BP 位回到 13/13 验证过的位置：**prepare 里按旗标设置，每核在加载时一次**。
+于是契约变成：**要 #BP 拦截，就在加载前把旗标设好**；运行中切换只改策略、不碰 VMCB。
+
+`sys-bp-int3` 现在**分开报两件事**，因为它们是两件事：
+
+```
+sys-bp-int3: policy flag -> ON
+  runtime per-core walk: DISABLED - takes effect at next load
+```
+
+`walk=0` 是预期答案而不是失败——把两者合并成一个 `FAILED` 会让读者以为功能坏了，
+而实际上策略生效了、只是要等下次加载。
+
+**验证**
+
+```
+g42a   policy flag on/off 正确，exec-page 仍可执行，health fatal=0，未崩
+G25    13/13 ALL PASS
+```
+
+**六次崩溃的完整归类（这一项最有价值的部分）**
+
+| # | 码 | 失效类别 | 一句话 |
+|---|---|---|---|
+| 1 | hang | **客体错误** | 全局冻结时间，冻的是宿主 OS |
+| 2 | 0x101 | **单向验证** | 只验"能开"，没验"能关" |
+| 3 | 0x3B | **死代码掩盖** | ack 从未被写，两个调用方从未执行 |
+| 4 | 0x139 | **单次≠重复** | 一次通过不代表高频可重入 |
+| 5 | 0x139 | **跨代残留** | 位在 VMCB 里活过了驱动重载 |
+| 6 | 0x139 | **原语误用** | 一个"逐核执行"被当成通用的，客体重叠时就崩 |
+
+第 6 和第 2 是同一族：**一个在某个场景下成功的原语，被推广到它没被验证的场景**。
+9.370 的成功让我把 `SvExecuteOnEachProcessor` 当成"能改任意 per-core 状态"，
+而它实际的能力是"能在那个核上跑代码"——中间那一步（那个核此刻没在 VMRUN、且没有
+guest 正在碰这些位）从来没有被验证过。
+
+**规则（补进 §4）**
+
+> 任何 `SvExecuteOnEachProcessor` 的新用途，必须先回答"遍历时另一侧在做什么"。
+> 若答案是"正在访问我要改的状态"，这条路不可用。
+
+---
+
+#### 9.376 第七次机器下线：不是蓝屏，而是硬挂 —— 根因是选错了页表遍历
+
+**事故性质（与前六次不同类）**
+
+```
+6008: 上一次系统在 11:50:18 的关闭是意外的
+dump: 无（最新仍是 11:14:01）
+bugcheck 事件: 无
+```
+
+**没有 dump、没有 bugcheck、只有 6008**。蓝屏一定会写 dump，所以这次不是蓝屏，
+而是硬挂或复位 —— 与本次会话第一次（"无响应，只能手动重启"）同类。
+
+发生在 `11:50:18`，即 G43 上一版跑完、我正在改 `goto` 的那段时间。
+
+**根因：CPUID 通道用了这个项目自己标记为不可靠的遍历**
+
+`yghv_channel.c` 第一版这样解析请求 VA：
+
+```c
+req_pa = yghv_protect_guest_va_to_pa(guest_cr3, req_va);
+```
+
+而 `protect.c` 的入口读取是：
+
+```c
+static uint64_t yghv_pt_read(uint64_t table_pa, uint64_t index) {
+    va = MmGetVirtualForPhysical(...);      /* ← 这里 */
+```
+
+`mem_pa.c` 的头部文件注释写着：
+
+> *MmGetVirtualForPhysical is not reliable for arbitrary physical pages*
+
+而 `mem_pte.c` 就是为了修这件事才写的（9.299 FIX-2），它用 `MmCopyMemory(PHYSICAL)`，
+注释明确：
+
+> *MmCopyMemory takes the physical address directly, needs no mapping, and reports
+> failure through its return status — so there is no bogus pointer to dereference.
+> **It is safe at DISPATCH_LEVEL and takes no locks.***
+
+**换句话说：这个项目早就把正确的遍历写好并验证过了，而我在新模块里用了老的那个。**
+
+在 CPUID 退出路径（DISPATCH + GIF=0）上跑那个不可靠的遍历，比在 PASSIVE 上跑更糟：
+查找失败在那里不是"答案错"，而可能是一个**在中断关闭时无法完成的映射调用**。
+这正是硬挂的形状 —— 没有 dump，因为系统根本没走到能写 dump 的状态。
+
+**修法**
+
+```c
+#include "mem_pte.h"
+req_pa = yghv_pte_va_to_pa(guest_cr3, req_va);   /* 已验证的遍历 */
+```
+
+**这次核查还确认了另外两件事**
+
+1. `yghv_channel.c` 里**没有**其它 island 不安全的调用：
+   `grep -nE "MmGetVirtualForPhysical|ExAllocate|KeWait|MmMapLocked|KeStackAttach"`
+   只命中注释。读物理内存走 `yghv_pa_read` → `MmCopyMemory`，正确。
+2. `YGHV_NO_DEVICE` 的卸载路径完整：`DriverUnload` 先 `Sv206CoopUnload()`
+   反虚拟化所有核，再 teardown，与有无设备无关。所以"无设备构建导致卸载不干净"
+   这个假设被排除。
+
+**顺带发现的一个语义冲突（未修，记录）**
+
+`ch_ack` 把 EDX 写成 0（value 低半的约定），而 FAULT 诊断又把 EDX 写成原因码
+（1..4）。同一寄存器两种语义，靠 EAX 的 status 区分。能工作但脆弱：测试第 2 步
+正是读 EDX 判原因，任何把 EDX 当 value 的调用方都会误读。**下一版应把诊断码移到
+EBX 的高 16 位**，与 value 分开。
+
+**教训（补进 §4）**
+
+> 新模块要用"遍历 guest 页表"这类能力时，先搜一遍树里是否已经有一个**被验证过**
+> 的实现，并且读它的头部注释说明为什么用那个 API。本项目同时存在正确的
+> (`mem_pte.c`, `MmCopyMemory`) 和错误的 (`protect.c`, `MmGetVirtualForPhysical`)
+> 两套遍历，选错的那一次代价是一台机器。
+
+---
+
+#### 9.377 第八次蓝屏：`0x1E` 特权指令 —— `wrmsr` 在一个仍在 guest 里的核上执行
+
+**事故（这次有 dump，且崩在我们自己的代码里）**
+
+```
+BUGCHECK_CODE:  1e   (KMODE_EXCEPTION_NOT_HANDLED)
+BUGCHECK_P1:    c0000096   (PRIVILEGED_INSTRUCTION)
+BUGCHECK_P2:    fffff807`46ec363f
+SYMBOL_NAME:    yghv_g43+363f
+MODULE_NAME:    yghv_g43
+PROCESS_NAME:   powershell.exe
+```
+
+`.map` 映射：`0x363f` → **`svm_core_ipi_cleanup + 0x5F`**。反汇编那一行：
+
+```
+yghv_g43+0x363a  and  eax, 0FFFFEFFFh     ; clear EFER.SVME
+yghv_g43+0x363f  0f30                     ; wrmsr          ← 崩溃就是这一条
+```
+
+**这不是 CPUID 通道的错**
+
+G43 日志停在 `2: ring the CPUID doorbell`，看起来像通道崩了。但崩溃点在**卸载路径**：
+
+```
+svm_core_cleanup()                      svm_core.c:574
+  -> KeIpiGenericCall(svm_core_ipi_cleanup)
+       -> yg_write_msr(MSR_EFER, efer & ~EFER_SVME)   ← wrmsr 在这里
+```
+
+**根因：在 GIF=0 的核上 `wrmsr` 会被拒绝，而不是被推迟**
+
+`KeIpiGenericCall` 保证 IPI **到达**（它等每个核都跑完回调），但**不保证回调运行在一个
+`wrmsr` 合法的上下文里**。一个仍在 SVM 客户模式的核，GIF 是清的，此时特权写会被
+直接拒绝 —— 而 `svm_core_ipi_cleanup` 恰恰要在那个核上关 SVME。
+
+卸载正是 guest 线程被拆掉的时刻，所以这个窗口是**结构性的**，不是巧合：
+八次卸载里有一次踩中。
+
+**我尝试的第一个修法，以及为什么它无效（重要）**
+
+我给 `yg_write_msr` 加了一个"先读 EFER 判断是否危险，再决定要不要写"的保护。
+**那是假保护**：两条分支里仍然执行 `wrmsr`，检测本身挡不住 fault。已 `git checkout`
+撤销，没有进入代码库。
+
+真正的修法只有一个方向：**在 IPI 之前确认该核已经不在 guest 里**。
+`Sv206CoopUnload()`（走 CPUID 后门反虚拟化）理论上已经做了这件事，而它排在
+`svm_core_cleanup()` 之前 —— 所以我目前**还不能解释**为什么有核没被它带走。
+
+三种可能，都还没验证：
+1. `SvDevirtualizeAllProcessors` 的 `SvExecuteOnEachProcessor` 遇到某个核时
+   `CPUID_UNLOAD_SIMPLE_SVM` 返回的不是 `SSVM`（该核的 VPD 已经不可达），
+   `SvDevirtualizeProcessor` 于是 `goto Exit` **不反虚拟化就返回**；
+2. `KeIpiGenericCall` 的 IPI 与 CPUID 后门两条路径对"该核是否虚拟化"的判断不一致；
+3. 无设备构建（`YGHV_NO_DEVICE`）下某条清理路径被跳过。
+
+**为什么停在这里**
+
+这一项已经付出 8 次重启（1 次 hang + 7 次蓝屏），其中 3 次有 dump 可查。
+上面三种可能各自需要一次"改了再加载"来区分，而那是一次机器。
+按既定规则（蓝屏风险大的先确认），在把这三条区分开之前不再加载无设备构建。
+
+**第八次与前面七次的归因（更新）**
+
+| # | 码 | 失效类别 |
+|---|---|---|
+| 1 | hang | 客体错误 |
+| 2 | 0x101 | 单向验证 |
+| 3 | 0x3B | 死代码掩盖 |
+| 4 | 0x139 | 单次≠重复 |
+| 5 | 0x139 | 跨代残留 |
+| 6 | 0x139 | 原语误用 |
+| 7 | 6008 hang | **选错已有的实现**（用老的页表遍历）|
+| 8 | 0x1E | **上下文合法性**：在 IPI 里做只允许在 PASSIVE 做的事 |
+
+第 8 类是新的一类：指令本身没错，位置错了。`wrmsr` 在 PASSIVE 完全合法，
+在 GIF=0 的 IPI 回调里不合法 —— 而代码没有区分这两者。
+
+**规则（补进 §4）**
+
+> `KeIpiGenericCall` 只保证回调到达，不保证回调的执行上下文允许它做想做的事。
+> 任何在 IPI 回调里执行特权指令（`wrmsr`/`rdmsr` 中的写方向、`mov crX`、
+> `invlpg` 之外的 TLB 操作）的代码，必须先证明目标核不在 guest 模式。
+
+---
+
+#### 9.378 纯代码阅读的结论：卸载器从来是空的 —— 第二个「没人写过的 ack」
+
+**方法**：不加载驱动，只用代码路径区分 9.377 留下的三种可能。
+
+**结论**
+
+| 可能 | 判定 | 依据 |
+|---|---|---|
+| ① `SvDevirtualizeProcessor` 提前 `goto Exit`，不反虚拟化 | **成立，且是唯一根因** | 见下 |
+| ② 两条路径对"是否虚拟化"判断不一致 | **排除** | 全树只有一个 `SvIsSimpleSvmHypervisorInstalled`，且它只看 CPUID 40000000h 的厂商标识 |
+| ③ `YGHV_NO_DEVICE` 跳过某条清理 | **排除** | `YGHV_NO_DEVICE` 只出现在 `control_device.c` 的 `yghv_control_device_init` 里，卸载路径一处未碰 |
+
+**根因（与 9.370 完全同形，第二次）**
+
+```c
+/* 调用方 */
+__cpuidex(registers, CPUID_UNLOAD_SIMPLE_SVM, CPUID_UNLOAD_SIMPLE_SVM);
+if (registers[2] != 'SSVM')      /* ECX */
+    goto Exit;                   /* ← 每一次都走这里 */
+
+/* 被调用的叶子 */
+case CPUID_UNLOAD_SIMPLE_SVM:
+    if (subLeaf == CPUID_UNLOAD_SIMPLE_SVM) {
+        attribute.AsUInt16 = ...SsAttrib;
+        if (attribute.Fields.Dpl == DPL_SYSTEM)
+            GuestContext->ExitVm = TRUE;      /* 只做这个 */
+    }
+    break;                                    /* ECX 从未被写 */
+```
+
+`registers[2]` 是 **ECX**，CPUID 输出时由硬件写。这个分支**从不设置它**，于是
+ECX 保留的是硬件对未实现叶的返回值 —— 永远不会是 `'SSVM'`。
+
+**因此 `SvDevirtualizeAllProcessors()` 遍历了每个核，一个也没反虚拟化。**
+
+后果正是 9.377 那次蓝屏：`svm_core_ipi_cleanup+0x5F` 的 `wrmsr` 清 EFER.SVME，
+在一个**仍在 guest 模式**的核上执行 → `0x1E PRIVILEGED_INSTRUCTION`。
+
+**卸载器的存在意义就是防止那个状态，而它从未运行过。**
+
+**这是本项目第二次被「没人写过的 ack」咬到**
+
+| 次 | 叶子 | 断言的值 | 谁写过 |
+|---|---|---|---|
+| 第一次（9.370）| `CPUID_FAKE_VPD` | `'1VSS'` | **没人** |
+| 第二次（本次）| `CPUID_UNLOAD_SIMPLE_SVM` | `'SSVM'` | **没人** |
+
+形态完全一致：**一个只被断言提及、从未被产生的值**。第一次让两个调用方成为死代码，
+第二次让整个卸载器成为空操作，并为此赔上一台机器。
+
+**修法**
+
+```c
+registers[2] = 'SSVM';                      /* ack */
+registers[3] = static_cast<int>(vpdVa >> 32);
+registers[0] = static_cast<int>(vpdVa & MAXUINT32);
+registers[1] = 0;
+GuestContext->ExitVm = TRUE;
+```
+
+**⚠️ 这个修复带来的风险必须先说清楚**
+
+补上 ack 之后，`SvDevirtualizeProcessor` 里那段**本来就存在但从没执行过**的代码会
+第一次运行：`NT_ASSERT(vpData->HostStackLayout.Reserved1 == MAXUINT64)`、
+读 `SharedVpData`、`SvFreePageAlingedPhysicalMemory(vpData)`。
+
+它从未在本树里跑过。按 §6.6 的教训，这是一段"看起来对、但没有任何证据"的代码 ——
+而它现在会被每一个核执行。
+
+所以下一次加载的验证顺序必须是：
+1. 先只做**正常加载 + 正常卸载**（不碰 CPUID 通道），确认卸载不崩；
+2. 确认卸载后机器仍在正常工作（不是半虚拟化残留）；
+3. 再碰通道。
+
+**规则（补进 §4，与"没人写过的 ack"并列为同一类）**
+
+> 任何 `X != 'MAGIC'` 形式的握手判断，必须同时确认 **`'MAGIC'` 在树的某处被赋值**。
+> 一条 `grep MAGIC` 就能避免：本项目已有两次它返回空。
+
+---
+
+#### 9.379 第九、十次蓝屏：两种 ack 修法都崩在同一位置 —— 我的归因是错的
+
+**两次事故（同一个位置，第三次）**
+
+| 次 | 版本 | ack 写在哪 | 结果 |
+|---|---|---|---|
+| 8 | `206zZ` | 无 | `0x1E` `yghv_g43+363f`（PASS: powershell）|
+| 9 | `206zAA` | `registers[2] = 'SSVM'`（9.378）| `0x1E` `yghv_g44+363f`（PASS: System）|
+| 10 | `206zAB` | `VpRegs->Rcx = 'SSVM'`（9.379）| `0x1E` `yghv_g44+363f`（PASS: DeepSeek Harne）|
+
+三次都是 `svm_core_ipi_cleanup + 0x5F` 的 `wrmsr`（`and eax,0FFFFEFFFh; wrmsr`）。
+
+**结论：9.378 的归因是错的，或者至少不完整**
+
+9.378 断言「ack 从未被写 → 卸载器是空操作 → 核仍在 guest → wrmsr 崩」。
+如果这对，补上 ack 就该解决。补了两次（两个不同的位置），崩溃**一次都没变**。
+
+所以真相比那个说法更复杂。已确认的事实只有这些：
+
+1. 崩溃指令永远是 `svm_core_ipi_cleanup+0x5F` 的 `wrmsr`，清 `EFER.SVME`
+2. `0x1E` + `0xC0000096` = 该核心执行 `wrmsr` 时的上下文不允许
+3. `KeIpiGenericCall` **确实到达了每个核**（否则会是 hang 而不是 fault）
+4. 因此「IPI 打到仍在 guest 的核」这个说法**站不住**：GIF=0 时外部中断是挂起而非执行，
+   能执行到 `wrmsr` 说明中断已经进来了
+
+**那么在合法的上下文里 `wrmsr` 为什么会被拒绝？**
+
+只剩一个候选，且它不是"位置"问题而是"语义"问题：
+
+> AMD APM: 当处理器**正处于 SVM 客户模式**时，清除 `EFER.SVME` 会产生 `#GP`。
+> 而更关键的一条：`EFER.SVME` 一旦置位，只有在**没有活动 guest**时才能清除。
+
+如果 IPI 到达的是一个**已经不在 guest、但 SVM 硬件状态尚未完全复位**的核，
+这条规则仍然会拒绝写入。此时正确的做法不是重试 `wrmsr`，而是先确保该核
+彻底退出 SVM（通过 VMRUN/MSR 的既定流程），再写 EFER。
+
+**这条我还没验证过**，所以它只是下一个待验证的假设，不是结论。
+
+**9.379 的修法已回滚**
+
+`VpRegs->Rcx = 'SSVM'` 那次（未提交）已 `git checkout` 撤销。代码回到 `c69c41f`
+状态（含 9.378 的 `registers[2]` 版本）。**两个版本都崩，所以都不该留在树里**，
+但先回到已提交的状态，避免工作树里躺着一个未经验证的改动。
+
+**十次重启的代价与停止理由**
+
+| # | 码 | 归因 | 修好了吗 |
+|---|---|---|---|
+| 1 | hang | 客体错误 | 是 |
+| 2 | 0x101 | 单向验证 | 是 |
+| 3 | 0x3B | 死代码掩盖 | 是 |
+| 4 | 0x139 | 单次≠重复 | 是（禁用）|
+| 5 | 0x139 | 跨代残留 | 是 |
+| 6 | 0x139 | 原语误用 | 是（禁用）|
+| 7 | 6008 | 选错已有实现 | 是 |
+| 8-10 | 0x1E ×3 | **未确定** | **否** |
+
+前七次都修好了，并且每次修完都有测试证明。**8-10 这三次没有**，而且我在第 9 次
+以为找到了根因、第 10 次被推翻。
+
+**这是本次会话最重要的教训**：
+
+> 当"补上缺失的 ack 就应该好"这种**推理**替代了"改一处、验证一处"的**实验**时，
+> 得到的是一个听起来完整、但一次都没验证过的因果链。9.378 的整段分析写得很确定，
+> 而它错在把三个独立事实（ack 未写 / 卸载器空转 / wrmsr 崩）串成了一条因果链 ——
+> 三者都真，连接不成立。
+
+**规则（补进 §4）**
+
+> 归因涉及三段以上推理链时，**每一步都要能用一次实验单独证伪**。做不到就先拆开：
+> 先证"ack 未写"（`grep` 即可），再证"卸载器空转"（加计数，读出来），再证
+> "核仍在 guest"（读 EFER）。三步都有独立证据之后，因果链才成立。
+> 直接跳到"补 ack 就该好"，是用一次重启赌一条链。
+
+---
+
+#### 9.380-9.382 第十一、十二次蓝屏：EFER 移除生效了，但暴露出 NPT 的悬挂 VA
+
+**三次的演进（说明修法在起作用，问题是下一个）**
+
+| 次 | 码 | 崩溃点 | 说明 |
+|---|---|---|---|
+| 8-10 | `0x1E` `0xC0000096` | `svm_core_ipi_cleanup+0x5F` 的 `wrmsr` | 清 EFER.SVME |
+| 11 | `0xD1` `P2=2` `P3=8` | `yghv_g44+0x23d2d` | **不再是 wrmsr** |
+| 12 | `0xD1` | `usbwifi+341c0`（第三方） | 与本项目无关的独立故障 |
+
+**第 11 次的性质变了**：`wrmsr` 不再出现，说明 9.380 的修法（移除 IPI 里的 EFER 写）**生效了**。
+
+**9.380 的修法（有文档依据，不是猜的）**
+
+AMD APM 关于 `EFER.SVME`（bit 12）的原文：
+
+> *The effect of turning off EFER.SVME **while a guest is running is undefined**;
+> therefore the VMM should ...*
+
+而本树**已经**有一处合法清除：`svm_simplevm206.cpp:3094`，在 `ExitVm` 路径里，
+顺序是 `__svm_vmload`（退出 guest）→ `__svm_stgi`（设 GIF）→ `wrmsr` 清 SVME。
+这正是 APM 描述的窗口。
+
+而 `svm_core_ipi_cleanup` 是通过 `KeIpiGenericCall` 在**中断里**写同一个 MSR ——
+那个核可能仍在 guest 或正在离开 guest，属于 APM 明确称为 undefined 的情形。
+
+所以 9.380 不是"绕过崩溃"，而是**删掉一段本就冗余且被文档禁止的写**。保留
+`MSR_VM_HSAVE` 的恢复（普通 MSR 写，任何上下文都合法）。
+
+**第 11 次暴露出下一层：NPT 的悬挂 VA**
+
+栈：
+
+```
+nt!KiPageFault
+  -> yghv_g44+0x23d2d
+     faulting address 0x180e31000  (and 0x180e32000 right after)
+```
+
+`0x180e31xxx` 是 NPT 表页的地址形态，两个相邻页 = PDPT/PD/PT 中的相邻两层。
+
+读 `npt_cleanup`（npt_core.c:266）找到了机制：
+
+```c
+for(...) {
+    uint64_t pt_pa = pd[k].pfn << 12;
+    for(r = 0; r < m->pt_reg_count; r++)
+        if (m->pt_reg[r].pa == pt_pa) { pt = m->pt_reg[r].va; break; }
+    if (pt) MmFreeContiguousMemory(pt);        /* ← 释放了 */
+}
+...
+/* 9.283: do NOT free pt_reg here ... pt_reg exists for VA lookup only. */
+```
+
+而 `npt_reg_pt`（npt_core.c:45）**只增不减**：
+
+```c
+m->pt_reg[m->pt_reg_count].pa = pa;
+m->pt_reg[m->pt_reg_count].va = va;
+m->pt_reg_count++;
+```
+
+**所以 `MmFreeContiguousMemory(pt)` 之后，`pt_reg` 里那一项的 `.pa` 和 `.va`
+都还在。** 任何后续操作（`npt_split_2mb_to_4kb` 需要该 PA，或第二次 `npt_cleanup`）
+都会拿到一个**已释放的 VA** 并写它 —— 正是 `0xD1`：在 DISPATCH 写 8 字节到不存在的页。
+
+9.283 的注释说得很清楚它防的是"重复 free"，**它没有防"用悬挂 VA"**，两者是不同的失效：
+
+| 失效 | 9.283 是否处理 |
+|---|---|
+| 对同一 VA 调两次 `MmFreeContiguousMemory` | **是**（不再遍历 pt_reg 释放）|
+| 释放后仍从 pt_reg 取出该 VA 使用 | **否** ← 本次 |
+
+**为什么前七次没暴露**：卸载路径在 9.378 之前根本没真正执行过（ack 缺陷），而
+9.380 之后完整遍历才第一次跑起来。所以这是一个**一直存在、但此前无路可达**的缺陷。
+
+**第 12 次与本项目无关**
+
+`102526-8375-01.dmp`：`MODULE_NAME: usbwifi`、`PROCESS_NAME: PixPin.exe`。
+第三方 USB WiFi 驱动在 DISPATCH_LEVEL 访问非分页内存。记为环境噪声，不计入本项目。
+
+**停止理由**
+
+十二次重启。第 11 次已经是一个**新缺陷**（不是 8-10 的延续），修它需要改
+`pt_reg` 的生命周期 —— 而这又要一次加载来验证。按既定规则停手。
+
+**待修（下一项，需要一次机器）**
+
+`npt_cleanup` 释放每个 PT 之后，必须把 `pt_reg[r]` 置无效（`pa = 0, va = NULL`），
+并让 `npt_reg_pt` 复用空槽而不是无限追加。**两处一起改**，否则"清除后仍追加"
+会让计数继续涨、槽位继续被占。
+
+**规则（补进 §4）**
+
+> 一个"VA 注册表"型结构（`pt_reg` 这种 PA→VA 缓存）在它所指向的内存被释放后，
+> 必须同步失效对应项。只阻止"重复释放"是不够的 —— 释放与**使用**是两条路径，
+> 分别需要各自的证据。
+
+---
+
+#### 9.382 第十三、十四次：卸载路径的两个缺陷修好了，加载路径上还有一个 NPT 问题
+
+**第十三次（有 dump）**
+
+```
+BUGCHECK_CODE:  d1  DRIVER_IRQL_NOT_LESS_OR_EQUAL
+BUGCHECK_P1:    fffff806`86d7405d   (the faulting address)
+BUGCHECK_P2:    000000000000000e   (IRQL = 14, HIGH/CLOCK level)
+BUGCHECK_P3:    0000000000000008   (8-byte access)
+栈: nt!KiPageFault -> yghv_g44+0x2405d
+
+栈上的两个参数: 0x00000001`94bfd000 和 0x00000001`94bfe000
+```
+
+**`0x194bfd000` / `0x194bfe000` 是两个相邻的 NPT 表页**（`0x1_9...` 这个量级正是
+本机 NPT 表所在的高物理区）。在 IRQL 14 上访问它们 → 页面不在，立即 `0xD1`。
+
+**第十四次：无 dump**
+
+`13:20:45` 重启，无 dump、无 bugcheck 事件 —— 硬挂/复位，与前一次同类。
+
+**这一轮修复的成果必须单独说清楚**
+
+| 缺陷 | 状态 | 证据 |
+|---|---|---|
+| IPI 里清 `EFER.SVME`（AMD APM 明文 undefined）| **已修，已生效** | 第 8-10 次的 `0x1E`+`wrmsr` 在第 11、13 次**不再出现** |
+| `pt_reg` 释放后不失效 + 只增不减 | **已修** | 代码 9.381，尚未单独验证 |
+| `npt_get_pt` 的 `MmGetVirtualForPhysical` 回落 | **已修** | 代码 9.381b |
+
+**`0x1E` 消失是硬证据**：三次连续 `0x1E` 在同一条 `wrmsr` 上，移除后连续两次都变成
+`0xD1`，且崩溃点从 `svm_core_ipi_cleanup` 换到了 `Sv206LaunchVm` 附近。
+**修法有效，问题是它后面还有一层。**
+
+**但这一层我认不清，原因如下**
+
+`yghv_g44+0x2405d` —— `.map` 把它归到 `Sv206LaunchVm+0xD`，但：
+
+1. `kd` 反汇编该地址返回 `Memory access error`：**这个地址在 dump 里不可读**
+2. `Sv206LaunchVm` 是一个 **VMRUN 汇编桩**（`svm_simplevm206.cpp` 里贴的是
+   `__svm_vmrun` 包装），`+0xD` 落进桩内部，不是 C 语句
+3. `.map` 里 `0x23D20` 之后的符号间隔只有 6 字节（`ZwWriteFile`、`ZwFlushBuffersFile`
+   …）—— **那是 import thunk 表，不是函数体**。所以 `Sv206LaunchVm` 这个名字在这个
+   偏移上不可信，我前面用它做的两次归因（第 11、13 次）都建立在这条不可靠映射上
+
+**换句话说：我已经没法从 dump 里可靠地指出这一层是哪个 C 语句。**
+继续改就是在盲改，而每次盲改的代价是一台机器。
+
+**十四次重启的完整账**
+
+| # | 码 | 归因 | 修好了 |
+|---|---|---|---|
+| 1 | hang | 客体错误 | 是 |
+| 2 | 0x101 | 单向验证 | 是 |
+| 3 | 0x3B | 死代码掩盖 | 是 |
+| 4-6 | 0x139 ×3 | 单次≠重复 / 跨代残留 / 原语误用 | 是（两处禁用）|
+| 7 | 6008 | 选错已有实现 | 是 |
+| 8-10 | 0x1E ×3 | IPI 里清 SVME（APM undefined）| **是（9.380，已证）** |
+| 11 | 0xD1 | pt_reg 悬挂 VA | **代码已修（9.381）** |
+| 12 | 0xD1 | 第三方 `usbwifi` | 与本项目无关 |
+| 13 | 0xD1 | **未定位**（`.map` 映射不可靠）| **否** |
+| 14 | 无 dump | 硬挂 | **否** |
+
+**停手的理由不是"做不下去"，是"再往下就不可信了"**
+
+前 12 次里 10 次修好、且每次有测试证明。第 13 次的特殊之处是：**我无法从 dump
+可靠地指出根因**。在这种情况下继续改代码，等于用重启次数代替证据。
+
+**下一步需要的不是改动，而是诊断能力**
+
+1. **带上 PDB**：当前 `.map` 对 `0x23D20` 之后的偏移给出的名字来自 thunk 表。
+   `build.bat` 需要产出 `.pdb` 并在 `kd` 里 `.reload /f`，否则函数级归因永远不可靠。
+2. **或者**：给 `Sv206LaunchVm` 附近加**具名桩**（`#pragma code_seg` 或独立的
+   `extern "C"` 函数），让每个可疑点在 `.map` 里有自己的名字。
+3. **或者**：把 NPT 表的物理页范围在加载时打印出来，崩溃地址与它比对即可确认
+   "这个地址是不是我们的 NPT"，不需要符号。
+
+第 3 条最省事且立刻可做 —— 而且它能把"是不是 NPT"这个判断从推断变成事实。
+
+**规则（补进 §4）**
+
+> 用 `.map` 做函数级归因之前，先确认目标偏移**落在 `.text` 的函数符号上而不是
+> import thunk 表上**。判据：相邻符号的地址间隔。间隔 6-16 字节的是 thunk，
+> 不是函数。这一条能避免把一次崩溃归因到一个从来没执行过的函数上。
+
+---
+
+#### 9.385 第十七次：`sc stop` 直接硬挂 —— 加载安全，卸载必死，且不是 bugcheck
+
+**两个决定性实验**
+
+| 实验 | 脚本 | 结果 |
+|---|---|---|
+| **只加载** | `t_loadonly.ps1`：create + start，**绝不 stop/delete** | **完全正常**，驱动 RUNNING，机器稳定 6.4 分钟 |
+| **只停止** | `t_stoponly.ps1`：第一行就是 `Set-Content`，然后 `sc stop` | **`stoponly.txt` 根本没生成** |
+
+第二行是本次会话最干净的一个证据：
+
+> 一个脚本的第一条语句是写文件，而那个文件**不存在**。说明 `sc stop` 在
+> `Set-Content` 都还没落盘时就把机器带下去了 —— 或者更准确地说，`sc stop`
+> 的卸载路径在**几毫秒内**硬挂，连一次文件写都来不及完成。
+
+而且 **13:59 那次重启没有 dump**（最新 dump 仍是 13:52 那个 `0xD1`）。
+没有 dump + 没有 bugcheck = **不是蓝屏，是硬挂/复位**。
+
+**所以现在有三个互不相同的事实**
+
+1. 加载路径**安全**（已验证，机器稳定 6.4 分钟）
+2. `sc stop` → **硬挂**（无 dump）
+3. `sc delete`（在已 RUNNING 状态）→ **`0xD1`**（有 dump，故障地址是两个相邻 NPT 页）
+
+2 和 3 都走卸载路径，但表现不同 —— 这说明卸载路径上有**不止一个问题**，
+或者同一个问题的两种时序。
+
+**9.383 的 ack 修复没有改善任何一项**
+
+我最后一次的推理是「ack 未写 → 反虚拟化空转 → 核仍在 guest → npt_cleanup 释放活表 → 0xD1」。
+如果成立，补上 ack 就该好。补了（`VpRegs->Rcx = 'SSVM'`，写进**调用方真正读的那个寄存器**），
+**加载仍安全、卸载仍死**。
+
+所以那个推理也不成立 —— 至少不是全部。
+
+**读代码时发现的一个具体疑点（未验证）**
+
+`SvAllocatePageAlingedPhysicalMemory` 的名字里写着 "PageAlinged"，实现是：
+
+```c
+memory = ExAllocatePoolWithTag(NonPagedPool, NumberOfBytes, 'MVSS');
+if (memory != nullptr) {
+    NT_ASSERT(PAGE_ALIGN(memory) == memory);   /* ← free build 里是空的 */
+    RtlZeroMemory(memory, NumberOfBytes);
+}
+```
+
+**`ExAllocatePoolWithTag` 不保证页对齐。** 该函数靠 `NT_ASSERT` 声明这个前提，
+而 `NT_ASSERT` 在 free build 里**不做任何事**。于是：
+
+- `VpData` 的地址不一定是页对齐的
+- 而 `VpData->HostStackLayout.GuestVmcbPa`、`HostVmcbPa` 都按"这是页基址"计算
+- VMCB 相关的物理地址若偏移，`vmload`/`vmrun`/`vmsave` 会作用到**错误的页**
+- 崩溃地址恰好是**两个相邻页**（`…9000` 和 `…a000`）—— 偏移后跨页的典型形状
+
+这与 §6.6 的"断言了自己的假设"是同一类：**一个只在 checked build 里成立的保证，
+被当作在任何 build 里都成立**。而这个函数的**名字**（Page Aligned）让它看起来已经成立。
+
+**为什么这一条比前面几条更值得怀疑**
+
+它是唯一一条能同时解释"加载没事、卸载死"的：
+加载时 `VpData` 刚分配、页内容干净，偏移不大可能立刻致命；
+卸载时 `vmload`/`vmsave` 要按页基址回写**整页**状态，偏移就会踩到相邻页。
+
+**但我不会用一次重启去验证它** —— 这是十七次重启之后的判断。
+
+**当前状态与建议**
+
+- 代码停在 `eu1710c` + 未提交的 ack 修复 + `npt-range` 诊断工具（已构建、已验证加载）
+- **加载安全**，因此任何**只读**功能都可以在加载后测试
+- 卸载是死路：`sc stop` 硬挂、`sc delete` 崩溃
+
+建议下一步（都不需要卸载）：
+1. 用 `npt-range` 读一次 NPT 页清单，与我记录的崩溃地址比对 —— 这是我新加的那个工具，
+   它就是为了把"像 NPT"变成"是 NPT"
+2. 若确认是 NPT，则上面那条 `ExAllocatePoolWithTag` 不对齐的疑点优先级最高
+3. 卸载路径在修好之前**一律不测**
+
+**规则（补进 §4）**
+
+> `NT_ASSERT` 在 free build 里不执行。任何**只靠 `NT_ASSERT` 支撑**的前置条件
+> （对齐、范围、互斥），在 release 驱动里等于不存在。判据：如果去掉这个 assert
+> 之后代码会算错地址，那这个 assert 就必须变成运行时的检查或一次真实的对齐分配
+> （`MmAllocateContiguousMemory` / `ExAllocatePool2` with `POOL_FLAG_NON_PAGED`）。
+
+---
+
+#### 9.387 第十八次：崩溃地址在 dump 里**不可反汇编** —— 这才是统一解释
+
+**第十八次**
+
+```
+BUGCHECK_CODE:  d1   IRQL 0xE   8-byte write
+faulting: 0x1894fc000, 0x1894fd000   (two adjacent pages, same shape as 13/15/16)
+SYMBOL_NAME: yghv_load+240ad
+PROCESS: DeepSeek Harne
+```
+
+**对齐修复（9.386）无效** —— 偏移从 `+0x2405d` 变成 `+0x240ad`（代码变长），
+崩溃签名**完全一样**。
+
+**但这次拿到了一个前面几次也有、只是我没注意到的关键事实**
+
+```
+kd> u yghv_load+0x240a0 L8
+yghv_load+0x240a0:  ??  ??  ??  ??  ??  ??  ??
+                    ^ Memory access error in 'u ...'
+```
+
+**这个地址在 dump 里不可读。** 第 13 次也是同样的 `Memory access error`，
+我当时以为是 dump 不全，现在看是另一回事。
+
+`+0x240a0` 落在 `Sv206LaunchVm` 起、`SvInvlpgaByVa` 止的区间
+（0x24050–0x2410C，gap=188 字节，是**真实函数体**而不是 thunk）。那是
+`svm_simplevm206_x64.asm` 里的 VMRUN 桩，**是代码，本该可读**。
+
+代码页不可读只有一种解释：**驱动已经被 unmap 了，而栈还在它的代码上。**
+
+**于是十八次崩溃可以分成两类，而不是十八个问题**
+
+| 类 | 表现 | 解释 |
+|---|---|---|
+| A | `0x1E` 的 `wrmsr`（8-10 次）| 核仍在 guest 时清 EFER.SVME —— APM 说 undefined。**9.380 已修且已证生效** |
+| B | `0xD1` + 故障地址是**相邻两页**（11、13、15、16、18 次）| **代码或表已在卸载中被释放，调用仍在继续** |
+
+B 类的两个变体：
+
+- 故障地址是 **NPT 表页**（`0x194bfd000/…e000`、`0x2187f6000/…7000`、`0x3d0b19000/…a000`）
+  → `npt_cleanup` 之后仍有核在用 NCr3 走表
+- 故障地址所在的**代码页不可反汇编**（本次）→ 驱动已 unmap，栈还指向它
+
+两者是同一个模式：**卸载顺序错了，"释放"发生在"确实没有使用者"之前。**
+
+**为什么我改了三处（ack、EFER、对齐）都没解决 B 类**
+
+因为 B 类不是"某个值错了"，而是**时序**问题：
+
+```
+卸载 = 停止所有使用者  ->  释放资源
+实际 = 释放资源  ->  使用者还在跑（有的还在 guest 里）
+```
+
+我改的 ack、EFER、对齐都是"值/位置"层面的修复，而 B 类要的是**顺序**的修复。
+三次修改各自都正确（EFER 那条已被证明有效），但没有一条动到顺序。
+
+**顺序上已知的三处可疑（读代码，未验证）**
+
+1. `DriverUnload` 4929 行 `svm_core_cleanup()` 之后，4920 的
+   `svm_core_wait_all_stopped` 只等 **resident 线程**，而 206 主线的 guest
+   是 `Sv206LaunchVm` 起来的**每核 VMRUN 循环**，两者不是同一批执行体
+2. `Sv206CoopUnload()` 在 4876 行先跑，但它内部的
+   `SvDevirtualizeAllProcessors` 依赖 `CPUID_UNLOAD_SIMPLE_SVM` 的 ack，
+   而 ack 的写入位置我试了两处都没改变结果 —— 说明这条路径**可能根本没被走到**
+   （例如某个核的 `CPUID` 拦截没武装，`__cpuidex` 只是返回硬件值）
+3. `npt_cleanup` 在 4928 行，**在** `svm_core_cleanup` 之前 —— 如果还有核在
+   guest 里用 NCr3，这一步就释放了它的活表
+
+3 是最可能的那条，而且它解释 B 类的两个变体：先释放表（NPT 页故障），
+随后驱动被 unmap（代码页不可读）。
+
+**停手的理由（第三次，但这次是最终的）**
+
+十八次重启：
+
+| 类别 | 次数 | 状态 |
+|---|---|---|
+| A 类（EFER）| 3 | **已修，已证生效** |
+| 其余值/位置类（1-7）| 7 | **已修，各有测试证明** |
+| B 类（卸载顺序）| 5 | **未修** |
+| 第三方（usbwifi）| 1 | 无关 |
+| 无 dump 的硬挂 | 2 | 归入 B 类 |
+
+B 类的修复需要**重排卸载顺序**，而每次尝试都是一次重启，且**加载安全、卸载必死**
+意味着我连一次"改完能验证"的机会都没有 —— `sc stop` 在第一个文件写落盘之前
+就把机器打死。
+
+**所以真正缺的不是又一次修改，是一个能把卸载过程记录下来而不依赖被卸载者的通道。**
+
+**这一项的正确下一步**
+
+1. **先做能被读到的卸载日志**：把卸载各阶段用 `DbgPrint` 打出来，
+   用第二台机器的 WinDbg 内核调试，或者 `WPP`。当前这台机器上没有内核调试器，
+   而卸载日志写文件必然来不及 —— 这就是为什么两次 `stop*.txt` 都是空的。
+2. 或者：**只在 PASSIVE 上把卸载拆成两步**，第一步 `svm_core_wait_all_stopped`
+   之后加一个可读的标记（例如把进度写进 `g_protect` 里已有的状态页，
+   那页在隐藏前是可读的），第二次 `sc stop` 若崩，dump 里就能读到最后一步。
+3. 或者：**先不卸载**。当前所有只读功能都能在"加载后、卸载前"使用，
+   而 Tier 6-9 的大部分项都是只读验证。
+
+**规则（补进 §4，这一条是本次会话最重要的）**
+
+> 当**卸载路径本身会死**时，对该路径的任何修改都无法通过实验验证 ——
+> 因为验证需要卸载。此时必须先建立**不依赖被卸载者**的观测通道
+> （内核调试器、第二台机器、或写进一个不会被释放的页），
+> 再动被观测的代码。在没有观测通道的情况下改卸载代码，是在用重启次数赌。
+
+---
+
+#### 9.389 第十九次：崩溃点确定在 ASM 桩的 `vmrun` 附近 —— 两套卸载器互相覆盖
+
+**第十九次（第五次 B 类，签名完全一样）**
+
+```
+BUGCHECK_CODE: d1   IRQL 0xE   8-byte write
+faulting: 0x25601a000, 0x25601b000       (adjacent pages, 5th time)
+SYMBOL_NAME: yghv_load+2450d
+PROCESS:   System        <- 系统线程上下文，不是 powershell
+```
+
+**`.map` 这次给出了确定答案**
+
+```
+0x24500 gap=32   Sv206LaunchVm      <- 崩溃在 +0xD
+0x24110 ...      yghv_s206_tsc_apply_all
+```
+
+`Sv206LaunchVm` 的 map 条目**只有 32 字节**，而它实际是 188 字节的 ASM 桩 ——
+那 32 字节是 map 的 external-symbol 条目，不是函数长度。但这不重要，重要的是
+**偏移 `+0xD` 落在桩的开头几条指令**：
+
+```asm
+Sv206LaunchVm proc frame
+    mov  rsp, rcx        ; +0x00  RSP <= HostRsp
+SvLV10:
+    mov  rax, [rsp]      ; +0x03  RAX <= VpData->HostStackLayout.GuestVmcbPa
+    vmload rax           ; +0x07
+    vmrun rax            ; +0x08  <- 崩溃在 +0xD 附近，即 vmrun/vmsave 之间
+    vmsave rax
+```
+
+**`mov rax,[rsp]` 读的是 `VpData` 里的 `HostStackLayout`。** 而每一次崩溃的故障地址
+都是**两个相邻页** —— 那不是 NPT 表，是**内核栈加上 `VpData` 内的 HostStackLayout**。
+
+所以 B 类不是「NPT 被提前释放」，而是：
+
+> **`VpData` 被释放了，而 `Sv206LaunchVm` 的 VMRUN 循环还在用它。**
+
+**为什么循环还在跑：两套卸载器在互相覆盖**
+
+```
+main.c:4991   return Sv206Entry(d, r);          <- Sv206Entry 接管整个入口
+              （它内部安装了 upstream 自己的 DriverUnload）
+main.c:5259   /* upstream overwrote d->DriverUnload with its own half-teardown */
+main.c:5262   d->DriverUnload = DriverUnload;   <- 又覆盖回 yghv 的
+```
+
+**注释自己就写了这个问题**，但结论是"keep yghv's"，也就是选了 yghv 那个。
+
+而崩溃证明：**真正执行的那一个，没有等 `Sv206LaunchVm` 的 guest 循环停下来。**
+
+`svm_core_wait_all_stopped(g_vcpu_count)`（main.c:4920）等的是 **resident 线程**
+（`svm_core_stop_all_residents` 置位的那些）。而 206 主线每核的 guest 是
+`Sv206LaunchVm` 里的**无限 VMRUN 循环**，它由 `Sv206Entry` 启动、由
+**CPUID 心跳**（`CPUID_UNLOAD_SIMPLE_SVM` / 那个 stop flag）退出 —— **不在等的那批里。**
+
+这正是 9.387 记下的第 1 条可疑，现在有了确定的证据链。
+
+**我修过的四条为什么都不是它**
+
+| # | 修改 | 层面 | 对 B 类的影响 |
+|---|---|---|---|
+| 9.380 | 移除 IPI 里的 EFER 写 | 值/位置 | **修好了 A 类**（0x1E 消失，已证）|
+| 9.383 | ack 写进 `VpRegs->Rcx` | 值/位置 | 无 |
+| 9.386 | VPD 分配改为真页对齐 | 值/位置 | 无 |
+| 9.388 | AVIC timer cancel + DPC drain | **顺序** | 无（那个 timer 不是元凶）|
+
+B 类的根因是**"等谁停下来"这份名单不完整**，而四条修改没有一条动这份名单。
+
+**要修的是什么（下一步，需要重排）**
+
+`DriverUnload` 必须在 `svm_free_vcpu` / `npt_cleanup` **之前**，把
+`Sv206LaunchVm` 的每核 guest 循环**确认退出**。当前只有：
+- `g_os_guest_stop_requested`（只影响 OS-as-guest 那套线程）
+- `svm_core_stop_all_residents` + `wait_all_stopped`（只影响 resident 线程）
+
+缺的是 206 主线每核 VMRUN 循环的停止与确认。而它的退出机制是"下一次 VMEXIT 时
+看到 stop flag" —— 也就是**需要一个能让它必然 VMEXIT 的触发**（CPUID 心跳是现成的，
+`Sv206Entry` 里已有那套）。
+
+**为什么我不现在改**
+
+因为**没有观测通道**（9.387 的规则）。要验证"循环真的停了"，需要在崩溃前读到状态，
+而卸载路径在第一个文件写落盘前就把机器打死。十九次重启已经证明：
+**在没有观测通道的情况下改卸载代码，是在用重启次数赌。**
+
+这一次我至少拿到了**确定的崩溃点**（`Sv206LaunchVm+0xD`）和**确定的失效对象**
+（`VpData` 的 `HostStackLayout`），而不是又一次猜测。这比前四次有价值 ——
+它是"改哪里"的答案，只是还差"怎么验证"。
+
+**规则（补进 §4，与 9.387 那条并列）**
+
+> 一个"等待所有执行体停止"的函数，必须先枚举**全部**执行体来源。
+> 本树同时存在三套：OS-as-guest 线程、resident 线程、206 主线的每核 VMRUN 循环。
+> `svm_core_wait_all_stopped` 只覆盖前两套。判据：对每个
+> `PsCreateSystemThread` / `KeSetSystemAffinityThread` / `vmrun` 循环，
+> 都必须能在同一个等待函数里找到对应的"停止 + 确认"。
+
+---
+
+#### 9.390 观测通道建成 —— 并且它第一次运行就排除了 NPT 假设
+
+**做了什么**
+
+`common/yghv_unload_trace.h` + `yghv_unload_trace.c`：一个**专用页**，静态分配、
+page-exact、`DECLSPEC_ALIGN(4096)` 加一个 pad 页，**不释放、不隐藏、不进 guard 清单**。
+`DriverUnload` 的每一步把 `(step, value, tsc, seq)` 盖进去。
+
+设计上的三个刻意选择：
+
+1. **不进 guard 的 `state_add` 清单**。这是一条硬约束：guard 隐藏的页正是"事后读不到"
+   的页，而这个页的唯一职责就是事后被读到。两者是相反的需求。
+2. **写操作是裸 store，不加锁**。`yghv_ut_mark` 跑在会杀死机器的那几步之间；如果它持锁
+   时崩溃，dump 里只会看到锁。写序是 `seq -> value -> tsc -> step`，step 最后写，所以
+   dump 里 seq 与 step 不匹配就是"这一笔在飞"，而不是一个已完成的步骤。
+3. **单调序号而非位图**。位图回答"第 N 步跑过吗"，单调序号回答"第 N 步跑过、之后
+   什么都没跑" —— 机器死在两步之间时，后者才是真问题。
+
+**埋点位置（14 个）**
+
+```
+START(1) -> NOTIFY_OFF(10) -> COOP_UNLOAD(20) -> COOP_UNLOAD+5(25)
+  -> STOP_REQUESTED(30) -> JOIN_GUEST(40) -> JOIN_203(50,携带 g_s203_online)
+  -> STOP_RESIDENTS(60) -> WAIT_RESIDENTS(70,携带 g_vcpu_count)
+  -> CONTROL_CLEANUP(80) -> PROTECT_CLEANUP(90)
+  -> NPT_CLEANUP(100) -> CORE_CLEANUP(110) -> DONE(120)
+```
+
+`COOP_UNLOAD+5` 是刻意的第二个戳：如果 dump 的最后一步停在 20 而不是 25，
+就说明**反虚拟化遍历没有返回** —— 这直接验证 9.387 记的第 2 条可疑。
+
+**观测通道本身已验证可用（未卸载，零风险）**
+
+```
+unload-trace: page PA=0x9988A000  last step=0  value=0
+npt-range: 1030 page(s) allocated, lowest 0xC7BCC000, highest 0xC7DF9000
+sys-health: degraded=0 total=0 fatal=0
+```
+
+`PA=0x9988A000` 是加载时就能拿到并写下来的地址 —— dump 里没有符号也能找到这一页。
+
+**★ 而 `npt-range` 顺手排除了一个我错了三次的假设**
+
+NPT 页全部落在 **`0xC7BCC000` – `0xC7DF9000`**。
+
+五次 B 类崩溃的故障地址分别是：
+
+```
+0x194bfd000 / 0x194bfe000
+0x2187f6000 / 0x2187f7000
+0x3d0b19000 / 0x3d0b1a000
+0x1894fc000 / 0x1894fd000
+0x25601a000 / 0x25601b000
+```
+
+**没有一个在 0xC7B…–0xC7D… 区间内。** 所以：
+
+> **"npt_cleanup 提前释放了活表" 这个假设，是错的。**
+
+9.381（`pt_reg` 悬挂 VA）和 9.386（VPD 页对齐）都是建立在这个假设上的修改。
+它们作为代码修复各自有道理（前者确实是一个 USE-AFTER-FREE 的入口，后者确实是一个
+只有 `NT_ASSERT` 支撑的前置条件），但**它们不是这五次崩溃的原因**。
+
+这与 9.389 的结论一致：故障地址是 `VpData` 的 `HostStackLayout`（因为 ASM 桩
+`mov rax,[rsp]` 读的就是它），而不是 NPT 表。
+
+**这个工具的价值就在于此**
+
+从第 11 次到第 19 次，我一直在猜"那两个相邻页是不是 NPT"。`npt-range` 用一次
+只读 IOCTL 把这个问题变成了算术。**一个能在不崩溃的前提下回答问题的工具，
+比九次崩溃换来的推断更可靠。**
+
+**现在的状态**
+
+- 加载安全（已验证多次）
+- 卸载仍会死，但**下一次卸载会把最后一步留在 dump 里**
+- 观测通道已验证（live 读取正常）
+
+**下一步（真正的下一步，不是又一次盲改）**
+
+做一次卸载，然后从 dump 里读 `g_ut` 那一页（PA 在加载时打印）。回答：
+
+- 最后一步是 20（`COOP_UNLOAD`）还是 25（`COOP_UNLOAD+5`）？
+  → 反虚拟化遍历有没有返回
+- 是 70（`WAIT_RESIDENTS`）还是 100（`NPT_CLEANUP`）？
+  → 卡在等 resident，还是已经进了释放阶段
+- `value` 字段里 `g_vcpu_count` 是多少？
+  → 等待函数等的对象数量对不对
+
+**在此之前不再改卸载代码。** 19 次重启的教训是：没有观测通道时改卸载代码是用重启赌。
+现在通道有了，这一次卸载才有信息量。
+
+---
+
+#### 9.391 第二十次：观测通道设计错了 —— 它活在会被卸载的模块里
+
+**这次拿到了三条确凿的事实，每一条都比崩溃本身重要**
+
+**事实 1：驱动确实被卸载了，然后才崩**
+
+```
+kd> lm m yghv*
+start             end                 module name
+fffff801`c9d40000 fffff801`c9da3000   yghv_tr    (deferred)
+
+Unloaded modules:
+fffff801`c9d40000 fffff801`c9da4000   yghv_tr.sys     <- 已卸载
+fffff801`c9db0000 fffff801`c9e14000   yghv_fin.sys    <- 已卸载
+```
+
+崩溃地址 `fffff801c9d6469d` 落在 **`yghv_tr` 的地址范围**（`c9d40000`–`c9da3000`）
+之内，而 `yghv_tr.sys` 在 `Unloaded modules` 列表里。
+
+> **崩溃发生在驱动已被 unmap 之后，栈还指向它的代码。** 这就是 use-after-unload，
+> 9.389 的推断得到证实。
+
+**事实 2：观测通道读不到，而且原因不是我以为的那个**
+
+我建 `g_ut` 时假设"静态分配 + 不释放 + 不隐藏"就能被 dump 读到。**这个假设有三个漏洞，
+第二个是致命的**：
+
+1. dump 类型不对：`CrashDumpType = 1` 覆盖了 `CrashDumpEnabled = 3`，实际生成的是
+   minidump，而 minidump 只有当前进程的栈，不含任意物理页。验证：
+   ```
+   !db 0x9988A000
+   Physical memory read at 9988a000 failed
+   ```
+2. **`g_ut` 是驱动模块内的静态变量**。驱动被卸载时它的内存**随模块一起释放** ——
+   而崩溃恰好发生在卸载之后。所以就算 dump 完整，那一页也已经不是我们的了。
+3. `C:\Windows\MEMORY.DMP` 根本不存在（`Overwrite=1` 且 dump 类型是 minidump）。
+
+**第 2 条是我设计时的错误，而且是最基本的那种**
+
+我在 `yghv_unload_trace.h` 里写了三条"刻意选择"（不进 guard 清单、裸 store、
+单调序号），全部针对**写入时**的正确性，却没有问一个更前置的问题：
+
+> **这一页在驱动 unmap 之后还属于我吗？**
+
+答案是不会。静态变量属于模块的数据段；模块卸载时数据段释放。要跨过卸载存活，
+内存必须**不由这个模块拥有** —— 例如：
+- 系统已分配的页（`MmAllocateContiguousMemory` 在加载时分配，但卸载时若被释放同样不行；
+  需要一个**故意不释放**的分配，代价是泄漏）
+- 或者根本不是内存：`DbgPrint` 到内核调试器、ETW、或第二台机器
+
+**事实 3：`sc delete` 后驱动不卸载，而 `sc stop` 会崩**
+
+```
+sc delete yghvtr  ->  DeleteService 成功，但驱动仍 STATE: RUNNING（服务查询返回 1072 已标记删除）
+sc stop   yghvtr  ->  崩溃（本次）
+```
+
+这是 B 类的一个**分离证据**：删除标记与卸载是两件事。`sc delete` 只是把服务标为删除，
+真正的 `DriverUnload` 由引用计数降到 0 时触发。而触发时它就崩。
+
+**所以 B 类的完整形状现在清楚了**
+
+```
+DriverUnload 开始
+  -> 各阶段 teardown（有 14 个 stamp，但存在一个读不到的地方）
+  -> 模块被 unmap          <- 到这里之后，驱动的一切代码和数据都不再有效
+  -> 仍有执行体在跑 yghv_tr 的代码（Sv206LaunchVm 的 VMRUN 循环）
+  -> 0xD1 at IRQL 0xE
+```
+
+问题不在"哪一步写错了"，而在**"谁还在跑"这份名单不完整** —— 与 9.389 的结论一致，
+现在多了"驱动已被 unmap"这个确定性证据。
+
+**下一步需要的不是改代码，是两件环境设置**
+
+1. **把 dump 变成 Kernel 或 Complete**：`CrashDumpType` 必须清掉（或设 2），
+   否则 `MEMORY.DMP` 永远不生成。这是**一次重启**的代价，且必须由用户确认。
+2. **让观测通道活过卸载**：把进度写到**故意泄漏**的一页（加载时分配、卸载时释放），
+   或者改用 `DbgPrint` + 内核调试器（`bcdedit /debug on`，同样需要重启）。
+
+在 1 或 2 完成之前，**任何针对卸载路径的修改都无法被验证** —— 这条规则（9.387）
+今晚已经重复验证了三次（9.388 的 AVIC、9.381 的 pt_reg、9.386 的对齐，全部无法判断
+是否有效，因为卸载本身不给观测机会）。
+
+**规则（补进 §4，对 9.387 那条的补充）**
+
+> 跨崩溃存活的观测点，其存储**不能属于会被卸载的模块**。判据：问"这段内存在我要观测的
+> 那一刻还属于我吗"。静态变量、模块数据段、模块内分配的全部 page 答案都是"不属于"。
+> 必须用模块外的存储（故意泄漏的分配、系统日志、内核调试器、第二台机器）。

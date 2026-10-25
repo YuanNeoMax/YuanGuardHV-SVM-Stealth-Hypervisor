@@ -232,6 +232,153 @@ public static class YghvMmf
         return r;
     }
 
+    /*
+     * 9.372 (C1): an EXECUTABLE mapping of the same section.
+     *
+     * MapFile above asks for PAGE_READWRITE, so a byte written there can never be
+     * fetched - and a 0xCC that is never fetched cannot raise #BP. That is why
+     * the INT3 test since Tier 4.4 has only ever proved "the byte was written and
+     * restored": its own target page comment says "never executed".
+     *
+     * This variant asks for PAGE_EXECUTE_READWRITE and VirtualProtect's the view
+     * executable, so the same section can be RUN FROM. The page is still a guest
+     * physical page we can point mem-bp int3 at, which is what makes the hot path
+     * testable.
+     */
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualProtect(IntPtr addr, System.UIntPtr size,
+        uint newProtect, out uint oldProtect);
+
+    public static YghvMapView MapFileExec(string path, uint size)
+    {
+        /*
+         * 9.372 (C1) CORRECTION: a file mapping object CANNOT be created with
+         * PAGE_EXECUTE_READWRITE.
+         *
+         * Measured: CreateFileMapping(..., PAGE_EXECUTE_READWRITE, ...) returns
+         * Win32 error 5 (ACCESS_DENIED). The section object has no "executable"
+         * notion - executability is a property of the VIEW, applied by
+         * MapViewOfFile's access mask and then by VirtualProtect. Asking the
+         * mapping for XRW looks like the obvious spelling and is simply invalid.
+         *
+         * So the section is created PAGE_READWRITE (the only thing it accepts),
+         * the view is mapped with FILE_MAP_ALL_ACCESS, and VirtualProtect makes
+         * the VIEW executable. The physical page is the same either way, which is
+         * what matters: mem-bp int3 patches the GPA, and this process fetches
+         * from that GPA.
+         */
+        IntPtr f = CreateFileW(path, 0x80000000u | 0x40000000u,
+            0x1u | 0x2u, IntPtr.Zero, 4 /* OPEN_ALWAYS */, 0, IntPtr.Zero);
+        if (f == (IntPtr)(-1))
+            throw new Exception("CreateFile failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        IntPtr m = CreateFileMappingW(f, IntPtr.Zero, 0x4 /* PAGE_READWRITE */,
+            0, size, IntPtr.Zero);
+        if (m == IntPtr.Zero)
+        {
+            CloseHandle(f);
+            throw new Exception("CreateFileMapping failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        }
+        IntPtr v = MapViewOfFile(m, 0xF001Fu /* FILE_MAP_ALL_ACCESS */, 0, 0, (UIntPtr)size);
+        if (v == IntPtr.Zero)
+        {
+            CloseHandle(m);
+            CloseHandle(f);
+            throw new Exception("MapViewOfFile failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        }
+        YghvMapView r = new YghvMapView();
+        r.View = v; r.Map = m; r.File = f;
+        return r;
+    }
+
+    /*
+     * 9.372 (C1): make an ALREADY-MAPPED view executable.
+     *
+     * Separate from the mapping because VirtualProtect on a fresh view failed
+     * with error 87 in this container: the protect must come AFTER the pages are
+     * touched, not before. Ordering it this way also means the executable window
+     * is as short as it can be - the stub is written, then the page becomes
+     * executable, then it is called.
+     */
+    public static string MakeExecutable(IntPtr view, uint size)
+    {
+        uint old = 0;
+        /* Return the error instead of a bool: "false" alone cannot distinguish
+           an invalid argument from a refused protection, and both were seen. */
+        if (VirtualProtect(view, new System.UIntPtr(size), 0x40, out old))
+            return "OK";
+        return "ERR " + Marshal.GetLastWin32Error();
+    }
+
+    /*
+     * 9.372 (C1): allocate a page, write the `xor eax,eax; ret` stub, return its VA.
+     *
+     * PAGE_EXECUTE_READWRITE at allocation time is what makes the page both
+     * patchable (mem-bp writes 0xCC through the GPA) and fetchable (we call it).
+     * The same pattern already works for the CPUID/RDTSC stubs above.
+     *
+     * A FILE MAPPING CANNOT DO THIS - measured twice: CreateFileMapping with
+     * PAGE_EXECUTE_READWRITE returns error 5 (a section has no executability),
+     * and VirtualProtect on a mapped view returns error 87. An allocated page is
+     * also exactly what mem-pte can resolve to a GPA, which is the property the
+     * INT3 test actually needs.
+     */
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern System.IntPtr VirtualAlloc(System.IntPtr addr,
+        System.UIntPtr size, uint allocType, uint protect);
+
+    [System.Runtime.InteropServices.UnmanagedFunctionPointer(
+        System.Runtime.InteropServices.CallingConvention.Cdecl)]
+    private delegate int ExecStubFn();
+
+    public static ulong AllocExecStub()
+    {
+        System.IntPtr mem = VirtualAlloc(System.IntPtr.Zero, (System.UIntPtr)4096,
+            0x3000 /* COMMIT|RESERVE */, 0x40 /* PAGE_EXECUTE_READWRITE */);
+        if (mem == System.IntPtr.Zero)
+            throw new Exception("VirtualAlloc(RWX) failed, Win32 error " +
+                Marshal.GetLastWin32Error());
+        byte[] stub = new byte[] { 0x31, 0xC0, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90 };
+        Marshal.Copy(stub, 0, mem, stub.Length);
+        return (ulong)mem.ToInt64();
+    }
+
+    /*
+     * Call into a guest page with the fault CATCHABLE.
+     *
+     * A 0xCC we placed should be handled and re-executed, so the caller sees a
+     * normal return. If the chain is broken the exception reaches this managed
+     * frame, and an unhandled one in a powershell child is a WER dialog and a dead
+     * process - indistinguishable from "the driver hung". So the outcome is
+     * RETURNED as a string.
+     *
+     * This has to be a REAL call. A placeholder that reported success without
+     * transferring control would make the INT3 test pass while never fetching the
+     * 0xCC, which is exactly the defect C1 exists to remove.
+     */
+    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
+    [System.Security.SecurityCritical]
+    public static string CallAddress(ulong va)
+    {
+        try
+        {
+            ExecStubFn fn = (ExecStubFn)System.Runtime.InteropServices.Marshal
+                .GetDelegateForFunctionPointer(new System.IntPtr((long)va), typeof(ExecStubFn));
+            int r = fn();
+            return "returned " + r;
+        }
+        catch (System.AccessViolationException) { return "AVE"; }
+        catch (System.Exception ex_) { return "EX " + ex_.GetType().Name; }
+    }
+
+    public static string CallView(System.IntPtr view)
+    {
+        return CallAddress((ulong)view.ToInt64());
+    }
+
+
     public static void UnmapFile(YghvMapView v)
     {
         if (v == null) return;
@@ -1361,6 +1508,81 @@ try {
                 [YghvMmf]::UnmapFile($map)
             }
         }
+        'exec-page' {
+            # 9.372 (C1): a guest-EXECUTABLE page, ALLOCATED rather than mapped.
+            #
+            # Measured twice that a file mapping is the wrong tool:
+            #   CreateFileMapping(PAGE_EXECUTE_READWRITE) -> Win32 error 5
+            #     (a section object has no notion of executability)
+            #   VirtualProtect on a mapped view          -> Win32 error 87
+            # VirtualAlloc with MEM_COMMIT|MEM_RESERVE and PAGE_EXECUTE_READWRITE
+            # is the shape that already works in this file for the CPUID/RDTSC
+            # stubs, and it is also exactly what mem-pte can resolve to a GPA -
+            # which is the property the INT3 test needs.
+            #
+            # usage:
+            #   exec-page hold <sec> <info_path>   allocate, write stub, publish VA, sleep
+            #   exec-page run                      allocate, write stub, CALL it
+            #   exec-page call <hex_va>            call an address in an existing page
+            if ($null -eq $Arg1) { throw 'exec-page: hold, run or call is required' }
+            $mode = "$Arg1".ToLower()
+            if ($mode -eq 'call') {
+                if ($null -eq $Arg2) { throw 'exec-page call: a hex va is required' }
+                $va = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16)
+                $r = [YghvMmf]::CallAddress($va)
+                Write-Host ("exec-page: called 0x{0:X} -> {1}" -f $va, $r)
+                return
+            }
+            $secs = 0
+            $infoPath = $null
+            # hold and spinhit share the same argument shape: <sec> [info_path].
+            if ($mode -eq 'hold' -or $mode -eq 'spinhit') {
+                if ($null -eq $Arg2) { throw ('exec-page ' + $mode + ': a duration in seconds is required') }
+                $secs = [int]$Arg2
+                if ($null -ne $Arg3) { $infoPath = "$Arg3" }
+            } elseif ($mode -ne 'run') {
+                throw 'exec-page: mode must be hold, spinhit, run or call'
+            }
+            $va = [YghvMmf]::AllocExecStub()
+            $pidVal = [YghvCtlNative]::GetCurrentProcessId()
+            $line = ("exec-page: pid={0} va=0x{1:X}" -f $pidVal, $va)
+            Write-Host $line
+            if ($null -ne $infoPath) { Set-Content -LiteralPath $infoPath -Value $line -Encoding ASCII }
+            if ($mode -eq 'run') {
+                $r = [YghvMmf]::CallAddress($va)
+                Write-Host ("exec-page: returned {0}" -f $r)
+            } elseif ($mode -eq 'spinhit') {
+#
+# 9.372 (C1): HOLD AND REPEATEDLY CALL, in the SAME process.
+# 
+# A VA belongs to the process that allocated it, so a controller
+# calling into a holder's address from another process is calling
+# a wild pointer - measured: G42 step 3 produced NO output at all
+# (the child died silently), while steps 5/6 showed the patch and
+# the restore had both worked. The chain was fine; the caller was
+# wrong.
+# 
+# So the process that owns the page is also the one that fetches
+# it. The controller patches the GPA; this loop keeps executing
+# the same page, and any 0xCC placed underneath becomes a #BP on
+# the next iteration.
+# /
+                $end = (Get-Date).AddSeconds($secs)
+                $n = 0
+                while ((Get-Date) -lt $end) {
+                    $r = [YghvMmf]::CallAddress($va)
+                    $n++
+                    if ($r -ne 'returned 0') {
+                        Write-Host ("exec-page: iteration {0} -> {1}" -f $n, $r)
+                    }
+                    Start-Sleep -Milliseconds 50
+                }
+                Write-Host ("exec-page: spinhit done, {0} calls, last={1}" -f $n, $r)
+            } else {
+                Start-Sleep -Seconds $secs
+                Write-Host 'exec-page: done'
+            }
+        }
         'mmf-read' {
             # 9.366: THE GUEST'S OWN READ OF THE PAGE - the half `mmf-write`
             # never covered.
@@ -2032,6 +2254,255 @@ try {
             }
             throw 'sys-sentry: use surface, reset, cpuid-view, or tsc'
         }
+        'sys-bp-int3' {
+            # 9.372 (C1): the #BP exception intercept, opt-in.
+            #
+            # WHY A SWITCH AND NOT ALWAYS-ON: measured in 9.367.3, bit 3 of
+            # InterceptException was never set, so `case VMEXIT_EXCEPTION_BP` has
+            # never executed. Turning an exception intercept on has already cost
+            # this project a bugcheck once (#GP, PatchGuard, 0xE2 - 9.244). The
+            # default boot path stays exactly as the 13/13 suite verified it; a
+            # test asks for the intercept, measures the chain, and turns it off.
+            #
+            # usage:
+            #   sys-bp-int3          state
+            #   sys-bp-int3 on|off
+            if ($null -eq $Arg1) {
+                $r0 = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64]9).CopyTo($r0, 0)
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $r0 -OutputLength 8
+                $v = [BitConverter]::ToUInt64($o, 0)
+                Write-Host ("sys-bp-int3: intercept={0} ({1})" -f $v, $(if($v){'#BP exits are ours'}else{'default: the guest handles its own #BP'}))
+                if ($v -and $v -ne 1) { Write-Host '  WARNING: reported value is not 0/1' }
+                return
+            }
+            $w = "$Arg1".ToLower()
+            if ($w -ne 'on' -and $w -ne 'off') { throw 'sys-bp-int3: use on or off' }
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint64]10).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$(if($w -eq 'on'){1}else{0})).CopyTo($req, 8)
+            $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 16
+            $ok = [BitConverter]::ToUInt64($o2, 0)
+            $walk = 0
+            if ($o2.Length -ge 16) { $walk = [BitConverter]::ToUInt64($o2, 8) }
+            # 9.374: TWO SEPARATE OUTCOMES, reported separately on purpose.
+            #   flag set   the policy now says "intercept #BP"
+            #   walk done  every core's VMCB was updated at runtime
+            # The walk is DISABLED (it cost two restarts - see the note at
+            # yghv_s206_bp_int3_apply_all), so `walk=0` is the expected answer and
+            # NOT a failure. The flag takes effect at the next load, where prepare
+            # arms it per core.
+            if ($ok) {
+                Write-Host ("sys-bp-int3: policy flag -> {0}" -f $(if($w -eq 'on'){'ON'}else{'OFF'}))
+            } else {
+                Write-Host ("sys-bp-int3: {0} -> REFUSED" -f $w)
+            }
+            Write-Host ("  runtime per-core walk: {0}" -f $(if($walk){'applied to every core'}else{'DISABLED - takes effect at next load'}))
+            if (-not $walk -and $w -eq 'on') {
+                Write-Host '  The flag is set but the VMCB bits are NOT: a core keeps its old'
+                Write-Host '  mask until it re-enters prepare, which only happens at load. So for'
+                Write-Host '  #BP interception to be live, set this flag BEFORE loading the driver.'
+            }
+        }
+        'unload-trace' {
+            # 9.390: the unload progress record.
+            #
+            # WHY THIS EXISTS: five bugchecks died on the unload path with nothing
+            # observable afterwards. Two scripts wrote a file as their FIRST action
+            # and the file did not appear - a user-mode write cannot survive. So the
+            # driver stamps its teardown steps into a page that is never freed and
+            # never hidden, and a crash dump carries the last stamp.
+            #
+            # Reading it here proves the mechanism works on a LIVE machine; if this
+            # returns step=0, no dump would show anything either.
+            $req = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint64]7).CopyTo($req, 0)
+            $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x827)) -InBytes $req -OutputLength 24
+            $pa   = [BitConverter]::ToUInt64($o, 0)
+            $step = [BitConverter]::ToUInt32($o, 8)
+            $val  = [BitConverter]::ToUInt64($o, 16)
+            Write-Host ("unload-trace: page PA=0x{0:X}  last step={1}  value={2}" -f $pa, $step, $val)
+            if ($step -eq 0) {
+                Write-Host '  step=0 means nothing has been stamped yet: a driver that'
+                Write-Host '  has only loaded never runs DriverUnload. This is expected'
+                Write-Host '  before any unload attempt.'
+            }
+            if ($pa -eq 0) {
+                Write-Host '  PA=0 means the page could not be resolved, so a dump would'
+                Write-Host '  not find it either. That is a real problem for the record.'
+            }
+        }
+        'npt-range' {
+            # 9.384: the physical addresses this driver allocated for NPT tables.
+            #
+            # WHY THIS EXISTS: three recent bugchecks faulted on two ADJACENT pages
+            # that looked like NPT tables, and the .map could not name the crashing
+            # instruction (an import thunk table sits right after 0x24120, making
+            # every offset in that range ambiguous). This turns "does it look like
+            # NPT" into arithmetic against what was actually allocated.
+            #
+            # usage:
+            #   npt-range            count, lowest and highest NPT page
+            #   npt-range <hexpa>    is this address one of ours?
+            if ($null -eq $Arg1) {
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64]5).CopyTo($req, 0)
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x827)) -InBytes $req -OutputLength 24
+                $cnt = [BitConverter]::ToUInt64($o, 0)
+                $lo  = [BitConverter]::ToUInt64($o, 8)
+                $hi  = [BitConverter]::ToUInt64($o, 16)
+                Write-Host ("npt-range: {0} page(s) allocated" -f $cnt)
+                if ($cnt -gt 0) {
+                    Write-Host ("  lowest  0x{0:X}" -f $lo)
+                    Write-Host ("  highest 0x{0:X}" -f $hi)
+                }
+                return
+            }
+            $pa = [Convert]::ToUInt64(("$Arg1" -replace '^0[xX]',''),16)
+            $req2 = New-Object byte[] 32
+            [BitConverter]::GetBytes([uint64]6).CopyTo($req2, 0)
+            [BitConverter]::GetBytes([uint64]$pa).CopyTo($req2, 8)
+            $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x827)) -InBytes $req2 -OutputLength 8
+            $ours = [BitConverter]::ToUInt64($o2, 0)
+            Write-Host ("npt-range: 0x{0:X} -> {1}" -f $pa, $(if($ours){'IS one of our NPT pages'}else{'not an NPT page'}))
+        }
+        'sys-auth' {
+            # 9.371 (Tier 9.2): authenticated control commands.
+            #
+            # usage:
+            #   sys-auth                        stats
+            #   sys-auth key <hexbytes>         install a shared key
+            #   sys-auth mode off|monitor|enforce
+            #   sys-auth reset
+            #   sys-auth sign <seq> <fn> [hexargs]
+            #
+            # WHAT EACH PART IS FOR
+            #   key      authority that is NOT a handle. The device already checks
+            #            owner process/CR3/SeDebugPrivilege; a key survives a handle
+            #            being duplicated or inherited, an ACL does not.
+            #   seq      monotonic; the driver refuses anything not STRICTLY greater
+            #            than the last accepted. Without it a captured command
+            #            replays forever and the MAC cannot tell the two apart.
+            #   mode     off (default) / monitor (verify and count, but allow) /
+            #            enforce (refuse). monitor exists so the key can be tested
+            #            on a live machine before a wrong key locks it out.
+            #   sign     the DRIVER produces the tag, so this client never
+            #            re-derives the signed layout. A client that signs a
+            #            different layout than the driver verifies looks exactly
+            #            like a wrong key - the worst possible error message.
+            if ($null -eq $Arg1) {
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x829)) -OutputLength 80
+                $mode = [BitConverter]::ToUInt64($out, 0)
+                $klen = [BitConverter]::ToUInt64($out, 8)
+                $acc  = [BitConverter]::ToUInt64($out, 16)
+                $rej  = [BitConverter]::ToUInt64($out, 24)
+                $wld  = [BitConverter]::ToUInt64($out, 32)
+                $bad  = [BitConverter]::ToUInt64($out, 40)
+                $nt   = [BitConverter]::ToUInt64($out, 48)
+                $seq  = [BitConverter]::ToUInt64($out, 56)
+                $st   = [BitConverter]::ToUInt64($out, 64)
+                $mn = 'off'
+                if ($mode -eq 1) { $mn = 'monitor' }
+                elseif ($mode -eq 2) { $mn = 'enforce' }
+                Write-Host ("sys-auth: mode={0}  key={1} byte(s)" -f $mn, $klen)
+                Write-Host ("  accepted={0} rejected={1} would-reject={2}" -f $acc, $rej, $wld)
+                Write-Host ("  bad-seq={0} no-tag={1} last-seq={2}" -f $bad, $nt, $seq)
+                Write-Host ("  HMAC self-test: " + $(if($st -eq 1){'PASS (RFC 4231 case 2)'}else{'FAIL - tags are NOT trustworthy'}))
+                if ($klen -eq 0 -and $mode -ne 0) {
+                    Write-Host '  WARNING: a mode is set but no key is installed. Enforce'
+                    Write-Host '           with no key would refuse every command including'
+                    Write-Host '           the one that turns it off, so the driver refuses'
+                    Write-Host '           that combination; seeing it means something reset.'
+                }
+                return
+            }
+            $v = "$Arg1".ToLower()
+            if ($v -eq 'key') {
+                # 9.371b: PASSING AN EMPTY STRING DOES NOT ARRIVE AS AN EMPTY STRING.
+                # 'sys-auth key ""' reaches here as $Arg2 == $null, so the clearing
+                # case threw "a hex byte string is required" and a test that
+                # cleared the key then tried enforce saw key=16B still installed.
+                # Measured on G41 step 7: exactly that, and it read as "enforce
+                # accepted with no key" - a security finding invented by a caller
+                # convention.
+                #
+                # So clearing is an explicit token. A command that removes a key is
+                # worth being explicit about anyway: it is the one that drops the
+                # channel back to ACL-only.
+                if ("$Arg2".ToLower() -eq 'clear') {
+                    $req = New-Object byte[] 32
+                    [BitConverter]::GetBytes([uint64]1).CopyTo($req, 0)
+                    [BitConverter]::GetBytes([uint64]0).CopyTo($req, 8)
+                    $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x829)) -InBytes $req -OutputLength 8
+                    Write-Host ("sys-auth key: cleared -> {0}" -f $(if([BitConverter]::ToUInt64($o,0)){'OK'}else{'REJECTED'}))
+                    return
+                }
+                if ($null -eq $Arg2) { throw 'sys-auth key: a hex byte string, or the word clear' }
+                $hex = ("$Arg2" -replace '^0[xX]','') -replace '[^0-9A-Fa-f]',''
+                if ($hex.Length % 2 -ne 0) { throw 'sys-auth key: odd number of hex digits' }
+                $n = $hex.Length / 2
+                if ($n -gt 64) { throw 'sys-auth key: at most 64 bytes' }
+                $bytes = New-Object byte[] $n
+                for ($i = 0; $i -lt $n; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring($i*2,2),16) }
+                $req = New-Object byte[] (32 + $n)
+                [BitConverter]::GetBytes([uint64]1).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$n).CopyTo($req, 8)
+                $bytes.CopyTo($req, 32)
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x829)) -InBytes $req -OutputLength 8
+                Write-Host ("sys-auth key: {0} byte(s) -> {1}" -f $n, $(if([BitConverter]::ToUInt64($o,0)){'installed'}else{'REJECTED'}))
+                return
+            }
+            if ($v -eq 'mode') {
+                if ($null -eq $Arg2) { throw 'sys-auth mode: off, monitor or enforce is required' }
+                $m = 0
+                if ("$Arg2".ToLower() -eq 'monitor') { $m = 1 }
+                elseif ("$Arg2".ToLower() -eq 'enforce') { $m = 2 }
+                elseif ("$Arg2".ToLower() -ne 'off') { throw 'sys-auth mode: off, monitor or enforce only' }
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64]2).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$m).CopyTo($req, 8)
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x829)) -InBytes $req -OutputLength 8
+                Write-Host ("sys-auth mode: {0} -> {1}" -f "$Arg2", $(if([BitConverter]::ToUInt64($o,0)){'OK'}else{'REFUSED'}))
+                if ([BitConverter]::ToUInt64($o,0) -eq 0 -and $m -eq 2) {
+                    Write-Host '  enforce with no key installed would lock out every command,'
+                    Write-Host '  including the one that turns it back off. Install a key first.'
+                }
+                return
+            }
+            if ($v -eq 'reset') {
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint64]3).CopyTo($req, 0)
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x829)) -InBytes $req -OutputLength 8 | Out-Null
+                Write-Host 'sys-auth: stats reset'
+                return
+            }
+            if ($v -eq 'sign') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'sys-auth sign: a seq and a function number are required' }
+                $seq  = [uint64]::Parse($Arg2)
+                $fn   = [uint64]::Parse($Arg3)
+                $argsLen = 0
+                $argsBytes = New-Object byte[] 0
+                if ($null -ne $Arg4) {
+                    $h = ("$Arg4" -replace '^0[xX]','') -replace '[^0-9A-Fa-f]',''
+                    if ($h.Length % 2 -ne 0) { throw 'sys-auth sign: odd number of hex digits in args' }
+                    $argsLen = $h.Length / 2
+                    $argsBytes = New-Object byte[] $argsLen
+                    for ($i = 0; $i -lt $argsLen; $i++) { $argsBytes[$i] = [Convert]::ToByte($h.Substring($i*2,2),16) }
+                }
+                $req = New-Object byte[] (32 + $argsLen)
+                [BitConverter]::GetBytes([uint64]4).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$seq).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64]$argsLen).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]$fn).CopyTo($req, 24)
+                if ($argsLen -gt 0) { $argsBytes.CopyTo($req, 32) }
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x829)) -InBytes $req -OutputLength 40
+                if ([BitConverter]::ToUInt64($o,0) -eq 0) { Write-Host 'sys-auth sign: FAILED'; return }
+                $tag = -join (8..39 | ForEach-Object { '{0:x2}' -f $o[$_] })
+                Write-Host ("sys-auth sign: seq={0} fn=0x{1:X} args={2}B -> {3}" -f $seq, $fn, $argsLen, $tag)
+                return
+            }
+            throw 'sys-auth: use key, mode, reset or sign'
+        }
         'guest-cpuid' {
             # 9.368 (A4, Tier 5.4): read CPUID the way a DETECTOR reads it.
             #
@@ -2440,7 +2911,7 @@ try {
             #   mem-bp drain [max]                     drain the hit ring
             # kinds: r (read), w (write), x (execute); default w for npf, x for int3/dr
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 112
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 128
                 Write-Host ("mem-bp: count={0}  hits={1} recorded={2} refusals={3} missed={4}" -f `
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
                     [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40),
@@ -2453,6 +2924,13 @@ try {
                     [BitConverter]::ToUInt64($out,96),
                     ([BitConverter]::ToUInt64($out,104) -band 0xFFFFFFFF),
                     ([BitConverter]::ToUInt64($out,104) -shr 32))
+                # 9.373: leaf flips to/from the shadow frame. For INT3 mode this
+                # replaces "the byte changed" as the proof the chain ran: with a
+                # shadow the guest page keeps 0xCC and the original byte only
+                # exists in the shadow copy.
+                if ($out.Length -ge 128) {
+                    Write-Host ("  shadow leaf flips={0}" -f [BitConverter]::ToUInt64($out,112))
+                }
                 return
             }
             $v = "$Arg1".ToLower()

@@ -250,6 +250,70 @@ fail:
 
 static void svm_free_vcpu(svm_vcpu_t *vcpu) {
     if (!vcpu) return;
+
+    /*
+     * 9.388: CANCEL AND DRAIN THE AVIC TIMER BEFORE FREEING THE VCPU.
+     *
+     * vmexit.c initialises a DPC and arms it with KeSetTimer:
+     *
+     *     KeInitializeDpc(&vcpu->avic_timer_dpc, yghv_avic_timer_dpc, vcpu);
+     *     KeSetTimer(&vcpu->avic_timer, due, &vcpu->avic_timer_dpc);
+     *
+     * The DPC's context parameter IS the vcpu. A timer DPC runs at
+     * DISPATCH_LEVEL, and the timer's expiry routine sits at CLOCK_LEVEL.
+     *
+     * This function freed the vcpu without cancelling that timer, so any armed
+     * timer fired afterwards with a pointer into freed pool. That is exactly the
+     * signature of five of this session's bugchecks:
+     *
+     *     DRIVER_IRQL_NOT_LESS_OR_EQUAL (0xD1)
+     *     Arg2 = 0xE   (CLOCK_LEVEL - a timer expiry context, not an arbitrary one)
+     *     Arg3 = 8     (an 8-byte field read)
+     *     faulting addresses two ADJACENT pages (0x…9000 / 0x…a000)
+     *
+     * KeCancelTimer is not enough on its own: a DPC may already be queued when the
+     * timer is cancelled, and it will still run. KeFlushQueuedDpcs waits for the
+     * DPC's queue entry to drain, so the vcpu cannot be freed while a callback is
+     * between "dequeued" and "returned". That ordering is the whole point: cancel,
+     * then drain, then free - any other order leaves the same window.
+     */
+    if (vcpu->avic_timer_initialized) {
+        /* Only touch a KTIMER/KDPC that was actually initialised: KeCancelTimer on
+         * a zeroed KTIMER dereferences a NULL timer list head.
+         *
+         * The DRAIN is NOT done here: KeFlushQueuedDpcs waits for every core's DPC
+         * queue, so calling it once per vcpu would cost 12 global drains on this
+         * machine. svm_core_cleanup cancels all timers first and drains ONCE after
+         * the loop - cancelling everywhere before draining anywhere is also the
+         * safer order, because a DPC queued by vcpu N cannot fire while vcpu N is
+         * still being freed. */
+        KeCancelTimer(&vcpu->avic_timer);
+        vcpu->avic_timer_initialized = FALSE;
+        InterlockedExchange((volatile LONG *)&vcpu->avic_timer_armed, 0);
+    }
+
+    /*
+     * 9.388b: THE AVIC STATE WAS NEVER RELEASED HERE AT ALL.
+     *
+     * main.c has yghv_avic_cleanup(vcpu), which frees avic_backing_page,
+     * avic_physical_id_table, avic_logical_id_table and unmaps avic_host_apic_va.
+     * That function is called from the thread-creation failure paths (3491, 3504)
+     * and from yghv_avic_init_self (2199) - but NOT from the teardown that actually
+     * runs on unload, which is this one.
+     *
+     * So on every unload those mappings and pages were simply leaked, and - more
+     * importantly - the timer that points INTO avic_backing_page was left armed
+     * while the page it reads (with vcpu as its DPC context) was going away.
+     *
+     * Declared here rather than included: yghv_avic_cleanup is static in main.c and
+     * this module is compiled separately. A forward declaration keeps the ownership
+     * in main.c, where the rest of the AVIC code lives.
+     */
+    {
+        extern void yghv_avic_cleanup_release(svm_vcpu_t *v);
+        yghv_avic_cleanup_release(vcpu);
+    }
+
     if (vcpu->iopm)  MmFreeContiguousMemory(vcpu->iopm);
     if (vcpu->msrpm) MmFreeContiguousMemory(vcpu->msrpm);
     if (vcpu->guest_tss) MmFreeContiguousMemory(vcpu->guest_tss);
@@ -551,6 +615,43 @@ int svm_core_init(void) {
     return STATUS_SUCCESS;
 }
 
+/*
+ * 9.380: THE EFER WRITE IS GONE, AND THAT IS THE FIX - NOT A WORKAROUND.
+ *
+ * WHAT THE DOCUMENTATION SAYS (AMD APM, EFER.SVME, bit 12):
+ *
+ *   "The effect of turning off EFER.SVME WHILE A GUEST IS RUNNING IS UNDEFINED;
+ *    therefore the VMM should ..."
+ *
+ * What this tree already does correctly: svm_simplevm206.cpp:3094 clears
+ * EFER.SVME INSIDE the ExitVm path, after STGI and after vmload of the guest
+ * state - i.e. at the one moment the CPU is no longer in guest mode. That is the
+ * documented sequence and it has been running for the whole 206 line.
+ *
+ * What this function did, and why it crashed three times:
+ *
+ *   KeIpiGenericCall(svm_core_ipi_cleanup)  fires an IPI at every core
+ *     -> that core runs this callback IN AN INTERRUPT, possibly still in guest
+ *        mode or in the middle of leaving it
+ *     -> yg_write_msr(MSR_EFER, efer & ~EFER_SVME)   UNDEFINED per the APM
+ *     -> measured: 0x1E KMODE_EXCEPTION_NOT_HANDLED, P1=0xC0000096
+ *        PRIVILEGED_INSTRUCTION, at exactly the `wrmsr` (svm_core_ipi_cleanup+0x5F)
+ *
+ * Three attempts failed to fix it by changing WHEN the ack was written, because
+ * the ack was never the problem: the ack only decides whether the branch is
+ * entered, and the branch should not exist in this build at all.
+ *
+ * Why it is safe to remove: on the 206 path, de-virtualization happens through
+ * the CPUID_UNLOAD_SIMPLE_SVM backdoor (Sv206CoopUnload -> SvDevirtualizeAll-
+ * Processors), and each core clears its own EFER.SVME from the ExitVm path. By
+ * the time this IPI runs, SVME is either already clear (the branch would skip on
+ * its own condition) or is being cleared from a context where it is legal. Either
+ * way this IPI's EFER write adds nothing except a race.
+ *
+ * What is kept: MSR_VM_HSAVE. Restoring that is not undefined in any context -
+ * it is a plain MSR write - and it is the thing that must be undone before the
+ * VPD is freed.
+ */
 static ULONG_PTR svm_core_ipi_cleanup(ULONG_PTR arg) {
     (void)arg;
     ULONG core = KeGetCurrentProcessorNumber();
@@ -559,14 +660,9 @@ static ULONG_PTR svm_core_ipi_cleanup(ULONG_PTR arg) {
     if (vcpu) {
         if (vcpu->old_hsave)
             yg_write_msr(MSR_VM_HSAVE, vcpu->old_hsave);
-        if (vcpu->old_efer) {
-            uint64_t efer = yg_read_msr(MSR_EFER);
-            if ((efer & EFER_SVME) && !(vcpu->old_efer & EFER_SVME)) {
-                efer &= ~EFER_SVME;
-                yg_write_msr(MSR_EFER, efer);
-                LOG_INFO("SVM disabled on core %u", core);
-            }
-        }
+        /* EFER.SVME intentionally NOT written here. See the note above: the APM
+         * calls that undefined while a guest may still be running, and the 206
+         * ExitVm path already does it in the only legal window. */
     }
     return 0;
 }
@@ -576,6 +672,25 @@ int svm_core_cleanup(void) {
 
     /* Restore per-core MSR state while VMCB/hsave memory is still valid. */
     KeIpiGenericCall(svm_core_ipi_cleanup, 0);
+
+    /*
+     * 9.388c: CANCEL EVERY TIMER BEFORE FREEING ANY VCPU.
+     *
+     * A timer DPC carries the vcpu as its context. If freeing vcpu N is followed
+     * by a DPC for vcpu M that was still armed, the DPC reads freed pool. So the
+     * cancel pass runs over all of them first, then one drain, then the free pass.
+     * That is three passes instead of one, and it is the only order where no DPC
+     * can outlive the object it points at.
+     */
+    for (i = 0; i < SVM_MAX_CORES; i++) {
+        if (g_vcpus[i] && g_vcpus[i]->avic_timer_initialized) {
+            KeCancelTimer(&g_vcpus[i]->avic_timer);
+            g_vcpus[i]->avic_timer_initialized = FALSE;
+            InterlockedExchange((volatile LONG *)&g_vcpus[i]->avic_timer_armed, 0);
+        }
+    }
+    /* One global drain: a DPC already dequeued on any core has returned by now. */
+    KeFlushQueuedDpcs();
 
     for (i = 0; i < SVM_MAX_CORES; i++) {
         if (g_vcpus[i]) {

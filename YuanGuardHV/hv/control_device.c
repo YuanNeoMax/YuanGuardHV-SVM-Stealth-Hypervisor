@@ -18,6 +18,7 @@
 #include "yghv_crypto.h"   /* 9.342: SHA-256 */
 #include "yghv_guard.h"    /* Tier 7.1/7.3: self-hiding + integrity */
 #include "yghv_sentry.h"   /* Tier 7.4/7.5/7.6: timing/escape/surface */
+#include "yghv_auth.h"     /* 9.371 (Tier 9.2): authenticated commands */
 #include "debug.h"
 
 /*
@@ -29,6 +30,15 @@ extern UINT32 yghv_s206_cpuid_view_get(void);
 extern void   yghv_s206_cpuid_view_stats(UINT64 *out);
 
 /*
+ * 9.372 (C1): the #BP exception intercept, opt-in. Default off, because an
+ * exception intercept that was never measured is how the 205k #GP block produced
+ * a 0xE2 (9.244). See the arming site in svm_simplevm206.cpp.
+ */
+extern int    yghv_s206_bp_int3_intercept(UINT32 on);
+extern int    yghv_s206_bp_int3_intercept_get(void);
+extern int    yghv_s206_bp_int3_apply_all(void);
+
+/*
  * 9.368 (B1/B2, Tier 5.1): the guest's clock, controlled from the same place —
  * what the guest observes is one subject, and 7.6 already owns that subject.
  */
@@ -38,6 +48,16 @@ extern int    yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms);
 extern void   yghv_s206_tsc_stats(UINT64 *out);
 extern int    yghv_s206_tsc_armed(void);
 extern void   yghv_s206_tsc_probe(UINT64 *out);
+/* 9.384: the NPT page inventory, so a bugcheck's faulting address can be checked
+ * arithmetically instead of guessed from a symbol. */
+extern void     yghv_npt_pa_range(UINT64 *lo, UINT64 *hi);
+extern int      yghv_npt_is_our_page(UINT64 pa);
+extern UINT64   yghv_npt_alloc_count(void);
+/* 9.390: the unload-progress page. Readable AFTER a fatal unload because it is
+ * static, non-paged and never hidden. */
+extern UINT64   yghv_ut_page_pa(void);
+extern UINT32   yghv_ut_last_step(void);
+extern UINT64   yghv_ut_last_value(void);
 
 NTKERNELAPI PEPROCESS IoGetRequestorProcess(PIRP Irp);
 NTKERNELAPI HANDLE PsGetProcessId(PEPROCESS Process);
@@ -984,6 +1004,31 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             status = STATUS_SUCCESS;
             break;
         }
+        /* 9.372 (C1): the #BP intercept flag, in the same IOCTL as the rest of
+         * what the guest can observe.
+         *   op 9  read  -> out[0]=intercept on/off
+         *   op 10 write <- in[1]=1 on / 0 off
+         */
+        if (op == 9 && out_len >= sizeof(UINT64)) {
+            out[0] = (UINT64)yghv_s206_bp_int3_intercept_get();
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (op == 10 && in_len >= 32) {
+            UINT64 onv = ((UINT64 *)buf)[1];
+            int ok = yghv_s206_bp_int3_intercept((UINT32)(onv ? 1 : 0));
+            int walked = 0;
+            /* 9.372: setting the flag is not enough - the VMCB bit is per-core
+             * state and prepare runs once at load. Walk the cores and write it. */
+            if (ok)
+                walked = yghv_s206_bp_int3_apply_all();
+            out[0] = (UINT64)((ok && walked) ? 1 : 0);
+            out[1] = (UINT64)walked;
+            info = 16;
+            status = STATUS_SUCCESS;
+            break;
+        }
         if (op == 8 && out_len >= 3 * sizeof(UINT64)) {
             /* 9.370c: walk every core and VALIDATE the VPD pointer, arming nothing.
              * The previous attempt at this walk faulted at +0x36 because the
@@ -1041,6 +1086,51 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             ULONG op = (ULONG)in[0];
             uint64_t pa = (uint64_t)in[1];
 
+            /*
+             * 9.384, op 5: THE NPT PAGE RANGE.
+             *
+             * Fifteen restarts, three of them landing on two ADJACENT pages that
+             * looked like NPT tables. "Looks like" is not a measurement, so this
+             * reports the physical addresses the driver actually allocated for NPT
+             * - recorded at the single allocation site - and lets a faulting address
+             * be checked by arithmetic instead of guessed from a symbol table.
+             *
+             * out[0] = count, out[1] = lowest PA, out[2] = highest PA
+             */
+            if (op == 5) {
+                uint64_t lo = 0, hi = 0;
+                yghv_npt_pa_range(&lo, &hi);
+                out[0] = yghv_npt_alloc_count();
+                out[1] = lo;
+                out[2] = hi;
+                info = 24;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            /*
+             * 9.390, op 7: the unload-progress page address and its last stamp.
+             *
+             * out[0] = page PA, out[1] = last step, out[2] = step's value.
+             *
+             * This exists so the record can be confirmed working on a LIVE machine:
+             * if this reads 0 here, no dump will show anything either, and finding
+             * that out by crashing would be a wasted restart.
+             */
+            if (op == 7) {
+                out[0] = yghv_ut_page_pa();
+                out[1] = (UINT64)yghv_ut_last_step();
+                out[2] = yghv_ut_last_value();
+                info = 24;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            /* op 6: is this address one of ours? in[1] = the faulting address. */
+            if (op == 6) {
+                out[0] = (UINT64)(yghv_npt_is_our_page(pa) ? 1 : 0);
+                info = 8;
+                status = STATUS_SUCCESS;
+                break;
+            }
             if (op == 0) {
                 uint32_t len = (uint32_t)in[2];
                 uint32_t off = (uint32_t)in[3];
@@ -1337,7 +1427,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          * Zero-length input = diagnostics.
          * 32-byte input {ULONG op, pad, ULONG_PTR a(gpa), b(rip), c(kinds)}:
          *   op 0 = add   op 1 = remove   op 2 = drain(a = max qwords) */
-        if (in_len == 0 && out_len >= 10 * sizeof(UINT64)) {
+        if (in_len == 0 && out_len >= 16 * sizeof(UINT64)) {
             UINT64 *out = (UINT64 *)buf;
             yghv_bp_stats_t bs;
             yghv_bp_stats_get(&bs);
@@ -1357,7 +1447,12 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             out[11] = g_dbg_args[1];
             out[12] = g_dbg_args[2];
             out[13] = g_dbg_args[3];
-            info = 14 * sizeof(UINT64);
+            /* 9.373: leaf flips to/from the shadow frame. This is the observable
+             * that replaces "the byte changed" for INT3 mode: with a shadow the
+             * guest page keeps 0xCC for the breakpoint's whole life. */
+            out[14] = bs.shadow_switches;
+            out[15] = bs.fail_shadow;
+            info = 16 * sizeof(UINT64);
             status = STATUS_SUCCESS;
             break;
         }
@@ -1848,6 +1943,120 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         status = STATUS_INVALID_PARAMETER;
         break;
     }
+    case IOCTL_YGHV_AUTH: {
+        /*
+         * 9.371 (Tier 9.2): the control channel's own front door.
+         *
+         * NOTE ON ORDERING, because it is a security decision and not a
+         * convenience: this handler is reached only after
+         * yghv_control_ioctl_authorized() has already checked owner process,
+         * owner CR3 and SeDebugPrivilege. So authentication is a SECOND gate, not
+         * a replacement - an ACL and a key fail differently (a handle can be
+         * duplicated; a key cannot be guessed), and the feature is worth having
+         * only because both are in the path.
+         */
+        UINT64 *out = (UINT64 *)buf;
+        ULONG op = 0;
+
+        if (in_len >= 32)
+            op = (ULONG)((UINT64 *)buf)[0];
+
+        if (op == 0) {
+            if (out_len >= YGHV_AUTH_OUT_QWORDS * sizeof(UINT64)) {
+                yghv_auth_stats_t as;
+                yghv_auth_stats_get(&as);
+                out[0] = as.mode;
+                out[1] = as.key_len;
+                out[2] = as.accepted;
+                out[3] = as.rejected;
+                out[4] = as.would_reject;
+                out[5] = as.bad_seq;
+                out[6] = as.no_tag;
+                out[7] = as.last_seq;
+                out[8] = as.selftest;
+                out[9] = 0;
+                info = YGHV_AUTH_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        if (op == 1 && in_len >= 32) {
+            UINT64 klen = ((UINT64 *)buf)[1];
+            const uint8_t *kbytes = (const uint8_t *)&((UINT64 *)buf)[4];
+            int ok = 0;
+            if (klen <= YGHV_AUTH_KEY_MAX && in_len >= 32 + (ULONG)klen)
+                ok = yghv_auth_set_key(klen ? kbytes : NULL, (uint32_t)klen);
+            out[0] = (UINT64)(ok ? 1 : 0);
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        if (op == 2 && in_len >= 32) {
+            UINT64 m = ((UINT64 *)buf)[1];
+            out[0] = (UINT64)(yghv_auth_set_mode((uint32_t)m) ? 1 : 0);
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        if (op == 3) {
+            yghv_auth_reset_stats();
+            out[0] = 1;
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        if (op == 4 && in_len >= 32) {
+            /*
+             * Sign a command on the caller's behalf.
+             *
+             * WHY THE DRIVER SIGNS AT ALL: the signed layout is (seq, code, len,
+             * args) in a fixed byte order. If the client re-derived that layout,
+             * a mismatch would surface as "bad tag" - the same error a wrong key
+             * produces - and the real cause would be invisible. Signing here
+             * means there is one layout, in one file, and the client cannot drift
+             * from it.
+             *
+             * `code` comes from the request, not from the IOCTL being executed:
+             * the client is asking "what tag WOULD authenticate command N", which
+             * is normally a different command than this one.
+             */
+            UINT64 seq = ((UINT64 *)buf)[1];
+            UINT64 alen_raw = ((UINT64 *)buf)[2];
+            UINT64 code_arg = ((UINT64 *)buf)[3];
+            const uint8_t *args = (const uint8_t *)&((UINT64 *)buf)[4];
+            uint8_t tag[YGHV_AUTH_TAG];
+            uint32_t alen;
+            (void)tag;
+            if (alen_raw > 0xFFFF) {
+                out[0] = 0;
+                info = 8;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            alen = (uint32_t)alen_raw;
+            if (alen && in_len < 32 + alen) {
+                out[0] = 0;
+                info = 8;
+                status = STATUS_SUCCESS;
+                break;
+            }
+            yghv_auth_sign(seq, (uint32_t)code_arg, alen ? args : NULL, alen, tag);
+            out[0] = 1;
+            RtlCopyMemory(&out[1], tag, YGHV_AUTH_TAG);
+            info = (ULONG)(8 + YGHV_AUTH_TAG);
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -1887,6 +2096,32 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
     NTSTATUS status;
     ULONG i;
 
+#ifdef YGHV_NO_DEVICE
+    /*
+     * 9.375 (Tier 9.1): BUILD WITHOUT THE DEVICE, ON PURPOSE.
+     *
+     * Tier 9.1 claims the hypervisor can be commanded with no object at all - no
+     * \.\YuanGuardHV, no symbol link, no IOCTL. That claim cannot be tested on a
+     * build that still creates the device: every doorbell answer could have come
+     * from the IOCTL path, and the test would pass while testing nothing.
+     *
+     * So the device is compiled OUT under YGHV_NO_DEVICE. In that configuration
+     * the ONLY way to reach the driver is:
+     *   - the CPUID channel (Tier 9.1), and
+     *   - the loader, which installs it.
+     *
+     * The default build keeps the device: this tree has 42 IOCTL codes and a
+     * 13/13 regression suite that all go through it, so removing it by default
+     * would trade a working control plane for a claim. The point of the switch is
+     * that the claim becomes MEASURABLE, not that it becomes the default.
+     */
+    UNREFERENCED_PARAMETER(dev_name);
+    UNREFERENCED_PARAMETER(link_name);
+    UNREFERENCED_PARAMETER(dev);
+    UNREFERENCED_PARAMETER(i);
+    LOG_INFO("control device: NOT CREATED (YGHV_NO_DEVICE build) - channel only");
+    return STATUS_SUCCESS;
+#else
     RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
     RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
 
@@ -1916,6 +2151,7 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
 
     LOG_INFO("control device created");
     return STATUS_SUCCESS;
+#endif /* YGHV_NO_DEVICE */
 }
 
 void yghv_control_device_cleanup(PDRIVER_OBJECT driver) {

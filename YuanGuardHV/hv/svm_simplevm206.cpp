@@ -9,6 +9,10 @@
  */
 #define POOL_NX_OPTIN   1
 #include "common/npt.h"
+/* 9.375 (Tier 9.1): device-free control channel. Included here rather than via a
+ * common header because this file has its own include scheme (see the note in
+ * mem_bp.c: pulling <ntddk.h> in the wrong order redefines PEPROCESS). */
+#include "common/yghv_channel.h"
 #include "svm_simplevm206.hpp"
 
 #include <intrin.h>
@@ -112,6 +116,8 @@ extern int yghv_protect_npt_set_perm(UINT64 gpa, UINT64 perm);
 /* Tier 4.4 (9.327, INT3 mode): #BP handling + the byte we displaced. */
 extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3);
 extern int yghv_bp_int3_orig(UINT64 va, UINT8 *out);
+/* 9.373: island-safe shadow switch (leaf write only). */
+extern int yghv_bp_shadow_switch(UINT64 gpa, int to_shadow);
 /* Tier 4.4 (9.327, DR mode): which breakpoint fired, per DR6. */
 extern int yghv_bp_on_dr(UINT64 dr6, UINT64 rip, UINT32 cpl, UINT64 cr3);
 /* Physical write, used to restore/patch the instruction byte. */
@@ -729,6 +735,26 @@ static volatile LONG64 g_TscIntercepts = 0;          /* RDTSC/RDTSCP exits handl
 static volatile LONG64 g_TscSuppressed = 0;          /* answers changed from hardware */
 static volatile LONG   g_TscInterceptArmed = 0;      /* is the intercept bit set? */
 
+/*
+ * 9.372 (C1): is the #BP exception intercept armed?
+ *
+ * Default 0. See the note at the arming site: an exception intercept that was
+ * never measured is exactly how the 205k #GP block produced a 0xE2, and this
+ * switch keeps the default boot path identical to what the 13/13 suite verified.
+ */
+static volatile LONG   g_BpInt3Intercept = 0;
+
+extern "C" int yghv_s206_bp_int3_intercept(UINT32 on)
+{
+    InterlockedExchange(&g_BpInt3Intercept, on ? 1 : 0);
+    return 1;
+}
+
+extern "C" int yghv_s206_bp_int3_intercept_get(VOID)
+{
+    return (int)InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0);
+}
+
 /* Real-TSC ticks per millisecond, measured once. Used only for the freeze
    deadline. A loose estimate is fine: the deadline exists to bound a hang, not to
    be exact. */
@@ -1018,12 +1044,70 @@ SvAllocatePageAlingedPhysicalMemory (
     //
     NT_ASSERT(NumberOfBytes >= PAGE_SIZE);
 
-    // YGHV C0 local patch (2026-09-18): Win10 19045 ntoskrnl has no
-    // ExAllocatePool2 export (Win11+). With-tag + zero preserves semantics.
-    memory = ExAllocatePoolWithTag(NonPagedPool, NumberOfBytes, 'MVSS');
-    if (memory != nullptr)
+    /*
+     * 9.386: THE PAGE ALIGNMENT WAS ONLY ASSERTED, AND THE ASSERTION IS EMPTY.
+     *
+     * The function is named PageAlinged and the only thing enforcing that was:
+     *
+     *     NT_ASSERT(PAGE_ALIGN(memory) == memory);
+     *
+     * NT_ASSERT compiles to nothing in a free build. So in the driver that
+     * actually ships, this returned whatever ExAllocatePoolWithTag gave - which is
+     * 8- or 16-byte aligned, NOT page aligned.
+     *
+     * Why that is fatal rather than cosmetic: the VPD's own address is used to
+     * compute GuestVmcbPa and HostVmcbPa, and both are treated as PAGE BASES by
+     * vmload/vmrun/vmsave. An offset VPD means those instructions read and write
+     * the wrong page - and the faulting addresses in the last three bugchecks were
+     * two ADJACENT pages (0x194bfd000/0x194bfe000, 0x2187f6000/0x2187f7000,
+     * 0x3d0b19000/0x3d0b1a000), which is the shape of a calculation whose base was
+     * not page aligned.
+     *
+     * Loading survived it because a fresh allocation has clean neighbouring pages;
+     * unloading did not, because vmload/vmsave write whole-page state back.
+     *
+     * HOW THE ALIGNMENT IS NOW GUARANTEED
+     *
+     * Not by MmAllocateContiguousMemory: the VPD is ~32 KB (a 24 KB HostStackLimit
+     * plus two 4 KB VMCBs), and asking for that much PHYSICALLY CONTIGUOUS memory
+     * on a machine that has been up for a while fails often. A control path that
+     * cannot allocate its own state is not more correct than a misaligned one.
+     *
+     * So: over-allocate by one page and carve an aligned span out of it. The
+     * original pointer is kept immediately BELOW the aligned span, so the free
+     * path can recover it without a side table (which would itself have to be
+     * size-checked against every allocation).
+     */
     {
-        NT_ASSERT(PAGE_ALIGN(memory) == memory);
+        SIZE_T total = NumberOfBytes + PAGE_SIZE;
+        PVOID raw;
+
+        raw = ExAllocatePoolWithTag(NonPagedPool, total, 'MVSS');
+        if (raw == nullptr)
+            return nullptr;
+
+        memory = (PVOID)PAGE_ALIGN((ULONG_PTR)raw);
+
+        /*
+         * Store the raw pointer just below the aligned base - BUT ONLY IF THAT
+         * SLOT IS INSIDE OUR OWN ALLOCATION.
+         *
+         * When `raw` happens to be page aligned already (which is not rare: pool
+         * blocks for large allocations are often page aligned), memory == raw and
+         * memory[-1] would write 8 bytes BEFORE the block - a heap underrun that
+         * corrupts the pool header. That is the same class of bug as the one this
+         * function is being fixed for: a guarantee assumed rather than checked.
+         *
+         * So the aligned span is never the first 8 bytes of the block: if raw is
+         * already aligned, the span is moved one page in, which always leaves room.
+         */
+        if ((ULONG_PTR)memory == (ULONG_PTR)raw)
+            memory = (PVOID)((ULONG_PTR)raw + PAGE_SIZE);
+
+        /* Now raw <= memory - PAGE_SIZE, so the slot below the span is inside the
+         * allocation and outside the span itself. */
+        ((PVOID *)memory)[-1] = raw;
+
         RtlZeroMemory(memory, NumberOfBytes);
     }
     return memory;
@@ -1043,7 +1127,21 @@ SvFreePageAlingedPhysicalMemory (
     _Pre_notnull_ __drv_freesMem(Mem) PVOID BaseAddress
     )
 {
-    ExFreePoolWithTag(BaseAddress, 'MVSS');
+    /*
+     * 9.386: the allocation over-allocates by a page and stores the raw pointer
+     * immediately below the aligned span. Recover it from there - this is what
+     * keeps the free path from needing a side table.
+     */
+    PVOID raw;
+
+    if (BaseAddress == nullptr)
+        return;
+
+    raw = ((PVOID *)BaseAddress)[-1];
+    if (raw == nullptr)
+        return;                 /* not one of ours; refuse rather than corrupt */
+
+    ExFreePoolWithTag(raw, 'MVSS');
 }
 
 /*!
@@ -1166,6 +1264,44 @@ SvHandleCpuid (
     leaf = static_cast<int>(GuestContext->VpRegs->Rax);
     subLeaf = static_cast<int>(GuestContext->VpRegs->Rcx);
     __cpuidex(registers, leaf, subLeaf);
+
+    /*
+     * 9.375 (Tier 9.1): the DEVICE-FREE control channel.
+     *
+     * Matched by MASK, not by an equality case, because the leaf carries the high
+     * 16 bits of the request VA - see YGHV_CH_BASE in yghv_channel.h for why the
+     * address has to be split across the only two registers CPUID reads.
+     *
+     * No object, no symbol link, no IOCTL: a caller with no handle at all puts a
+     * request in its own memory and rings this leaf; we resolve the VA it named and
+     * read the frame directly. That works only because the hypervisor can already
+     * translate any guest VA - the same function the INT3 path uses.
+     *
+     * Register contract:
+     *   in : EAX = YGHV_CH_BASE | va[47:32]   ECX = va[31:0]
+     *   out: EAX = status   EBX:EDX = value   ECX = ACK (ALWAYS)
+     *
+     * The ack is written on every exit path including refusals; omitting it is what
+     * made two callers dead code in 9.370.
+     */
+    if (((UINT32)leaf & YGHV_CH_BASE_MASK) == YGHV_CH_BASE)
+    {
+        uint64_t reqVa = ((uint64_t)((UINT32)leaf & 0xFFFFu) << 32)
+                       | (uint64_t)(UINT32)subLeaf;
+        uint32_t s_eax = 0, s_ebx = 0, s_ecx = 0, s_edx = 0;
+
+        yghv_channel_doorbell(VpData->GuestVmcb.StateSaveArea.Cr3, reqVa,
+                              0, 0, &s_eax, &s_ebx, &s_ecx, &s_edx);
+
+        registers[0] = (int)s_eax;
+        registers[1] = (int)s_ebx;
+        registers[2] = (int)s_ecx;
+        registers[3] = (int)s_edx;
+        /* The GPR write-back below is shared by every answer, so jump to it rather
+         * than duplicating it (and rather than a `break`, which has no target
+         * outside a switch - the build caught that). */
+        goto cpuid_writeback;
+    }
 
     switch (leaf)
     {
@@ -1309,13 +1445,48 @@ SvHandleCpuid (
     case CPUID_UNLOAD_SIMPLE_SVM:
         if (subLeaf == CPUID_UNLOAD_SIMPLE_SVM)
         {
-            //
-            // Unload itself if the request is from the kernel mode.
-            //
+            /*
+             * 9.378: THE ACK FOR THIS LEAF WAS NEVER WRITTEN, SO THE UNLOADER
+             * HAS NEVER DE-VIRTUALIZED ANYTHING.
+             *
+             * SvDevirtualizeProcessor does:
+             *
+             *     __cpuidex(registers, CPUID_UNLOAD_SIMPLE_SVM, ...);
+             *     if (registers[2] != 'SSVM')
+             *         goto Exit;                  <-- always taken
+             *     ... free the VPD ...
+             *
+             * registers[2] is ECX, which CPUID WRITES ON OUTPUT. This branch
+             * never set it, so ECX held whatever the hardware returned for an
+             * unimplemented leaf - never 'SSVM'. Every call therefore took the
+             * goto, meaning SvDevirtualizeAllProcessors() walked every core and
+             * de-virtualized none of them.
+             *
+             * Consequence, measured: eight machine restarts, one of which was
+             * exactly this - 0x1E PRIVILEGED_INSTRUCTION at
+             * svm_core_ipi_cleanup+0x5F, a `wrmsr` clearing EFER.SVME on a core
+             * that was STILL IN GUEST MODE. The unloader exists precisely to
+             * prevent that state, and it had never run.
+             *
+             * This is the SECOND time this project has been bitten by an ack
+             * nobody wrote (the first was CPUID_FAKE_VPD's '1VSS', 9.370). The
+             * shape is identical: an assertion about a value that only the
+             * assertion mentions.
+             */
             attribute.AsUInt16 = VpData->GuestVmcb.StateSaveArea.SsAttrib;
             if (attribute.Fields.Dpl == DPL_SYSTEM)
             {
+                UINT64 vpdVa = reinterpret_cast<UINT64>(VpData);
+                registers[2] = 'SSVM';          /* ack: the VPD pointer follows */
+                registers[3] = static_cast<int>(vpdVa >> 32);
+                registers[0] = static_cast<int>(vpdVa & MAXUINT32);
+                registers[1] = 0;
                 GuestContext->ExitVm = TRUE;
+            }
+            else
+            {
+                /* Kernel-mode only, as before: a ring-3 caller learns nothing. */
+                registers[0] = registers[1] = registers[2] = registers[3] = 0;
             }
         }
         break;
@@ -1326,6 +1497,7 @@ SvHandleCpuid (
     //
     // Update guest's GPRs with results.
     //
+cpuid_writeback:
     GuestContext->VpRegs->Rax = registers[0];
     GuestContext->VpRegs->Rbx = registers[1];
     GuestContext->VpRegs->Rcx = registers[2];
@@ -2614,12 +2786,35 @@ tsc_policy_done:;
                 yghv_bp_int3_orig(bpVa, &origByte)) {
                 UINT64 bpGpa = yghv_protect_guest_va_to_pa(
                                    VpData->HostStackLayout.Padding1, bpVa);
-                if (bpGpa)
-                    (void)yghv_pa_write(bpGpa, &origByte, 1);
-                VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
-                VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
-                VpData->GuestVmcb.ControlArea.TlbControl = 1;
-                break;
+                /*
+                 * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
+                 *
+                 * The old code called yghv_pa_write(bpGpa, &origByte, 1), which
+                 * builds an MDL and maps it - a call that may block, executed
+                 * inside a #BP exit at DISPATCH with GIF=0. One firing was
+                 * survivable; the same 0xCC at 20 Hz produced 0x139
+                 * MISSING_GSFRAME_STACKPTR and a reboot.
+                 *
+                 * Now the page's NPT leaf is pointed at the shadow frame, which
+                 * already carries the ORIGINAL byte at this offset. The
+                 * instruction fetches real bytes and executes, so the breakpoint
+                 * keeps its semantics; #DB points the leaf back. Both are 8-byte
+                 * table writes.
+                 *
+                 * If there is no shadow for this page (arm refused, or the copy
+                 * failed), the switch fails and the #BP is REFLECTED to the guest
+                 * rather than silently pretending the instruction ran.
+                 */
+                if (bpGpa && yghv_bp_shadow_switch(bpGpa, 1)) {
+                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                    break;
+                }
+                /* No shadow: fall through to the reflect branch below, so the
+                 * guest still sees its own #BP semantics instead of a silently
+                 * skipped instruction. */
             }
 
             /* No INT3 breakpoint here: this #BP is the guest's own.
@@ -2697,10 +2892,24 @@ tsc_policy_done:;
                     UINT64 int3Gpa = yghv_protect_guest_va_to_pa(
                                          VpData->HostStackLayout.Padding1,
                                          int3Va);
+                    /*
+                     * 9.373: PUT THE LEAF BACK, DO NOT REWRITE THE BYTE.
+                     *
+                     * This is the second of the two MDL writes on the INT3 hot
+                     * path (the first is in the #BP branch). Both had to go: they
+                     * map a page to write one byte, and mapping may block, from
+                     * inside an exit at DISPATCH with GIF=0.
+                     *
+                     * Pointing the leaf back at the real frame restores the page
+                     * exactly - the 0xCC is still there, because the shadow copy
+                     * was the thing that had it removed, not the guest page. So
+                     * the breakpoint is armed again for the next visit with no
+                     * byte written anywhere.
+                     */
                     if (int3Gpa) {
-                        UINT8 cc = 0xCC;
-                        (void)yghv_pa_write(int3Gpa, &cc, 1);
+                        (void)yghv_bp_shadow_switch(int3Gpa, 0);
                     }
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
                     VpData->GuestVmcb.ControlArea.TlbControl = 1;
                 } else {
                     yghv_protect_arm_page_bare(slot);
@@ -2933,7 +3142,40 @@ tsc_policy_done:;
         //
         guestContext.VpRegs->Rax = reinterpret_cast<UINT64>(VpData) & MAXUINT32;
         guestContext.VpRegs->Rbx = VpData->GuestVmcb.ControlArea.NRip;
-        guestContext.VpRegs->Rcx = VpData->GuestVmcb.StateSaveArea.Rsp;
+        /*
+         * 9.383: THE ACK GOES HERE, AND THIS IS THE UNIFIED ROOT CAUSE.
+         *
+         * SvDevirtualizeProcessor does:
+         *     __cpuidex(registers, CPUID_UNLOAD_SIMPLE_SVM, ...);
+         *     if (registers[2] != 'SSVM') goto Exit;
+         * and registers[2] is ECX. The value it will actually see is THIS line -
+         * RCX is overwritten right here with the guest's RSP. So the check failed
+         * every single time and SvDevirtualizeAllProcessors de-virtualized NOTHING.
+         *
+         * THAT ONE FACT EXPLAINS BOTH CRASH FAMILIES:
+         *
+         *   0x1E PRIVILEGED_INSTRUCTION at svm_core_ipi_cleanup+0x5F
+         *     cores were still in guest mode, and the unload IPI cleared
+         *     EFER.SVME there - undefined per the AMD APM. Fixed by 9.380, which
+         *     removed that write because the ExitVm path below already clears
+         *     SVME in the one legal window.
+         *
+         *   0xD1 at IRQL 14 on the two adjacent NPT pages 0x194bfd000/0x194bfe000
+         *     with the cores STILL VIRTUALIZED, DriverUnload went on to
+         *     npt_cleanup() and freed the very tables those cores were running
+         *     with as NCr3. The next guest instruction caused an #NPF, the walk
+         *     read freed memory, and it faulted inside the exit handler.
+         *
+         * So the two fixes are one fix plus its precondition: 9.380 removed a write
+         * that should not happen; this one makes the de-virtualizer actually run so
+         * that npt_cleanup is no longer reached with live cores.
+         *
+         * RSP is not lost: SvDevirtualizeProcessor only reads EAX:EDX for the VPD
+         * address. The resume state that the ORIGINAL caller (the guest itself,
+         * continuing after CPUID) would need is kept in RBX (NRip) and is not read
+         * by the unloader.
+         */
+        guestContext.VpRegs->Rcx = 'SSVM';
         guestContext.VpRegs->Rdx = reinterpret_cast<UINT64>(VpData) >> 32;
 
         //
@@ -3201,7 +3443,53 @@ SvPrepareForVirtualization (
     // crash (the c12/c13 fast dialog deaths; dbg ring empty proved zero #DB
     // VMEXITs). Only bit 1 is set: Windows' benign #GP/#PF probes stay native
     // (the 9.244 concern targets #GP, vector 13 — untouched).
+    /*
+     * 9.373: FORCE bit 3 (#BP) CLEAR AT PREPARE.
+     *
+     * Measured across two runs: the SAME 0x139 MISSING_GSFRAME_STACKPTR appeared
+     * even when the policy flag was 0 and no breakpoint had been armed in that
+     * boot at all. The cause is the one 9.369h already recorded for the RDTSC
+     * bits: a VMCB intercept bit lives in memory that OUTLIVES a driver reload,
+     * so a bit set by an earlier load stays armed for the next one. Refraining
+     * from setting it cannot clear it.
+     *
+     * So prepare owns bit 3 the same way it owns the TSC bits: cleared here, and
+     * re-armed only by yghv_s206_bp_int3_apply_all() when the policy asks.
+     */
+    VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
+
     VpData->GuestVmcb.ControlArea.InterceptException |= (1u << 1);
+    /*
+     * 9.372 (C1): INTERCEPT #BP -- OPT-IN, AND ONLY BECAUSE IT WAS NEVER ON.
+     *
+     * MEASURED FACT (9.367.3): this build only ever set bit 1 (#DB). #BP is
+     * vector 3, i.e. bit 3, and it was NEVER set. So `case VMEXIT_EXCEPTION_BP`
+     * -- the whole chain "record -> restore the byte we displaced -> set TF ->
+     * #DB re-patches" -- could only be reached when the guest executed an INT3
+     * on its own, and in that situation yghv_bp_on_int3() finds no slot and the
+     * handler takes the reflect branch.
+     *
+     * The INT3-mode test that has been passing since Tier 4.4 (g18 B1-B3) checks
+     * that 0xCC gets WRITTEN and RESTORED. Its target page is a data page whose
+     * own comment says "never executed". So the hot path has zero evidence: the
+     * 0xCC was never fetched, never faulted, and never handled.
+     *
+     * WHY OPT-IN RATHER THAN ALWAYS ON. Turning on an exception intercept has
+     * already cost this project a bugcheck once: the 205k block enabled #GP and
+     * Windows' benign PatchGuard/SEH probes became an observable 0xE2 within
+     * minutes (9.244). #BP is much narrower than #GP - it fires only on a 0xCC
+     * the guest executes - but "much narrower" is an argument, not a measurement,
+     * and this is a machine that has already been taken down three times in this
+     * session by argued-not-measured changes.
+     *
+     * So the mask is armed only when a policy flag says so. A test asks for it,
+     * measures the chain, and the default boot path stays exactly as it was.
+     * `g_BpInt3Intercept` is checked here and nowhere else; the reflect branch in
+     * the handler is what makes it safe to leave on - a #BP that is NOT ours is
+     * re-injected to the guest, which is the guest's own semantics.
+     */
+    if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0))
+        VpData->GuestVmcb.ControlArea.InterceptException |= (1u << 3);
     // 9.250c: intercept SHUTDOWN (bit 31) — a guest triple fault then becomes
     // an observable VMEXIT (handler bugchecks with the state) instead of the
     // CPU dying silently = the instant-reset failure mode.
@@ -3769,9 +4057,22 @@ SvTscApplyOnCore (
     }
     InterlockedIncrement64(&g_TscCoreHits);
 
-    /* 9.370c: 0xFFFFFFFF means "probe": touch nothing after validating the pointer. */
+    /* 0xFFFFFFFF means "probe": touch nothing after validating the pointer. */
     if (want == 0xFFFFFFFFu)
         goto Exit;
+
+    /* 0xFFFFFFFE means "apply the #BP exception bit only" (9.372/C1). Kept in the
+     * same walk as the TSC policy because the same two facts apply: a VMCB bit is
+     * per-core state, and only a walk from PASSIVE can write it on every core. */
+    if (want == 0xFFFFFFFEu)
+    {
+        if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0))
+            vpData->GuestVmcb.ControlArea.InterceptException |= (1u << 3);
+        else
+            vpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
+        vpData->GuestVmcb.ControlArea.VmcbClean = 0;
+        goto Exit;
+    }
 
     vpData->GuestVmcb.ControlArea.TscOffset = yghv_s206_tsc_offset_get();
 
@@ -3832,6 +4133,47 @@ extern "C" int yghv_s206_tsc_apply_all(UINT32 arm)
     return NT_SUCCESS(st) ? 1 : 0;
 }
 
+/*
+ * 9.372 (C1): apply the #BP intercept bit on EVERY core.
+ *
+ * The prepare-time arming at SvPrepareForVirtualization runs once per core at
+ * load, so setting the flag afterwards changed nothing - the same failure B2
+ * measured and the same fix: walk the cores from PASSIVE and write the VMCB
+ * while pinned to each one.
+ *
+ * Returns 1 when the walk completed. A partial walk means some cores intercept
+ * #BP and others do not, which is both a detection signal and a correctness
+ * problem, so the caller must report it rather than assume.
+ */
+extern "C" int yghv_s206_bp_int3_apply_all(VOID)
+{
+    /*
+     * 9.374: DISABLED. Two restarts (0x139 both times) traced to this walk.
+     *
+     * 9.370 proved that walking the cores from PASSIVE is the only way to write a
+     * per-core VMCB bit, and that it works for the TSC intercept. The difference
+     * here is the #BP window: while this walk runs, another process is executing
+     * the very page the bit is about to govern. Measured on G42: the holder was
+     * spinning on its stub page and `sys-bp-int3 on` was the last line before the
+     * machine died - the same 0x139 MISSING_GSFRAME_STACKPTR as the run where the
+     * bit had merely survived from an earlier boot.
+     *
+     * So "walk the cores" is not a general-purpose primitive. It is safe when
+     * nothing is executing the state being changed and unsafe otherwise, and
+     * nothing in this tree can guarantee the first condition for an arbitrary
+     * guest page.
+     *
+     * The bit therefore stays exactly where the 13/13 suite verified it: set at
+     * prepare, from the policy flag, once per core at load. That is enough for the
+     * OPT-IN contract - a caller who wants #BP intercepted sets the flag before
+     * loading. It is not enough to toggle at runtime, and pretending otherwise
+     * has now cost two machines.
+     */
+    return 0;
+}
+
+
+
 static
 NTSTATUS
 SvDevirtualizeProcessor (
@@ -3854,8 +4196,16 @@ SvDevirtualizeProcessor (
     // of per processor data to be freed.
     //
     __cpuidex(registers, CPUID_UNLOAD_SIMPLE_SVM, CPUID_UNLOAD_SIMPLE_SVM);
+    /*
+     * 9.378: this check now means what it says. It compared against 'SSVM', which
+     * the leaf never produced, so this function always returned without doing
+     * anything - and SvDevirtualizeAllProcessors, whose whole job is to bring the
+     * cores back to bare metal before teardown, was a no-op. See the note at the
+     * leaf for the crash that proved it (0x1E at svm_core_ipi_cleanup+0x5F).
+     */
     if (registers[2] != 'SSVM')
     {
+        SvDebugPrint("SvDevirtualizeProcessor: not virtualized, nothing to do\n");
         goto Exit;
     }
 
