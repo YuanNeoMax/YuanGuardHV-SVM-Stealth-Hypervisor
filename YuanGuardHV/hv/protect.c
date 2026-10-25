@@ -75,10 +75,91 @@ static void yghv_hook_diag_flush(void) {
     }
 }
 
-yghv_protect_state_t g_protect;
+/*
+ * 9.366: PAGE-ALIGNED, and the alignment is load-bearing now.
+ *
+ * yghv_protect_find_page_bare() runs INSIDE the NPF handler (it is what tells a
+ * protected page from an unrelated fault), and it walks g_protect.targets[].pages
+ * with plain C. Before this change the object started at 0x2C738 — mid-page —
+ * and spanned into the NEXT page, so its bytes were split across two pages that
+ * each carried 16 unrelated globals:
+ *
+ *     0x2C000: g_protect, g_vcpus, g_npt_test_pa, g_fake_tlb_mode, ...
+ *     0x2D000: g_sync (64 slots), g_sync_mode
+ *
+ * yghv_guard_state_page() refuses the page holding g_protect's START, so the
+ * first page was protected by construction — but the object's TAIL lived on a
+ * page the guard considered hidable. Hiding it would fault the NPF handler while
+ * it was deciding whether to fault, which is the 15th hang's exact shape, one
+ * span-check away from being reachable.
+ *
+ * The address is now page-aligned and the guard's refusal covers the whole span
+ * (see yghv_guard_state_why), so "where does this object end" is answered by
+ * sizeof rather than by which page the linker happened to start it on.
+ */
+DECLSPEC_ALIGN(4096) yghv_protect_state_t g_protect;
 yghv_protect_hook_t g_protect_hooks[YGHV_PROTECT_MAX_HOOKS];
 uint64_t g_protect_cr3_list[YGHV_PROTECT_MAX_TARGETS];
 static FAST_MUTEX g_protect_lock;
+
+/*
+ * 9.368 (A1): THE OBJECT'S OWN SPAN, ANSWERED HERE.
+ *
+ * 9.366 made this page-aligned and made yghv_guard_state_page() compare against
+ * `[&g_protect, &g_protect + sizeof(g_protect))`. That was correct, but it put
+ * the arithmetic in the GUARD module — a second place that has to know this
+ * object's address and size, kept in step with a `static` cache of its own.
+ *
+ * Two places computing one object's span is the same shape as two places
+ * deciding whether a page is guard state (9.366.5, where they disagreed and the
+ * frame table's page was refused). The fix is the same: one owner.
+ *
+ * This function is the owner. It lives next to the object, uses the object's own
+ * name and sizeof, and answers the only question a caller has: "does this
+ * physical page carry any byte of the protection state?"
+ *
+ * ISLAND-SAFE: MmGetPhysicalAddress is a software page-table walk — no locks, no
+ * blocking — so the NPF handler may call it. The physical address is resolved
+ * once and cached, because this is on a per-VMEXIT path.
+ */
+int yghv_protect_state_page(uint64_t gpa) {
+    extern PHYSICAL_ADDRESS MmGetPhysicalAddress(void *BaseAddress);
+    static uint64_t pa = 0, hi = 0;
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+
+    if (!pa) {
+        pa = (uint64_t)MmGetPhysicalAddress(&g_protect).QuadPart;
+        hi = pa + sizeof(g_protect) - 1;
+        if (!pa) {
+            /* Resolution failed: report NOT-covered rather than caching a lie.
+             * A zero here is answered again on the next call. */
+            hi = 0;
+            return 0;
+        }
+    }
+    if (!pa)
+        return 0;
+    return (page >= (pa & ~(uint64_t)0xFFFULL) &&
+            page <= (hi & ~(uint64_t)0xFFFULL)) ? 1 : 0;
+}
+
+/* The object's page count, for the compile-time assertion below and for callers
+ * that need to know how many pages a hide decision is talking about. */
+#define YGHV_PROTECT_STATE_PAGES \
+    ((sizeof(yghv_protect_state_t) + 4095) / 4096)
+
+/*
+ * 9.368: the span is asserted, not discovered.
+ *
+ * g_protect is 4 targets (64 pages each) + config + count, which lands just over
+ * 6 KB — two pages. If a future field pushes it to three, the refusal above
+ * widens automatically, but the DOC that says "two pages" would be wrong. The
+ * assertion fails the build instead, so the number in the comment and the number
+ * in the object cannot drift.
+ */
+_Static_assert(YGHV_PROTECT_STATE_PAGES == 2,
+               "g_protect is 2 pages: update YGHV_PROTECT_STATE_PAGES notes "
+               "and the guard-state description in docs if this changes");
 
 static BOOLEAN yghv_protect_is_target_cr3_locked(uint64_t cr3) {
     uint32_t i;
@@ -2902,4 +2983,53 @@ int yghv_protect_npt_unmap_page(uint64_t gpa) {
         return 0;
     return NT_SUCCESS(npt_exclude_pa(&g_npt, gpa & ~(uint64_t)0xFFFULL))
            ? 1 : 0;
+}
+/*
+ * 9.361, corrected in 9.364: does this page hold one of the NPT managers?
+ *
+ * g_npt and g_npt_alt are static in this file, so yghv_guard.c cannot name them —
+ * and naming them from there failed to link (LNK2019, measured). Exposing the
+ * QUESTION instead of the objects keeps ownership where it belongs: the guard
+ * asks "is this page one of your managers?", and this file answers from
+ * definitions only it can see, so the answer cannot drift from the object.
+ *
+ * 9.364 FIX — this was the THIRD instance of the same VA-vs-PA confusion, so it is
+ * worth naming as such rather than as a one-line typo:
+ *
+ *     p = page & ~0xFFF        <- caller passes a PHYSICAL page
+ *     &g_npt & ~0xFFF          <- that is a VIRTUAL address
+ *
+ * The comparison was false for every input, so neither manager page was ever
+ * recognised. yghv_guard_state_page() relies on this call for two of its
+ * refusals, so those two refusals silently did nothing. Measured consequence: G29
+ * reported "hid 1 page(s)" with hide_fail=3 — two of the three tables were skipped
+ * as guard state while the third was hidden, i.e. the refusal fired on the WRONG
+ * page and missed the two it was written for.
+ *
+ * THE PATTERN WORTH REMEMBERING: all three occurrences were the same shape —
+ * comparing an address the caller computed from MmGetPhysicalAddress against one
+ * taken with `&` on a variable. The two look identical in source and cannot be
+ * told apart by the type system, because both are uint64_t. So the rule is a
+ * NAMING rule, not a type rule: if a value comes from MmGetPhysicalAddress it is
+ * physical, and `&something` is never physical. Every site below spells that out.
+ */
+int yghv_protect_page_is_npt(uint64_t phys_page) {
+    extern PHYSICAL_ADDRESS MmGetPhysicalAddress(void *BaseAddress);
+    uint64_t p = phys_page & ~(uint64_t)0xFFFULL;
+    uint64_t mgr_pa;
+    static uint64_t npt_pa, npt_alt_pa;
+
+    /* resolve each manager's PHYSICAL page once, then compare PA to PA */
+    if (!npt_pa)
+        npt_pa = (uint64_t)MmGetPhysicalAddress((PVOID)&g_npt).QuadPart & ~(uint64_t)0xFFFULL;
+    if (!npt_alt_pa)
+        npt_alt_pa = (uint64_t)MmGetPhysicalAddress((PVOID)&g_npt_alt).QuadPart & ~(uint64_t)0xFFFULL;
+
+    mgr_pa = npt_pa;
+    if (p == mgr_pa)
+        return 1;
+    mgr_pa = npt_alt_pa;
+    if (p == mgr_pa)
+        return 1;
+    return 0;
 }

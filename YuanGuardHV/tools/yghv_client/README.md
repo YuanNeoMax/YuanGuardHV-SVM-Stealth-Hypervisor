@@ -60,6 +60,9 @@ yghv_ctl.ps1 mmf-open <path>
 yghv_ctl.ps1 mmf-loop <path> <sec> [info]
 yghv_ctl.ps1 mmf-hold <path> <sec> [info]
 yghv_ctl.ps1 mmf-write <path>
+yghv_ctl.ps1 mmf-read <path>
+yghv_ctl.ps1 guest-cpuid [leaf]
+yghv_ctl.ps1 guest-rdtsc [interval [n]]
 yghv_ctl.ps1 scan-pid <pid> [count]
 yghv_ctl.ps1 wpm-write <pid> <hex_va> <hex_val>
 yghv_ctl.ps1 wpm-read <pid> <hex_va>
@@ -77,7 +80,7 @@ yghv_ctl.ps1 mem-scan-rev <pid> <hex_pa> [max] [start] [end]
 yghv_ctl.ps1 mem-island [init <va_a> <pa_a> <va_b> <pa_b> | read <hex_pa> [len]]
 yghv_ctl.ps1 npt-remap <hex_gpa> <hex_spa> [alt]
 yghv_ctl.ps1 mem-view [init|stop|split <gpa> <real> <decoy>|unsplit <gpa>|observer <cr3>|unobserver <cr3>|pick <cr3>]
-yghv_ctl.ps1 mem-watch [add <gpa> <r|w|rw>|del <gpa>|drain [max]|reset]
+yghv_ctl.ps1 mem-watch [add <gpa> <r|w|rw>|del <gpa>|drain [max]|snapshot [max]|reset]
 yghv_ctl.ps1 mem-time [track|untrack|snapshot|goto|current] <gpa> [ver]
 yghv_ctl.ps1 mem-cache [set|setalt|reset] <gpa> [mode]
 yghv_ctl.ps1 mem-bp [add|int3|dr|del|clear|drain] ...
@@ -85,8 +88,8 @@ yghv_ctl.ps1 mem-frame [reserve <gpa> [len]|read <slot> [off] [len]|list|release
 yghv_ctl.ps1 sys-health                                # Tier 7.2/7.7 降级计数器
 yghv_ctl.ps1 pa-io read <hex_pa> [len] [off]|write <hex_pa> <value>
 yghv_ctl.ps1 sys-crypto
-yghv_ctl.ps1 sys-sentry [surface|reset]
-yghv_ctl.ps1 sys-guard [arm|hidecore|add|del|verify|list|uncovered]
+yghv_ctl.ps1 sys-sentry [surface|reset|cpuid-view [0|1|2]|tsc [offset <hex>|freeze <cr3> [max_ms]|freeze thaw|probe]]
+yghv_ctl.ps1 sys-guard [arm|hidecore|add|del|verify|list|uncovered|why]
 ```
 
 `protect` sets the target, enumerates committed pages of the real Java process,

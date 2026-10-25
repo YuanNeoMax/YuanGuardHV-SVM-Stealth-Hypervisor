@@ -80,6 +80,26 @@ int yghv_sentry_surface_remove(const char *name);
 /* Which IOCTL codes the device accepts right now. */
 int yghv_sentry_surface_add_ioctl(uint32_t code);
 
+/*
+ * 9.366: fill the inventory from the mask.
+ *
+ * 9.368 (A2) REMOVED the "arm_intercepts" entry point that did this from a
+ * hand-written list of nine names: the list and the mask were two statements in
+ * two files, so adding an intercept meant remembering to add a name, and
+ * forgetting produced an inventory that under-reported the surface while still
+ * looking complete. The mask is the truth, so the module that owns the VMCB
+ * scans it and calls surface_add() once per armed bit.
+ *
+ * What remains here is storage plus the "has anything filled it yet" flag, so
+ * this file keeps no opinion about what a VMCB is.
+ */
+int yghv_sentry_surface_armed(void);
+
+/* The filler sets this when it finishes, so a second core does not re-register
+ * the same names (each add() would otherwise bump the hit count as if the
+ * intercept had been exercised). */
+void yghv_sentry_surface_mark_armed(void);
+
 typedef struct {
     uint64_t escapes[YGHV_ESC_MAX];   /* attempts per kind */
     uint64_t escapes_total;
@@ -95,7 +115,7 @@ typedef struct {
     uint64_t total_cycles;
 } yghv_sentry_timing_t;
 
-#define YGHV_SENTRY_MAX_SURFACE 24
+#define YGHV_SENTRY_MAX_SURFACE 64
 #define YGHV_SENTRY_NAME_LEN    16
 
 typedef struct {

@@ -10,6 +10,20 @@
 #include "mem_pa.h"
 
 /*
+ * 9.360: compile-time assert. A negatively-sized array fails the BUILD with a
+ * line and a number, which is the form that reads clearly in a build log.
+ */
+#define YGHV_STATIC_ASSERT_BP(cond, tag) \
+    typedef char yghv_assert_##tag[(cond) ? 1 : -1]
+
+
+/* 9.355: mem_bp.c has its own include scheme, so this is declared directly
+ * rather than by including common/yghv_guard.h (which pulls <ntddk.h> in the
+ * wrong order and redefines PEPROCESS — measured when wiring svm_simplevm206).
+ * Used to refuse arming a page when the breakpoint registry itself is hidden. */
+extern int yghv_guard_is_hidden(uint64_t gpa);
+
+/*
  * 9.344: put this table on a page of its OWN.
  *
  * THIS IS THE THIRD TIME the same mistake appeared, and the fix is structural
@@ -35,38 +49,197 @@
  * extern declarations elsewhere keep compiling unchanged, and DECLSPEC_ALIGN
  * plus the padding forces the layout.
  */
-DECLSPEC_ALIGN(4096) static yghv_bp_t g_bp[YGHV_BP_MAX];
-/* padding: extend to a multiple of 4K so no neighbour shares the page */
-DECLSPEC_ALIGN(4096) static uint8_t g_bp_pad[4096];
 /*
- * 9.347: this table must fit inside ONE page, or the guard layer's assumption
- * ("hide this object" == "hide this page") is false and hiding it removes
- * whatever the linker packed alongside. The build fails here with a number
- * rather than the machine failing with a bugcheck — or hanging, which is what
- * the 15th failure did and is far worse to diagnose.
+ * 9.360: PAGE-EXACT PLACEMENT, and the assertion that keeps it.
+ *
+ * DECLSPEC_ALIGN(4096) alone aligns the START, not the SIZE. Measured on the map:
+ *
+ *     g_bp @ 0x37000, next symbol @ 0x37E00   -> 3584 bytes used, 512 spare
+ *     page 0x37000 held g_bp (HOT) AND g_dr_shadow, g_dbg_args,
+ *         g_bp_fail_mode/irql/engine (COLD)
+ *     page 0x38000 held g_bp_refusals (HOT) AND g_bp_fail_split/table/perm/...
+ *
+ * The linker fills spare space with whatever fits, and the result is a HOT
+ * variable sharing a page with COLD ones. That matters here specifically: the
+ * whole point of hot/cold separation is that hiding a HOT page must not remove
+ * COLD state that the same fault path needs. A 512-byte gap silently defeats it.
+ *
+ * The fix is to make each region occupy EXACTLY one page, so there is no spare
+ * space and the linker has nothing to put there. A union of the array and a
+ * page-sized byte array does it: the union takes the size of its largest member
+ * and the alignment of its strictest one, so 4096-aligned + 4096 bytes means the
+ * object IS the page.
+ *
+ * The assertions below are the part that keeps it true -- they fail the BUILD,
+ * with a number, rather than leaving a page-sharing condition for a machine to
+ * find. Same discipline as 9.347/9.358: the earlier occurrences of this mistake
+ * were each paid for with a crash or a hang.
  */
-typedef char yghv_assert_g_bp_fits_page[(sizeof(g_bp) <= 4096) ? 1 : -1];
-static volatile LONG g_bp_count;
+typedef union {
+    yghv_bp_t entries[YGHV_BP_MAX];
+    uint8_t   page[4096];
+} yghv_bp_pageregion_t;
 
-/* Virtual DR bank (9.327). The guest's DR0-DR3 accesses are intercepted, so
- * these values are what the target sees; the real DRs are ours. */
-static uint64_t g_dr_shadow[YGHV_BP_DR_SLOTS];
-static volatile LONG g_dr_used;
+DECLSPEC_ALIGN(4096) static yghv_bp_pageregion_t g_bp_region;
+DECLSPEC_ALIGN(4096) static yghv_bp_pageregion_t g_bp_region_pad;   /* separation */
 
-/* Hit ring (single-producer discipline: island appends, PASSIVE drains).
- * 6 qwords per entry. */
+#define g_bp  (g_bp_region.entries)
+
+YGHV_STATIC_ASSERT_BP(sizeof(g_bp) <= 4096, g_bp_fits_one_page);
+YGHV_STATIC_ASSERT_BP(sizeof(g_bp_region) == 4096, g_bp_is_exactly_one_page);
+/*
+ * ============================================================================
+ * 9.359: HOT / COLD SEPARATION.
+ *
+ * WHY THIS EXISTS, AND WHY IT IS NOT COSMETIC.
+ *
+ * The guard layer can hide a page of ours by clearing PRESENT in the NPT. Our
+ * own next access then faults, the NPF handler recognises the RIP as ours, serves
+ * the real frame for one instruction, and the #DB handler re-hides. That works —
+ * measured — for pages read from IOCTL context.
+ *
+ * It does NOT work for a page read from inside the NPF handler itself, and the
+ * measurement that settled it was isolating one variable:
+ *
+ *     hidecore excludes g_bp  ->  breakpoint cycle after hiding PASSES
+ *     hidecore includes g_bp  ->  the bp trigger HANGS (driver still answering)
+ *
+ * The earlier explanation I wrote for this ("the hot path takes a nested VMEXIT
+ * round trip") was DISPROVED by the counters: probes stayed at 0, so the guard
+ * branch is never entered, so those reads never fault at all. The mechanism that
+ * does fit the measurement:
+ *
+ *     mem-bp add runs from IOCTL (guest mode) and writes g_bp[]; when the page is
+ *     hidden those writes land in the decoy and are discarded. The LAST step of
+ *     the add clears WRITABLE on the target page, and THAT call runs at PASSIVE,
+ *     so it succeeds. The page is then armed with no registered breakpoint. Every
+ *     guest write faults, yghv_bp_on_npf finds nothing to match (its g_bp reads
+ *     see the same discarded decoy), returns 0, and the fault falls through to
+ *     "reflect as PF" — so the guest retries forever.
+ *
+ *     9.355 added a refusal for exactly that state (-11). This is the other half:
+ *     make the state impossible by not letting the two halves of a breakpoint live
+ *     on the same page.
+ *
+ * THE SPLIT.
+ *
+ * Everything the island reads goes on ONE page, aligned so nothing else shares it:
+ *
+ *     g_bp        the registry        yghv_bp_find, yghv_bp_on_npf/int3/dr
+ *     g_bp_count  slot count          same
+ *     g_head      ring write index    yghv_bp_record
+ *     g_tail      ring read index     same
+ *     g_bp_hits       hit counters    same
+ *     g_bp_refusals
+ *     g_bp_recorded
+ *     g_bp_missed
+ *     g_bp_seq
+ *     g_ring      the hit records     same
+ *
+ * Everything only IOCTL context reads stays elsewhere (unaligned, packed):
+ * the per-stage failure counters, the DR shadow bank, g_dbg_args.
+ *
+ * WHY THIS MAKES HIDING g_bp POSSIBLE: the registry and the counters that decide
+ * what to do about a fault now move together. There is no cold state on that page
+ * whose arming could disagree with the registry's visibility — which is what
+ * produced the "armed page with no breakpoint" state above.
+ *
+ * NOTE ON WHAT IS STILL NOT SOLVED: the NPF handler reading a hidden page is
+ * still a fault the handler must serve, and whether THAT is safe for g_bp is
+ * exactly what the soak must decide. The split removes the arming/registration
+ * divergence; it does not by itself prove the hot read path survives hiding.
+ * ============================================================================
+ */
+
+/* ---- HOT: read from inside the NPF / #DB / #BP handlers ---- */
+/* Hit ring: 6 qwords per entry (single-producer: island appends, PASSIVE drains). */
 #define YGHV_BP_RING 128
-static uint64_t g_ring[YGHV_BP_RING * 6];
-static volatile LONG g_head;
-static volatile LONG g_tail;
 
-static volatile LONG64 g_bp_hits;
-static volatile LONG64 g_bp_recorded;
-static volatile LONG64 g_bp_missed;
-static volatile LONG64 g_bp_refusals;
+/*
+ * 9.360: the hot scalars are ONE page-exact region, not nine aligned scalars.
+ *
+ * Declaring each as DECLSPEC_ALIGN(4096) aligns it but does not pad it: a 4-byte
+ * counter still leaves 4092 bytes for the linker to fill, and measured, it filled
+ * them with COLD state. page 0x38000 held g_bp_refusals (HOT, read by the NPF
+ * handler on every breakpoint hit) together with g_bp_fail_split, g_bp_fail_table,
+ * g_bp_fail_perm, g_bp_fail_va, g_bp_fail_patch, g_bp_fail_drslot and g_dr_used.
+ *
+ * Grouping them into one union member set makes the region exactly one page, so
+ * hot and cold cannot be interleaved by the linker at all. The assertion below
+ * fails the BUILD if the struct ever outgrows a page, because the failure that
+ * follows (hiding a hot page removes cold state the same fault path needs) has
+ * already cost this project a hang.
+ */
+typedef struct {
+    volatile LONG   head;
+    volatile LONG   tail;
+    volatile LONG   bp_count;
+    volatile LONG64 bp_hits;
+    volatile LONG64 bp_refusals;
+    volatile LONG64 bp_recorded;
+    volatile LONG64 bp_missed;
+    volatile LONG64 bp_seq;
+} yghv_bp_hot_t;
 
-/* 9.325: one counter per guard, so a single run names the failing stage
- * instead of requiring another crash to narrow it down. */
+typedef union {
+    yghv_bp_hot_t s;
+    uint8_t       page[4096];
+} yghv_bp_hot_region_t;
+
+/* ring stride stays 6 qwords per entry; the array is padded to whole pages */
+#define YGHV_BP_RING_QWORDS (YGHV_BP_RING * 8)
+
+typedef union {
+    uint64_t ring[YGHV_BP_RING_QWORDS];
+    uint8_t  page[sizeof(uint64_t) * YGHV_BP_RING_QWORDS];
+} yghv_bp_ring_region_t;
+
+/*
+ * 9.360: THE HOT REGION IS TWO PAGES, and the assertion is what found that out.
+ *
+ * The first attempt put the scalars AND the hit ring in one struct with a single
+ * page assertion. It failed the BUILD:
+ *
+ *     error: 'yghv_assert_bp_hot_fits_one_page' declared as an array with a
+ *            negative size
+ *
+ * The ring is YGHV_BP_RING * 6 qwords = 128 * 6 * 8 = 6144 bytes, one and a half
+ * pages before the scalars are counted. So "hot state" cannot be one page, and
+ * pretending otherwise would have left the ring's second half sharing a page with
+ * whatever the linker put there — the exact condition this separation exists to
+ * prevent. The assertion caught a design error in the code that was supposed to
+ * fix design errors, which is the most useful thing a new assertion can do.
+ *
+ * The split that matches reality:
+ *
+ *   PAGE A  the scalars the handlers read on every fault: head, tail, bp_count,
+ *           the hit/refusal/recorded/missed counters, the sequence number.
+ *   PAGE B  the hit ring, rounded UP to whole pages so its tail leaves no spare
+ *           bytes: 128 * 8 qwords = 1024 * 8 = 8192 = exactly two pages.
+ *
+ * yghv_bp_record still writes e[0..5] per entry; the extra two qwords per entry
+ * are padding that exists so the region ends on a page boundary.
+ */
+DECLSPEC_ALIGN(4096) static yghv_bp_hot_region_t  g_hot;
+DECLSPEC_ALIGN(4096) static yghv_bp_ring_region_t g_ring_region;
+DECLSPEC_ALIGN(4096) static yghv_bp_hot_region_t  g_hot_pad;   /* separation */
+DECLSPEC_ALIGN(4096) static yghv_bp_ring_region_t g_ring_pad;  /* separation */
+
+#define g_head         (g_hot.s.head)
+#define g_tail         (g_hot.s.tail)
+#define g_bp_count     (g_hot.s.bp_count)
+#define g_bp_hits      (g_hot.s.bp_hits)
+#define g_bp_refusals  (g_hot.s.bp_refusals)
+#define g_bp_recorded  (g_hot.s.bp_recorded)
+#define g_bp_missed    (g_hot.s.bp_missed)
+#define g_bp_seq       (g_hot.s.bp_seq)
+#define g_ring         (g_ring_region.ring)
+
+YGHV_STATIC_ASSERT_BP(sizeof(yghv_bp_hot_t) <= 4096, bp_hot_fits_one_page);
+YGHV_STATIC_ASSERT_BP(sizeof(yghv_bp_hot_region_t) == 4096, bp_hot_is_exactly_one_page);
+YGHV_STATIC_ASSERT_BP((sizeof(uint64_t) * YGHV_BP_RING_QWORDS) % 4096 == 0, bp_ring_whole_pages);
+YGHV_STATIC_ASSERT_BP(sizeof(yghv_bp_ring_region_t) == sizeof(uint64_t) * YGHV_BP_RING_QWORDS, bp_ring_region_exact);
+/* ---- COLD: read only from IOCTL context ---- */
 static volatile LONG64 g_bp_fail_irql;
 static volatile LONG64 g_bp_fail_engine;
 static volatile LONG64 g_bp_fail_split;
@@ -77,7 +250,12 @@ static volatile LONG64 g_bp_fail_va;
 static volatile LONG64 g_bp_fail_drslot;
 static volatile LONG64 g_bp_fail_patch;
 
-static volatile LONG64 g_bp_seq;
+/* Virtual DR bank (9.327). The guest's DR0-DR3 accesses are intercepted, so
+ * these values are what the target sees; the real DRs are ours. COLD: only the
+ * DR0-DR3 intercept handlers and IOCTL read these. */
+static uint64_t g_dr_shadow[YGHV_BP_DR_SLOTS];
+static volatile LONG g_dr_used;
+
 uint64_t g_dbg_args[8];   /* 9.327: last bp_add_ex arguments, for diagnosis */
 
 /* ---------- lookup ---------- */
@@ -235,38 +413,118 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
             InterlockedIncrement64(&g_bp_fail_split);
             return -3;
         }
-        if (!yghv_protect_npt_set_perm(page, NPT_PERM_PRESENT)) {
-            InterlockedIncrement64(&g_bp_fail_perm);
-            return -4;
+        /*
+         * 9.355: REFUSE to arm a page whose registry we cannot write.
+         *
+         * MEASURED mechanism (probes=0 ruled out the TLB and hot-path theories):
+         *
+         *   hidecore UNMAPs the page holding g_bp. This function runs from IOCTL
+         *   context — guest mode — so its writes to g_bp[] land in the DECOY and
+         *   are discarded. Then the LAST step here clears WRITABLE on the target
+         *   page, and that call runs at PASSIVE so it SUCCEEDS.
+         *
+         *   The page is now armed with NO registered breakpoint: every guest write
+         *   faults, yghv_bp_on_npf() finds nothing to match (its g_bp reads see
+         *   the same discarded decoy), returns 0, and the fault falls through to
+         *   "reflect as #PF". The guest retries forever.
+         *
+         *   Measured: trigger hung 15s with the driver still answering every other
+         *   IOCTL; probes stayed 0; bp drain returned 0 entries; "add OK" was
+         *   reported on a breakpoint that never existed.
+         *
+         * So arming a page and recording the breakpoint are not allowed to
+         * disagree. If g_bp's own page is hidden, the registration half cannot
+         * complete and the arm must not happen at all.
+         */
+        if (yghv_guard_is_hidden(MmGetPhysicalAddress(&g_bp[0]).QuadPart)) {
+            /*
+             * 9.355: a code of its OWN (-11).
+             *
+             * The first version returned -7 here, which already means "INT3 needs
+             * a VA" at the INT3 branch below — so the PS-side message said
+             * "FAILED (stage -7: INT3 needs a VA)" for a failure that had nothing
+             * to do with INT3. Measured on the y8 verification run. Reusing a
+             * stage code makes a diagnosis worse than no diagnosis: it names the
+             * wrong cause with full confidence.
+             */
+            InterlockedIncrement64(&g_bp_fail_table);
+            return -11;     /* registry hidden: cannot register, so must not arm */
         }
 
-        /* 9.327 FIX: claim the table slot HERE. The first version left this
-         * to the shared tail, which does not exist — the permission went in
-         * and the function then fell through to the final `return -6`
-         * ("bad mode"), so a perfectly valid NPF add reported failure while
-         * having already revoked the page's write permission. That is the
-         * worst of both: reported as broken, actually half-applied. */
-        for (i = 0; i < YGHV_BP_MAX; i++) {
-            if (InterlockedCompareExchange(&g_bp[i].active, 0, 0))
-                continue;
-            g_bp[i].gpa = page;
-            g_bp[i].va = 0;
-            g_bp[i].rip = rip;
-            g_bp[i].kinds = kinds;
-            g_bp[i].mode = mode;
-            g_bp[i].orig_byte = 0;
-            g_bp[i].dr_slot = YGHV_BP_NO_SLOT;
-            g_bp[i].hits = 0;
-            InterlockedExchange(&g_bp[i].active, 1);
+        /*
+         * 9.359: REGISTER FIRST, ARM SECOND -- and verify the registration
+         * actually landed before arming.
+         *
+         * The order here was the other way round: yghv_protect_npt_set_perm()
+         * revoked the page's write permission at L332, and only then did the loop
+         * below claim a registry slot. That is the precise origin of the "armed
+         * page with no breakpoint" state that hung the machine:
+         *
+         *   if the registry write cannot land (its page is hidden, so the write
+         *   goes into the decoy and is discarded), the arm has ALREADY happened.
+         *   The page faults on every guest write, yghv_bp_on_npf finds nothing to
+         *   match, returns 0, and the fault falls through to "reflect as PF" -
+         *   so the guest retries forever, with the driver still answering every
+         *   other IOCTL. Measured exactly that: trigger hung 15s, probes stayed 0,
+         *   bp drain returned 0 entries, and "add OK" was reported for a
+         *   breakpoint that never existed.
+         *
+         * The -11 refusal above catches that case, but a refusal is a patch over
+         * an ordering fault. Doing the work in the order that cannot produce the
+         * bad state is the fix: claim and VERIFY the slot first, and only then
+         * touch the target page's permissions. If the registration did not land,
+         * nothing was armed and there is nothing to undo.
+         *
+         * The verification is a readback, not a trust in the write: a discarded
+         * write leaves no trace, and the whole failure mode here is a write that
+         * reported success while changing nothing (9.350's lesson).
+         */
+        {
+            int claimed = -1;
+            for (i = 0; i < YGHV_BP_MAX; i++) {
+                if (InterlockedCompareExchange(&g_bp[i].active, 0, 0))
+                    continue;
+                g_bp[i].gpa = page;
+                g_bp[i].va = 0;
+                g_bp[i].rip = rip;
+                g_bp[i].kinds = kinds;
+                g_bp[i].mode = mode;
+                g_bp[i].orig_byte = 0;
+                g_bp[i].dr_slot = YGHV_BP_NO_SLOT;
+                g_bp[i].hits = 0;
+                InterlockedExchange(&g_bp[i].active, 1);
+                claimed = i;
+                break;
+            }
+
+            if (claimed < 0) {
+                InterlockedIncrement64(&g_bp_fail_table);
+                return -5;      /* table full: nothing was armed, nothing to undo */
+            }
+
+            /*
+             * Read the slot back through the SAME path the island will use. If
+             * this disagrees with what was just written, the registry is not
+             * visible to us and arming would produce an unattended fault.
+             */
+            if (InterlockedCompareExchange(&g_bp[claimed].active, 0, 0) != 1 ||
+                g_bp[claimed].gpa != page) {
+                InterlockedExchange(&g_bp[claimed].active, 0);
+                InterlockedIncrement64(&g_bp_fail_table);
+                return -11;     /* registration did not land: refuse to arm */
+            }
+
+            if (!yghv_protect_npt_set_perm(page, NPT_PERM_PRESENT)) {
+                /* Arm failed: release the slot so the table does not fill with
+                 * registrations that were never enforced. */
+                InterlockedExchange(&g_bp[claimed].active, 0);
+                InterlockedIncrement64(&g_bp_fail_perm);
+                return -4;
+            }
+
             InterlockedIncrement(&g_bp_count);
             return 1;
         }
-        /* Table full: undo the permission change so the page is not left
-         * faulting with nobody listening. */
-        InterlockedIncrement64(&g_bp_fail_table);
-        (void)yghv_protect_npt_set_perm(page,
-                                        NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
-        return -5;
     }
 
     /* ---- INT3 mode: overwrite the instruction's first byte ---- */

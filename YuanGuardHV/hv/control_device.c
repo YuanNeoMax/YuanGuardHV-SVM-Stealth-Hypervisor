@@ -20,6 +20,25 @@
 #include "yghv_sentry.h"   /* Tier 7.4/7.5/7.6: timing/escape/surface */
 #include "debug.h"
 
+/*
+ * 9.368 (A4, Tier 5.4): the CPUID view policy lives in svm_simplevm206.cpp —
+ * the module that owns the CPUID handler. PASSIVE setters, island-safe getters.
+ */
+extern int    yghv_s206_cpuid_view_set(UINT32 level);
+extern UINT32 yghv_s206_cpuid_view_get(void);
+extern void   yghv_s206_cpuid_view_stats(UINT64 *out);
+
+/*
+ * 9.368 (B1/B2, Tier 5.1): the guest's clock, controlled from the same place —
+ * what the guest observes is one subject, and 7.6 already owns that subject.
+ */
+extern int    yghv_s206_tsc_offset_set(UINT64 offset);
+extern UINT64 yghv_s206_tsc_offset_get(void);
+extern int    yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms);
+extern void   yghv_s206_tsc_stats(UINT64 *out);
+extern int    yghv_s206_tsc_armed(void);
+extern void   yghv_s206_tsc_probe(UINT64 *out);
+
 NTKERNELAPI PEPROCESS IoGetRequestorProcess(PIRP Irp);
 NTKERNELAPI HANDLE PsGetProcessId(PEPROCESS Process);
 /* Phase 1: the WDK km headers here do not declare this, so declare it
@@ -900,6 +919,97 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             status = STATUS_SUCCESS;
             break;
         }
+        /*
+         * 9.368 (A4, Tier 5.4): the CPUID view lives here because it is the same
+         * subject 7.6 already owns — "what does the guest get to observe". It is
+         * a policy over the attack surface, not a new mechanism.
+         *
+         *   op 3  read  -> out[0]=level out[1]=how many times it was set
+         *                        out[2]=how many CPUID answers it actually ALTERED
+         *   op 4  write <- in[1]=level (0 honest / 1 no-vendor-bit / 2 off)
+         *
+         * `altered` is the one field that cannot be faked by returning a constant:
+         * a policy that never fires leaves it at 0 while the level reads back as
+         * whatever was set.
+         */
+        if (op == 3 && out_len >= 3 * sizeof(UINT64)) {
+            UINT64 st[3];
+            yghv_s206_cpuid_view_stats(st);
+            out[0] = st[0];
+            out[1] = st[1];
+            out[2] = st[2];
+            info = 3 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (op == 4 && in_len >= 32) {
+            UINT64 lvl = ((UINT64 *)buf)[1];
+            out[0] = (UINT64)(INT64)yghv_s206_cpuid_view_set((UINT32)lvl);
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        /*
+         * 9.368 (B1/B2, Tier 5.1): the guest's clock.
+         *
+         *   op 5  read -> out[0]=offset out[1]=mode(0 normal / 1 frozen)
+         *                 out[2]=frozen_at out[3]=rdtsc exits handled
+         *                 out[4]=answers changed out[5]=intercept bit armed
+         *                 out[6]=real rdtsc now
+         *   op 6  set offset <- in[1]
+         *   op 7  freeze    <- in[1] (1 freeze / 0 thaw)
+         *
+         * `intercept bit armed` is the field that separates the two mechanisms:
+         * an OFFSET needs no intercept (hardware applies it), a FREEZE cannot work
+         * without one. So (mode=1, armed=0) is a policy that will not take effect,
+         * and this readout says so instead of leaving it to be discovered.
+         */
+        if (op == 5 && out_len >= 17 * sizeof(UINT64)) {
+            UINT64 st[17];
+            yghv_s206_tsc_stats(st);
+            out[0]  = st[0];  out[1]  = st[1];  out[2]  = st[2];
+            out[3]  = st[3];  out[4]  = st[4];  out[5]  = st[5];
+            out[6]  = st[6];  out[7]  = st[7];  out[8]  = st[8];
+            out[9]  = st[9];  out[10] = st[10]; out[11] = st[11];
+            out[12] = st[12]; out[13] = st[13]; out[14] = st[14];
+            out[15] = st[15]; out[16] = st[16];
+            info = 17 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (op == 6 && in_len >= 32) {
+            UINT64 v = ((UINT64 *)buf)[1];
+            out[0] = (UINT64)(INT64)yghv_s206_tsc_offset_set(v);
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (op == 8 && out_len >= 3 * sizeof(UINT64)) {
+            /* 9.370c: walk every core and VALIDATE the VPD pointer, arming nothing.
+             * The previous attempt at this walk faulted at +0x36 because the
+             * handshake returned a physical address that the caller dereferenced. */
+            UINT64 pr[3];
+            yghv_s206_tsc_probe(pr);
+            out[0] = pr[0]; out[1] = pr[1]; out[2] = pr[2];
+            info = 3 * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (op == 7 && in_len >= 32) {
+            /* 9.369: freeze now takes a SCOPE and a DEADLINE.
+             *   in[1] = on (1/0)  in[2] = cr3 to freeze (0 = refused)
+             *   in[3] = max_ms     (clamped to [1,10000])
+             * A global freeze is refused: it stopped the OS and hung the machine
+             * with no dump, and refusing the shape costs less than remembering. */
+            UINT64 on    = ((UINT64 *)buf)[1];
+            UINT64 cr3   = ((UINT64 *)buf)[2];
+            UINT64 maxms = ((UINT64 *)buf)[3];
+            out[0] = (UINT64)(INT64)yghv_s206_tsc_freeze((UINT32)(on ? 1 : 0),
+                                                         cr3, (UINT32)maxms);
+            info = 8;
+            status = STATUS_SUCCESS;
+            break;
+        }
         if (out_len >= YGHV_SENTRY_OUT_QWORDS * sizeof(UINT64)) {
             yghv_sentry_escape_stats_t es;
             yghv_sentry_timing_t tt;
@@ -1080,6 +1190,38 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 hid = yghv_guard_hide_core();
                 out[0] = (UINT64)hid;
                 info = 8;
+                break;
+            }
+            case 7: {
+                /*
+                 * 9.366: ASK THE REFUSAL WHY, FOR ONE PAGE.
+                 *
+                 * `hide_fail=3` + `hash_fail=1` says "a page was skipped as guard
+                 * state, and the SPAN test matched" — but not WHICH page, and not
+                 * whether the answer is even right. Measured cost of not saying:
+                 * the frame table's page was refused while the other two tables
+                 * hid, and the state counters alone could not distinguish "the
+                 * span genuinely covers it" from "the span comparison is wrong".
+                 *
+                 * This reports the three predicates a hide decision is built from,
+                 * for any page, without performing a hide. Read-only; PASSIVE.
+                 *   out[0] = state_why bitmask (0 = not guard state)
+                 *   out[1] = target_page (1 = it is one of the three tables)
+                 *   out[2] = guard slot for this page (-1 = none)
+                 *   out[3] = hidden flag for that slot
+                 *   out[4] = hide_mode for that slot
+                 */
+                extern uint32_t yghv_guard_state_why(uint64_t gpa);
+                extern int yghv_guard_target_page_probe(uint64_t gpa);
+                extern int yghv_guard_find_probe(uint64_t gpa);
+                extern int yghv_guard_hidden_probe(uint64_t gpa);
+                extern int yghv_guard_hide_mode(uint64_t gpa);
+                out[0] = (UINT64)yghv_guard_state_why((uint64_t)a);
+                out[1] = (UINT64)yghv_guard_target_page_probe((uint64_t)a);
+                out[2] = (UINT64)(INT64)yghv_guard_find_probe((uint64_t)a);
+                out[3] = (UINT64)(INT64)yghv_guard_hidden_probe((uint64_t)a);
+                out[4] = (UINT64)(INT64)yghv_guard_hide_mode((uint64_t)a);
+                info = 5 * sizeof(UINT64);
                 break;
             }
             default:
@@ -1367,9 +1509,68 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 break;
             }
             case 3: yghv_watch_stats_reset(); ok = 1; break;
+            case 4: {
+                /*
+                 * 9.368 (A3, Tier 5.6): op 4 = NON-DESTRUCTIVE trace snapshot.
+                 *
+                 * op 2 drains: it advances the ring tail, so the events are gone
+                 * afterwards. That is a queue read. A trace needs to be re-read:
+                 * look at a different slice of the same window, save it twice,
+                 * size a buffer from the real depth first.
+                 *
+                 * Same output layout as op 2 (so a client can parse either with
+                 * one function), different semantics:
+                 *   op 2  consumes; yghv_watch_dropped stops climbing while you drain
+                 *   op 4  copies;   yghv_watch_dropped keeps climbing if you only
+                 *                   ever snapshot, because the ring fills up
+                 *
+                 * out[0] = events copied, out[1] = depth BEFORE the copy (so a
+                 * truncation is visible: copied < depth means the output buffer
+                 * was too small, not that the ring was nearly empty).
+                 */
+                uint32_t maxev, got, depth;
+                yghv_watch_event_t *ev;
+
+                if (out_len <= YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64)) {
+                    ok = 0;
+                    break;
+                }
+                maxev = (uint32_t)((out_len - YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64)) /
+                                   (4 * sizeof(UINT64)));
+                if (a && a < maxev)
+                    maxev = (uint32_t)a;
+                depth = yghv_watch_depth();
+                ev = (yghv_watch_event_t *)ExAllocatePoolWithTag(
+                    NonPagedPoolNx, (SIZE_T)maxev * sizeof(*ev), 'WCHG');
+                if (!ev) {
+                    ok = 0;
+                    break;
+                }
+                got = yghv_watch_snapshot(ev, maxev);
+                out[0] = (UINT64)got;
+                out[1] = (UINT64)depth;
+                if (got) {
+                    UINT64 *dst = out + YGHV_WATCH_OUT_HDR_QWORDS;
+                    uint32_t i;
+                    for (i = 0; i < got; i++) {
+                        dst[i*4+0] = ev[i].cr3;
+                        dst[i*4+1] = ev[i].rip;
+                        dst[i*4+2] = ev[i].gpa;
+                        dst[i*4+3] = (UINT64)ev[i].kind |
+                                     ((UINT64)ev[i].cpl << 8);
+                    }
+                    info = (ULONG)(YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64) +
+                                   (SIZE_T)got * 4 * sizeof(UINT64));
+                } else {
+                    info = YGHV_WATCH_OUT_HDR_QWORDS * sizeof(UINT64);
+                }
+                ExFreePoolWithTag(ev, 'WCHG');
+                status = STATUS_SUCCESS;
+                break;
+            }
             default: ok = 0; break;
             }
-            if (op != 2) {
+            if (op != 2 && op != 4) {
                 out[0] = (UINT64)(ok ? 1 : 0);
                 info = 8;
             }
@@ -1651,6 +1852,27 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
     }
+
+    /*
+     * 9.366 (Tier 7.6, wiring): the IOCTL half of the attack-surface inventory.
+     *
+     * Recorded HERE rather than from a list, because a list drifts: the switch
+     * above is the only thing that decides which codes this device serves, so a
+     * name added to an inventory by hand would eventually describe a device that
+     * no longer exists. A code that reaches the end of the switch with success
+     * has just PROVED it is accepted, and that proof is the entry.
+     *
+     * Function number, not the raw CTL code: `0x5947`-elsewhere bits are the
+     * device type and access, identical for all of them, so carrying them would
+     * make every name unreadably long for no information. (code >> 2) & 0xFFF is
+     * CTL_CODE's Function field — 0x800..0x828 in this driver.
+     *
+     * Cost: one interlocked increment on a name lookup, on an IOCTL the caller
+     * already waited a synchronous trip for. The `hits` column it produces is
+     * what makes the list describe use as well as reach.
+     */
+    if (NT_SUCCESS(status))
+        (void)yghv_sentry_surface_add_ioctl((code >> 2) & 0xFFFu);
 
     if (!NT_SUCCESS(status)) {
         info = 0;

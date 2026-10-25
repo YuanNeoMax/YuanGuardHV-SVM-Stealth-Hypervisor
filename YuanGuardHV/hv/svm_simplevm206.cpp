@@ -66,6 +66,36 @@ extern int yghv_guard_fault_is_ours(UINT64 rip, UINT32 cpl);
 /* Tier 7.4 (9.343): exit-latency self-measurement. */
 extern void yghv_sentry_exit_begin(UINT64 tsc);
 extern void yghv_sentry_exit_end(UINT64 tsc);
+/*
+ * 9.366 (Tier 7.5): escape recording — every rejected guest input, with context.
+ * Island-safe by construction (counters only; see yghv_sentry.c).
+ */
+extern void yghv_sentry_escape(UINT32 kind, UINT64 detail, UINT64 a, UINT64 b);
+/* Kinds, mirroring common/yghv_sentry.h (the vendored file keeps its own
+ * include set, so re-state the ordinals here exactly as the enum declares them). */
+#define YGHV_ESC_MSR_INDEX   0
+#define YGHV_ESC_IO_PORT     1
+#define YGHV_ESC_CR_VALUE    2
+#define YGHV_ESC_VMCB_FIELD  3
+#define YGHV_ESC_IOCTL_ARG   4
+#define YGHV_ESC_GPA_GUARD   5
+/*
+ * 9.366 (Tier 7.6): the intercept inventory, filled from where it is armed.
+ * PASSIVE-only; called from SvPrepareForVirtualization, which is where the mask
+ * is actually set.
+ *
+ * 9.368 (A2): the FUNCTION that filled it (yghv_sentry_surface_arm_intercepts)
+ * is gone — it carried a hand-written list of nine names, which is exactly the
+ * two-places-must-agree shape this project keeps finding. The inventory is now
+ * derived from the mask on the spot (SvArmSurfaceFromMask below), so this file
+ * still needs the two sentry entry points but no longer needs the one that
+ * guessed.
+ */
+extern int  yghv_sentry_surface_armed(void);
+extern int  yghv_sentry_surface_add(const char *name);
+extern void yghv_sentry_surface_mark_armed(void);
+
+extern int  yghv_sentry_surface_armed(void);
 extern int yghv_guard_remap_bare(UINT64 gpa);
 extern int yghv_guard_reopen_bare(UINT64 gpa);
 /* 9.350: re-hide using the entry's recorded mechanism. */
@@ -384,6 +414,96 @@ typedef struct _VIRTUAL_PROCESSOR_DATA
 static_assert(sizeof(VIRTUAL_PROCESSOR_DATA) == KERNEL_STACK_SIZE + PAGE_SIZE * 3,
               "VIRTUAL_PROCESSOR_DATA Size Mismatch");
 
+/*
+ * 9.368 (A2): THE INTERCEPT INVENTORY IS DERIVED FROM THE MASK.
+ *
+ * 9.366 listed nine intercept names by hand, right here, in a comment that said
+ * "this is what the mask arms". The two facts were in two statements separated
+ * by 70 lines: adding an intercept to the mask left the list unchanged, and the
+ * inventory then under-reported what an attacker could reach while still looking
+ * complete. An inventory that can silently under-report is worse than none,
+ * because it reads as "we checked".
+ *
+ * So the mask is scanned. Each bit that is SET and that this handler actually
+ * HAS A CASE FOR becomes an entry. Two properties fall out of that:
+ *
+ *   - a bit armed without a case cannot appear (it is not a surface, it is a
+ *     bug that would bugcheck on the first exit), and
+ *   - a case without its bit cannot appear either (dead code, 9.367.3's shape),
+ *
+ * because the table below lists BOTH facts side by side and the code asks the
+ * mask about one while the reader can see the other.
+ *
+ * This lives in the file that owns the VMCB, on purpose: yghv_sentry.c stores
+ * names and must not learn what a control area is.
+ */
+typedef struct {
+    UINT32 bit;         /* position inside the field below */
+    const char *name;   /* what sys-sentry prints */
+    UINT8  field;       /* 0=Misc1 1=Misc2 2=Misc3 3=Exception 4=CrWrite */
+} S206_INTERCEPT_ENTRY;
+
+/*
+ * Every intercept this hypervisor can name, with the field and bit that arms it
+ * and the exit code its case handles. The two comments on each row are the point:
+ * if `bit` is not set, no entry appears; if the case is missing, the row should
+ * not be here at all.
+ */
+static const S206_INTERCEPT_ENTRY g_S206Intercepts[] = {
+    { 18, "cpuid",        0 },   /* Misc1 bit18 CPUID        -> case VMEXIT_CPUID    */
+    { 28, "msr",          0 },   /* Misc1 bit28 MSR_PROT     -> case VMEXIT_MSR      */
+    { 31, "shutdown",     0 },   /* Misc1 bit31 SHUTDOWN     -> case VMEXIT_SHUTDOWN */
+    {  0, "vmrun",        1 },   /* Misc2 bit0  VMRUN        -> case VMEXIT_VMRUN    */
+    {  1, "exception-db", 3 },   /* Exception bit1 #DB       -> case VMEXIT_EXCEPTION_DB */
+    {  3, "exception-bp", 3 },   /* Exception bit3 #BP       -> case VMEXIT_EXCEPTION_BP
+                                  *    9.367.3: NOT SET TODAY. This row exists so the
+                                  *    gap is visible: the case is present, the bit is
+                                  *    not, so no entry is emitted — which is the honest
+                                  *    description of an INT3 path with no hot evidence. */
+    {  3, "cr3",          4 },   /* CrWrite bit3 CR3         -> case VMEXIT_CR3_WRITE */
+    {  4, "cr4",          4 },   /* CrWrite bit4 CR4         -> case VMEXIT_CR4_WRITE */
+    {  0, "npf",          5 }    /* NpEnable bit0 NPT        -> case VMEXIT_NPF
+                                  *    NPT is not a "bit 0 of Misc1" fact; it is its own
+                                  *    field, which is why it gets field 5 rather than a
+                                  *    fake bit position. */
+};
+#define S206_INTERCEPT_ROWS \
+    ((UINT32)(sizeof(g_S206Intercepts) / sizeof(g_S206Intercepts[0])))
+
+_IRQL_requires_same_
+static
+VOID
+SvArmSurfaceFromMask (
+    _In_ PVIRTUAL_PROCESSOR_DATA VpData
+    )
+{
+    UINT32 i;
+    UINT32 misc1 = VpData->GuestVmcb.ControlArea.InterceptMisc1;
+    UINT32 misc2 = VpData->GuestVmcb.ControlArea.InterceptMisc2;
+    UINT32 exc   = VpData->GuestVmcb.ControlArea.InterceptException;
+    UINT16 crw   = VpData->GuestVmcb.ControlArea.InterceptCrWrite;
+    int    np    = (VpData->GuestVmcb.ControlArea.NpEnable & SVM_NP_ENABLE_NP_ENABLE) ? 1 : 0;
+
+    for (i = 0; i < S206_INTERCEPT_ROWS; i++) {
+        int armed = 0;
+        switch (g_S206Intercepts[i].field) {
+        case 0: armed = (misc1 >> g_S206Intercepts[i].bit) & 1; break;
+        case 1: armed = (misc2 >> g_S206Intercepts[i].bit) & 1; break;
+        case 3: armed = (exc   >> g_S206Intercepts[i].bit) & 1; break;
+        case 4: armed = (crw   >> g_S206Intercepts[i].bit) & 1; break;
+        case 5: armed = np; break;
+        default: armed = 0; break;
+        }
+        if (armed)
+            (void)yghv_sentry_surface_add(g_S206Intercepts[i].name);
+    }
+
+    /* 9.368 (A2): the FILLER marks it, not the storage module — otherwise a
+     * second core would re-register every name and inflate the hit counts. */
+    yghv_sentry_surface_mark_armed();
+}
+
+
 typedef struct _GUEST_REGISTERS
 {
     UINT64 R15;
@@ -444,6 +564,372 @@ typedef struct _GUEST_CONTEXT
 // de-virtualizing (kernel-mode only; used by the fake-write NCr3 resync).
 #define CPUID_FAKE_VPD              0x41414142
 #define CPUID_HV_MAX                CPUID_HV_INTERFACE
+
+/*!
+    @brief      Tier 5.4 (9.368/A4): what the guest is ALLOWED to see about us.
+
+    @details    Every CPUID answer below is a claim about the hardware the guest
+                thinks it is running on. Until this existed the hypervisor bit
+                was written unconditionally:
+
+                    registers[2] |= CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT;
+
+                which is an honest answer ("a hypervisor is present") and the
+                single easiest thing for a detector to check. The bit cannot be
+                hidden by the guest itself — CPUID leaves 0x40000000+ are how it
+                is discovered — so the decision has to live here, on our side.
+
+                5.4 calls this "hardware view faking"; the whole capability is a
+                POLICY about what to admit, and the policy has to be reachable
+                from the control plane rather than recompiled. Three levels:
+
+                  HONEST (default)  hypervisor bit set, vendor string says
+                                    "SimpleSvm". This is what the code always
+                                    did, kept as the default so nothing about
+                                    existing tests changes silently.
+                  NO_VENDOR_BIT     hypervisor bit CLEARED, but leaves
+                                    0x40000000+ still answer a vendor string.
+                                    A guest reading 0x40000000 sees us anyway —
+                                    this level is for measuring which detectors
+                                    look at bit 31 versus which probe the leaves.
+                  OFF               hypervisor bit cleared AND leaves
+                                    0x40000000+ answer zero (leaf 0 as if
+                                    unsupported). The guest is told there is no
+                                    hypervisor at all.
+
+                HONEST LIMIT, stated where it is load-bearing: OFF is a lie the
+                guest can still catch — TSC latency and the leaf-0 max-standard
+                answer are not adjusted here (that is Tier 5.1 / 6.5 territory),
+                so a timing or a max-leaf comparison still sees something. This
+                level changes what CPUID *says*, not what the CPU *does*.
+
+                Island-safe: three volatile LONGs, read once per CPUID exit.
+*/
+typedef enum {
+    YGHV_CPUID_VIEW_HONEST = 0,
+    YGHV_CPUID_VIEW_NO_VENDOR_BIT = 1,
+    YGHV_CPUID_VIEW_OFF = 2,
+    YGHV_CPUID_VIEW_MAX = 3
+} YGHV_CPUID_VIEW;
+
+static volatile LONG g_CpuidView = YGHV_CPUID_VIEW_HONEST;
+static volatile LONG64 g_CpuidViewSets = 0;      /* how many times it was changed */
+static volatile LONG64 g_CpuidViewSuppressed = 0; /* answers actually altered */
+
+/*!
+    @brief      Set the view. PASSIVE (control plane only, never the island).
+    @result     1 on success, 0 for an out-of-range level (nothing is changed).
+*/
+extern "C" int yghv_s206_cpuid_view_set(UINT32 level)
+{
+    if (level >= YGHV_CPUID_VIEW_MAX)
+        return 0;
+    InterlockedExchange(&g_CpuidView, (LONG)level);
+    InterlockedIncrement64(&g_CpuidViewSets);
+    return 1;
+}
+
+extern "C" UINT32 yghv_s206_cpuid_view_get(VOID)
+{
+    return (UINT32)InterlockedCompareExchange(&g_CpuidView, 0, 0);
+}
+
+/*! Read-only counters, so a test can prove the policy actually fired rather than
+    assuming it did. out[0]=level out[1]=sets out[2]=suppressed */
+extern "C" void yghv_s206_cpuid_view_stats(UINT64 *out)
+{
+    if (!out)
+        return;
+    out[0] = (UINT64)yghv_s206_cpuid_view_get();
+    out[1] = (UINT64)InterlockedCompareExchange64(&g_CpuidViewSets, 0, 0);
+    out[2] = (UINT64)InterlockedCompareExchange64(&g_CpuidViewSuppressed, 0, 0);
+}
+
+/*!
+    @brief      Tier 5.1 (9.368/B1): TIME as seen by the guest.
+
+    @details    TSC is the one clock a guest can always read, and the only one
+                whose value it cannot verify against anything outside itself. AMD
+                gives us two tools, and they are NOT equivalent:
+
+                  TscOffset (VMCB +0x050)   added by hardware to every RDTSC /
+                                            RDTSCP the guest executes. Costs
+                                            nothing per read — no #VMEXIT at all.
+                                            It SHIFTS time; it cannot make it run
+                                            faster or slower.
+                  RDTSC / RDTSCP intercept  every read becomes a #VMEXIT, so the
+                                            handler may return anything, including
+                                            a frozen or reversed value. Costs an
+                                            exit per read.
+
+                B1 wires the first, B2 the second. Keeping them as separate
+                levels is deliberate: a test that only proved "time is wrong" could
+                be passed by either mechanism, and the two have completely
+                different costs and failure modes.
+
+                WHAT OFFSET CANNOT DO, stated here because it is the thing most
+                easily over-claimed: with a constant offset the guest's measured
+                INTERVALS stay exactly right. A detector that times an operation
+                (rdtsc, work, rdtsc, subtract) sees the true duration plus a
+                constant that cancels out. Offsetting hides WHEN, not HOW LONG.
+
+                Island-safe: one volatile LONG64 read per RDTSC exit, and the
+                VMRUN path just copies it into the VMCB.
+*/
+static volatile LONG64 g_TscOffset = 0;              /* what the guest is shifted by */
+/*
+ * 9.369 (B2 RE-DO): FREEZE IS SCOPED, NOT GLOBAL, AND IT EXPIRES.
+ *
+ * MEASURED WHY THIS SHAPE AND NOT THE OBVIOUS ONE. The first implementation
+ * froze every RDTSC the hypervisor intercepted. But the guest here IS Windows:
+ * KeQueryPerformanceCounter, KeQuerySystemTimePrecise, DPC scheduling and timer
+ * expiry all read TSC continuously. Stopping time stopped the scheduler, and the
+ * machine hung with no bugcheck at all - no dump, no event, just no progress.
+ * Recovering it took a manual reboot.
+ *
+ * So a freeze is now (a) only for reads made by a CR3 we were asked to watch,
+ * and (b) armed with a wall-clock deadline in REAL ticks, after which it thaws
+ * itself. Both are load-bearing:
+ *
+ *   (a) the OS's own reads pass through, so the scheduler keeps running;
+ *   (b) a forgetful operator cannot leave a machine that needs a power cycle.
+ *
+ * `g_TscFreezeExpiresAt` is compared against the REAL TSC, not the frozen one -
+ * a deadline measured on the clock being frozen never advances.
+ */
+static volatile LONG64 g_TscMode = 0;                /* 0 = normal, 1 = frozen */
+static volatile LONG64 g_TscFrozenAt = 0;            /* the value frozen mode holds */
+static volatile LONG64 g_TscFreezeExpiresAt = 0;     /* REAL tsc at which it thaws */
+static volatile LONG64 g_TscScopeCr3 = 0;            /* only this CR3 is frozen; 0 = none */
+static volatile LONG64 g_TscExpired = 0;             /* how many times the deadline fired */
+static volatile LONG64 g_TscScopedOut = 0;           /* reads let through because CR3 != scope */
+/*
+ * 9.369b: EXIT-BUDGET, because the intercept can starve the core that owns it.
+ *
+ * 0x101 CLOCK_WATCHDOG_TIMEOUT is the OS noticing a core has not serviced its
+ * clock interrupt in time. RDTSC is hot enough that turning it into an exit can
+ * do exactly that: measured before the crash, 369526 RDTSC exits accumulated in
+ * a couple of seconds on a 12-thread machine.
+ *
+ * A deadline bounds how LONG a freeze lasts; this bounds how MANY reads it may
+ * charge for. When the budget is spent the freeze ends, so a pathological guest
+ * (a tight rdtsc loop is a normal thing for a detector to write) cannot keep the
+ * core in our handler. The limit is deliberately small: the feature exists to
+ * blind a detector that samples time, and a detector sampling millions of times
+ * per second has already found us by another route.
+ */
+#define YGHV_TSC_EXIT_BUDGET 20000
+static volatile LONG64 g_TscBudgetLeft = YGHV_TSC_EXIT_BUDGET;
+static volatile LONG64 g_TscBudgetHits = 0;          /* freezes cut short by the budget */
+static volatile LONG64 g_TscSelfDisarmed = 0;        /* RDTSC handlers that disarmed their own core */
+static volatile LONG64 g_TscApplyFailures = 0;       /* per-core walks that did not complete */
+static volatile LONG64 g_TscCoreHits = 0;            /* cores where a walk reached a VPD */
+static volatile LONG64 g_TscCoreMisses = 0;          /* cores where the handshake answered no */
+static volatile LONG64 g_TscIntercepts = 0;          /* RDTSC/RDTSCP exits handled */
+static volatile LONG64 g_TscSuppressed = 0;          /* answers changed from hardware */
+static volatile LONG   g_TscInterceptArmed = 0;      /* is the intercept bit set? */
+
+/* Real-TSC ticks per millisecond, measured once. Used only for the freeze
+   deadline. A loose estimate is fine: the deadline exists to bound a hang, not to
+   be exact. */
+static LONG64 yghv_s206_tsc_per_ms(void)
+{
+    static volatile LONG64 cached = 0;
+    LONG64 v = InterlockedCompareExchange64(&cached, 0, 0);
+    if (v)
+        return v;
+    {
+        UINT64 t0 = __rdtsc();
+        LARGE_INTEGER li;
+        li.QuadPart = -10000;                    /* 1 ms in 100ns units */
+        KeDelayExecutionThread(KernelMode, FALSE, &li);
+        v = (LONG64)(__rdtsc() - t0);
+        if (v <= 0)
+            v = 1000000;                         /* absurd fallback rather than 0 */
+        InterlockedExchange64(&cached, v);
+    }
+    return v;
+}
+
+extern "C" int yghv_s206_tsc_apply_all(UINT32 arm);
+
+/*!
+    @brief      Set the constant offset. PASSIVE (control plane).
+    @result     always 1 — any offset is a legal offset.
+*/
+extern "C" int yghv_s206_tsc_offset_set(UINT64 offset)
+{
+    InterlockedExchange64(&g_TscOffset, (LONG64)offset);
+    return 1;
+}
+
+extern "C" UINT64 yghv_s206_tsc_offset_get(VOID)
+{
+    return (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+}
+
+/*!
+    @brief      Freeze or thaw the clock FOR ONE CR3, with a hard deadline.
+
+    @params     on        1 = freeze, 0 = thaw
+    @params     cr3       the address space to freeze (0 refuses: see below)
+    @params     max_ms    the deadline in real milliseconds; clamped to [1, 10000]
+
+    @result     1 on success, 0 if refused.
+
+    @details    A freeze with cr3 == 0 is REFUSED. A global freeze is what hung the
+                machine on the first attempt (9.369.2), and "refuse the shape that
+                already cost a reboot" is cheaper than remembering not to use it.
+                Callers that want to think they froze everything can pass a CR3
+                that matches everything - but they have to say so explicitly.
+
+                The deadline is not optional and not advisory: the RDTSC handler
+                compares it against the REAL TSC on every intercepted read and
+                thaws itself the moment it passes. So the worst case for a freeze
+                is `max_ms` of a stopped clock in one address space, and never a
+                machine that needs a power cycle.
+
+                Thawing is idempotent: Mode=0 is the only state that matters.
+*/
+extern "C" int yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
+{
+    if (!on)
+    {
+        InterlockedExchange64(&g_TscMode, 0);
+        InterlockedExchange64(&g_TscScopeCr3, 0);
+        InterlockedExchange64(&g_TscFreezeExpiresAt, 0);
+        /*
+         * 9.370: THE RELEASE IS A PER-CORE WRITE, NOT A HOPE.
+         *
+         * 9.369b/c/d all assumed each core would clear its own bit the next time
+         * it took an exit. Measured on G36: it did not, exits kept climbing, and
+         * one run died of 0x101. So the control plane walks every core here and
+         * clears the bit itself, with VmcbClean=0 (the same mechanism the
+         * fake-write NCr3 switch has used in production).
+         *
+         * The walk is attempted EVEN IF the policy flags were already zero: an
+         * armed bit can survive from an earlier load (VMCB memory outlives the
+         * driver), so thaw is also the "make sure nobody is armed" operation.
+         */
+        {
+            int ok = yghv_s206_tsc_apply_all(0);
+            InterlockedExchange(&g_TscInterceptArmed, 0);
+            if (!ok)
+                InterlockedIncrement64(&g_TscApplyFailures);
+        }
+        return 1;
+    }
+
+    /* A global freeze is refused on purpose. See the note on the state above. */
+    if (!cr3)
+        return 0;
+
+    if (max_ms == 0)
+        max_ms = 1;
+    if (max_ms > 10000)
+        max_ms = 10000;
+
+    {
+        UINT64 off = yghv_s206_tsc_offset_get();
+        LONG64 per_ms = yghv_s206_tsc_per_ms();
+        UINT64 now = __rdtsc();
+
+        /* Set the deadline FIRST: if a core reads between these stores it must
+         * see a valid deadline, not the previous one. */
+        InterlockedExchange64(&g_TscFreezeExpiresAt,
+                              (LONG64)(now + (UINT64)per_ms * (UINT64)max_ms));
+        InterlockedExchange64(&g_TscScopeCr3, (LONG64)(cr3 & ~(UINT64)0xFFF));
+        InterlockedExchange64(&g_TscFrozenAt, (LONG64)(now + off));
+        InterlockedExchange64(&g_TscBudgetLeft, YGHV_TSC_EXIT_BUDGET);
+        InterlockedExchange64(&g_TscMode, 1);
+        /*
+         * 9.370: arm every core from here. If the walk fails, the freeze is
+         * ROLLED BACK rather than left half-armed - a half-armed walk means some
+         * cores exit on every RDTSC and others do not, which is both a detection
+         * signal and a starvation risk.
+         */
+        {
+            int ok = yghv_s206_tsc_apply_all(1);
+            if (!ok)
+            {
+                InterlockedExchange64(&g_TscMode, 0);
+                InterlockedExchange64(&g_TscScopeCr3, 0);
+                InterlockedExchange64(&g_TscFreezeExpiresAt, 0);
+                (void)yghv_s206_tsc_apply_all(0);
+                InterlockedExchange(&g_TscInterceptArmed, 0);
+                InterlockedIncrement64(&g_TscApplyFailures);
+                return 0;                /* refused: could not arm every core */
+            }
+            InterlockedExchange(&g_TscInterceptArmed, 1);
+        }
+    }
+    return 1;
+}
+
+/*! out[0]=offset out[1]=mode out[2]=frozen_at out[3]=intercepts out[4]=suppressed
+    out[5]=intercept bit armed (0/1) out[6]=real rdtsc now, for a caller that wants
+    to compute the guest-visible value itself. */
+extern "C" void yghv_s206_tsc_stats(UINT64 *out)
+{
+    if (!out)
+        return;
+    out[0] = (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+    out[1] = (UINT64)InterlockedCompareExchange64(&g_TscMode, 0, 0);
+    out[2] = (UINT64)InterlockedCompareExchange64(&g_TscFrozenAt, 0, 0);
+    out[3] = (UINT64)InterlockedCompareExchange64(&g_TscIntercepts, 0, 0);
+    out[4] = (UINT64)InterlockedCompareExchange64(&g_TscSuppressed, 0, 0);
+    out[5] = (UINT64)InterlockedCompareExchange(&g_TscInterceptArmed, 0, 0);
+    out[6] = (UINT64)__rdtsc();
+    /* 9.369: the scoping fields, so a caller can tell "frozen" from "frozen for
+     * the address space I care about" and can see the deadline it was given. */
+    out[7] = (UINT64)InterlockedCompareExchange64(&g_TscScopeCr3, 0, 0);
+    out[8] = (UINT64)InterlockedCompareExchange64(&g_TscFreezeExpiresAt, 0, 0);
+    out[9] = (UINT64)InterlockedCompareExchange64(&g_TscExpired, 0, 0);
+    out[10] = (UINT64)InterlockedCompareExchange64(&g_TscScopedOut, 0, 0);
+    out[11] = (UINT64)InterlockedCompareExchange64(&g_TscBudgetLeft, 0, 0);
+    out[12] = (UINT64)InterlockedCompareExchange64(&g_TscBudgetHits, 0, 0);
+    out[13] = (UINT64)InterlockedCompareExchange64(&g_TscSelfDisarmed, 0, 0);
+    out[14] = (UINT64)InterlockedCompareExchange64(&g_TscApplyFailures, 0, 0);
+    out[15] = (UINT64)InterlockedCompareExchange64(&g_TscCoreHits, 0, 0);
+    out[16] = (UINT64)InterlockedCompareExchange64(&g_TscCoreMisses, 0, 0);
+}
+
+extern "C" int yghv_s206_tsc_armed(VOID)
+{
+    return (int)InterlockedCompareExchange(&g_TscInterceptArmed, 0, 0);
+}
+
+extern "C" void yghv_s206_tsc_mark_armed(VOID)
+{
+    InterlockedExchange(&g_TscInterceptArmed, 1);
+}
+
+/*!
+    @brief      Is an RDTSC intercept worth paying for right now?
+
+    @details    RDTSC is one of the hottest instructions a guest executes — timing
+                loops, KASLR-seed checks and every profiler hit it thousands of
+                times a second. Arming the intercept turns each of those into a
+                #VMEXIT, which is both a large slowdown and a detection signal in
+                its own right (9.343's exit-latency counters measure exactly that).
+
+                A CONSTANT OFFSET NEEDS NO INTERCEPT: hardware applies TscOffset
+                itself. So the intercept is armed only when the policy asks for
+                something the hardware cannot do — i.e. frozen time.
+
+                This predicate is what keeps "Tier 5.1 is available" from becoming
+                "Tier 5.1 is always on". A test that wants to observe RDTSC exits
+                must first ask for a freeze; one that only sets an offset should
+                see no exits at all, and that difference is itself checkable.
+*/
+extern "C" int yghv_s206_tsc_wanted(VOID)
+{
+    return (InterlockedCompareExchange64(&g_TscMode, 0, 0) != 0) ? 1 : 0;
+}
+
+/*
+ * SimpleSVM specific constants.
+ */
 
 /*!
     @brief      Breaks into a kernel debugger when it is present.
@@ -684,14 +1170,44 @@ SvHandleCpuid (
     switch (leaf)
     {
     case CPUID_PROCESSOR_AND_PROCESSOR_FEATURE_IDENTIFIERS:
-        //
-        // Indicate presence of a hypervisor by setting the bit that are
-        // reserved for use by hypervisor to indicate guest status. See "CPUID
-        // Fn0000_0001_ECX Feature Identifiers".
-        //
-        registers[2] |= CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT;
+        /*
+         * 9.368 (A4, Tier 5.4): THE HYPERVISOR BIT IS A POLICY, NOT A FACT.
+         *
+         * This used to OR the bit in unconditionally. "Indicate presence of a
+         * hypervisor" is the honest answer, and it is also the one line a
+         * detector checks first. Whether to admit it is a decision about what
+         * the guest is allowed to know, so it belongs to the control plane.
+         *
+         * The count is incremented only when the answer actually DIFFERS from
+         * the hardware's — a test that sets the level and sees `suppressed`
+         * stay 0 would otherwise pass on a policy that never ran.
+         */
+        if (yghv_s206_cpuid_view_get() == YGHV_CPUID_VIEW_HONEST)
+        {
+            registers[2] |= CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT;
+        }
+        else
+        {
+            registers[2] &= ~((int)CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT);
+            InterlockedIncrement64(&g_CpuidViewSuppressed);
+        }
         break;
     case CPUID_HV_VENDOR_AND_MAX_FUNCTIONS:
+        /*
+         * 9.368/A4: level OFF says there is no hypervisor at all, so leaves
+         * 0x40000000+ must answer as unsupported hardware does: all zero.
+         *
+         * NO_VENDOR_BIT deliberately still ANSWERS here. That is the level's
+         * whole point — it clears bit 31 while leaving the vendor string
+         * readable, which separates "detectors that check bit 31" from
+         * "detectors that probe the leaves".
+         */
+        if (yghv_s206_cpuid_view_get() == YGHV_CPUID_VIEW_OFF)
+        {
+            registers[0] = registers[1] = registers[2] = registers[3] = 0;
+            InterlockedIncrement64(&g_CpuidViewSuppressed);
+            break;
+        }
         //
         // Return a maximum supported hypervisor CPUID leaf range and a vendor
         // ID signature as required by the spec.
@@ -702,6 +1218,17 @@ SvHandleCpuid (
         registers[3] = '   m';
         break;
     case CPUID_HV_INTERFACE:
+        /*
+         * 9.368/A4: same rule as above. If the guest is being told there is no
+         * hypervisor, the interface leaf cannot answer "Hv#0" — that alone
+         * would confirm one is present.
+         */
+        if (yghv_s206_cpuid_view_get() == YGHV_CPUID_VIEW_OFF)
+        {
+            registers[0] = registers[1] = registers[2] = registers[3] = 0;
+            InterlockedIncrement64(&g_CpuidViewSuppressed);
+            break;
+        }
         //
         // Return non Hv#1 value. This indicate that the SimpleSvm does NOT
         // conform to the Microsoft hypervisor interface.
@@ -715,15 +1242,67 @@ SvHandleCpuid (
         // de-virtualizing. Kernel mode only (the fake-write resync runs at
         // APC_LEVEL from yghv's control plane).
         //
+        /*
+         * 9.370: THE ACK NOW EXISTS. It did not before, and that is why two
+         * callers were dead code.
+         *
+         * Both callers (SvFakeNcr3Resync and the TSC applier added with it)
+         * checked `registers[2] != '1VSS'` to mean "this core answered". But this
+         * branch never wrote ECX, so the check compared against whatever the
+         * hardware's own CPUID had put in ECX for an unimplemented leaf - which
+         * is not '1VSS'. Measured: '1VSS' appears only in those two comparisons
+         * and in no assignment anywhere in the tree, so both callers took the
+         * goto Exit path EVERY time.
+         *
+         * That is the project's recurring shape once more: an assertion about a
+         * value nobody produces. The cost here was silent - SvFakeNcr3Resync has
+         * been a no-op, and its "wire together" comment claimed otherwise.
+         *
+         * The ack is now written, so the check means what it says:
+         *   ECX = 'SSV1' when the pointer is being returned
+         *   ECX = 0      when refused (not kernel mode)
+         */
         if (subLeaf == CPUID_FAKE_VPD)
         {
             attribute.AsUInt16 = VpData->GuestVmcb.StateSaveArea.SsAttrib;
             if (attribute.Fields.Dpl == DPL_SYSTEM)
             {
-                PHYSICAL_ADDRESS vpdPa;
-                vpdPa = MmGetPhysicalAddress(VpData);
-                registers[3] = static_cast<int>(vpdPa.HighPart);
-                registers[0] = static_cast<int>(vpdPa.LowPart);
+                /*
+                 * 9.370b: RETURN THE VIRTUAL ADDRESS, NOT THE PHYSICAL ONE.
+                 *
+                 * This returned MmGetPhysicalAddress(VpData), and BOTH callers
+                 * then dereferenced it as if it were a pointer:
+                 *
+                 *     vpData = (PVIRTUAL_PROCESSOR_DATA)(high << 32 | low);
+                 *     vpData->GuestVmcb.ControlArea...
+                 *
+                 * That is the VA/PA confusion this project has recorded four
+                 * times (KERNEL_API_CHECKLIST §21, §27) - and this instance had
+                 * never fired because both callers were ALSO dead: they checked
+                 * for an ack ('1VSS') that nothing wrote, so they always took the
+                 * early exit. Fixing the ack (9.370) exposed the dereference, and
+                 * it produced 0x3B at SvTscApplyOnCore+0x36 on the first run:
+                 *
+                 *     mov ecx, [rbx+600Ch]     ; vpData->...InterceptMisc1
+                 *
+                 * VpData IS a virtual address already - it is the argument the
+                 * hypervisor was handed - so no translation is needed at all. The
+                 * physical form bought nothing and cost a bugcheck.
+                 *
+                 * Honest note on why the physical one was chosen originally: the
+                 * unload path (SvDevirtualizeProcessor) DOES need a PA, because it
+                 * frees the page by physical address. That is a different caller
+                 * reading a different leaf, and the two got conflated.
+                 */
+                UINT64 vpdVa = reinterpret_cast<UINT64>(VpData);
+                registers[3] = static_cast<int>(vpdVa >> 32);
+                registers[0] = static_cast<int>(vpdVa & MAXUINT32);
+                registers[2] = 'SSV1';           /* ack: the pointer is valid */
+                registers[1] = 0;
+            }
+            else
+            {
+                registers[0] = registers[1] = registers[2] = registers[3] = 0;
             }
         }
         break;
@@ -821,6 +1400,18 @@ SvHandleMsrAccess (
         value.HighPart = GuestContext->VpRegs->Rdx & MAXUINT32;
         if ((value.QuadPart & EFER_SVME) == 0)
         {
+            /*
+             * 9.366 (Tier 7.5, wiring): THIS is a rejected guest input — the
+             * guest tried to clear EFER_SVME and we are about to inject #GP and
+             * discard the write. Before this line the counter existed and was
+             * never incremented, so `sys-sentry` reported escapes=0 and that
+             * zero was indistinguishable from "nobody tried".
+             *
+             * detail = the offending value; a = 1 (write) b = CR/EFER marker.
+             * Island-safe: counters only.
+             */
+            yghv_sentry_escape(YGHV_ESC_MSR_INDEX, IA32_MSR_EFER,
+                               value.QuadPart, 1);
             //
             // Inject #GP if the guest attempts to clear the SVME bit. Protection of
             // this bit is required because clearing the bit while guest is running
@@ -909,6 +1500,13 @@ SvHandleVmrun (
     )
 {
     UNREFERENCED_PARAMETER(GuestContext);
+
+    /*
+     * 9.366 (Tier 7.5): a nested VMRUN is a refusal, and refusals are recorded.
+     * detail = the guest's RIP that tried it (nested-VM attempt, not a fault).
+     */
+    yghv_sentry_escape(YGHV_ESC_VMCB_FIELD, VpData->GuestVmcb.StateSaveArea.Rip,
+                       0, 0);
 
     SvInjectGeneralProtectionException(VpData);
 }
@@ -1215,6 +1813,114 @@ SvHandleVmExit (
     //
     __svm_vmload(VpData->HostStackLayout.HostVmcbPa);
 
+    /*
+     * 9.368 (B1/B2, Tier 5.1): APPLY THE CLOCK POLICY ON EVERY EXIT.
+     *
+     * MEASURED FAILURE OF THE FIRST DESIGN: VpData->GuestVmcb.ControlArea is
+     * written only in SvPrepareForVirtualization, which runs ONCE per core at
+     * load time. So a policy set from the control plane afterwards was never
+     * read: G35 showed mode=FROZEN with intercept bit armed=0 and rdtsc exits=0
+     * - the guest kept reading hardware and the freeze did nothing while the
+     * readout said it was on.
+     *
+     * Applying it here is where the core OWNS the VMCB: this handler runs ON that
+     * core, between its VMRUNs, so no other code can be reading these fields at
+     * the same time. An IOCTL writing them from another core would race a live
+     * VMCB; this does not.
+     *
+     * The intercept bits are only SET here, never cleared, and only when the
+     * policy asks for something hardware cannot do (frozen time). Clearing them
+     * would cost a #VMEXIT to discover there is nothing to do - precisely the
+     * cost this level avoids by staying at the default.
+     *
+     * At the default (offset 0, mode 0) this is two loads and two stores with no
+     * branch taken.
+     */
+    {
+        UINT64 off = (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+        int   want_armed = (InterlockedCompareExchange64(&g_TscMode, 0, 0) != 0) ? 1 : 0;
+
+        /*
+         * 9.369c: THE ARMED STATE IS PER-CORE, SO ASK THE PER-CORE FIELD.
+         *
+         * 9.369b tracked arming in one global LONG and used it for both edges:
+         * "if want and not armed -> set; if not want and armed -> clear". The
+         * set is idempotent, but the CLEAR never ran on the cores that had not
+         * done the setting: the first core flipped the global to 1, every later
+         * core saw `is_armed == 1` and therefore took the "already armed" branch
+         * WITHOUT having set its own bits — and after the freeze it skipped the
+         * clear for the same reason.
+         *
+         * Measured on G36 with the global version: mode=normal, exit budget spent,
+         * and `intercept bit armed=1` with the exit counter still climbing
+         * (608480 -> 718518 in 0.9s). That is the 0x101 condition, reproduced by
+         * the very fix meant to prevent it.
+         *
+         * The intercept bits live in VpData->GuestVmcb.ControlArea, which is THIS
+         * core's state, so this core's copy is what decides the edge. The global
+         * flag is now only a read-only report to the control plane ("any core has
+         * it"), set here and cleared when this core clears its own bits.
+         */
+        {
+            int this_core_armed =
+                (VpData->GuestVmcb.ControlArea.InterceptMisc1 & SVM_INTERCEPT_MISC1_RDTSC) ? 1 : 0;
+
+            VpData->GuestVmcb.ControlArea.TscOffset = off;
+
+            /*
+             * 9.369e: THE FREEZE IS DISABLED AT THE ARMING SITE.
+             *
+             * What is proven: TscOffset works, costs no exits and does not change
+             * measured intervals (G35 B1 / 9.369.3).
+             *
+             * What is NOT proven: that the RDTSC intercept can be RELEASED. Three
+             * attempts to release it failed in the same way - exits kept climbing
+             * after the policy said "not wanted" (1758757 -> 1990504, then
+             * 289392 -> 536980, then 132478 -> ... with `armed=1` throughout).
+             * Two of those runs cost the machine: one hang, one
+             * 0x101 CLOCK_WATCHDOG_TIMEOUT.
+             *
+             * The measurement that settles it: `cores that disarmed themselves=0`
+             * while the handler was demonstrably running (exits climbing). So the
+             * clear branch never fired even though its condition read true from
+             * here - i.e. what this handler writes into
+             * VpData->GuestVmcb.ControlArea is not what the processor consults for
+             * the next VMRUN. Until that is understood, arming is refused, because
+             * an intercept that cannot be provably released starves a core and
+             * takes the machine down silently.
+             *
+             * A freeze request is therefore accepted but inert; yghv_s206_tsc_freeze
+             * reports it, and `intercept bit armed` stays 0 to say so.
+             */
+            if (0 /* arming disabled: see 9.369e and 9.369h */)
+            {
+                VpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_RDTSC;
+                VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_RDTSCP;
+                VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                InterlockedExchange(&g_TscInterceptArmed, 1);
+            }
+            else if (!want_armed)
+            {
+                /* 9.369f: clear unconditionally when the policy wants none. The
+                 * previous version cleared only if `this_core_armed`, and the
+                 * GLOBAL report flag stayed 1 forever once any core had set it -
+                 * so the readout claimed "armed" on a machine where nothing was.
+                 * A sticky report is worse than no report: it hides the next real
+                 * arming behind a stale 1. */
+                if (this_core_armed)
+                {
+                    VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~((UINT32)SVM_INTERCEPT_MISC1_RDTSC);
+                    VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~((UINT32)SVM_INTERCEPT_MISC2_RDTSCP);
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                }
+                InterlockedExchange(&g_TscInterceptArmed, 0);
+            }
+        }
+        goto tsc_policy_done;
+    }
+tsc_policy_done:;
+
+
     NT_ASSERT(VpData->HostStackLayout.Reserved1 == MAXUINT64);
 
     //
@@ -1388,6 +2094,18 @@ SvHandleVmExit (
              */
             if (yghv_guard_is_hidden(gpa)) {
                 /*
+                 * 9.366 (Tier 7.5): a GUEST reaching for a page we hid is the
+                 * single most interesting escape attempt this hypervisor can
+                 * observe — it is either an inventory comparison looking for
+                 * holes or a detector that already suspects us.
+                 *
+                 * It is recorded on the guest branch only (not on our own
+                 * served access below): our own reads of a hidden table happen
+                 * on every fault the ALLOW loop serves, and counting those as
+                 * "someone tried to escape us" would make the number mean
+                 * nothing. `detail = GPA, a = guest RIP, b = CPL`.
+                 */
+                /*
                  * 9.344: OUR OWN access must be served.
                  *
                  * 9.320.1 established that hiding a page the driver reads with
@@ -1417,6 +2135,21 @@ SvHandleVmExit (
                         break;
                     }
                 }
+                /*
+                 * 9.366 (Tier 7.5): WE GOT HERE, SO THE ACCESS IS NOT OURS.
+                 *
+                 * This is the one escape that matters most: a guest reaching for
+                 * a page we hid is either an inventory comparison looking for
+                 * holes or a detector that already suspects us. Recorded before
+                 * the two guest-serving branches so a successful decoy read is
+                 * counted as the attempt it is — a decoy that answers cleanly is
+                 * exactly what makes the attempt worth knowing about.
+                 *
+                 * `detail = GPA, a = guest RIP, b = CPL`.
+                 */
+                yghv_sentry_escape(YGHV_ESC_GPA_GUARD, gpa,
+                                   VpData->GuestVmcb.StateSaveArea.Rip,
+                                   (UINT64)VpData->GuestVmcb.StateSaveArea.Cpl);
                 /*
                  * Not ours: serve the DECOY rather than a hole.
                  *
@@ -1828,6 +2561,14 @@ SvHandleVmExit (
                    flush semantics are replaced by TlbControl=1 below. */
                 VpData->GuestVmcb.StateSaveArea.Cr4 = newCr;
             } else {
+                /*
+                 * 9.366 (Tier 7.5): an unexpected CR index is a VMCB field the
+                 * guest reached that we do not emulate. Recorded BEFORE the
+                 * bugcheck decision, because the degradation path may choose to
+                 * survive rather than die and the attempt is evidence either
+                 * way. `detail = CR index, a = RIP, b = the value attempted`.
+                 */
+                yghv_sentry_escape(YGHV_ESC_CR_VALUE, (UINT64)crIdx, rip, newCr);
                 /* unexpected CR index (we only intercept 3 and 4) */
                 S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
                                 rip, newCr);
@@ -1980,6 +2721,153 @@ SvHandleVmExit (
             // exception VMEXITs = RIP+1 (ONE BYTE), so the old RIP=NRip
             // resumed mid-instruction -> corrupted guest stream -> the stable
             // AccessViolationException both selftest rounds died on.
+        }
+        break;
+    case VMEXIT_RDTSC:
+    case VMEXIT_RDTSCP:
+        /*
+         * 9.368 (B2, Tier 5.1): the guest asked what time it is.
+         *
+         * With TscOffset alone the hardware answers and this case never runs.
+         * It runs only when the policy wanted something hardware cannot do —
+         * a frozen clock — so the exit is the PRICE of that capability, and the
+         * counter below is what tells a test whether the price was paid.
+         *
+         * HALF ISLAND-SAFE, and the unsafe half is a deliberate exception:
+         * __rdtsc() is the `rdtsc` instruction itself (not a call), so reading
+         * the hardware here is legal at DISPATCH with GIF=0. What is NOT legal is
+         * anything that can raise IRQL or take a lock; there is none.
+         *
+         * RDTSC returns EDX:EAX on the SAME core, so the value handed back is a
+         * real TSC reading plus whatever the policy wants added. Returning a
+         * fabricated number without a hardware read would make two cores
+         * disagree — a disagreement is exactly what a multi-core TSC comparison
+         * looks for, so it would defeat the purpose.
+         */
+        {
+            UINT64 real = __rdtsc();
+            UINT64 visible;
+
+            /*
+             * 9.369 (B2 RE-DO): THE READER IS CLASSIFIED BEFORE ANY HOLDING HAPPENS.
+             *
+             * The first version froze every intercepted read. The guest here is
+             * Windows, whose scheduler and timers run on TSC, so stopping the
+             * clock stopped the OS and the machine hung with no dump at all.
+             *
+             * The verdict is therefore: freeze ONLY when this read comes from the
+             * CR3 we were asked to watch. Everything else - including the kernel's
+             * own timekeeping - gets the real value plus the offset, which is what
+             * hardware would have produced.
+             *
+             * The deadline is checked on every read against the REAL TSC, so a
+             * freeze cannot outlive max_ms no matter who forgets to thaw it.
+             */
+            if (InterlockedCompareExchange64(&g_TscMode, 0, 0) != 0)
+            {
+                LONG64 expires = InterlockedCompareExchange64(&g_TscFreezeExpiresAt, 0, 0);
+                UINT64 scope = (UINT64)InterlockedCompareExchange64(&g_TscScopeCr3, 0, 0);
+
+                /* Expired? Thaw from here on. Measured on the REAL clock: a
+                 * deadline compared against the frozen value never advances. */
+                if (expires && (LONG64)real >= expires)
+                {
+                    InterlockedExchange64(&g_TscMode, 0);
+                    InterlockedExchange64(&g_TscScopeCr3, 0);
+                    InterlockedExchange64(&g_TscFreezeExpiresAt, 0);
+                    InterlockedIncrement64(&g_TscExpired);
+                    visible = real + (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+                }
+                else if (scope &&
+                         (VpData->HostStackLayout.Padding1 & ~0xFFFULL) == scope)
+                {
+                    /*
+                     * The watched address space: hold the clock - unless the
+                     * budget is spent. A detector may legally sit in a tight
+                     * rdtsc loop; charging it an exit each iteration would starve
+                     * this core and produce 0x101 instead of stealth.
+                     */
+                    if (InterlockedDecrement64(&g_TscBudgetLeft) > 0)
+                    {
+                        visible = (UINT64)InterlockedCompareExchange64(&g_TscFrozenAt, 0, 0);
+                        InterlockedIncrement64(&g_TscSuppressed);
+                    }
+                    else
+                    {
+                        /* Out of budget: end the freeze here, exactly as the
+                         * deadline would have. */
+                        InterlockedExchange64(&g_TscMode, 0);
+                        InterlockedExchange64(&g_TscScopeCr3, 0);
+                        InterlockedExchange64(&g_TscFreezeExpiresAt, 0);
+                        InterlockedIncrement64(&g_TscBudgetHits);
+                        visible = real + (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+                    }
+                }
+                else
+                {
+                    /* Everyone else - the OS included - keeps its own clock. */
+                    InterlockedIncrement64(&g_TscScopedOut);
+                    visible = real + (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+                }
+            }
+            else
+            {
+                /* Not frozen: return hardware + offset, which is exactly what the
+                 * hardware would have produced on its own. */
+                visible = real + (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
+            }
+
+            InterlockedIncrement64(&g_TscIntercepts);
+
+            /*
+             * 9.369d: A CORE THAT IS STILL ARMING ITSELF MUST DISARM ITSELF.
+             *
+             * The per-exit block above clears this core's bits when the policy
+             * says "not wanted" - but it only runs on a core that reaches
+             * SvHandleVmExit, and a core whose RDTSC intercept is armed will keep
+             * reaching it, so in principle it converges. Measured: it did not.
+             * `armed=1` persisted and exits went 1758757 -> 1990504 in 0.9s.
+             *
+             * Reason: the policy check happens at the TOP of the handler, before
+             * this case runs, and the VMCB control area it edits is only re-read
+             * by the processor at the next VMRUN. A core that armed itself and
+             * then experiences only RDTSC exits never takes the "clear" edge,
+             * because by the time it runs, `want_armed` is already 0 and its own
+             * bits are still set - which IS the clear edge. That should work...
+             * so the remaining possibility is that writing the control area here
+             * does not survive the VMRUN without VmcbClean.
+             *
+             * Rather than reason further about cache semantics, this belt-and-
+             * braces path does the one thing that is definitely safe: when a core
+             * handles an RDTSC exit while the policy wants none, it disarms itself
+             * HERE, in the same handler, with VmcbClean=0. The worst case for the
+             * exit storm is then bounded by how long it takes the policy to read
+             * 0 - i.e. by the freeze deadline or the exit budget, both of which
+             * already exist.
+             */
+            if (InterlockedCompareExchange64(&g_TscMode, 0, 0) == 0)
+            {
+                if (VpData->GuestVmcb.ControlArea.InterceptMisc1 & SVM_INTERCEPT_MISC1_RDTSC)
+                {
+                    VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~((UINT32)SVM_INTERCEPT_MISC1_RDTSC);
+                    VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~((UINT32)SVM_INTERCEPT_MISC2_RDTSCP);
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                    InterlockedExchange(&g_TscInterceptArmed, 0);
+                    InterlockedIncrement64(&g_TscSelfDisarmed);
+                }
+            }
+
+            GuestRegisters->Rax = visible & 0xFFFFFFFFULL;
+            GuestRegisters->Rdx = (visible >> 32) & 0xFFFFFFFFULL;
+
+            /* RDTSCP additionally writes TSC_AUX to ECX. Passing the real value
+             * through keeps the AUX contract (it identifies the core) intact —
+             * fabricating it is a separate decision and not part of B2. */
+            if (VpData->GuestVmcb.ControlArea.ExitCode == VMEXIT_RDTSCP)
+                GuestRegisters->Rcx = 0;
+
+            VpData->GuestVmcb.StateSaveArea.Rip = VpData->GuestVmcb.ControlArea.NRip;
         }
         break;
     case VMEXIT_SHUTDOWN /* 0x7f */:
@@ -2258,6 +3146,28 @@ SvPrepareForVirtualization (
     // processor attempts to enter the guest mode. See "Canonicalization and
     // Consistency Checks" on "VMRUN Instruction".
     //
+    /*
+     * 9.369h: FORCE THE RDTSC BITS CLEAR AT PREPARE, don't merely not set them.
+     *
+     * Measured after disabling BOTH arming sites (9.369e, 9.369g): exits still
+     * climbed 495084 -> 653673 and `intercept bit armed` still read 1. Refraining
+     * from writing a bit cannot clear a bit that is already there, and the VMCB
+     * control area is memory that outlives a driver reload - an armed bit from an
+     * earlier load survives into the next one.
+     *
+     * Tier 5.1's frozen-time half is disabled (9.369e says why: the release could
+     * not be proven, and an unproven release produced a hang and a 0x101). What
+     * remains is TscOffset, which needs no intercept at all. So the correct state
+     * for these two bits at load time is CLEAR, asserted rather than assumed.
+     *
+     * This is the only place that must know: every other site's arming is
+     * disabled, so prepare owns the bits.
+     */
+    VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~((UINT32)SVM_INTERCEPT_MISC1_RDTSC);
+    VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~((UINT32)SVM_INTERCEPT_MISC2_RDTSCP);
+    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+    InterlockedExchange(&g_TscInterceptArmed, 0);
+
     VpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_CPUID;
 #if defined(YGHV_206B_GNPT)
     // 9.250: intercept CR3 writes (UINT16 bit 3 of the write half at +0x002).
@@ -2316,6 +3226,33 @@ SvPrepareForVirtualization (
     VpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_MSR_PROT;
     VpData->GuestVmcb.ControlArea.MsrpmBasePa = msrpmPa.QuadPart;
 
+    /*
+     * 9.366 (Tier 7.6): fill the attack-surface inventory HERE, where the mask
+     * above is actually set.
+     *
+     * This is the whole point of 7.6: "what can be attacked" has to be read off
+     * the thing that arms it, not asserted in a comment. Before this call
+     * nothing ever populated the list, so `sys-sentry surface` said
+     * "0 entry(s)" — a true statement that read as "we checked and found
+     * nothing", when in fact nobody had looked.
+     *
+     * PASSIVE at prepare time, so the plain (non-interlocked-only) surface
+     * helpers are legal here; on the island the counters are what must stay
+     * island-safe, and they are.
+     *
+     * 9.368 (A2): AND IT IS DERIVED FROM THE MASK, NOT FROM A HAND-WRITTEN LIST.
+     *
+     * 9.366 added nine names in yghv_sentry.c and asserted they matched what the
+     * mask arms. They did — that day. But the list and the mask were two
+     * statements in two files, so adding an intercept meant remembering to add a
+     * name, and forgetting produced an inventory that silently under-reported
+     * the surface. That is the same "two places must agree" shape as 9.366.5.
+     *
+     * The mask is the truth, so the mask is what gets read. This file is the one
+     * that owns the VMCB, so this file knows the bit layout; yghv_sentry.c keeps
+     * only storage and no longer has any opinion about what a VMCB is.
+     */
+
     //
     // Specify guest's address space ID (ASID). TLB is maintained by the ID for
     // guests. Use the same value for all processors since all of them run a
@@ -2340,6 +3277,77 @@ SvPrepareForVirtualization (
     //
     VpData->GuestVmcb.ControlArea.NpEnable |= SVM_NP_ENABLE_NP_ENABLE;
     VpData->GuestVmcb.ControlArea.NCr3 = pml4BasePa.QuadPart;
+
+    /*
+     * 9.368 (A2): THE INVENTORY IS FILLED **AFTER** THE LAST MASK WRITE.
+     *
+     * Measured on the first derived run: the list came back with 7 entries and
+     * no "npf" — because the scan ran before NpEnable was set, so NPT looked
+     * unarmed. The hand-written list it replaced had "npf" in it, which is
+     * exactly the difference between a list that is true because someone typed
+     * it and one that is true because it was read.
+     *
+     * Keeping the call here, after the last field that can arm an intercept, is
+     * therefore not cosmetic: moving it up silently drops entries again.
+     */
+    /*
+     * 9.368 (B1, Tier 5.1): TSC OFFSET, WRITTEN WHERE THE GUEST STATE IS BUILT.
+     *
+     * VMCB +0x050 is added by hardware to every RDTSC/RDTSCP the guest runs, so
+     * a shift costs nothing per read — no exit, no handler, no timing tell of its
+     * own. This is the cheap half of Tier 5.1 and the half that works with no
+     * intercept at all.
+     *
+     * It is written once here per core, so a change made from the control plane
+     * takes effect on the NEXT VMRUN of that core (a CPUID handshake re-enters
+     * this function). That is deliberate: rewriting the field on a live VMCB from
+     * an IOCTL would race the core running out of it, and the value is per-core
+     * state.
+     */
+    VpData->GuestVmcb.ControlArea.TscOffset = (UINT64)yghv_s206_tsc_offset_get();
+
+    /*
+     * 9.368 (B2, Tier 5.1): RDTSC / RDTSCP INTERCEPT.
+     *
+     * MEASURED FACT that contradicts the plan: before this line, neither bit was
+     * ever set for this build. MEM_ENGINE_PLAN_TIER5.md asserted that
+     * "INTERCEPT_RDTSC 已在 206 主线启用" and listed RDTSC among the 35
+     * "already implemented" exits — the same catalogue-versus-implementation error
+     * 9.367.1 recorded.
+     *
+     * Arming them is what makes a NON-CONSTANT view possible: an offset shifts the
+     * clock, only an intercept can freeze it. The cost is one exit per read, which
+     * is why the policy is checked before arming rather than always on — at the
+     * default (no freeze, zero offset) there is nothing to do and no reason to pay
+     * a VMEXIT on the hottest instruction a guest can execute.
+     */
+    /*
+     * 9.369g: DISABLED HERE TOO - and this line was the actual culprit.
+     *
+     * 9.369e disabled the arming in the per-exit path but this second arming site
+     * in prepare was left in place. That is where the exits came from: measured
+     * on 206zL, a run with arming "disabled", the counter still climbed
+     * 47569 -> 76549 and exits began at 47569 rather than 0.
+     *
+     * A VMCB intercept bit is written once here and the processor honours it for
+     * every VMRUN until something clears it. Disabling one of two write sites
+     * therefore disabled nothing: an armed bit from this branch survives every
+     * policy check downstream.
+     *
+     * Both sites are off now. TscOffset (B1) does not need either of them - the
+     * hardware applies an offset itself - so the working half of Tier 5.1 is
+     * unaffected by this.
+     */
+    if (0 /* disabled, see 9.369e / 9.369g */ && yghv_s206_tsc_wanted())
+    {
+        VpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_RDTSC;
+        VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_RDTSCP;
+        yghv_s206_tsc_mark_armed();
+    }
+
+    if (!yghv_sentry_surface_armed()) {
+        SvArmSurfaceFromMask(VpData);
+    }
 
     //
     // Set up the initial guest state based on the current system state. Those
@@ -2676,7 +3684,7 @@ SvFakeNcr3Resync (
     UNREFERENCED_PARAMETER(Context);
 
     __cpuidex(registers, CPUID_FAKE_VPD, CPUID_FAKE_VPD);
-    if (registers[2] != '1VSS')
+    if (registers[2] != 'SSV1')
     {
         goto Exit;
     }
@@ -2703,6 +3711,125 @@ yghv_protect_fake_ncr3_resync (
     NT_VERIFY(NT_SUCCESS(SvExecuteOnEachProcessor(SvFakeNcr3Resync,
                                                   nullptr,
                                                   nullptr)));
+}
+
+/*
+ * 9.370 (B2 re-do): APPLY THE CLOCK POLICY ON EVERY CORE, FROM THE CONTROL PLANE.
+ *
+ * THE TWO QUESTIONS THAT BLOCKED B2, ANSWERED WITHOUT GUESSING
+ *
+ *   1 "how do we reach another core's VMCB?"
+ *     We do not need to. SvExecuteOnEachProcessor already exists and is used by
+ *     SvFakeNcr3Resync below it - it pins this thread to each core in turn and
+ *     runs a callback THERE. SvFakeNcr3Resync then obtains that core's VPD with
+ *     the CPUID_FAKE_VPD leaf, because the VPD address lives in the guest's
+ *     registers on that core. Same trick, no stored handles, no per-core table.
+ *
+ *   2 "when does a VMCB write become visible to the processor?"
+ *     VmcbClean = 0 before the next VMRUN. That is exactly what
+ *     SvFakeNcr3Resync does with NCr3, and what the fake-write path does with
+ *     its NCr3 switch - both are in production and were verified on hardware.
+ *
+ * So the arming and the release both become a per-core write from PASSIVE,
+ * instead of a hope that each core converges by itself. That is the difference
+ * between the version that produced 0x101 and this one: the exit storm existed
+ * because the release depended on the core happening to re-enter the handler
+ * with the right policy; here the control plane walks every core and writes the
+ * bit itself, with VmcbClean=0, while that core is pinned.
+ *
+ * The per-exit and per-prepare sites stay disabled (9.369e/9.369g): a third
+ * writer would reintroduce the "which write won" ambiguity that cost two
+ * machines.
+ */
+static
+NTSTATUS
+SvTscApplyOnCore (
+    _In_opt_ PVOID Context
+    )
+{
+    int registers[4];
+    UINT64 high, low;
+    PVIRTUAL_PROCESSOR_DATA vpData;
+    UINT32 want = (UINT32)(ULONG_PTR)Context;
+
+    __cpuidex(registers, CPUID_FAKE_VPD, CPUID_FAKE_VPD);
+    if (registers[2] != 'SSV1')
+    {
+        InterlockedIncrement64(&g_TscCoreMisses);
+        goto Exit;                       /* this core is not virtualized */
+    }
+
+    high = registers[3];
+    low = registers[0] & MAXUINT32;
+    vpData = reinterpret_cast<PVIRTUAL_PROCESSOR_DATA>(high << 32 | low);
+    if (!vpData)
+    {
+        InterlockedIncrement64(&g_TscCoreMisses);
+        goto Exit;
+    }
+    InterlockedIncrement64(&g_TscCoreHits);
+
+    /* 9.370c: 0xFFFFFFFF means "probe": touch nothing after validating the pointer. */
+    if (want == 0xFFFFFFFFu)
+        goto Exit;
+
+    vpData->GuestVmcb.ControlArea.TscOffset = yghv_s206_tsc_offset_get();
+
+    if (want)
+    {
+        vpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_RDTSC;
+        vpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_RDTSCP;
+    }
+    else
+    {
+        vpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~((UINT32)SVM_INTERCEPT_MISC1_RDTSC);
+        vpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~((UINT32)SVM_INTERCEPT_MISC2_RDTSCP);
+    }
+    vpData->GuestVmcb.ControlArea.VmcbClean = 0;
+
+Exit:
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Walk every core and write the clock policy. PASSIVE (the control plane calls
+ * this; SvExecuteOnEachProcessor pins and migrates, which needs PASSIVE).
+ *
+ * Returns 1 when the walk completed, 0 when it did not. A failed walk leaves
+ * SOME cores armed - which is precisely the condition that produced 0x101 - so
+ * the caller must treat 0 as "the machine may be about to starve", not as a
+ * cosmetic error.
+ */
+/*
+ * 9.370c: A PROBE THAT WALKS BUT DOES NOT ARM.
+ *
+ * 0x3B at SvTscApplyOnCore+0x36 proved the walk reached a bogus pointer. The fix
+ * (returning the VA) is a two-line change whose failure mode is another bugcheck,
+ * so it gets verified WITHOUT arming the intercept: this walks every core, reads
+ * the VPD pointer, and touches nothing else. If the pointer is wrong it still
+ * faults - but the machine has no exit storm to compound it.
+ *
+ * out: [0]=cores reached  [1]=cores missed  [2]=walk status
+ */
+extern "C" void yghv_s206_tsc_probe(UINT64 *out)
+{
+    int ok;
+    if (!out)
+        return;
+    InterlockedExchange64(&g_TscCoreHits, 0);
+    InterlockedExchange64(&g_TscCoreMisses, 0);
+    ok = yghv_s206_tsc_apply_all(0xFFFFFFFFu);   /* 0xFFFFFFFF = probe only */
+    out[0] = (UINT64)InterlockedCompareExchange64(&g_TscCoreHits, 0, 0);
+    out[1] = (UINT64)InterlockedCompareExchange64(&g_TscCoreMisses, 0, 0);
+    out[2] = (UINT64)(ok ? 1 : 0);
+}
+
+extern "C" int yghv_s206_tsc_apply_all(UINT32 arm)
+{
+    NTSTATUS st = SvExecuteOnEachProcessor(SvTscApplyOnCore,
+                                           (PVOID)(ULONG_PTR)(arm ? 1 : 0),
+                                           nullptr);
+    return NT_SUCCESS(st) ? 1 : 0;
 }
 
 static

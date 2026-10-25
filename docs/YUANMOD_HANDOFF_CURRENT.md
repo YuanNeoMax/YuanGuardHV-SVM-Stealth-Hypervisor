@@ -8680,3 +8680,1611 @@ T12 bp 命中 rip=0x7FF8A8BB5442  PASS
    但没强制"声明得对"。判断依据（自己的表用 UNMAP，外来页用 DECOY）写在 `do_hide`
    的注释里，且有规则 3 的页归属检查兜底。
 3. **10 分钟 soak 仍未做** —— 长时间持续访问隐藏页的稳定性还没验证。
+
+
+### 9.355 2026-10-18 **剩余手工点全部结构性解决 —— 并发现热的表不能隐藏**
+
+#### 9.355.1 点1：岛内清单不再手工维护 —— 可达性分析
+
+**旧问题**：清单是手工数组，新岛内函数忘了登记 → 检查静默失察。
+
+**修法**：**从调用图计算**，方式与编译器判断"哪段代码能在哪个上下文跑"相同：
+
+```
+1. 起点 = VMEXIT 入口（57 个 Sv* 处理器）
+2. 传递闭包：跟随每一条调用边
+3. 可达的即岛内代码 —— 由构造决定，不是由声明决定
+```
+
+**度量（覆盖面提升 10 倍）**：
+```
+              手工清单    可达性分析
+识别函数数      17          173
+```
+
+**负向验证（G）**：注入一个**全新的**、**只被岛内调用**的函数并让它带 PASSIVE 门槛：
+
+```
+[irql] FAIL: yghv_guard_injected_helper is reachable from a VMEXIT root
+              but gates on KeAreAllApcsDisabled() (yghv_guard.c)
+```
+
+**没有任何人登记它，检查照样抓到。** 手写清单**做不到这一点**，这就是改进的证明。
+
+**清单被删除，不是缩短。** 若闭包找不到根，检查 FAIL 而不是"看着空集通过"。
+
+#### 9.355.2 ★ 可达性分析立刻抓到第 4 个同类缺陷
+
+```
+[irql] FAIL: yghv_protect_npt_unmap_page is reachable from a VMEXIT root
+              but gates on KeAreAllApcsDisabled() (protect.c)
+```
+
+调用链：
+```
+SvHandleVmExit（岛内）
+  → yghv_guard_rehide_bare（岛内）
+    → yghv_guard_do_hide（岛内）
+      → yghv_protect_npt_unmap_page（★ 带 PASSIVE 门槛 → 岛内必返回 0）
+```
+
+**所以 9.352 的 `do_hide` 重构在 #DB 路径上仍然是坏的。** 而**运行时测试通过**是因为它只走了 `hidecore`（PASSIVE 上下文），没走 #DB 重隐藏路径。
+
+**修法**：新增 `yghv_guard_unmap_bare`（直接 `npt_exclude_pa`，无门槛）。
+
+**教训**：手工清单给出的"通过"是假安全 —— 它只检查了它知道要检查的。
+
+#### 9.355.3 点2：hide mode 不再由调用方判断
+
+**旧问题**：`do_hide` 的 mode 是必填参数 → 强制"必须声明"，但**没强制"声明得对"**。
+
+**修法**：从**页归属推导**。正确机制根本不是判断题：
+
+```
+自己的状态 / 三张 Tier-4 表
+    -> 必须在 ALLOW 服务后能读回 -> UNMAP 是唯一可行机制
+       用 DECOY 会拿到零，静默清空那里的表（9.350 的 hang）
+
+任何其他页
+    -> 没有我方代码读它，关注点是 guest 内存图连续 -> DECOY
+
+static int yghv_guard_mode_for(uint64_t gpa) {
+    if (yghv_guard_state_page(gpa) || yghv_guard_target_page(gpa))
+        return YGHV_HIDE_UNMAP;
+    return YGHV_HIDE_DECOY;
+}
+```
+
+调用方传 `YGHV_HIDE_AUTO`，**无可选即无可错**。度量：
+```
+AUTO 调用点 6 个，UNMAP 显式调用点 0 个
+```
+
+#### 9.355.4 ★★ 点3 的前置发现：热的表不能隐藏
+
+跑到运行时验证时，`E: HANG`（bp 触发超时）。**用隔离实验确定变量**：让 `hidecore` 跳过 `g_bp`：
+
+```
+跳过 g_bp  → E: PASS（断点正常）
+包含 g_bp  → E: HANG（guest 侧自旋，驱动仍响应其他 IOCTL）
+```
+
+**根因是两个目标的内在冲突**：
+
+```
+UNMAP 隐藏一页 ⇒ 对该页的每次访问都要走 ALLOW 循环：
+    #NPF -> RIP 检查 -> 恢复 -> TF 单步 -> #DB 重隐藏
+    每次访问一整轮 VMEXIT
+
+yghv_bp_on_npf() 在读 g_bp —— 它是断点功能的**热路径**，不是冷 IOCTL 路径。
+隐藏它 ⇒ 热路径付一轮嵌套 VMEXIT 只为读自己的注册表，
+          而触发外层 fault 的 guest store 永远等不到答复。
+```
+
+**这是诚实的边界**：`g_frame` / `g_view_pages` 从 IOCTL 上下文读取，往返可承受，**继续隐藏**；`g_bp` 被它服务的功能在每次 fault 读取，**隐藏它等于把它从读它的功能面前藏起来**。
+
+**设计性排除，不是缺口** —— 理由写在 `hidecore` 的注释里。
+
+#### 9.355.5 顺带修掉的一个重复计数 bug
+
+`hidecore` 里同时调了 `unmap_page` **和** `do_hide`，两者都隐藏、都计数：
+
+```
+if (yghv_protect_npt_unmap_page(gpa + off)) {   ← 第1次隐藏
+    if (yghv_guard_do_hide(s, gpa + off, AUTO)) { hid++; }   ← 第2次
+    InterlockedIncrement64(&g_g_hidden);        ← 还多计一次
+    hid++;
+}
+```
+
+这是 9.354 的 y4 镜像报 `hid 6 page(s)`（实际 3 页）的原因。**`do_hide` 本身就是隐藏**，调用方不该再隐藏一次。
+
+#### 9.355.6 验证矩阵
+
+| 用例 | 结果 |
+|---|---|
+| baseline | PASS（无假阳性） |
+| **G 新增岛内函数带门槛** | **caught（无人登记）** |
+| **H 把 unmap 换回门槛版本** | **caught（第4个缺陷的回归防线）** |
+| 隔离实验：跳过 g_bp | E: PASS |
+| 设计性排除后 T3/T4/T12 | PASS |
+
+运行时：**13/13 ALL PASS，零崩溃零挂起，uptime 438 min 未重启。**
+
+#### 9.355.7 状态
+- 静态检查：5 个全部 PASS；IRQL 检查规则 6 条；岛内集合**零手工维护**
+- 镜像：`206y6_nohot`（md5 `585A71AE`）
+- **未推送**（本地领先 29 个提交）
+
+#### 9.355.8 剩余（诚实）
+1. **`$islandEntriesExplicit` 已彻底删除** —— 但可达性分析有一个已知边界：
+   **函数指针调用不可见**。若某岛内路径经函数指针调用带门槛的函数，检查抓不到。
+   当前代码库里没有这种调用（已核查），但这是结构性盲区，不是"已解决"。
+2. **`g_bp` 不隐藏是权衡，不是免费** —— 攻击面清单里 `g_bp` 的地址可见。
+   若将来要隐藏它，需要先把 `yghv_bp_on_npf` 的读取改成"经缓存的热路径副本"，
+   而不是让它直接触 `g_bp`。
+3. **10 分钟 soak 仍未做。**
+
+
+### 9.357 2026-10-18 **三个剩余点全部收口 —— 双套件 + soak 全通过**
+
+#### 9.357.1 最终验证矩阵（同一镜像 `206z1_final` / F93496F2）
+
+```
+G25  Tier 7 全功能        13/13 ALL PASS
+G26  bp-after-hide         3/3  PASS   (E: bp works after hidecore)
+G28  隐藏路径 10 分钟 soak STABLE      64 轮 / 0 hang / 0 失败
+静态检查                    5 个 PASS    (IRQL 规则 7 条)
+```
+
+机器 uptime 521 min 未重启，**本轮零崩溃零挂起**。
+
+#### 9.357.2 点1 收口：函数指针盲区 —— 从"沉默存在"到"显式报告"
+
+**盲区是真实的**：`mem_engine.h` 声明了函数指针表，`yghv_mem_engine.c` 经它派发
+（`g_yghv_engine_pte.read(...)`）。可达性分析跟随**直接调用边**，看不到它。
+
+**核查后的事实**（不是假设）：`svm_simplevm206.cpp` 里**没有任何** `yghv_mem_read/write`
+调用，所以当前岛内不经函数指针到达任何代码。
+
+**新增规则 7**：岛内函数中若出现经指针的调用（`x->read(` / `x.fn(` / `x.handler(` …），
+**报 NOTE 并指名**，要求人工确认目标。它是**降低**而非消除盲区 —— 诚实标注：
+
+> 规则能指出"这里有个间接调用需要看"，但**不能替人判断它指向什么**。
+> 但"出现了一个原本没有的间接调用"这件事，恰恰是会静默溜过去的那部分。
+
+**负向验证**：在岛内函数 `do_hide` 内注入 `g_inj_engine->read(gpa)`：
+
+```
+[irql] NOTE: yghv_guard_do_hide reaches an indirect call (read(...)) — verify its target is not island-hostile
+```
+
+**恢复后**：`indirect calls on island paths: none (checked, not assumed)`
+
+**第一个负向测试的教训**：我把注入放进了 `hide_core`，而 `hide_core` **不在岛内**
+（从 IOCTL 调用）—— 检查没报，而这是**正确**的（规则 3 也允许它在 PASSIVE 用带门槛
+的 unmap）。**测试写错位置会让正确的检查看起来失灵**，与 soak 那个 `0xC000000D`
+是同一类错误。
+
+#### 9.357.3 点2 收口：机制纠正 + 拒绝护栏
+
+**先纠正我自己写错的机制。** 9.355 注释里断言"热路径付嵌套 VMEXIT"，但 `probes=0`
+**推翻了它**（真走 guard 分支则 probes 必增）。已把注释改为**实测事实 + 未确认假设**
+—— 写错的机制比不写更糟。
+
+**实测机制**：
+```
+hidecore UNMAP g_bp 页
+  → mem-bp add 从 IOCTL（guest 模式）运行，其写 g_bp[] 落在诱饵被丢弃
+  → 但最后一步 clear WRITABLE 在 PASSIVE 成功
+  → 页被武装，却无任何已登记断点
+  → guest 写永远 fault，bp_on_npf 匹配不到（它的 g_bp 读看到同一诱饵）
+  → 落到"反射为 #PF"，guest 无限重试
+```
+
+**护栏**：`bp_add_ex` 武装前检查 g_bp 页是否被隐藏，为真则**拒绝**：
+
+```c
+if (yghv_guard_is_hidden(MmGetPhysicalAddress(&g_bp[0]).QuadPart)) {
+    InterlockedIncrement64(&g_bp_fail_table);
+    return -11;     /* registry hidden: cannot register, so must not arm */
+}
+```
+
+**验证**（临时把 g_bp 放回隐藏集）：`bp add: REFUSED (stage -11)` + `trigger LANDED`，
+**不再 hang**。
+
+**顺带修诊断错误**：第一版用 `-7`，而 `-7` 在 INT3 分支已有含义，于是 PS 把一次
+与 INT3 无关的失败报成 "INT3 needs a VA"。**复用 stage 码让诊断比没有诊断更糟 ——
+它自信地指出错误原因。**
+
+#### 9.357.4 点3 收口：10 分钟隐藏路径 soak —— STABLE
+
+新建 `tests/g28_hidesoak.ps1`。**不复用 `g21_soak` 的理由**：它循环读/写/cache/bp，
+**从不碰隐藏路径**；而隐藏是唯一"每次访问都要过 ALLOW 循环"的机制，稳定性只能靠
+持续访问证明。
+
+**设计目标：抓静默失能**（机制还在跑但不再做它该做的事）
+- 每轮：`sys-guard`（冷路径）+ `mem-read/write`（过 Engine A）
+- 每 8 轮：完整 bp 周期，**并断言 drain 确实看到 NPF**（只看"调用没报错"抓不到失能）
+- 每 40 轮：SHA-256 自检（hash 坏了则一切结论都是谎）
+- **每个调用都有超时**，超时记为 hang 而非静默跳过
+- 全程检查 `hidden` 计数**不回退**
+
+```
+rounds              = 64
+hangs               = 0
+failures            = 0
+hidden  start/final = 2 / 2
+crypto              = PASS      health = fatal=0
+VERDICT: STABLE
+```
+
+**soak 自身的 bug 也修了**：第一版做 `(round % 16)*0x1000` 偏移，远超 8KB 映射，
+`mem-write` 收到 `STATUS_INVALID_PARAMETER`。**把测试自己的错当成驱动缺陷，
+会让一份稳的 soak 看起来像失败的 soak。**
+
+#### 9.357.5 状态
+- 静态检查：5 个 PASS；IRQL 规则 **7** 条；岛内集合零手工维护
+- 镜像：`206z1_final`（md5 `F93496F2`）
+- **未推送**（本地领先 30 个提交）
+
+#### 9.357.6 剩余（诚实）
+1. **规则 7 只提示不判定** —— 无法知道指针指向什么，需人工确认。
+2. **`g_bp` 仍不可隐藏** —— 护栏让它安全失败，但"隐藏它"未实现。真正解法是热/冷分离
+   （把 `yghv_bp_on_npf` 读的东西做成每核缓存的热副本）。**独立工作量，本次未做。**
+3. **soak 10 分钟、单核重心** —— 未覆盖多核并发隐藏访问，未覆盖 30 分钟以上。
+4. **两处 WARN 仍在**（`g_guard` 与三个计数器同页、`g_npt_alt` 与 14 个符号同页）
+   —— 页归属检查报告为 WARN 而非 FAIL，因为它们是**已知且有意**的布局
+   （`g_guard` 的页从不被隐藏；`g_npt_alt` 不参与隐藏）。
+
+
+### 9.359 2026-10-18 **三项收口 + 热/冷分离：g_bp 可以隐藏了**
+
+#### 9.359.1 最终验证（同一镜像 `206z3_bphidden` / 8424FB4D）
+
+```
+G25  Tier 7 全功能        13/13 ALL PASS   （g_bp 现在在隐藏集内）
+G26  bp-after-hide         3/3  PASS
+G29  arm→hide→trigger      PASS   （决定性：热路径在隐藏下存活）
+机器 uptime 600 min 未重启，本轮零崩溃零挂起
+```
+
+#### 9.359.2 点1 收口：规则 7 从"提示"升级为"判定"
+
+**指针表的目标是可解析的** —— 初始化列表里写着函数名：
+
+```c
+const yghv_mem_engine_ops_t g_yghv_engine_pte = { "pte", pte_read, pte_write };
+```
+
+所以检查现在**读出目标集合**，像对待直接调用者一样逐个检查：
+
+```
+[irql] pointer tables: 2
+[irql]   g_yghv_engine_pte -> pte_read, pte_write
+[irql]   g_yghv_engine_api -> api_read, api_write
+```
+
+**负向验证**：让表的一个成员指向带门槛函数 + 岛内经表调用：
+
+```
+[irql] FAIL: yghv_guard_do_hide (island) dispatches to yghv_injected_gated_read
+              (PASSIVE-gated) via g_yghv_engine_pte->read()
+```
+
+**保守性说明**（写进检查）：**表的所有成员都被检查，不只调用点那个** —— 因为成员位置取决于结构体布局（本扫描不解析），而**漏报一个真正到达的 gated 目标**远比**多查一个兄弟成员**糟糕。
+
+#### 9.359.3 点2 收口：分类取代笼统警告
+
+Rule 2 原来对**每个**邻居都报 WARN，把两种情况混为一谈：
+
+```
+A. guard 状态与【我方其他状态】共页 -> 15 次 hang 的条件 -> 必须 FAIL
+B. guard 状态与【无关全局】共页     -> 只要那页不被隐藏就无害 -> NOTE + 理由
+```
+
+**分类立刻暴露 5 个真实共页**（A 类），修完之后清零。
+
+#### 9.359.4 ★ 修掉一个重要的结构性缺陷：检查读了陈旧的产物
+
+`build.bat` 把静态检查放在**编译之前**，而 `page_layout_check` 读 `.map` ——
+它一直在验证**上一次构建**的布局。
+
+**实测症状**：给四个 guard 状态加了页对齐，检查却毫无变化，仍在报旧的布局并让
+"尚未产出的构建"失败。
+
+**修法**：拆成两个 runner，按依赖排序
+
+```
+run_source_checks.ps1   编译前（只读源码：ioctl/command/safety/irql）
+run_map_checks.ps1      链接后（读 .map：page layout）
+```
+
+**顺带修一个批处理陷阱**：`build.bat` 里我写的注释含 **em dash (U+2014)**，在 CJK 代码页下吞掉了后续字符，导致 `%WDK_ROOT%` 变空、报 "WDK not found at "。
+**批处理文件必须纯 ASCII。**
+
+**结果**：四个 guard 状态各占独立页，A 类 FAIL 全清。
+
+#### 9.359.5 ★★ 热/冷分离 + 重排序 —— `g_bp` 可以隐藏了
+
+**先纠正我自己写错的机制。** 9.355 注释断言"热路径付嵌套 VMEXIT"，但 **`probes=0` 推翻了它**（真走 guard 分支则 probes 必增）。已改为实测事实。
+
+**实测确立的真实机制**：
+```
+mem-bp add 从 IOCTL（guest 模式）运行，写 g_bp[] 落在诱饵被丢弃
+但【武装步骤在注册步骤之前】，且武装在 PASSIVE 成功
+  -> 页被武装却无已登记断点
+  -> guest 写永远 fault，bp_on_npf 匹配不到 -> 反射 #PF -> 无限重试
+```
+
+**结构性修法**（三件事一起）：
+1. **重排序**（核心）：`bp_add_ex` 改为**先注册并回读校验，后武装**。注册不落地则拒绝；
+   武装失败则释放槽位。**不存在"已武装但注册表不在"的窗口。**
+2. **热/冷分离**：`mem_bp.c` 把岛内读的东西（`g_bp`/`g_head`/`g_tail`/`g_bp_count`/
+   计数/`g_ring`）与仅 IOCTL 读的东西（各阶段失败计数、DR 影子、`g_dbg_args`）分开。
+3. **护栏保留**：`-11` 拒绝仍在，作为"隐藏状态下尝试武装"的安全网。
+
+**决定性验证（G29，顺序必须是 arm→hide→trigger）**：
+```
+arm first        = True     bp add OK（注册表可见时武装）
+hide after arm   = True     hid 3 pages
+trigger landed   = True     mmf-write LANDED
+drain saw NPF    = True     #1 NPF W cpl=3 rip=0x7FF87E847E72 gpa=0x19A2F0000
+trigger hung     = False
+VERDICT: g_bp CAN be hidden — the hot path survives the ALLOW loop.
+```
+
+**`g_bp` 已永久纳入隐藏集。**
+
+#### 9.359.6 ★ 第三次"测试自己的错当成实现缺陷"
+
+T12 在 T3/T4（隐藏）之后跑，而 `g_bp` 现在被隐藏 → `bp add` 正确返回 `REFUSED`。
+判定逻辑无条件要求 `add OK`，于是**正确行为看起来是缺陷**。
+
+**修法**：T12 接受**两种合法结果**并拒绝其他：
+```
+'add OK'   -> 注册表可见，断点已登记 -> 走完整周期并断言 drain 看到 NPF
+'REFUSED'  -> 注册表隐藏，武装被正确拒绝 -> 断言后续 trigger 仍然 LANDED
+其他       -> UNEXPECTED -> FAIL
+```
+**这才是验证护栏的地方，不是放松。**
+
+同类错误本轮第三次出现（soak 偏移越界、负向测试注入错位置、这条）。
+
+#### 9.359.7 状态
+- 静态检查：**6 个**（新增 run_map_checks 拆分）；IRQL 规则 7 条；岛内集合零手工维护
+- 镜像：`206z3_bphidden`（md5 `8424FB4D`）
+- **未推送**（本地领先 31 个提交）
+
+#### 9.359.8 剩余（诚实）
+1. **规则 7 的保守性**：表的所有成员都被查，可能多报；成员位置映射未做（需解析结构体布局）。
+2. **hot/cold 分离未加编译期断言**：分离靠手写顺序维持，没有断言"这些符号必须同页/不同页"。
+   这是下一步的自然补强。
+3. **soak 未重跑**：`g28_hidesoak` 指向 z3 但本轮没跑（用户指定跳过 soak）。
+4. **两处 benign NOTE 仍在**（`g_npt` 74 个邻居、`g_npt_alt` 15 个）——
+   它们是无关全局，且那些页不是隐藏目标。
+
+
+### 9.364 2026-10-18 **三项剩余 + 三处 VA/PA 混淆缺陷（同一根因，三个位置）**
+
+#### 9.364.1 最终验证（镜像 `206z8_vafull` / CEF35E62）
+
+```
+G25  Tier 7 全功能        13/13 ALL PASS
+G26  bp-after-hide         3/3  PASS
+G29  arm→hide→trigger      PASS   hid 3 page(s), hide_fail=0
+机器 uptime 740 min 未重启，本轮零崩溃零挂起
+```
+
+#### 9.364.2 点1 收口：hot/cold 编译期断言（含区域页精确）
+
+**断言先抓出了我自己的设计错误。** 第一版把热标量与命中环放进同一个 struct +
+一条页断言，构建直接失败：
+
+```
+error: 'yghv_assert_bp_hot_fits_one_page' declared as an array with a negative size
+```
+
+环是 `128 * 6 qwords = 6144` 字节 —— **一页半**。若要假装它是一页，环的后半截
+必然与链接器塞进来的东西共页，正是这套分离要防的事。**断言在"用来修设计错误的
+代码"里抓出一个设计错误，这是新断言最有用的形态。**
+
+**实测布局**（`.map` 验证）：
+
+```
+g_bp_region    @0x37000  syms_on_page=1   ← 注册表独占
+g_hot          @0x36000  syms_on_page=1   ← 热标量独占
+g_ring_region  @0x39000  syms_on_page=1   ← 命中环独占（2 页对齐）
+page 0x38000   全部是 COLD（无 HOT）
+```
+
+`DECLSPEC_ALIGN(4096)` **只对齐起点，不规定尺寸** —— 一个 4 字节计数器仍留 4092
+字节空隙给链接器填。union + 页大小字节数组让区域**恰好是一页**，`YGHV_STATIC_ASSERT_BP`
+保证它不会长大。
+
+#### 9.364.3 点2 收口：规则 7 成员级精度
+
+指针表布局是可解析的（初始化列表按声明顺序列出成员），所以检查从"查全表"改为
+"查调用点命名的那个成员"。
+
+**双向负向验证**：
+```
+岛内调 .read()，read 带门槛、write 不带  -> FAIL，精确指名 read
+岛内调 .write()，write 不带门槛          -> PASS，不再误报 read
+```
+
+**回退仍保守**：表类型无法解析、或成员名不在声明字段中时，退回查全表 ——
+**漏报一个真到达的 gated 目标**远比多查一个兄弟糟糕。
+
+#### 9.364.4 点3 收口：6 处 benign NOTE 全部转为可验证 OK
+
+Rule 2 原来对每个邻居都报 WARN（"benign while that page is not a hide target"）——
+**这是给人看的指令，而人读到第六条就不读了**。修法：让它们变成**可计算的**。
+
+**关键：检查从源码读拒绝列表**，所以检查与实现不可能不一致：
+
+```
+state_page refuses: g_npt, g_npt_alt, g_code_start, g_code_size,
+                    g_decoy_pa, g_decoy_va, g_protect
+OK: g_guard / g_guard_count / g_decoy_va / g_npt / g_npt_alt / g_protect
+```
+
+第一版检查硬编码了一个跨度，而代码拒绝更长的列表 —— **检查一直在给代码已经拒绝的
+页打 NOTE**，读者无法分辨"未保护"与"检查过时"。**与被检查代码不一致的检查，比
+两者中任何一个都糟。**
+
+`g_npt_alt` 是 `static` 在 protect.c，`extern` 引用失败（LNK2019 实测）。
+**暴露问题而不是对象**：`yghv_protect_page_is_npt()`。
+
+#### 9.364.5 ★★ 三处 VA/PA 混淆 —— 同一根因，三个位置
+
+**这是本轮最重要的发现，也是三处一直藏在"能跑通"后面的缺陷。**
+
+**第一处：`yghv_guard_target_page()`**（已提交于 9.359）
+```c
+va   = yghv_bp_table_va(&bytes);   // 内核 VA
+page = gpa & ~0xFFF;               // 物理
+if (page >= ((uint64_t)va & ~0xFFF) && ...)   // 拿 GPA 比 VA —— 永远为假
+```
+
+**第二处：`yghv_guard_state_page()`**（这就是真正弄坏 hidecore 的那个）
+```c
+if (page == ((uint64_t)&g_code_start & ~0xFFF))   // 同样 GPA 比 VA
+```
+跨度用的是 VA 侧常量，**而物理页号可能巧合落在那个数值范围内** —— 于是
+state_page() 对**与 guard 状态无关的页返回 1**。
+
+**第三处：`yghv_protect_page_is_npt()`**（我 9.361 新写的，同样形状）
+```c
+p = page & ~0xFFF;                       // PA
+if (p == (&g_npt & ~0xFFF))              // VA
+```
+
+**为什么一直没暴露**：`hidecore` 的 `state_page` 跳过与 `mode_for` 的 UNMAP 判定，
+**都由同一个过宽的 state_page 提供了正确答案**。9.361 把跨度收紧（本身正确的改动）
+撤掉了这层意外覆盖，两处 target_page/state_page 的 bug 才露出来。
+
+> **教训：一个正确的修复可能暴露出第二个缺陷 —— 它一直寄生在"被修的那个缺陷"上。
+> 当某个改动让东西不再工作，先问是改动弄坏了它，还是改动只是揭开了它。**
+> 这里是后者；回退那个正确的改动只会把遮蔽重新装上。
+
+**第三处的实测症状**：G29 报 `hid 1 page(s)` + `hide_fail=3` —— 三张表里两张被
+当 guard 状态跳过，第三张被隐藏。**拒绝在错误的页上触发，漏掉它本该保护的两页。**
+
+**修法**：全部改为**显式翻译一次、并命名哪一侧是哪一侧**：
+```c
+lo = (uint64_t)MmGetPhysicalAddress(va).QuadPart & ~0xFFF;
+hi = ((uint64_t)MmGetPhysicalAddress(va).QuadPart + bytes - 1) & ~0xFFF;
+if (page >= lo && page <= hi) return 1;
+```
+`state_page` 的 VA 侧常量**解析一次并缓存**（在 per-VMEXIT 路径上，每次调用多走三趟
+页表遍历不可接受）。
+
+**全库扫描**：`page == ((uint64_t)&sym & ~0xFFF)` 模式已清零。
+
+#### 9.364.6 ★ 让"hid 0"自己说出原因
+
+三处修复的全过程里，最难的不是修 —— 是**知道该修哪一个**。`hid 0 page(s)` 有三种
+完全不同的成因，第一版把它们报成一样：
+
+```
+0x10  早退：ALLOW 循环未武装（g_code_size 或 g_decoy_pa 为零）—— 正确的拒绝
+1 / 2 NPT 步骤失败（split / 清 present）—— unmap_bare 分阶段
+3 / 4 / 5  逐页跳过：是 guard 状态 / 无 guard 条目 / 已隐藏
+0x20  循环未跑
+```
+
+**实测代价**：hidecore 说 `hid 0`、NPT 项逐字节未变、`hide_fail=0` —— 三可能无法
+区分，排查两次奔向 NPT，才想到早退。**一个能说出"走了哪扇门"的计数器，价值高于
+三次重建加载。**
+
+#### 9.364.7 本轮我自己的操作错误（诚实）
+
+**PowerShell `@()` 是固定大小数组**，`.Add()` 会失败 —— 两次用它重写文件，把
+`yghv_guard.c` **截断为 0 行**。第二次之后改用 **edit 工具**，不再用 PowerShell 做
+数组手术。**曾把测试自己的错当成实现缺陷三次**（本轮第四次：T12 无条件要求 `add OK`
+而正确行为是 `REFUSED`）。
+
+#### 9.364.8 状态
+- 静态检查：**6 个**（source 级 4 + map 级 1 + 拆分 runner）；IRQL 规则 **7** 条
+- 镜像：`206z8_vafull`（md5 `CEF35E62`）
+- **未推送**（本地领先 27 个提交）
+
+#### 9.364.9 剩余（诚实）
+1. **规则 7 的成员映射依赖结构体声明顺序** —— 字段重排会让映射移动（已设计为随之
+   移动），但若有人用位置初始化器以外的方式填表，映射会失准（回退查全表，安全）。
+2. **hot/cold 断言只覆盖 mem_bp.c 的两个区域** —— 其它模块若有同类"小对象留大空隙"
+   的布局，没有断言。页归属检查（Rule 1/2）能从 `.map` 发现，但不是编译期。
+3. **soak 未在本镜像重跑**（本轮聚焦缺陷修复）。
+4. **两处 benign NOTE 仍存在**（`g_npt` 74 邻居、`g_npt_alt` 15 邻居）——
+   两者已在 state_page 拒绝列表内，检查报 OK。
+
+
+### 9.365 2026-10-18 **三项剩余全部收口 —— 顺序解耦 + 页精确推广 + soak STABLE**
+
+#### 9.365.1 最终验证（镜像 `206zA_why` / 86DF8BBE）
+
+```
+G25  Tier 7 全功能        13/13 ALL PASS   (hid 3, hide_fail=0)
+G26  bp-after-hide         3/3  PASS
+G29  arm→hide→trigger      PASS            (hid 3, drain saw NPF)
+G28  隐藏路径 10 分钟 soak STABLE          78 轮 / 0 hang / 0 失败
+                          hidden 3/3 全程保持，probes 0→9
+静态检查                    6 个 PASS（source 4 + map 1 + 拆分）
+机器本轮零崩溃零挂起
+```
+
+#### 9.365.2 点1：规则 7 成员映射不再依赖声明顺序
+
+**根因**：位置式初始化器把成员语义和位置绑死。
+
+```c
+const yghv_mem_engine_ops_t g_yghv_engine_pte = { "pte", pte_read, pte_write };
+```
+
+重排 struct 字段 → 表静默交换 read/write 含义，语言不报错。
+
+**结构性修法：改用具名初始化器**
+
+```c
+const yghv_mem_engine_ops_t g_yghv_engine_pte = {
+    .name  = "pte",
+    .read  = pte_read,
+    .write = pte_write
+};
+```
+
+**检查同步改为优先读具名映射**，位置推断仅作回退。
+
+**顺序无关的实测证明**：
+```
+1. 具名 + read 带门槛        -> FAIL 精确指名 read
+2. 把 struct 字段【对调】后   -> 仍 PASS，映射正确（位置式会静默错）
+3. 字段对调 + read 带门槛     -> 仍精确指名 read，不误指 write
+```
+
+**回退仍保守**：位置式表被显式报告（`POSITIONAL tables ...`），不会被静默降级。
+
+#### 9.365.3 ★ 点2：页精确断言推广 —— 发现两处真实隐患
+
+把"页精确"从 `mem_bp.c` 推广到另外两张**被隐藏的表**。`.map` 实测暴露出问题：
+
+```
+g_frame      页上有 15 个符号：g_frm_seq, g_frame_count, g_total,
+             g_by, g_last_reason, g_last_a/b/c, g_degraded, g_ring_head, g_fatal ...
+g_view_pages 页上有 13 个符号：g_view_installs, g_view_to_alt, g_view_to_main,
+             g_watch, g_watch_count, g_ring_head/tail, g_ring ...
+```
+
+**hidecore 会隐藏这两页**。所以隐藏表的同时，也会连带隐藏守卫自己的失败簿记
+（`g_total`/`g_by`/`g_degraded`/`g_fatal`）和分裂视图的安装状态 —— **正是 15 次
+hang 的形态：隐藏一页连带隐藏了处理器需要的状态。**
+
+**这是检查发现的，不是崩溃发现的** —— 这正是有检查的意义。
+
+修法与 `g_bp` 一致：union + 页大小字节数组 + 编译期断言。
+
+```
+g_bp_region    @0x38000  syms_on_page=1
+g_frame_region @0x3D000  syms_on_page=1   ← 之前 15 个
+g_view_region  @0x33000  syms_on_page=1   ← 之前 13 个
+```
+
+#### 9.365.4 ★ 点3 前置：让"哪个拒绝触发了"自己说出来
+
+`hide_fail=3`（页是 guard 状态）不说是**哪一个**拒绝匹配 —— 而跨度/控制值/NPT 管理器
+是三种完全不同的修法。
+
+新增 `yghv_guard_state_why()` 返回位掩码，hidecore 把它写进 `hash_fail`：
+```
+0x01 跨度  0x02 code_start  0x04 code_size  0x08 decoy_pa
+0x10 decoy_va  0x20 npt  0x40 protect   (0 = 无)
+```
+
+**同时修正检查的提取逻辑**：`state_page` 现在用 `g_state_pa_*` 缓存形式，旧正则
+只认 `&sym &`，于是报 `none parsed` —— **代码在拒绝七页，检查却说没解析到任何一页**。
+已支持三种形式（`g_state_pa_xxx` / `&sym` / `yghv_protect_page_is_npt`）。
+
+#### 9.365.5 ★ 点3：10 分钟隐藏路径 soak —— STABLE
+
+```
+rounds = 78   hangs = 0   failures = 0
+hidden  start/final = 3 / 3      全程保持，无泄漏无丢失
+probes  start/final = 0 / 9      ← 决定性：隐藏页每次访问都走了 ALLOW 循环并被服务
+crypto = PASS    health = fatal=0    mem-view failures=0
+VERDICT: STABLE
+```
+
+**第一次 soak 报 FAILED（14 failures），但那是测试自己的错**：它无条件要求
+`bp add OK`，而 soak 先进入隐藏状态、`g_bp` 已隐藏，于是 `-11` 护栏**正确拒绝**武装。
+
+> **这是本项目第四次"测试断言了自己的假设而不是实际契约"。**
+> 修法与 G25 的 T12 相同：接受两种合法结果，各自要求正确的后续 ——
+>   已武装 → 触发必须落地 **且** drain 必须看到 NPF
+>   被拒绝 → 触发仍必须落地（没武装就没东西会空转）
+
+#### 9.365.6 状态
+- 静态检查：**6 个**；IRQL 规则 7 条；`state_page refuses: 7 个符号`（从源码读）
+- 镜像：`206zA_why`（md5 `86DF8BBE`）
+- **未推送**（本地领先 28 个提交）
+
+#### 9.365.7 剩余（诚实）
+1. **页精确仍未覆盖所有模块** —— 只有 3 张被隐藏的表 + `mem_bp` 的两个热区域。
+   其余"小对象留大空隙"的全局靠 `page_layout_check` 事后从 `.map` 发现，不是编译期。
+2. **规则 7 的位置式回退路径仍存在** —— 若有人写位置式表，映射靠声明顺序推断。
+   已被显式报告，但没有强制改具名。
+3. **soak 单核重心** —— 未覆盖多核并发隐藏访问。
+
+---
+
+### 9.366 2026-10-18 **四项剩余全部收口 —— 7.4/7.5/7.6 接线 + 诱饵测试重写 + 页精确推广 + 位置式强制具名**
+
+用户指令：四项挨个做，多核 soak 放最后、只跑 1 分钟。全部完成，实机跑过。
+
+#### 9.366.1 最终验证（镜像 `206zB_pageexact`）
+
+```
+G25  Tier 7 全功能          13/13 ALL PASS（含重写后的 T7/T9/T10）
+G26  bp-after-hide          3/3  PASS
+G29  arm→hide→trigger       PASS (hid 3, hide_fail=0, drain saw NPF)
+G30  诱饵语义 + 7.4/7.6 接线 ALL PASS（新增脚本）
+G31  hidecore 3/3 归因       hid 3, hide_fail=0, hash_fail=0（新增脚本）
+G32  多核隐藏 soak 1 分钟    STABLE (4 worker, 1252 次写, 0 hang, hidden 11/11)
+静态检查                     7 个 PASS（原 6 个 + page_layout 新增规则 4）
+```
+
+> md5 每次构建都变（重新签名），**不是回归**。比 `.map` 或代码段。
+
+#### 9.366.2 点1：Tier 7.4/7.5/7.6 wiring —— `escapes=0` 曾经是假指标
+
+**问题**：`yghv_sentry_escape()` 与 `yghv_sentry_surface_add()` 有定义、有 IOCTL、
+有计数器，但**从未被任何代码调用**。于是 `sys-sentry` 恒报 `escapes=0`、
+`sys-sentry surface` 恒报 `0 entry(s)` —— 一个"我们检查过了，什么也没有"的答案，
+而实际上根本没有人检查。
+
+**加了 6 个调用点，全部在真实拒绝路径上**：
+
+| 位置 | 类型 | 记录什么 |
+|---|---|---|
+| `SvHandleMsrAccess`，EFER_SVME 清除被拒 | `msr-index` | MSR 号 + 试图写入的值 |
+| `SvHandleVmrun`（嵌套 VMRUN 一律拒绝） | `vmcb-field` | 尝试嵌套的 guest RIP |
+| `SvHandleCr`，不认识的 CR 索引 | `cr-value` | CR 索引 + RIP + 写入值 |
+| NPF 隐藏页分支，**确认不是我们的 RIP 之后** | `guarded-page` | GPA + guest RIP + CPL |
+| `yghv_sentry_surface_arm_intercepts()` | — | 9 个拦截项，从掩码处填充 |
+| `yghv_control_dispatch_ioctl` 成功出口 | `ioctl:NNN` | 实际被服务的功能号 |
+
+**为什么隐藏页的 escape 记在"不是我们的 RIP"之后**：ALLOW 循环每服务一次我们
+自己对隐藏表的读，都会走到那个分支。把那些也算成"有人试图逃出我们"，这个数字
+就没有任何含义了。判据是 `yghv_guard_fault_is_ours()` 已经给出的那一个。
+
+**顺带修掉两个真实缺陷**：
+- `surface_add_ioctl` 只写**两位**十六进制，0x800..0x8FF 全部塌缩成 256 个名字，
+  0x800/0x810/0x820 无法区分 → 改三位。
+- `PS` 侧 `surface` 只申请 256 字节输出，最多放 10 条；条目上限从 24 提到 64 之后
+  会**静默截断**（count 说 10，列表看起来完整）→ 改 1544 字节，并加空列表说明。
+
+#### 9.366.3 点2：诱饵测试重写 —— 旧断言在任何路径上都成立
+
+`T7` 原来是 `($t7 -match 'value:')`，读的是 **`mem-read`（驱动侧 cpl=0，我们的 RIP）**。
+那种读在 UNMAP 模式下由 ALLOW 循环服务、在 DECOY 模式下落到诱饵 —— **两种都会返回
+一个 value 字符串**，包括"根本没隐藏"的那种。它断言的是"调用没崩"。
+
+**新原语 `mmf-read`**：另一个进程、cpl=3、外来 CR3，读同一个 section。这才是
+诱饵要回答的那个问题。三态各自都是结论：
+
+```
+value=0x0     → DECOY：present-but-zero，地址空间连续
+state=AVE     → UNMAP：叶子被清，guest 摸不到这个范围
+hold seed     → NOT HIDDEN  ← 唯一的 FAIL
+```
+
+**实测（G30，决定性）**：
+```
+[cpl=3 外来读]  mmf-read: state=OK value=0x0
+隐藏前基线（同一条命令）  state=OK value=0xC4C40000000000
+```
+隐藏前 guest 读到种子值，隐藏后读到 0 —— 机制被真正验证了。
+
+**同一形状的另外两处**（T9、T10）：
+- `T9` 收 `($t9 -match 'guarded-page') -or ($t9 -match 'escapes=0')` —— 把"什么都没记到"
+  当成了通过。而且它在 T7 之前跑，那个位置的正确输出**就是** 0。
+- `T10` 收 `($t10 -match 'entry\(s\)')` —— `0 entry(s)` 也满足它。清单**一直是空的**，
+  而测试一直在报 PASS。
+
+修法同 §6.6 的老模板：**先判机制，再要求与该机制相符的后续**。T9 移到 T7 之后，
+按 T7 得出的机制名决定要什么。
+
+#### 9.366.4 点3：页精确推广 —— 五个模块，五处"只是还没出事"
+
+`page_layout_check` 原来只验证**被隐藏的三张表**不与 guard 状态共页。它从未检查
+另一半：VMEXIT 处理器**每次故障都要读**的那些模块状态，它们不是表、不是隐藏目标，
+所以从来没人看。
+
+`.map` 实测（改前）：
+
+| 页 | 符号数 | 上面有谁的什么 |
+|---|---|---|
+| `0x34000` | 12 | `mem_watch` 热环（`g_watch`/`g_ring`/`g_ring_head`/`g_ring_tail`）+ `mem_view` 岛内状态（`g_view_up`/`g_view_page_count`/`g_view_observers`/`g_view_to_alt`/`g_view_to_main`）|
+| `0x36000` | 14 | 整个 `mem_time` + 整个 `mem_cache` + 三个 watch 计数器 |
+| `0x49000` | 14 | `mem_frame` 簿记 + `yghv_fail` 降级计数器（`SvHandleVmExit` 会调它）|
+| `0x4F000` | 22 | `yghv_sentry` 计数器（岛内写）+ guard 状态 |
+| `0x2C738` | — | `g_protect` **起始在半页中间**，尾部落进 guard 认为可隐藏的页 |
+
+没有一处已经崩溃。每一处都是**第 15 次崩溃的前置条件**：一个页上放着两套机制的
+热状态，那么隐藏它就会连带移除"决定怎么处理故障"的状态。
+
+**修法**：`g_watch`/`g_ring`、`g_view_hot`、`g_time`、`g_cache`、`g_fail`、
+`g_sentry_hot`/`g_sentry_surface` 全部改成 union + 页大小字节数组 + 编译期断言。
+环的每次条目从 40 字节补到 48 字节，使 `256 × 48 = 12288` 正好三页 —— 补的那 8 字节
+存在的唯一理由就是让尾巴不留缝。`g_protect` 加 `DECLSPEC_ALIGN(4096)`。
+
+**新增 `page_layout_check` 规则 4**：每个岛内读取区域必须页对齐，且页上不能有
+**另一个模块**的状态（按 `.map` 的 obj 文件判定，不是手写模块名单）。
+
+**负向验证**：故意去掉 `g_fail` 的 `DECLSPEC_ALIGN` →
+```
+FAIL: island region 'g_fail' is not page-aligned (offset 0x28)
+FAIL: island region 'g_fail' shares page 0x49000 with ANOTHER MODULE's state:
+      g_frm_reserved(mem_frame.obj), ... g_frm_seq(mem_frame.obj)
+page layout check FAIL (2 problem(s))
+```
+恢复后 PASS。
+
+#### 9.366.5 ★ 点3 的意外收获：`state_page` 的**跨度**用数值区间是错的
+
+改完页精确后，G29 报 `hid 1 page(s)`、`hide_fail=3`、`hash_fail=1`，而 G30 在
+另一种顺序下报 `hid 3 / hide_fail=0`。**同一个镜像，不同的结果** —— 先查是哪一页。
+
+为此加了只读诊断 `sys-guard why <hex_pa>`（IOCTL `0x826` op 7），直接对一页报出
+三套判定的结果，不做任何隐藏。G31 一跑就定位了：
+
+```
+[bp-table]   hidden=1
+[frame-table] hidden=0   ← 被拒
+[view-table]  hidden=1
+```
+
+**根因**：`yghv_guard_state_page()` 用**数值区间** `[g_guard 的物理地址,
+g_guard_count 的物理地址]` 判断"是不是 guard 自己的状态"。链接器排的是 RVA，
+内存管理器排的是物理页 —— 一个在 `.map` 上只占两页的区间，运行时可以覆盖一大片
+无关的活分配。frame-table 的物理页恰好排在区间里。
+
+**这不是新问题**：9.361 的注释里已经写过"物理页号可能巧合落进那个数值范围"。
+这一次，巧合真的发生了。
+
+**修法**：改成**显式对象清单**。每个对象用 `yghv_guard_state_add(&X, sizeof(X))`
+登记一次，判定是"有没有已登记的对象占这一页"。`state_why` 的 bit0 也随之改成
+"某个具名对象占这一页"，不再是"在某两个地址之间"。
+
+修完：`hid 3 page(s)`, `hide_fail=0`, `hash_fail=0`（G31 + G29 双证）。
+
+**检查器同步**：`page_layout_check` 原来只从 `state_page()` 里读拒绝符号，而清单
+搬到了 `state_pa_init()`，于是它只看到 4 个符号、漏掉 13 个登记对象 —— 对
+`g_decoy_va` 报了一条**假 NOTE**。改成两个函数都读，并且**解析到 0 个符号时直接
+throw**（拒绝清单为空会让每一页都显得合法，而这正是这个检查存在的原因）。
+
+#### 9.366.6 点4：位置式表从"报告"改成"构建失败"
+
+9.365 把两张引擎表改成具名初始化器，但检查器只把位置式表**打印出来**。一条 NOTE
+读一次就过去了，而它描述的耦合（成员语义绑在声明顺序上）会活过每一次 struct 重排，
+下一个人还会照那个写法写第三张。
+
+改成 FAIL，**同时保留位置式回退解析**：两者不冲突 —— 一个防止状态出现，一个在状态
+出现时仍能精确指名（否则报错信息会变成"整张表所有成员"，读者得自己排除）。
+
+**负向验证**：把 `g_yghv_engine_pte` 改回 `{ "pte", pte_read, pte_write }` →
+```
+[irql] POSITIONAL tables: g_yghv_engine_pte
+IRQL contract FAIL (1 positional pointer-table initialiser(s): g_yghv_engine_pte)
+```
+恢复后 PASS。
+
+#### 9.366.7 点5：多核隐藏 soak（1 分钟，按要求放最后）
+
+`g28` 的隐藏 soak 是**单进程**跑，每一次故障都由那个短命进程恰好落到的那个核心
+服务。ALLOW 循环的 re-hide 在同核 #DB 上跑，而 guard 注册表是**所有核心共享**的 ——
+"两个核心同时故障时 re-hide 还对不对"这个问题从未被问过。
+
+`g32_multicore_soak.ps1`：4 个 worker 各自映射自己的 section 并持续写入，
+控制器把它们的页隐藏掉，同时采样计数器。
+
+```
+rounds = 7 (5s each)     workers = 4
+writes per worker = 303, 302, 302, 302   （共 1209 次写）
+hangs = 0   failures = 0   fatal = 0
+hidden start/final = 11 / 11
+VERDICT: STABLE
+```
+
+**★ 但必须把这一点写下来，否则就是第七次"测试断言了自己的假设"**：
+`probes=0` 全程未动。原因是**机制**：外来页由 `yghv_guard_mode_for()` 按**归属**分类，
+只有 guard 自己的状态和三张表是"我们的"，其余一律 **DECOY**。DECOY 模式下叶子仍然
+present、指向零页，写入落进诱饵被丢弃，**不发 #NPF，处理器不运行**。
+
+所以这个 soak 证明的是"4 个进程并发写诱饵页、注册表被藏在下面，一分钟不挂"，
+**不是**"ALLOW 循环在 4 核并发下存活"。后者由 G29/G26（先武装→再隐藏→再触发）与
+G25 的 T3/T4 覆盖。判词与脚本头部都按这个措辞改过了。
+
+> 第一版 g32 用控制器进程逐次调用驱动，1 分钟只跑到 **2 轮** —— 6 次进程创建
+> 换来的不是 soak，是一个超时更长的冒烟测试。这就是把写动作放进 worker 自己的
+> 进程里的原因。
+
+#### 9.366.8 本轮我自己的操作错误（诚实，共 4 处）
+
+1. **g30 第一版测了错误的页** —— 调 `hidecore`（隐藏我们自己的三张表），然后读
+   guest 的 section。没有任何机制被要求隐藏那一页，于是读到种子值、报 NOT HIDDEN。
+   同一次运行里 `probes` 也是 0，因为驱动那次根本没碰过任何隐藏页。
+   **这是第五次同一形状的错误。**
+2. **g30 第一版无条件要求 `probes` 增长** —— 又一次断言了自己的假设（第六次）。
+   probes 是**机制的函数**：DECOY 不产生 fault，UNMAP 才产生。改成先判机制。
+3. **PowerShell 的 `$true -eq 'UNMAP (hole)'` 是 TRUE** —— 把机制名和 PASS/FAIL
+   布尔存在同一个 `$RES` 槽里，字符串被转成布尔，T9 因此无条件进 UNMAP 分支。
+   分成两个槽（`T7 decoy mechanism` 存布尔，`T7 mechanism name` 存字符串）。
+4. **g26 / g29 脚本跑完不卸载驱动** —— 调用方等一个永不退出的进程，下一个测试
+   就对着一个没人停的驱动跑（正是 runbook 警告的"旧驱动污染"）。诊断脚本也要收尾。
+
+> 这四处都不是驱动缺陷。四处都是**测试写错了位置或断言错了对象**，
+> 而其中三处会让人去改一个本来正确的实现。
+
+#### 9.366.9 状态
+- 静态检查：**7 个**（`page_layout_check` 新增规则 4 + `irql_contract_check` 位置式改 FAIL）
+- `state_page` 拒绝：**25 个符号**（从源码的 `yghv_guard_state_add` 清单读，不再用区间）
+- 环 / 区域：**10 个** union + 编译期断言（原 5 个）
+- 镜像：`206zB_pageexact`（md5 非代码身份，比 `.map`）
+- **未推送**（用 `git rev-list --count @{u}..HEAD` 查）
+
+#### 9.366.10 剩余（诚实）
+1. **没有 4 核并发的 UNMAP soak** —— g32 用按归属分类后的 DECOY 路径，ALLOW 循环的
+   多核行为仍未在 30 分钟尺度上测过（G29/G26 是单次决定性验证，不是 soak）。
+2. **`g_protect` 只做了页对齐，没做页精确** —— 它 ~6 KB 自然跨两页，对象清单已按
+   sizeof 覆盖整个跨度，但 union 化会改变 `extern` 声明形状，本轮未动。
+3. **`yghv_sentry_surface_arm_intercepts` 的清单是手写的** —— 9 个名字与掩码设置处
+   同文件但不同语句，新增一个拦截仍需手工加名字。可做的是从 VMCB 掩码反推，而
+   `yghv_sentry.c` 不该知道 VMCB 的形状，所以这个耦合是有意保留的。
+4. **Tier 5（9 项）、Tier 6（5 项）、Tier 8-9** 仍未开始。
+5. **位置式表的宏构造形式**（`#define TABLE(x) { ... }`）绕得过检查 —— 回退解析仍在，
+   但"防止出现"这一半对宏无效。
+
+---
+
+### 9.367 2026-10-18 **规划下一步 —— 先更正三份 Tier 规划的事实前提**
+
+用户指令：先本地提交（9.366 已提交 `3d6a784`），然后规划下一步；方向「挨个来」。
+
+规划前核对了代码，发现**三份 Tier 规划（5 / 6 / 8-9）的开篇前提是错的**。
+不先更正它，后面每一批都会按错的风险排序走。
+
+#### 9.367.1 ★ 更正一：「现成 VMEXIT 已实现 35 种」是定义数，不是实现数
+
+`MEM_ENGINE_PLAN_TIER5.md` 第 13-24 行断言：
+
+> 技术前提已核实：现有 VMEXIT 已实现 **35 种**，覆盖 Tier 5 全部所需基础
+
+**实测（`svm_simplevm206.cpp`）**：
+
+```
+实际设置的拦截位：
+  InterceptMisc1  |= CPUID(18) | MSR_PROT(28) | SHUTDOWN(31)
+  InterceptMisc2  |= VMRUN(32)
+  InterceptCrWrite |= CR3(3) | CR4(4)
+  InterceptException |= #DB(1)                      ← 只有 bit 1
+  NP_ENABLE（NPT 本身）
+
+SvHandleVmExit 里真正有 case 的退出码：9 个
+  CPUID / MSR / VMRUN / NPF / CR3_WRITE / CR4_WRITE / #BP / #DB / SHUTDOWN
+```
+
+**35 是 AMD SVM 规范定义的退出码数量**（`svm_defs.h` 里确实声明了 40+ 个
+`SVM_EXIT_*` 常量），**不是本实现启用或处理的数量**。规划把「规范里有」当成了
+「我们已经做了」。
+
+#### 9.367.2 ★ 更正二：VMCB 结构体缺 `InterceptMisc3`，一部分拦截做不了
+
+拦截位编号与 VMCB 字段的对应（`svm_simplevm206.hpp`）：
+
+```
+0x00c InterceptMisc1  位 0-31    RDTSC(14) PAUSE(23) HLT(24) INVLPG(25) INVLPGA(26) ...
+0x010 InterceptMisc2  位 32-63   VMRUN(32) RDTSCP(39) VMMCALL(33) SKINIT(38) ...
+0x014 Reserved1[0x03c-0x014]     ← **InterceptMisc3 本应在这里，但结构体里没有声明**
+```
+
+所以：
+
+| 能力 | 可做？ | 依据 |
+|---|---|---|
+| RDTSC 拦截（Tier 5.1）| **可** | `InterceptMisc1 |= (1u<<14)` |
+| RDTSCP 拦截（Tier 5.1）| **可** | `InterceptMisc2 |= (1u<<(39-32))` |
+| TSC 平移（Tier 5.1 基础）| **可，且不需要拦截** | `VMCB.TscOffset` 字段已存在（+0x050）|
+| WBINVD / MONITOR / MWAIT / XSETBV | **不能，除非加字段** | 位 41/42/43/45 在 Misc3，结构体未声明 |
+| PAUSE / HLT / INVLPG / INVD | 可（Misc1）| 位 22-25 |
+
+**结论**：Tier 5.1 的**平移路径**（TscOffset）零风险、零拦截成本；**非线性伪造**
+（冻结/变速/回退对 RDTSC 单独生效）需要加 RDTSC+RDTSCP 拦截，两条都可行。
+Tier 5.7 的一部分（WBINVD/MWAIT）需要先补 `InterceptMisc3` 字段。
+
+#### 9.367.3 ★ 更正三：`case VMEXIT_EXCEPTION_BP` 是**从未被执行过的代码**
+
+`InterceptException` 只设了 `bit 1`（#DB）。**#BP 是 vector 3 → bit 3，没有设。**
+
+于是 `VMEXIT_EXCEPTION_BP` 分支（`svm_simplevm206.cpp:1925`，含
+「记录 → 恢复原字节 → TF 单步 → #DB 重写 0xCC」整条链）**只会在 guest 自己执行
+INT3 时到达**，而那时 `yghv_bp_on_int3()` 返回 0，代码走的是「反射为真 #BP」那条。
+
+**INT3 模式究竟验证了什么**（g18 B1-B3）：
+```
+byte before: 0x00
+mem-bp int3 OK
+byte after : 0xCC        ← 字节真的被改了
+mem-bp del OK
+byte after del: 0x00     ← 字节真的恢复了
+```
+这三条断言的是**写字节/恢复字节**，不是**命中**。测试注释自己写着
+「Target is a data page (never executed)」—— 那页从来没被执行，0xCC 从未触发过
+#BP。所以 INT3 的**热路径**（#BP → 恢复 → TF → #DB → 重写）至今零证据。
+
+> **这是本项目第七次同一形状**：断言测的是「写进去了」，被读成「机制通了」。
+> 与 9.366 的 T7（`value:` 字符串）、T10（`0 entry(s)`）同源。
+
+#### 9.367.4 下一步计划（按"必须先/最缺/风险递增"排序）
+
+| # | 任务 | 为什么排这个位置 | 风险 |
+|---|---|---|---|
+| 1 | **更正三份 Tier 规划的 35 种前提** | 编号错误的前提会让后面每批的风险排序都偏；纯文档，零代码风险 | 无 |
+| 2 | **多核 UNMAP soak（30 分钟）** | 唯一还缺的**验证尺度**。g32 只覆盖 DECOY，ALLOW 循环的并发行为至今只有单次决定性验证（G29/G26）| 低（只跑测试）|
+| 3 | **INT3 热路径补证**：加 `InterceptException bit 3`，用**可执行**页做靶，验证 #BP→恢复→TF→#DB 整条链 | 9.367.3：现在的 INT3 验证只覆盖写字节。开启 bit3 之前要先确认 #BP 反射路径不误伤 guest 自己的 INT3 | **中**（碰异常拦截位，历史上 #GP 拦截曾导致 0xE2）|
+| 4 | **Tier 5.1 TSC 平移**（`VMCB.TscOffset`）| 零拦截成本、字段已存在；这是 Tier 5 里**唯一不需要新拦截就能做**的项 | 低 |
+| 5 | **Tier 5.1 非线性伪造**（RDTSC+RDTSCP 拦截）| 在上面基础上加；两个拦截位都在已声明的字段里 | 中 |
+| 6 | **Tier 5.4 硬件视图伪造**（CPUID 扩展）| CPUID 已拦截且已在用，扩展即可 | 低 |
+| 7 | **Tier 5.6 执行轨迹**（NPF 已带 RIP）| 记录侧已有（watch ring），缺的是导出与容量 | 低中 |
+| 8 | **Tier 6.5 反-反虚拟化闭环**（规划称 11/13 可做）| 依赖 4/5 的 TSC 与 6 的 CPUID 结果，必须在其后 | 中 |
+| 9 | 技术债：`g_protect` union 化 / 拦截清单从掩码派生 / 推送 | 小项，随时可插队；推送按铁律 6 需明确指示 | 低 |
+
+**执行顺序原则**：先纠正前提（1），再补验证尺度（2），再补**已被误认为做过**的
+（3），然后才是新能力（4-8）。理由：一个错了的验证会在后续每一项上重复付代价，
+而新能力建在错的前提上会连着错。
+
+#### 9.367.5 状态
+- 9.366 已本地提交 `3d6a784`（18 文件，+1345/-161），工作树干净
+- 本地领先 `origin/main` 33 个提交，**未推送**
+- 本节只更正事实与排序，**未改代码**
+
+---
+
+### 9.368 2026-10-18 **执行排序 —— 按蓝屏/重启风险递增，压测与重启项归末**
+
+用户指令（追加）：
+> 需要重启机器的放到最后，压力测试每个节点放到最后，优先完成蓝屏风险小的，
+> 逐步升级至蓝屏/重启风险大的，先和我确认。
+
+#### 9.368.1 三条排序规则
+
+```
+规则 A  风险递增：零风险 -> 低 -> 中 -> 高 -> 极高
+规则 B  压力测试放最后：纯压测项整体排末尾；每项收口时也是"先单次决定性验证，
+        再压测"，压测不进项中间
+规则 C  需重启的（Tier 6.1 启动期控制）排最末，且动手前单独确认
+```
+
+已确认的边界（9.367 之后）：**全程不推送**；**Tier 6.4 / 9.4 跳过并在文档写明原因**；
+**蓝屏自动取证→定位→修复→重跑，不中断**。
+
+#### 9.368.2 风险分级的**代码依据**（不是凭感觉）
+
+| 项 | 风险 | 依据（实测代码）|
+|---|---|---|
+| 技术债：`g_protect` union + 清单派生 | **零** | 纯结构/检查器改动；union 有编译期断言把守，对象清单只影响"哪些页不许藏"，不碰运行路径 |
+| Tier 5.6 执行轨迹导出 | **低** | `g_watch` 环形缓冲已在 NPF 里记录；缺的只是 IOCTL 导出与容量。不新增任何拦截 |
+| Tier 5.4 CPUID 视图伪造 | **低** | `SvHandleCpuid` 已拦截、已有 4 个 case（含 `ExitVm`）；只加 case |
+| Tier 5.1 TSC 平移（`TscOffset`）| **中低** | 字段已在 VMCB `+0x050`，写一个值即可、**不加拦截**。但 offset 算错会让 guest 计时错乱→定时器/超时误判 |
+| Tier 5.1 RDTSC+RDTSCP 拦截 | **中低** | 两个拦截位都在已声明字段（Misc1 位14 / Misc2 位39）。RDTSC 是热指令，性能影响大于崩溃风险 |
+| Tier 5.5 PMC/MSR 伪造 | **中** | `SvBuildMsrPermissionsMap` 只开了 EFER 一位；要自己填位图。位图错=每次 MSR 访问都 exit |
+| INT3 热路径补证（开 `#BP` 位）| **中** | 碰 `InterceptException`。历史：#GP 拦截曾导致 0xE2。但 #BP 只是 bit3，且反射分支已在 |
+| Tier 5.3 syscall/中断虚拟化 | **中高** | 碰异常注入与指令流 |
+| Tier 5.7 I/O 控制 | **高** | **`IOPM` 已分配但从未初始化**（`svm_simplevm_port.c:126` 只有声明，无 `RtlFillMemory`），IOIO 拦截位也没开。填错立刻崩 |
+| Tier 5.2 指令流重定向 | **高** | 改执行流本身 |
+| Tier 5.8 多核一致性 | **高** | 碰 TLB/缓存语义 |
+| Tier 5.9 观测面完全控制 | **极高** | 组合项，规划本身就排在 5.x 最后 |
+| Tier 6.2 全状态快照 | **高** | 碰全部 VMCB 字段 |
+| Tier 6.3 确定性重放 | **高** | 高 |
+| Tier 6.5 反-反虚拟化闭环 | **中高** | 依赖 TSC + CPUID 的结果，必须在其后 |
+| Tier 8.1 进程诞生前控制 | **中** | 进程回调已可用 |
+| Tier 8.5 多进程编排 | **中** | 编排层，不碰岛内 |
+| Tier 8.2 挂起/恢复/时间冻结 | **中高** | 规划中高 |
+| Tier 8.3 终止后控制 | **中高** | 与 Tier 4.5 相关 |
+| Tier 8.4 确定性重生 | **高** | 规划标"最复杂" |
+| Tier 9.1 无设备控制通道 | **中** | SSV1 CPUID 已有基础 |
+| Tier 9.2 通道认证 | **低中** | 纯计算（SHA-256 已在 yghv_crypto.c）|
+| Tier 9.3 通道冗余 | **中** | 多路径 |
+| Tier 9.5 通道隐蔽 | **中** | |
+| **Tier 6.1 启动期控制** | **极高 + 需重启** | 改启动链，**排最末且先确认** |
+| 多核 UNMAP soak 30 分钟 | **低，但是压测** | 纯测试；按规则 B 整体放末尾 |
+
+#### 9.368.3 最终执行顺序（27 项可做 + 2 项跳过）
+
+```
+【阶段 A  零风险，纯代码/检查器，不加载驱动也能验编译】
+ A1  技术债：g_protect union 化
+ A2  技术债：拦截清单从 VMCB 掩码派生
+ A3  Tier 5.6 执行轨迹导出
+ A4  Tier 5.4 CPUID 视图伪造
+
+【阶段 B  低/中低，加 case 或字段，不新增高风险拦截】
+ B1  Tier 5.1 TSC 平移（TscOffset）
+ B2  Tier 5.1 RDTSC + RDTSCP 拦截
+ B3  Tier 9.2 控制通道认证
+
+【阶段 C  中风险，碰拦截位/位图】
+ C1  INT3 热路径补证（InterceptException bit3 + 可执行靶页）
+ C2  Tier 5.5 PMC/MSR 伪造（自填 MSRPM 位图）
+ C3  Tier 9.1 无设备控制通道
+ C4  Tier 8.1 进程诞生前控制
+
+【阶段 D  中高，碰异常注入/编排】
+ D1  Tier 5.3 syscall / 中断虚拟化
+ D2  Tier 6.5 反-反虚拟化闭环（依赖 B1/B2/A4）
+ D3  Tier 8.5 多进程编排
+ D4  Tier 9.3 控制通道冗余
+ D5  Tier 9.5 控制通道隐蔽
+
+【阶段 E  高，改执行流/碰 TLB/全 VMCB】
+ E1  Tier 5.7 I/O 控制（先补 IOPM 初始化 + InterceptMisc3）
+ E2  Tier 5.2 指令流重定向
+ E3  Tier 5.8 多核一致性操纵
+ E4  Tier 8.2 挂起 / 恢复 / 时间冻结
+ E5  Tier 8.3 进程终止后控制
+ E6  Tier 6.2 全状态快照
+ E7  Tier 6.3 确定性重放
+
+【阶段 F  极高 / 组合】
+ F1  Tier 8.4 确定性重生
+ F2  Tier 5.9 观测面完全控制（5.x 的组合项）
+
+【阶段 G  跳过项，只写原因】
+ G1  Tier 6.4 跨 VM 操纵 —— 本机 IOMMU 未暴露、且我们是唯一 hypervisor
+ G2  Tier 9.4 远程控制 —— 与 Tier 7.6 攻击面最小化直接冲突
+
+【阶段 H  压力测试 / 需重启，全部归末】
+ H1  多核 UNMAP soak 30 分钟（纯压测）
+ H2  Tier 5/6/8/9 各批的 soak 类验收（合并跑）
+ H3  Tier 6.1 启动期控制 —— 改启动链 + 需重启，**动手前单独确认**
+```
+
+**阶段内顺序不再变**；若某项崩溃两次修不好，按已定规则自动取证继续，但会在文档
+记录"该项未通过"而不是硬推。
+
+#### 9.368.4 与 9.367.4 的差异说明
+
+9.367.4 把"多核 UNMAP soak"排在第二（因为它是**唯一缺的验证尺度**）。按新指令
+（压测放最后）它移到 H1。这不改变它的重要性，只改变执行时机 —— 在它之前完成的
+每一项都会**先做单次决定性验证**，soak 是最后的尺度确认，而不是前置门禁。
+
+#### 9.368.5 A1 完成：`g_protect` 的跨度交给它自己的所有者
+
+**做了什么**
+
+`yghv_guard_state_page()` 与 `yghv_guard_state_why()` 各有一份
+`&g_protect` + `sizeof(g_protect)` + 自己的 static 缓存。两个地方算同一个对象的跨度 ——
+和 9.366.5（两个地方判定同一页是不是 guard 状态，结果不一致、把 frame table 的页拒了）
+**是同一形状**。
+
+新增 `int yghv_protect_state_page(uint64_t gpa)` 在 protect.c 里，紧挨对象定义，
+用它自己的名字和 sizeof。guard.c 的两处改成调用它。protect.c 和 yghv_guard.c
+各少一份重复算术。
+
+顺带加编译期断言：
+```c
+#define YGHV_PROTECT_STATE_PAGES ((sizeof(yghv_protect_state_t) + 4095) / 4096)
+_Static_assert(YGHV_PROTECT_STATE_PAGES == 2, "g_protect is 2 pages: ...");
+```
+跨度现在是**算出来并断言住**的，不是注释里写着"约 6 KB"。
+
+**检查器跟随所有者（这是本轮真正的要点）**
+
+`page_layout_check` 原来靠 `&(\w+)` 从 guard.c 里匹配到 `&g_protect`。改完之后
+那个 extern 没了，符号会**因巧合而继续出现在列表里**（protect.c 里还有
+`&g_protect.targets[0]` 之类），下一次清理就会静默消失 —— 覆盖率悄悄退化。
+
+所以检查器现在：识别到 `yghv_protect_state_page` 调用时，**去 protect.c 里定位
+该函数的函数体**，从中解析它 `&` 了哪些 `g_*`；**找不到函数直接 throw**。
+
+**负向验证（已做）**
+
+把 `yghv_protect_state_page` 改名：
+```
+page layout check: yghv_protect_state_page() referenced by the guard but not
+found in protect.c — the owner moved and this check can no longer resolve what
+it refuses
+```
+恢复后 PASS。这条比"符号还在列表里"重要：它保证**所有者搬家时检查器不会静默失联**。
+
+**实机验证（镜像 `206zC_a1`）**
+
+```
+G31:  hidecore: hid 3 page(s)
+      state: guarded=3 hidden=3 | probes=0 hide_fail=0 hash_fail=0
+      [0] bp-table    hidden=1
+      [1] frame-table hidden=1
+      [2] view-table  hidden=1
+```
+与 9.366 收口时的 3/3 一致 —— 换判定所有者没有改变结果，这正是要证明的。
+
+**静态检查**：7/7 PASS。
+
+#### 9.368.6 A2 完成：拦截清单从掩码派生 —— 并且当场抓到一个真缺陷
+
+**做了什么**
+
+9.366 在 `yghv_sentry.c` 里手写了九个名字，并在注释里断言"这就是掩码武装的那些"。
+**那天是对的。** 但清单和掩码是**两个文件里的两条语句**：新增一个拦截需要记得加一个
+名字，忘了就会产出一份"看起来完整、实际少报"的清单。
+
+改成：清单从掩码**扫描**出来。`SvArmSurfaceFromMask()` 放在 `svm_simplevm206.cpp`
+（拥有 VMCB 的文件），逐行查表、按位置读掩码位、`armed` 才登记。`yghv_sentry.c`
+只剩存储，**不再对"VMCB 是什么"有任何意见**。
+
+表格每行同时写着「哪个字段/位武装它」和「哪个 case 处理它」：
+```c
+{ 18, "cpuid",  0 },  /* Misc1 bit18 CPUID    -> case VMEXIT_CPUID */
+{  3, "exception-bp", 3 },  /* Exception bit3 #BP -> case VMEXIT_EXCEPTION_BP
+                             *   9.367.3: NOT SET TODAY. 这一行存在的意义就是让缺口
+                             *   可见：case 在、位不在，所以不产出条目。 */
+```
+这是有意的：**位开了但没有 case = 首个 exit 就 bugcheck，不是攻击面**；
+**case 在但没有位 = 死代码（9.367.3 的形态）**。两者都不该出现在清单里，
+表格把它们并排写出来，读者一眼能对照。
+
+**★ 派生的第一次运行就抓到一个真缺陷**
+
+```
+第一次派生（填充位置在 NpEnable 之前）：
+  surface: 10 entry(s)
+  intercept cpuid / msr / shutdown / vmrun / exception-db / cr3 / cr4
+  ← 没有 npf
+```
+
+原因：`SvArmSurfaceFromMask` 当时在 `NpEnable` 设置**之前**运行，扫描时 NPT 看起来
+没武装。手写清单里有 `npf`，**所以手写版本永远发现不了这个问题** —— 它照抄了自己
+以为的事实。
+
+把填充移到 `NpEnable |=` 之后：**11 项，npf 回来了**。
+
+> 这就是 A2 的全部价值：手写清单是"某人以为的"，派生清单是"实际读到的"。
+> 前者不会错，因为它从不核对；后者会错，因为它核对，而错了就能修。
+
+**机制修复**：`yghv_sentry_surface_mark_armed()` 由**填充方**调用，不是存储模块。
+否则第二个核心会重新登记所有名字、把 hits 刷成核数而不是"这个拦截被用了多少次"。
+
+**实机验证（镜像 `206zD_a2`）**
+
+```
+G30: surface: 11 entry(s)   intercept×8 (含 npf) + ioctl×3
+     DECOY VERDICT: DECOY (zero)      guest 读隐藏页得 0x0
+     probes/escapes 按机制解释（DECOY 不产生 #NPF）
+     OVERALL: ALL PASS
+G31: hidecore hid 3/3, hide_fail=0, hash_fail=0
+```
+
+**静态检查**：7/7 PASS。
+
+#### 9.368.7 A3 完成：Tier 5.6 执行轨迹 —— 从「只能读一次」变成「可重读」
+
+**问题**
+
+四个 S206 遥测环（`npf`/`deny`/`vr`/`dbg`）都经 `yghv_trace_u64` 写到 `progress.log`，
+写完**清零索引**。而 watch 环只有 `drain` —— 它推进 tail，读过的就没了。
+
+于是"轨迹"实际上只是一次性副作用：想换个角度看同一段窗口，做不到；想先查深度再分配
+缓冲，做不到。**只能读一次的轨迹是一行日志，不是轨迹。**
+
+**做了什么**
+
+`mem_watch.c` 新增两个非破坏性原语：
+
+```c
+uint32_t yghv_watch_snapshot(out, max);  // 按环顺序（最旧在前）拷贝，不动 head/tail
+uint32_t yghv_watch_depth(void);         // 当前保留多少条，不动任何东西
+```
+
+IOCTL `0x820` 新增 **op 4 = snapshot**，输出布局与 op 2 **完全相同**（客户端一套解析
+两用），语义不同：
+
+| | op 2 drain | op 4 snapshot |
+|---|---|---|
+| 推进 tail | 是 | 否 |
+| 同一窗口再读 | 空（正确）| 相同（这才是轨迹）|
+| `out[1]` | 恒 0 | 拷贝**前**的环深度，所以 `copied < depth` 能指出截断 |
+| 长期只做它 | 环不会满 | 环会满，`dropped` 会涨 —— drain 才是释放槽位的 |
+
+**决定性测试（G33，镜像 `206zE_a3`）**
+
+两次快照**逐字相同**，drain 一次后清空，再 store 只出现新事件：
+
+```
+三个 g33 的 foreign store 后： recorded=3
+
+DECISIVE 1  快照 #1: 3 event(s) of 3 retained
+            快照 #2: 3 event(s) of 3 retained
+            [0][1][2] 三次 cr3/rip/gpa 完全一致   -> 非破坏性 ✔
+
+DECISIVE 2  drain #1: 3 event(s)
+            drain #2: 0 event(s)                  -> 真的消耗 ✔
+
+再次 store 后  snapshot: 1 event(s) of 1 retained
+            -> 旧窗口确实被清掉了 ✔
+
+OVERALL: ALL PASS
+```
+
+每条事件实测都带 `cpl=3`、`kind=W`、真实的 `cr3`/`rip`/`gpa` ——
+即它是 **guest 的写**，不是驱动自己 cpl=0 的访问。
+
+**为什么这条测试必须是"两次读同一窗口"**
+
+只断言「snapshot 返回了事件」的话，drain、一个返回常量的桩、一个永不推进的环
+**全部能通过**。唯一能把两者分开的性质就是「第二次读还在不在」，所以测试要求的
+是两个相反的结果同时成立。
+
+**静态检查**：7/7 PASS。
+
+#### 9.368.8 A4 完成：Tier 5.4 CPUID 视图伪造 —— 三档策略，guest 侧实测
+
+**问题**
+
+hypervisor 位是**无条件置位**的：
+
+```c
+VpData->GuestVmcb.ControlArea.InterceptMisc1 |= ...;  /* 与本项无关 */
+registers[2] |= CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT;
+```
+
+这是诚实答案，也是检测器最先查的那一行。guest 自己藏不掉它（CPUID 0x40000000+
+正是发现它的方式），所以决定必须在我们这侧，而且必须是**可达的策略**而非重编译。
+
+**做了什么**
+
+`svm_simplevm206.cpp` 新增三档视图（`yghv_s206_cpuid_view_set/get/stats`）：
+
+| 档 | 名字 | leaf1 ECX.31 | leaf 0x40000000 |
+|---|---|---|---|
+| 0 | honest（默认）| **1** | `max=0x40000001`, vendor `SimpleSvm` |
+| 1 | no-vendor-bit | **0** | **仍然回答** vendor |
+| 2 | off | **0** | **全零** |
+
+档 1 是这一项真正的价值：它把「检测器查 bit 31」与「检测器探 0x40000000+」
+分开。只有档 0 和档 2 的话，一个「不 honest 就把所有 leaf 清零」的粗实现也能
+全过。
+
+**控制面**：`sys-sentry cpuid-view [0|1|2]`（IOCTL `0x828` op 3 读 / op 4 写）。
+读数里带 **`altered`** —— 策略实际改变了多少次 CPUID 答案。**这个字段无法被
+"返回常量"伪造**：策略设了但从不生效，`altered` 会停在 0 而档位读数仍然正确。
+
+**★ 决定性测试必须在 GUEST 侧读**
+
+驱动里调 `__cpuidex` 走的是 **host 侧**、不越过 VMRUN 边界，**永远不会到
+`SvHandleCpuid`**。用驱动侧读做断言，在任何档位下都会通过而什么也没证明。
+
+新增 `guest-cpuid [leaf]`：在普通用户态进程里执行 CPUID（内嵌一段 RWX stub，
+`push rbx / mov eax,ecx / mov ecx,edx / cpuid / ... / pop rbx / ret`）。CPUID 对整个
+guest 拦截，不分 CPL —— 这正是检测器会做的事。
+
+**实测（G34，镜像 `206zF_a4`）**
+
+```
+L0 honest        leaf1  ecx=0x7EF8320B  ECX.31=1
+                 leaf4  vendor='SimpleSvm   ' max=0x40000001
+L1 no-vendor-bit leaf1  ecx=0x7EF8320B  ECX.31=0
+                 leaf4  vendor='SimpleSvm   ' max=0x40000001   ← 仍回答
+L2 off           leaf1  ecx=0x7EF8320B  ECX.31=0
+                 leaf4  eax=0 ebx=0 ecx=0 edx=0  vendor=''      ← 全零
+回 L0            ECX.31=1, vendor 恢复                            ← 可还原
+altered=1616     ← 策略真的改变了答案，不是只被设置
+
+OVERALL: ALL PASS
+```
+
+**回归**（改完跑全量）：G25 13/13、G29 PASS、G31 hid 3/3、G33 ALL PASS。
+
+**过程中的两个自己踩的坑（诚实）**
+
+1. **PowerShell 5.1 把负 int32 转 uint32 会抛 InvalidCast**：stub 返回的是有符号
+   int32，ECX 带 bit31 时为负，`[uint32]$r[2]` 直接失败。改用
+   `[BitConverter]::ToUInt32([BitConverter]::GetBytes($v),0)` 重解释位。
+2. **单引号字符串里的 em dash 破坏了引号配对**：`throw` 那行加上一行含 `—` 的
+   `Write-Host` 之后，5.1 解析器在**几十行之外**报"缺少 `{`"。这就是 §7 记过的
+   同类陷阱（无 BOM 的 .ps1 按 GBK 解码），症状离真因很远。已把该文件所有
+   em dash 替换成 ASCII `-`。
+
+**静态检查**：7/7 PASS；命令数 56→57。
+
+---
+
+### 9.369 2026-10-18 **事故：全局 TSC freeze 导致机器硬挂，必须手动重启**
+
+**这不是蓝屏，是一次 hang。**没有 minidump，没有 bugcheck 事件 —— 系统没有崩溃，
+它停止了推进。
+
+#### 9.369.1 发生了什么
+
+G35（Tier 5.1）的 B1 段完整通过：
+
+```
+BASELINE  两次读数 delta=14091206762，intervals 非零            ✔
+B1 设 offset=0x100000000
+   单次读数确实平移（跨 offset 生效）                            ✔
+   intervals 仍然非零（offset 在减法里抵消）                     ✔
+   rdtsc exits = 0（offset 不需要拦截）                          ✔
+B2  sys-sentry tsc freeze 1  -> OK
+   ← 到这里系统无响应，40 秒后只能手动重启
+```
+
+重启时间 `07:45:56`，最后一次日志 `07:45:15` 正是 `freeze ON` 之后。
+**没有 crash dump、没有 1001 事件**，说明它不是一次可控的 bugcheck。
+
+#### 9.369.2 根因：作用域错了
+
+我的实现把 freeze 做成**全局**的：
+
+```c
+if (InterlockedCompareExchange64(&g_TscMode, 0, 0) != 0)
+    visible = g_TscFrozenAt;      /* 每次 RDTSC 都返回同一个值 */
+```
+
+RDTSC 拦截对**整个 guest** 生效，而这里的 guest 是 **Windows 自己**。
+Windows 内核持续读 TSC：`KeQueryPerformanceCounter`、`KeQuerySystemTimePrecise`、
+DPC 调度、定时器到期判定。一旦时间停止：
+
+- 定时器永远不到期 → 调度器不再抢占 → 当前线程一直跑
+- `KeStallExecutionProcessor` 类的忙等永远返回 → 自旋死锁
+- 最终整机停摆，**且不会触发 bugcheck**（因为没有异常，只是没有进展）
+
+> 这不是"某项没做好"，是**把能力用在了错误的客体上**。
+> Tier 5.1 的目标是控制**目标进程**看到的时间，不是冻结宿主操作系统。
+
+#### 9.369.3 已经确认成立的部分（B1 可保留）
+
+| 结论 | 证据 |
+|---|---|
+| `TscOffset` 真的会被硬件应用 | 单次读数跨 offset 平移 |
+| offset **不**产生 #VMEXIT | `rdtsc exits handled=0` |
+| offset 不改变测得的间隔 | intervals 仍非零（常量在减法里抵消）|
+| 策略能在运行中生效 | 加了 per-exit 应用后 B1 才成立（见 9.368.10）|
+
+**B1 是净收益，保留。**它证明的正是"offset 藏 WHEN、不藏 HOW LONG"这条
+本来就写在注释里的性质。
+
+#### 9.369.4 B2 必须重做：freeze 的作用域
+
+规划里 Tier 5.1 的用途写的是"检测器看不到操作耗时异常"、"超时逻辑欺骗" ——
+这些**都是针对某个被观察的进程**，不是针对整个 OS。
+
+正确的形态（下一步做）：
+
+```
+不允许：全局冻结一切 RDTSC
+应该：  只对"我们正在看着的那个 CR3 / 那个进程"冻结，
+        其余一律返回真实值
+```
+
+判据已经存在：`yghv_guard_fault_is_ours()` 用 RIP 区分我们与 guest；
+`yghv_protect_is_target_cr3_locked()` 用 CR3 区分目标。freeze 必须挂在
+**目标 CR3** 上，并且必须有一个"没有目标在跑时立即放行"的默认。
+
+另外必须加两道保险，无论作用域怎么划：
+
+1. **自动解冻超时**：freeze 超过 N 个真实毫秒后自动关闭。没有它，任何一次
+   忘了解冻都是一台需要手动重启的机器。
+2. **冻结期间 RDTSC 仍必须单调不回退**（返回常量可以，返回更小的值不行），
+   否则任何做 `if (t2 < t1)` 自旋的代码会永远循环。
+
+#### 9.369.5 本轮我自己的错误（记录在案）
+
+1. **把全局冻结当成可测的能力先做了**。它确实"能实现"，但实现出来就是把宿主
+   的时间源切断。测试前应当先问：这个能力作用在谁身上。
+2. **没有自动解冻**。任何改变全局时钟的策略都必须有超时兜底，这在设计阶段就
+   该想到。
+3. **测试脚本没有隔离**。G35 在 `freeze ON` 之后立刻去读 guest TSC，而这一步
+   本身就会加剧停摆 —— 应该先小范围试、带超时、并且准备自动解冻的 watchdog。
+
+> 这是本项目第一次"不是崩溃而是系统停摆"。崩溃有 dump 可查，停摆什么都没有，
+> 只能靠日志的最后一行反推。**日志最后一行正好停在 freeze ON**，这就是全部证据。
+
+#### 9.369.6 状态
+
+- A4 已提交（`016aa31`）；B1/B2 的代码**未提交**（就地待改）
+- G35 的 B1 段结论可用，B2 段作废
+- 机器已由用户手动重启，当前 uptime 从 07:45:56 起
+
+#### 9.369.7 B1 完成、B2 收口为「禁用 + 如实报告」
+
+**B1（TscOffset 平移）成立并保留**
+
+```
+单次读数跨 offset 平移                      ✔
+rdtsc exits handled = 0（offset 不需拦截）   ✔
+intervals 仍非零（offset 在减法里抵消）      ✔
+```
+
+这条正是注释里早就写着的性质：**offset 藏 WHEN、不藏 HOW LONG**。
+
+**B2（freeze）三次尝试，两次让机器下线**
+
+| 版本 | 做法 | 结果 |
+|---|---|---|
+| 1 | 全局 freeze | **整机 hang**，无 dump，手动重启 |
+| 2 | 加作用域 + 截止时间，per-exit 应用 | **0x101 CLOCK_WATCHDOG_TIMEOUT** |
+| 3 | 加 per-core 判定 + 自清 + 退出预算 | 仍 `armed=1`、exits 持续增长 |
+| 4 | 禁用两处武装 + prepare 强制清零 | **G37/G38 证明 exits=0 armed=0**；G36 ALL PASS |
+
+第 3 步一度看起来是修复失败，其实是**两个我自己的测试错误叠加**：
+
+1. **G36 的 `$img` 路径被 Python 的 `\a` 转义吃掉一个反斜杠**，变成
+   `D:aaaaavm\...`（不存在），于是脚本装的是机器上**残留的旧驱动**
+   `206zH` —— 那一版武装未删，所以 `armed=1` 且 exits 疯涨。
+2. 在此之前 G36 一直指向 `206zH`，我替换路径时字符串没匹配上，**替换静默失败**。
+
+正确的诊断顺序应该是：先确认被测镜像的 md5，再看计数器。`grep img =` 一行就能避免
+上述全部三轮。
+
+**B2 的最终形态**
+
+武装在**两处**（per-exit 与 prepare）都已禁用，prepare 还**强制清零**这两位：
+
+```c
+VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~((UINT32)SVM_INTERCEPT_MISC1_RDTSC);
+VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~((UINT32)SVM_INTERCEPT_MISC2_RDTSCP);
+```
+
+- 禁用一个点等于没禁用：**拦截位写进 VMCB 后跨 VMRUN 存活**，只要有另一处还在写，
+  下游所有策略检查都拦不住（9.369g）。
+- 「不设置」不等于「清除」：VMCB 内存**跨驱动重载存活**，所以必须在 prepare 里
+  显式清零（9.369h）。
+
+freeze 请求被接受但**刻意不生效**，`intercept bit armed` 恒为 0 如实说明这一点。
+G36 现在的决定性断言是**反向的**：freeze 请求之后退出流必须**永不启动** ——
+一个偷偷武装的实现会重现 0x101，所以这条是载重线。
+
+**回归**：G25 13/13、G33 ALL PASS、G37 PASS、G31 hidecore 3/3。
+
+**B2 未解决的真正原因（留给后续）**
+
+`e007` 系列没做完的部分是：**各核 VMCB 句柄不可达**。`SvPrepareForVirtualization`
+只在启动时对每核跑一次，`g_VpData[]` 没有被保存，所以控制面无法在运行中修改某核的
+拦截位，只能靠该核自己在下一次退出时收敛。而 VMCB 的写入何时对处理器可见
+（`VmcbClean` / `__svm_vmsave` 的语义）尚未验证。要在 B2 真正可用之前先回答这两个
+问题，否则每试一次都可能再赔一台机器。
+
+#### 9.369.8 状态
+
+- A1/A2/A3/A4 已提交（`fbd0b8a` `2b3e828` `9e1b2bc` `016aa31`）
+- B1 成立、B2 禁用，本项**未提交**（就地待提交）
+- 镜像 `206zO_tscclear`（md5 `15ee9424`）
+- 事故记录：1 次 hang（无 dump）+ 1 次 0x101（有 dump `102526-25062-01.dmp`）
+
+#### 9.370 B2 完成：逐核武装与释放 —— 并揭出一个从未执行过的 handshake
+
+**结论**
+
+```
+G39  1 idle quiet                    = True   载入后不自行武装
+     2 offset needs no exits         = True   B1 不需拦截
+     3 cores armed                  = True   逐核武装真的生效
+     4 exit stream stopped          = True   ★ 逐核释放真的生效
+     5 deadband clean               = True   无人自己重新武装
+     6 auto-expiry stops exits      = True   无人值守也会自己释放
+     7 offset still applies         = True
+     OVERALL: ALL PASS
+G40  walk reached 12/12 cores, arms nothing, machine responsive
+G25 13/13 · G31 hidecore 3/3 · G33 ALL PASS
+```
+
+第 4 项是杀死机器两次的那个性质，现在成立。
+
+**解法：不需要保存句柄，用现成的遍历**
+
+`SvExecuteOnEachProcessor` 早就在用（`SvFakeNcr3Resync`、`SvDevirtualizeProcessor`），
+它把当前线程依次绑到每个核上执行回调。回调里用 `CPUID_FAKE_VPD` 叶拿到**当前核**的
+VPD，然后直接写它的 VMCB，`VmcbClean=0`。
+
+于是「各核 VMCB 句柄不可达」这个问题**不存在**——从来不需要句柄，只需要在正确的核上
+执行。武装与释放都成了 PASSIVE 下的写操作，不再指望每核自己收敛。
+
+**★ 揭出的真相：那个 handshake 的 ack 从来没被写过**
+
+`CPUID_FAKE_VPD` 只填 EAX/EDX（指针的低/高 32 位），**从不写 ECX**。而两个调用方都用
+`registers[2] != '1VSS'` 判断「这一核有没有回答」。
+
+`'1VSS'` 在整个代码树里**只出现在这两处比较中，任何赋值都不存在**。所以：
+
+```
+SvFakeNcr3Resync      一直是死代码（每次 goto Exit）
+我的 SvTscApplyOnCore 照抄了同一个校验，于是也是死代码
+```
+
+这是本项目第八次「断言了一个没有人产生出来的值」。前七次的代价是误报，
+这一次的代价是**一个功能被当成"已接线"记在文档里，实际上从未运行过**。
+
+修法：分支现在真的写 ack（`registers[2] = 'SSV1'`），两处校验改为 `'SSV1'`
+（原来写的是字节反序的 `'1VSS'`）。
+
+**★ ack 一修好，立刻炸出第二个缺陷：0x3B**
+
+第一次跑 G39 就蓝屏：`0x3B` `0xC0000005`，`SYMBOL_NAME: yghv_g39+20ba6`。
+用 `.map` 映射：`SvTscApplyOnCore + 0x36`。反汇编：
+
+```
+mov  eax, 41414142h      ; CPUID_FAKE_VPD
+cpuid
+cmp  ecx, 53535631h      ; 'SSV1'   ← 现在通过了
+movsxd rbx, edx
+shl  rbx, 20h
+mov  eax, eax
+or   rbx, rax            ; vpData = high<<32 | low
+je   +0x20bec
+mov  ecx, [rbx+600Ch]    ; ← 崩溃：vpData->GuestVmcb.ControlArea.InterceptMisc1
+```
+
+**`FAKE_VPD` 返回的是 `MmGetPhysicalAddress(VpData)`，而调用方把它当虚拟地址解引用。**
+这是文档 §21 / §27 记录过四次的 VA/PA 混淆，第五次。
+
+它一直没暴露，因为两处调用方都因为 ack 缺失而从未执行到这一行。
+**修好 ack 等于把两个潜伏缺陷同时揭开。**
+
+修法：返回 **VA**（`VpData` 本身就是 VA，它是 hypervisor 收到的入参，一次翻译都不需要）。
+原代码用 PA 的唯一理由在**另一条路径**——卸载时按物理地址释放页，被混到了一起。
+
+**★ 第三个缺陷：请求长度不足会静默落到下一个分支**
+
+stats 一度全是垃圾值（`self-thawed=9500224802349`、`cut off by budget=93348`）。
+原因：客户端请求 112 字节（14 字段），而内核 `op 5` 要求 ≥120 字节（15 字段）。
+条件不满足时**落到下一个分支**，用 escape stats 的布局填同一个 buffer，于是每个字段都错位。
+
+这类"错位但看起来像数据"的返回值，比直接失败危险得多。修法：请求 136 字节
+（17 字段），并把每个字段读取都 gated 在 `Length -ge 136` 上。
+
+**★ 第四个：采样时机**
+
+step 3 一度报「武装失败」，因为窗口 600ms 而一次控制器往返约 4s（每次都新开
+powershell），第二次采样时自动过期已经触发。`exits 405814 -> 405814, armed 0 -> 0`
+读起来像失败，而 **405814 次退出本身就是武装成功的证据**。
+断言改为对比 freeze **之前**的值。
+
+#### 9.370.1 这一项一共修掉四个缺陷
+
+| # | 缺陷 | 形态 |
+|---|---|---|
+| 1 | `FAKE_VPD` 的 ack 从未被写 | 断言了没人产生的值（第八次）|
+| 2 | 调用方把 PA 当 VA 解引用 | VA/PA 混淆（第五次）|
+| 3 | 请求长度不足静默落到下一分支 | 检查读错了产物 |
+| 4 | 采样落在窗口之外 | 断言了自己的时序假设 |
+
+前两个是**联动的**：修一个就揭开另一个。这是 9.361 那条教训的又一次验证 ——
+**一个正确的修复会暴露出寄生缺陷**。
+
+#### 9.370.2 状态
+
+- 镜像 `206zR_va`（md5 `db7547ab`）
+- 事故：累计 1 次 hang + 2 次 BSOD（一次 0x101、一次 0x3B，后者有 dump 可查）
+- BSOD 取证流程已验证：`kd -z <dump> -y "C:\symbols"` 用**本地**符号；
+  `srv*` 符号服务器会 `Could not write to pipe` 并让 `!analyze` 完全失效
+  （248631 行全是该错误、0 个结果字段）—— 这一条值得单独记，因为它看起来像"分析没找到问题"

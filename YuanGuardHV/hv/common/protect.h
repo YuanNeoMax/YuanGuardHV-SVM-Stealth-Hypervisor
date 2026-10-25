@@ -186,6 +186,13 @@ int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry);
 int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt, uint64_t flags);
 /* 9.336 (Tier 7.1): remove one page from the guest identity map. */
 int yghv_protect_npt_unmap_page(uint64_t gpa);
+/*
+ * 9.361: asks "does this page hold g_npt or g_npt_alt?" — both objects are static
+ * in protect.c, so this is how the guard learns whether a page is one of them.
+ * A page holding an NPT manager is read by the fault path and must never be a
+ * hide target (Rule 2 of page_layout_check found one unnamed).
+ */
+int yghv_protect_page_is_npt(uint64_t page);
 int yghv_protect_npt_set_perm(uint64_t gpa, uint64_t perm);
 /* Tier 4.4: re-arm an instruction-level breakpoint page (PASSIVE). */
 int yghv_bp_rearm_bare(uint64_t gpa);
@@ -211,6 +218,15 @@ void yghv_protect_get_config(yghv_protect_config_t *out);
 BOOLEAN yghv_protect_check_target_exited(void);
 BOOLEAN yghv_protect_on_target_exit(ULONG pid);
 int yghv_protect_validate_hook_target(uint64_t func_va);
+
+/*
+ * 9.368: does this PHYSICAL page carry any byte of the protection state?
+ *
+ * The owner of g_protect answers this, so no other module has to hold its own
+ * copy of the address-and-size arithmetic. ISLAND-SAFE (software page-table walk
+ * only), so the NPF handler may call it.
+ */
+int yghv_protect_state_page(uint64_t gpa);
 
 extern yghv_protect_state_t g_protect;
 extern yghv_protect_hook_t g_protect_hooks[YGHV_PROTECT_MAX_HOOKS];
