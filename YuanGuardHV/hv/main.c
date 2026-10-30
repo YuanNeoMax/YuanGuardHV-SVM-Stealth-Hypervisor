@@ -4938,129 +4938,170 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * the vendored power callback BEFORE any yghv teardown frees the NPT the
      * host loops still translate through. */
     /*
-     * 9.397: STOP THE VMRUN LOOPS BEFORE ANY TEARDOWN, AND WAIT FOR THE NUMBER.
+     * 9.441: THIS WAIT NOW WATCHES THE RIGHT COUNTER.
      *
-     * 9.395 established that this tree virtualises twice on the same cores and
-     * that DriverUnload stops only the resident set. The Sv206Entry VMRUN loop
-     * keeps running, and the teardown below frees the VpData and NPT it is still
-     * using - 15 bugchecks at Sv206LaunchVm+0xD.
+     * 9.397 waited for `g_VmrunStopped` to reach the core count. 9.440 proved that
+     * counter has NO WRITER in this build: its only incrementer is
+     * Sv206VmrunShouldExit, and 9.419 left that function with zero callers when it
+     * deleted the ASM loop's check. So the wait below could not succeed - it could
+     * only burn its full 2000 iterations and fall through, every single time,
+     * looking exactly like "the loops refused to stop".
      *
-     * The loop can only be reached from inside the exit handler it calls, so the
-     * request is a flag (9.396) and the ACK is a counter. This waits for the
-     * COUNTER, not for the flag: 15 machines were lost to confusing "I asked" with
-     * "they stopped".
+     * The number that actually answers "is anybody still inside vmrun" is
+     * g_inVmrunCount: `lock inc` immediately before vmrun, `lock dec` immediately
+     * after vmsave, both unconditional, both present in the artifact. It is the
+     * only counter in this tree that is both written and reachable.
      *
-     * The timeout is deliberate and short. If the loops do not leave, teardown
-     * proceeds anyway - the machine is being unloaded and hanging here forever
-     * would be worse than the crash it is trying to avoid. What the timeout buys
-     * is that a partial stop is VISIBLE (the unload-trace step records how many
-     * left) instead of silent.
+     * The order is also inverted from 9.397, and that is the substance of the fix:
+     * the stop flag is requested first (cheap, harmless), then the CORE WALK runs -
+     * because the walk, not the flag, is what reaches a running loop with legal
+     * register clobbering (see the note at the walk below). The wait comes after
+     * both, so it measures the effect of the thing that works.
      */
     {
         extern void yghv_s206_vmrun_stop_request(void);
         extern int  yghv_s206_vmrun_stopped_count(void);
-        extern void yghv_s206_to_stop_clear(void);
 
         ULONG active = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
-        ULONG waited_ms = 0;
         int stopped;
 
         yghv_s206_vmrun_stop_request();
 
-        for (;;) {
-            stopped = yghv_s206_vmrun_stopped_count();
-            if ((ULONG)stopped >= active)
-                break;
-            if (waited_ms >= 2000)
-                break;
-            /*
-             * A plain bounded iteration, NOT __rdtsc.
-             *
-             * __rdtsc is the wrong clock here: this driver owns a TSC offset and
-             * can freeze the clock (Tier 5.1), so a loop that waits on rdtsc would
-             * hang if a freeze were ever left armed. A bounded count is immune to
-             * that and needs no import.
-             */
-            {
-                volatile ULONG spin;
-                for (spin = 0; spin < 200000UL; spin++) { }
-            }
-            waited_ms += 1;
-        }
+        /*
+         * 9.443: `stopped` IS READ AFTER THE WAIT BELOW, NOT HERE.
+         *
+         * It used to be read immediately after the request, which under the new
+         * protocol would always be 0: each core only increments g_S206CoresExited
+         * when its guest stub reaches Sv206GuestExited, and that takes one vmmcall
+         * tick per core. Reading it before giving the cores that tick would report
+         * "0 of 12 stopped" on a perfectly healthy unload and make the trace
+         * unreadable.
+         */
+        stopped = 0;
 
-        /* Record BOTH numbers: how many loops left, and how long it took to stop
-         * waiting. A dump that shows 10 of 12 with a 2000 ms timeout says the
-         * request reaches the loops but two of them never took a CPUID exit - a
-         * completely different bug from "the request was ignored". */
-        yghv_ut_mark_val(45 + 0, (uint64_t)stopped);
         yghv_ut_mark_val(45 + 1, (uint64_t)active);
 
         /*
-         * 9.399: ONLY WALK THE CORES IF THE STOP FLAG DID NOT ALREADY WORK.
+         * 9.441/9.442: WHY THE WALK IS BACK AS THE DEFAULT - AND WHAT IT IS NOT.
          *
-         * The 22nd dump read: seq=5, step=20 (COOP_UNLOAD), and that was the last
-         * stamp - COOP_UNLOAD is written immediately BEFORE Sv206CoopUnload and
-         * the "+5" stamp after it never happened. So Sv206CoopUnload never
-         * returned, and the bugcheck was 0x7F double fault, not 0xD1.
+         * What the old dumps said (9.399/9.406 read them correctly):
+         *   - the last stamp was COOP_UNLOAD, so Sv206CoopUnload never returned;
+         *   - the bugcheck was 0x7F double fault at
+         *     SvDevirtualizeAllProcessors+0xC0, i.e. inside the walk.
          *
-         * What was Sv206CoopUnload doing? ExUnregisterCallback (harmless) and then
-         * SvDevirtualizeAllProcessors, which walks every core with
-         * KeSetSystemGroupAffinityThread and runs __cpuidex on each one.
+         * Their conclusion - "pinning to a core and running CPUID there is unsafe,
+         * so skip the walk" - was wrong for a reason they could not see at the
+         * time: the walk was not the broken part, the EXIT it triggered was.
+         * Every core that took a CPUID exit went through SvLV20, whose first
+         * instruction is `mov rsp, rcx`, and RCX held 'SSVM' because of 9.383.
+         * A double fault inside the walk is exactly what an exit path with a
+         * garbage stack pointer looks like from outside. 9.441 reverted it.
          *
-         * By then the stop flag has ALREADY made each VMRUN loop leave through
-         * ExitVm - and that path clears EFER.SVME itself before returning. Pinning
-         * the thread to a core that is mid-teardown and executing CPUID there is
-         * how a double fault happens: the ambient state is inconsistent by
-         * construction.
+         * But 9.442 has to be honest about the other half: the walk does NOT stop
+         * a running VMRUN loop, and never could. SvDevirtualizeProcessor runs
+         * `__cpuidex` on the unload thread, which is not in guest mode, so the
+         * CPUID is not intercepted and the live loops never see it. 213,601 exits
+         * with 12 loops still cycling is the measurement that proves it.
          *
-         * So the walk is kept ONLY as a fallback for the case it was written for -
-         * a core that ignored the stop request. If every loop reported in, there is
-         * nothing for it to do and real risk in doing it.
+         * So the walk is here for what it actually does - freeing each core's VPD
+         * and letting each core clear EFER.SVME in the legal window - and the
+         * stopping is done by the flag above plus the wait below. Skipping the
+         * walk (as 9.399/9.406 did) leaked every VPD on every unload, which is
+         * why it must run unconditionally even though it is not the stop.
          */
         yghv_ut_mark_val(47, stopped >= (int)active ? 1 : 0);
 
         /*
-         * 9.406: ASK "IS ANYTHING RUNNING" BEFORE DECIDING WHETHER TO WALK.
+         * 9.442: THE WALK'S JOB IS NOT TO STOP THE LOOPS - IT NEVER COULD.
          *
-         * 9.405 read the pre-teardown snapshot out of the dump and it settled the
-         * question the earlier readouts could not:
+         * 9.441 restored this walk as the default on the theory that it is the
+         * only way to reach a running VMRUN loop. The first measurement killed
+         * that theory:
          *
-         *     snap_resident_threads = 0     never started (not "cleared here")
-         *     snap_vmrun_stopped    = 0     zero loops had left when we entered
-         *     snap_power_cb         = 1     Sv206Entry DID reach virtualisation
+         *   SvDevirtualizeProcessor runs `__cpuidex(CPUID_UNLOAD_SIMPLE_SVM)` on
+         *   the UNLOAD THREAD. That thread is not in guest mode - its VMRUN loop
+         *   was abandoned long ago. So the CPUID is NOT intercepted, SvHandleVmExit
+         *   never sees it, and the 12 live loops do not notice anything. The walk
+         *   cannot stop them, by construction, and never could.
          *
-         * And the VMCB showed InterceptMisc2 bit32 SET - VMRUN itself is
-         * intercepted. So the 12 "guests" never execute: every vmrun is immediately
-         * turned into a VMEXIT. That is why g_S206VrLog is empty and why only one
-         * core ever bumped the stop counter during the whole unload.
+         * What the walk DOES do is real and still needed: it frees each core's
+         * VPD and lets each core clear EFER.SVME in the one legal window. That is
+         * teardown, not stopping.
          *
-         * The walk is what crashed, five times, always 0x7F/8 at
-         * SvDevirtualizeAllProcessors+0xC0: it pins the thread to each core and
-         * runs __cpuidex while that core is sitting inside a vmrun-intercepted
-         * VMEXIT. The ambient state is inconsistent by construction.
-         *
-         * So the decision is made from the SNAPSHOT, not from the stop counter:
-         * when nothing was running at entry and nothing answered the stop request,
-         * there is no core that needs de-virtualising, and the walk can only do
-         * harm. The callback still has to be undone - that is unrelated to cores.
+         * The loops are stopped by the flag above, which SvHandleVmExit now checks
+         * on every exit (9.442), plus the wait below. Order matters: flag, walk,
+         * wait. The walk runs before the wait so that VPDs are freed while the
+         * cores are still leaving, not after they have gone quiet.
          */
-        if (stopped == 0 && resident_threads_at_entry == 0) {
+        yghv_ut_mark_val(47, stopped >= (int)active ? 1 : 0);
+
+        /*
+         * 9.442: THE WALK RUNS UNCONDITIONALLY, BUT IT IS NO LONGER THE STOP.
+         *
+         * The two branches this replaces both keyed on counters that 9.440 proved
+         * are identically zero in this build:
+         *   `stopped == 0`                  - g_VmrunStopped had no writer;
+         *   `resident_threads_at_entry == 0` - 206-B never starts residents.
+         * So the walk was skipped every single time - which mattered, because the
+         * walk frees the VPDs. Skipping it leaked every VPD on every unload.
+         *
+         * (9.443: g_S206CoresExited now has exactly one writer - Sv206GuestExited -
+         * and it is incremented once per core after SvLV20 has taken that core out
+         * of the guest for good. So it is a real reading, and it is read AFTER the
+         * wait below. An earlier version of this comment said it would read 0 here;
+         * that was true only while it was being read too early.)
+         *
+         * The callback release happens first and unconditionally: it has nothing
+         * to do with cores, and skipping it would leave a registration pointing
+         * into an unloaded image.
+         */
+        {
             extern int yghv_s206_power_callback_release(void);
             (void)yghv_s206_power_callback_release();
-            yghv_ut_mark(21);
-            yghv_ut_mark_val(22, 0);   /* 22/0 = "walk skipped: nothing was running" */
-        } else if ((ULONG)stopped < active) {
-            /* Something was running and not everything left: the backdoor walk is
-             * the only remaining lever, and it is now the honest fallback rather
-             * than the default. */
-            yghv_ut_mark(YGHV_UT_COOP_UNLOAD);
-            { extern void Sv206CoopUnload(void); Sv206CoopUnload(); }
-            yghv_ut_mark(YGHV_UT_COOP_UNLOAD + 5);
-        } else {
-            /* Every loop stopped through ExitVm. Only the callback needs undoing. */
-            extern int yghv_s206_power_callback_release(void);
-            (void)yghv_s206_power_callback_release();
-            yghv_ut_mark(21);
+        }
+        yghv_ut_mark(21);
+        yghv_ut_mark(YGHV_UT_COOP_UNLOAD);
+        { extern void Sv206CoopUnload(void); Sv206CoopUnload(); }
+        yghv_ut_mark(YGHV_UT_COOP_UNLOAD + 5);
+        yghv_ut_mark_val(22, 1);   /* 22/1 = walk ran (was: 22/0 = skipped) */
+
+        /*
+         * 9.443: WAIT FOR CORES THAT ACTUALLY LEFT - NOT FOR A FRAME COUNT.
+         *
+         * 9.442 waited on g_inVmrunCount, which can never reach zero by design: the
+         * VMRUN frame a core abandons when its guest exits stays suspended on that
+         * thread's stack forever, so `lock dec` never runs for it. Waiting on it was
+         * guaranteed to burn the whole budget on every single unload.
+         *
+         * g_S206CoresExited is the number that means what this function needs: how
+         * many cores have reached Sv206GuestExited, i.e. have left the guest for
+         * good and are no longer executing anything of ours. When it equals the
+         * active core count, nothing of this driver is running anywhere, and the
+         * image can be unmapped without a PAGED_IP.
+         *
+         * The wait is BEFORE DriverUnload returns because the unmap happens after
+         * the function: a core still in the stub at that point cannot be saved by
+         * anything later in this function.
+         */
+        {
+            extern int yghv_s206_vmrun_stopped_count(void);
+            extern int yghv_s206_invmrun_count(void);
+
+            ULONG waited = 0;
+
+            yghv_ut_mark_val(55, (uint64_t)yghv_s206_invmrun_count());
+
+            stopped = yghv_s206_vmrun_stopped_count();
+            while ((ULONG)stopped < active && waited < 20000) {
+                volatile ULONG spin;
+                for (spin = 0; spin < 200000UL; spin++) { }
+                waited += 1;
+                stopped = yghv_s206_vmrun_stopped_count();
+            }
+
+            yghv_ut_mark_val(56, (uint64_t)(ULONG)stopped);
+            yghv_ut_mark_val(57, (uint64_t)waited);
+            yghv_ut_mark_val(48, (uint64_t)(ULONG)stopped);
         }
     }
     /* The mark after it is the one that matters: if the dump's last stamp is
@@ -5072,6 +5113,30 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     /* 9.253: flush the armed-page ring (same bare-metal-now contract; the
      * runtime add-page path must not touch the file system, see run_c10). */
     { extern void yghv_s206_flush_addlog(void); yghv_s206_flush_addlog(); }
+    /*
+     * 9.441: DUMP THE EXIT COUNTERS BEFORE THE STOP REQUEST.
+     *
+     * This is the readout 9.440 said the tree was missing. Taken HERE because
+     * everything after it changes what the numbers mean: the stop request below
+     * makes every live loop take an exit, so a counter read afterwards would
+     * conflate "exits happen" with "the stop worked".
+     *
+     * Three numbers, three different facts:
+     *   s206 exits at unload  == 0  -> the guest never trapped at all
+     *   s206 exits at unload  > 0  -> it did trap; the problem is downstream
+     *   s206 vmmcall at unload      -> whether the VMMCALL bit ever fired
+     */
+    {
+        extern LONG64 yghv_s206_exits_count(void);
+        extern LONG64 yghv_s206_vmmcalls_count(void);
+        extern int yghv_s206_invmrun_count(void);
+        yghv_trace_u64("s206 exits at unload",
+                       (UINT64)yghv_s206_exits_count());
+        yghv_trace_u64("s206 vmmcall at unload",
+                       (UINT64)yghv_s206_vmmcalls_count());
+        yghv_trace_u64("s206 invmrun at unload",
+                       (UINT64)yghv_s206_invmrun_count());
+    }
 #endif
 #if YGHV_HOOK_RENDEZVOUS_TEST
     yghv_hook_rendezvous_join();
@@ -5210,70 +5275,40 @@ after_vmrun_guard:;
      * g_trace_file) and after the watchdog join, immediately before the
      * final LOG_INFO. */
     /*
-     * 9.428: DO NOT LET DriverUnload RETURN WHILE A CORE IS STILL INSIDE vmrun.
+     * 9.432: THE UNBOUNDED WAIT IS GONE - ITS PREMISE WAS THE BUG.
      *
-     * 9.427 settled what the crash actually is: FAILURE_BUCKET
-     * AV_CODE_AV_STACKPTR_ERROR_**PAGED_IP**_yghv_pa, i.e. the faulting
-     * instruction pointer is in code that has been paged out. Not a freed VMCB.
-     * The driver's own code page stopped being valid while a core was still
-     * executing `vmrun` inside it.
+     * 9.428 waited forever here on the reasoning "a hang beats a bugcheck". That
+     * reasoning was sound given what was known then, and it cost one 0x101
+     * CLOCK_WATCHDOG_TIMEOUT to learn the actual cause: the counter could never
+     * reach zero because the guest's only exit instruction, vmmcall, had no
+     * intercept. Waiting forever on a counter that cannot move is not patience,
+     * it is a hang with extra steps.
      *
-     * 9.425 already stopped freeing VMCBs and NPT tables when the in-vmrun count
-     * was non-zero, and that guard WORKS - the data survived. It cannot help here,
-     * because the code unmap is done by the OS AFTER DriverUnload returns. A guard
-     * inside the function cannot protect code that is unmapped outside it.
+     * With VMMCALL armed (9.432), vmmcall traps, vmrun returns, vmsave runs,
+     * lock dec runs, and the counter reaches zero on its own within one guest
+     * iteration. So the wait needs to be a BOUNDED grace period again - long
+     * enough to cover one iteration, short enough that a genuinely stuck core
+     * cannot turn unload into a watchdog.
      *
-     * So the wait moves to the very end, just before the last two statements, and
-     * it is UNBOUNDED - deliberately, and this reverses 9.424's judgement.
-     *
-     * The reasoning the data now supports:
-     *
-     *   hang here            : the driver object stays loaded, the machine keeps
-     *                          running, sc stop never completes. Recoverable by
-     *                          hand, and nothing else on the system breaks.
-     *   return anyway        : code pages go away under a running vmrun, and the
-     *                          machine bugchecks with PAGED_IP - five times so far,
-     *                          0xD1 and 0x7F alike.
-     *
-     * A hang you can see beats a bugcheck you cannot catch. And in the normal case
-     * the loop leaves on the next interruptible VMEXIT, so this is not a spin that
-     * lasts - it is a spin that should not happen at all.
-     *
-     * The value is recorded before waiting, so a hang can still be diagnosed from
-     * a live kernel debugger, and the mark history says the code reached here.
+     * If it does time out, the value is recorded and unload proceeds: the
+     * VMCB/NPT guard of 9.425/9.426 still decides whether to free, so a stuck
+     * core leaks memory rather than being handed freed pages.
      */
-    {
-        extern int yghv_s206_invmrun_count(void);
-
-        int inside = yghv_s206_invmrun_count();
-
-        yghv_ut_mark_val(55, (uint64_t)inside);
-
-        if (inside != 0) {
-            yghv_ut_mark(56);          /* 56 = arrived at the final wait with cores in */
-            /*
-             * The log line matters as much as the wait: without it, a hung sc stop
-             * looks identical to "the driver is fine and something else is wrong".
-             * LOG_ERROR goes through g_trace_file, which is still open at this point
-             * (yghv_trace_close is AFTER this block on purpose).
-             */
-            LOG_ERROR("DriverUnload: %d core(s) still inside vmrun; waiting "
-                      "before returning (returning now would unmap code they are "
-                      "executing)", inside);
-            for (;;) {
-                inside = yghv_s206_invmrun_count();
-                if (inside == 0)
-                    break;
-                {
-                    volatile ULONG spin;
-                    for (spin = 0; spin < 200000UL; spin++) { }
-                }
-            }
-            yghv_ut_mark(57);          /* 57 = the cores finally left */
-        }
-    }
+    /*
+     * 9.441: THE SECOND WAIT IS GONE - THERE IS NOW EXACTLY ONE.
+     *
+     * This block used to repeat the same bounded spin on g_inVmrunCount that the
+     * de-virtualize section already performs (and would have overwritten the same
+     * trace slots 55/56/57 a second time, so the readout could not say WHICH wait
+     * produced the number). The wait now lives immediately after the core walk,
+     * where its result is still meaningful: the walk is what asks the cores to
+     * leave, so the count is read while that request is as fresh as it will ever
+     * be. Reading it again here, after the watchdog join and the file flush, would
+     * only measure elapsed time.
+     */
 
     yghv_trace_close();
+    LOG_INFO("DriverUnload");    yghv_trace_close();
     LOG_INFO("DriverUnload");
 }
 

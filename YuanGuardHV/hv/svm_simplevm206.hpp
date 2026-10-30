@@ -30,6 +30,47 @@
 #define SVM_INTERCEPT_MISC1_CPUID       (1UL << 18)
 #define SVM_INTERCEPT_MISC1_MSR_PROT    (1UL << 28)
 #define SVM_INTERCEPT_MISC2_VMRUN       (1UL << 0)
+
+/*
+ * 9.433: THE BIT NUMBER WAS WRONG. VMMCALL IS BIT 1, NOT BIT 2.
+ *
+ * Checked against the authoritative table (FreeBSD bhyve's amd/svm.h, VMCB
+ * control offset 0x10):
+ *
+ *     VMCB_INTCPT_VMRUN   BIT(0)
+ *     VMCB_INTCPT_VMMCALL BIT(1)      <-- this one
+ *     VMCB_INTCPT_VMLOAD  BIT(2)
+ *     VMCB_INTCPT_VMSAVE  BIT(3)
+ *     VMCB_INTCPT_STGI    BIT(4)
+ *     VMCB_INTCPT_CLGI    BIT(5)
+ *
+ * 9.432 armed bit 2, which is VMLOAD - so the guest's vmmcall was still not
+ * trapped and vmrun still never returned. The measurement that caught it: the
+ * crash offset stayed at Sv206LaunchVm+0x14 (inside vmrun) instead of moving,
+ * and g_inVmrunCount would still be 12.
+ *
+ * 9.432: VMMCALL, WHICH THE TEST GUEST USES AS ITS ONLY EXIT.
+ *
+ * svm_trampoline.asm is three instructions:
+ *
+ *     svm_trampoline_test_guest:
+ *         mov  rax, 1        ; YGHV_CMD_HEARTBEAT
+ *         vmmcall            ; <-- the only thing that produces a #VMEXIT
+ *         jmp  svm_trampoline_test_guest
+ *
+ * Upstream SimpleSvm intercepts VMMCALL, because that is the whole mechanism its
+ * test guest uses to hand control back. This tree armed VMRUN (bit 0) and left
+ * VMMCALL (bit 2) out - and the two are adjacent in the same field, which is
+ * exactly how a copy of "one and a half of two related facts" looks.
+ *
+ * Measured consequence of the gap (9.430): the guest's vmmcall is not intercepted,
+ * so no #VMEXIT happens, vmrun never returns, the in-vmrun counter never drops,
+ * SvHandleVmExit never runs (g_S206VrLog was empty for a whole session), and
+ * DriverUnload hung on a counter that could not reach zero.
+ *
+ * Total bit 34 = Misc2 bit 2.
+ */
+#define SVM_INTERCEPT_MISC2_VMMCALL     (1UL << 1)
 #define SVM_NP_ENABLE_NP_ENABLE         (1UL << 0)
 
 /*
@@ -88,7 +129,26 @@ typedef struct _VMCB_CONTROL_AREA
     UINT64 AvicPhysicalTablePointer;    // +0x0f8
     UINT64 Reserved3;                   // +0x100
     UINT64 VmcbSaveStatePointer;        // +0x108
-    UINT8 Reserved4[0x400 - 0x110];     // +0x110
+    /*
+     * 9.444: host-private slot, NOT part of the AMD VMCB layout.
+     *
+     * The VMCB control area is 0x400 bytes and everything above +0x110 is reserved
+     * by the architecture, so the tail of Reserved4 is ours to use. This field holds
+     * the stack pointer SvLV20 must restore when a 206 guest is stopped - i.e. the
+     * address where the entry trampoline's call pushed a return address.
+     *
+     * It lives here rather than in a global array because a global needs an index,
+     * and the index was the bug: the threads are pinned with a processor MASK while
+     * KeGetCurrentProcessorNumber() returns a processor INDEX, and on this machine
+     * the two do not coincide. The VMCB is per-core and is already handed to
+     * SvHandleVmExit, so the value is reachable without any index at all.
+     *
+     * Reserved4 below still reserves the rest of the architectural hole; this field
+     * is carved out of its head and the array is shortened to match, so the struct
+     * size and every other offset are unchanged.
+     */
+    UINT64 HostExitRsp;                 // +0x110  (yghv-private, not AMD-defined)
+    UINT8 Reserved4[0x400 - 0x118];     // +0x118
 } VMCB_CONTROL_AREA, *PVMCB_CONTROL_AREA;
 static_assert(sizeof(VMCB_CONTROL_AREA) == 0x400,
               "VMCB_CONTROL_AREA Size Mismatch");

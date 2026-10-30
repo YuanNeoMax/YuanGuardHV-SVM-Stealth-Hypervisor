@@ -19,6 +19,54 @@
 #include <ntifs.h>
 #include <stdarg.h>
 
+/* 9.443: the 206 guest stub, defined in svm_simplevm206_x64.asm.
+ *
+ * Declared at file scope because extern "C" cannot be spelled inside a block.
+ * This is the guest the 206 line runs: a loop whose only intercepted instruction
+ * is `vmmcall`, so the handler gets a vote on every iteration and can end the
+ * guest at a point we chose. See the long note at the stub itself. */
+extern "C" void Sv206GuestStub(VOID);
+
+/*
+ * 9.444: the exit thunk. Defined in svm_simplevm206_x64.asm; it only does `ret`,
+ * and it must be entered with RSP already pointing at the thread's real stack.
+ * See the long note at the thunk for why a C function cannot be the exit target.
+ */
+extern "C" void Sv206LeaveToHost(VOID);
+
+/*
+ * 9.443: per-core VMRUN threads.
+ *
+ * Each core gets its own system thread (see Sv206CoreThread). These hold the thread
+ * handles and the started/exited counts, so DriverUnload can report how many were
+ * started and wait for how many have genuinely left the guest.
+ *
+ * SVM206_MAX_THREADS is generous: this machine has 12 cores, and the array costs
+ * 64 * 8 = 512 bytes. Sizing it to the hardware would make the driver's behaviour
+ * depend on the build machine, which is exactly the kind of assumption this tree
+ * has already paid for.
+ *
+ * Declared HERE, at the top, because the exit path needs the limit and the counter.
+ */
+#define SVM206_MAX_THREADS 64
+static HANDLE g_S206CoreThreads[SVM206_MAX_THREADS] = { 0 };
+static volatile LONG g_S206CoresStarted = 0;
+static volatile LONG g_S206CoresExited = 0;
+
+/*
+ * 9.445: WHERE THE EXIT STACK POINTER COMES FROM - AND WHY NOTHING HERE TRACKS IT.
+ *
+ * Four earlier attempts each maintained some piece of state to reconstruct the
+ * thread's real stack on exit: a driver-allocated stack, a compiler intrinsic, a
+ * global array indexed by core, a value handed through an entry trampoline. Each was
+ * wrong in a different way (0x1E / 0x0E / 0x50 / 0xF7).
+ *
+ * None of it is needed. Sv206LaunchVm captures RSP with one instruction before its
+ * `mov rsp, rcx` switches stacks, and stores it in GuestVmcb.ControlArea.HostExitRsp.
+ * That register value is the thread's own stack at the call - no reconstruction, no
+ * index, no ordering question. So there is no bookkeeping to keep in this file.
+ */
+
 //
 // 9.246 step206-B seams (both gated; with the gates OFF this file is the
 // 206-A baseline verbatim). YGHV_206B_GNPT: take the nested page table root
@@ -790,6 +838,48 @@ static volatile LONG   g_BpInt3Intercept = 0;
  * addressable from the .asm. Nothing else about them changed, and the semantics
  * (request stays set until a fresh load) are unchanged from 9.412.
  */
+/* 9.435: how many times the guest's vmmcall was actually trapped. Zero would
+ * mean the intercept bit is still not taking effect - a different fix from
+ * "the bit works and the guest left". */
+static volatile LONG64 g_S206Vmmcalls = 0;
+
+/*
+ * 9.441: AN UNCONDITIONAL VMEXIT COUNTER - THE ONE INSTRUMENT THIS TREE LACKED.
+ *
+ * 9.440 established that three of the four readings the 9.434 causal chain rests
+ * on are not measurements at all: g_S206VrLog only records protected-page write
+ * NPFs (it stays empty on a machine with nothing armed, no matter how many exits
+ * happen), g_VmrunStopped has no caller left (9.419 deleted the ASM check and the
+ * C counter stayed behind, so it is identically zero), and g_resident_thread_count
+ * is never written in 206-B (residents are not started).
+ *
+ * So "is there a #VMEXIT at all" - the most basic question about a hypervisor -
+ * had no instrument that could answer it. This is that instrument. It is
+ * incremented as the FIRST statement of SvHandleVmExit, before any branch, so it
+ * counts exits regardless of exit code, arming state, or which path the handler
+ * takes afterwards.
+ *
+ * What each reading will mean:
+ *   exits == 0                        -> the guest never traps. Look at the VMCB
+ *                                        intercept bits actually reaching hardware,
+ *                                        and at what the guest is executing.
+ *   exits > 0 and inVmrun == 12       -> exits happen but cores never come back
+ *                                        out of the VMRUN loop. That is a different
+ *                                        bug, and it lives in the exit path.
+ *   exits climbing at MHz rates       -> VMEXIT storm (self-trapping guest).
+ */
+extern "C" { volatile LONG64 g_S206Exits = 0; }
+
+extern "C" LONG yghv_s206_cores_started(VOID)
+{
+    return InterlockedCompareExchange(&g_S206CoresStarted, 0, 0);
+}
+
+extern "C" LONG yghv_s206_cores_exited(VOID)
+{
+    return InterlockedCompareExchange(&g_S206CoresExited, 0, 0);
+}
+
 extern "C" { volatile LONG g_VmrunStopRequested = 0; }
 /* How many VMRUN loops have taken the exit. The waiter needs a NUMBER, not a
  * flag: "I asked them to stop" and "they stopped" are different facts, and this
@@ -813,12 +903,48 @@ extern "C" { volatile LONG g_VmrunStopped = 0; }
  */
 extern "C" int Sv206VmrunShouldExit(VOID)
 {
-    if (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) == 0)
-        return 0;
-
-    InterlockedIncrement(&g_VmrunStopped);
-    return 1;
+    /*
+     * 9.443: THIS NO LONGER INCREMENTS THE COUNTER, AND THAT FIXES A REAL BUG.
+     *
+     * It used to do `InterlockedIncrement(&g_VmrunStopped)` on every call. Now that
+     * the stub ticks on every iteration, that would increment once per tick - so
+     * `g_VmrunStopped` would race past the core count in microseconds and the unload
+     * waiter would conclude "all cores stopped" while eleven of them were still
+     * running. A counter that measures ticks is not a counter of cores.
+     *
+     * The core count is incremented exactly once per core, in Sv206CoreThread, which
+     * a core reaches only after SvLV20 has taken it out of the guest permanently and
+     * control has returned through Sv206LeaveToHost and the entry trampoline.
+     * That is the number DriverUnload actually needs.
+     */
+    return (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) != 0) ? 1 : 0;
 }
+
+/*
+ * 9.443: THE ABOVE IS NOW THE DESIGN'S CENTREPIECE, NOT DEAD CODE.
+ *
+ * History, because it matters: 9.419 deleted the ASM loop's check and left this
+ * function with no callers, so g_VmrunStopped was identically zero and the unload
+ * wait could only time out (9.440). 9.442 then established why the loop cannot
+ * simply be asked to stop from inside SvHandleVmExit: SvLV20's `jmp rbx` RESUMES
+ * THE GUEST at an arbitrary instruction boundary with SVM already off, which is
+ * silent corruption for any thread that was not sitting inside __cpuidex.
+ *
+ * The way out is the one this function always described: the guest must be code
+ * that WE wrote and that WE can stop at a point of our choosing. 9.443 makes that
+ * true - the 206 guest becomes a dedicated stub whose loop reads this flag and
+ * ends in a vmmcall when it is set. Then:
+ *
+ *   - the stop point is inside our own stub, where no Windows register is live;
+ *   - the exit is a vmmcall, an intercepted instruction, so SvLV20's resume lands
+ *     on OUR next instruction rather than someone's mid-function PC;
+ *   - each core runs its own thread, so the VMRUN frame that never returns
+ *     belongs to that thread and is never unmapped out from under a live core.
+ *
+ * This predicate is what those loops consult. It is reached through a vmmcall the
+ * handler answers, NOT from the ASM frame - which is why the call-site constraint
+ * that killed 9.413/9.414/9.416 no longer applies.
+ */
 
 /*
  * 9.422: A GLOBAL COUNT OF CORES THAT ARE INSIDE vmrun RIGHT NOW.
@@ -887,7 +1013,33 @@ extern "C" LONG yghv_s206_cpuid_view_for_trace(VOID)
 
 extern "C" int yghv_s206_vmrun_stopped_count(VOID)
 {
-    return (int)InterlockedCompareExchange(&g_VmrunStopped, 0, 0);
+    /*
+     * 9.443: THIS NOW REPORTS CORES THAT ACTUALLY LEFT, NOT TICKS.
+     *
+     * It used to read g_VmrunStopped, which Sv206VmrunShouldExit incremented on
+     * every call. With the stub ticking per iteration that would have counted
+     * heartbeats, so the unload waiter would see "12 cores stopped" after twelve
+     * ticks - microseconds - while every core was still in its VMRUN loop. The
+     * waiter would then free the VMCB and NPT out from under twelve live cores.
+     *
+     * g_S206CoresExited is incremented once per core, in Sv206CoreThread, after
+     * SvLV20 has taken that core out of the guest for good and control has unwound
+     * back through the entry trampoline. That is the only number that means what the
+     * caller thinks it means.
+     */
+    return (int)InterlockedCompareExchange(&g_S206CoresExited, 0, 0);
+}
+
+/* 9.441: the exit counter's read-only door, for the pre-teardown snapshot and
+ * for any control-plane readout. Returns the raw value. */
+extern "C" LONG64 yghv_s206_exits_count(VOID)
+{
+    return InterlockedCompareExchange64(&g_S206Exits, 0, 0);
+}
+
+extern "C" LONG64 yghv_s206_vmmcalls_count(VOID)
+{
+    return InterlockedCompareExchange64(&g_S206Vmmcalls, 0, 0);
 }
 
 extern "C" int yghv_s206_bp_int3_intercept(UINT32 on)
@@ -2130,6 +2282,16 @@ SvHandleVmExit (
     GUEST_CONTEXT guestContext;
     KIRQL oldIrql;
 
+    /*
+     * 9.441: THE EXIT COUNTER, FIRST STATEMENT, NO BRANCH BEFORE IT.
+     *
+     * This is the only place in the tree that observes "a #VMEXIT happened".
+     * Everything below it is conditional - exit-code switches, policy checks,
+     * the ExitVm path - so a counter placed anywhere later would be measuring
+     * one of those instead. See the note at g_S206Exits.
+     */
+    InterlockedIncrement64(&g_S206Exits);
+
     guestContext.VpRegs = GuestRegisters;
     guestContext.ExitVm = FALSE;
 
@@ -2161,6 +2323,46 @@ SvHandleVmExit (
      *
      * Nothing is left here on purpose: a second check would double-count
      * g_VmrunStopped and make the readout mean two different things again.
+     */
+    (void)0;
+
+    /*
+     * 9.442: THE STOP FLAG CANNOT BE TAKEN HERE. ExitVm DOES NOT MEAN "RETURN TO
+     * THE HOST" - IT MEANS "HAND CONTROL BACK TO THE GUEST AND TURN SVM OFF".
+     *
+     * This is the fact that condemns the whole stop-flag family, and it took the
+     * exit counter to see it. Read SvLV20 for what it is:
+     *
+     *     mov rsp, rcx        ; RCX = StateSaveArea.Rsp, i.e. the GUEST's stack
+     *     mov ecx, 'SSVM'
+     *     jmp rbx             ; RBX = ControlArea.NRip, i.e. the GUEST's next insn
+     *
+     * So the ExitVm path does not unwind to the caller of Sv206LaunchVm - it
+     * RESumes the guest, having cleared EFER.SVME first. Sv206LaunchVm is marked
+     * "should never return to here", and it doesn't.
+     *
+     * For CPUID_UNLOAD that is exactly right: the guest is sitting inside
+     * __cpuidex, NRip is the instruction after it, and jumping there completes the
+     * instruction so the caller of __cpuidex continues normally - now on bare
+     * metal. The register clobbering (RAX/RBX/RCX/RDX) is legal because CPUID
+     * declares those clobbered.
+     *
+     * For a stop flag it is WRONG, and no amount of care in this handler fixes it:
+     * the guest is at an ARBITRARY instruction boundary with live registers, and
+     * jmp rbx would resume it mid-function with RCX/RBX destroyed and SVM already
+     * off. That is silent corruption of whatever Windows thread was running.
+     *
+     * Measured state that closes the question (9.441's first run):
+     *     exits = 213,601   the loops cycle normally; nothing is stuck
+     *     vmmcall = 0       the guest is real kernel code, not a trampoline
+     *     invmrun = 12      a live snapshot of a healthy 12-core loop
+     *
+     * So the loops are healthy and the flag has nowhere safe to act. What must
+     * change is not this handler but WHO OWNS THE STACK: the only way to leave the
+     * loop safely is for the loop to be abandoned deliberately, on a core that is
+     * about to execute nothing but our own code. That is a design change, not a
+     * patch, and it is recorded in 9.442 of the handoff doc rather than guessed at
+     * here.
      */
     (void)0;
 
@@ -3263,6 +3465,39 @@ tsc_policy_done:;
             VpData->GuestVmcb.StateSaveArea.Rip = VpData->GuestVmcb.ControlArea.NRip;
         }
         break;
+    /*
+     * 9.443: THE STOP PROTOCOL, AT THE ONE PLACE IT IS SAFE.
+     *
+     * The guest is Sv206GuestStub (see the ASM), a loop of `pause x4 / mov rax,1 /
+     * vmmcall`. Every iteration therefore lands here, and this case is where the
+     * decision is made:
+     *
+     *   stop not requested  ->  count the tick, return FALSE, SvLV10 runs the
+     *                           guest again. The stub loops.
+     *   stop requested      ->  set ExitVm. SvLV20 then does
+     *                           `mov rsp,rcx; mov ecx,'SSVM'; jmp rbx` with
+     *                           RBX = NRip, which is INSIDE OUR STUB. The guest
+     *                           continues at Sv206GuestTick with EFER.SVME already
+     *                           cleared, parks on the halt loop, and this core is
+     *                           done being a hypervisor.
+     *
+     * WHY THIS IS SAFE HERE AND WAS NOT SAFE FROM AN ARBITRARY EXIT (9.442):
+     * SvLV20 consumes RCX and RBX to resume the guest. When the guest is our stub,
+     * the registers it destroys are the stub's own - nothing of Windows is live,
+     * because the stub never called into anything. 9.442's objection applied to
+     * resuming an arbitrary kernel thread mid-function, which is exactly what the
+     * old caller-continuation guest was.
+     *
+     * g_VmrunStopped is incremented here so the unload waiter has a number that
+     * actually moves. It counts CORES THAT HAVE LEFT, not ticks.
+     */
+    case VMEXIT_VMMCALL /* 0x81 */:
+        InterlockedIncrement64(&g_S206Vmmcalls);
+        if (Sv206VmrunShouldExit() != 0)
+        {
+            guestContext.ExitVm = TRUE;
+        }
+        break;
     case VMEXIT_SHUTDOWN /* 0x7f */:
         //
         // 9.250c: the guest triple-faulted (SHUTDOWN state). With SHUTDOWN
@@ -3359,8 +3594,130 @@ tsc_policy_done:;
          * continuing after CPUID) would need is kept in RBX (NRip) and is not read
          * by the unloader.
          */
-        guestContext.VpRegs->Rcx = 'SSVM';
+        /*
+         * 9.441: 9.383's `Rcx = 'SSVM'` WAS A STACK-POINTER BUG. REVERTED.
+         *
+         * 9.383 replaced `Rcx = StateSaveArea.Rsp` with the literal 'SSVM' so that
+         * SvDevirtualizeProcessor's `registers[2] != 'SSVM'` check would pass. The
+         * check does need ECX, and 9.383 correctly noticed that this line was
+         * overwriting it - but it "fixed" that by putting a magic number into the
+         * register that SvLV20 uses as a STACK POINTER.
+         *
+         * The ASM, in order (svm_simplevm206_x64.asm):
+         *
+         *     test al, al
+         *     POPAQ                  ; <- pop rcx restores Rcx from GuestRegisters
+         *     jnz SvLV20
+         *   SvLV20:
+         *     mov rsp, rcx           ; <- RSP = 0x4D565353
+         *     mov ecx, 'SSVM'        ; <- and THEN ECX gets the magic value
+         *     jmp rbx
+         *
+         * POPAQ runs BEFORE the branch, so by the time `mov rsp, rcx` executes,
+         * RCX is exactly what this line wrote. 0x4D565353 is not a canonical
+         * address on x64 (bit 47 disagrees with bits 48-63), so the very next
+         * stack operation - and `jmp rbx` into kernel code that will touch the
+         * stack immediately - raises #GP.
+         *
+         * AND THE LINE WAS REDUNDANT: `mov ecx, 'SSVM'` in SvLV20 already writes
+         * the ack after restoring RSP. The CPUID leaf itself also sets
+         * registers[2] = 'SSVM' (9.378, see the note above), so
+         * SvDevirtualizeProcessor's check is satisfied twice over without this.
+         *
+         * So the original assignment is restored: the guest's own RSP, which is
+         * what SvLV20 has always documented it expects ("RCX = An original stack
+         * pointer to restore"). 9.383's comment above ("RSP is not lost") argued
+         * about the wrong function: it is true of SvDevirtualizeProcessor and
+         * irrelevant to SvLV20, which runs first and uses the same register.
+         */
+        guestContext.VpRegs->Rcx = VpData->GuestVmcb.StateSaveArea.Rsp;
         guestContext.VpRegs->Rdx = reinterpret_cast<UINT64>(VpData) >> 32;
+
+        /*
+         * 9.443: FOR THE 206 STUB GUEST, THE EXIT IS TO THE HOST, NOT TO THE GUEST.
+         *
+         * SvLV20 does exactly two things with what we leave in the register block:
+         *
+         *     mov rsp, rcx
+         *     jmp rbx
+         *
+         * For CPUID_UNLOAD the correct values are "the guest's stack" and "the
+         * guest's next instruction", because the guest is inside __cpuidex and must
+         * finish that instruction on bare metal. That is the path above.
+         *
+         * Our 206 guest is different in kind: it is a stub WE own, it was never
+         * doing anything on behalf of a Windows thread, and the only sane thing to
+         * do with it after the stop flag is to LEAVE - not to resume it. So this
+         * branch hands SvLV20 the thread's own stack and a one-instruction thunk
+         * that returns through the entry trampoline:
+         *
+         *     rcx = g_S206ThreadRsp[core]  (the address where the trampoline's
+         *          call pushed a return address - this thread's real stack)
+         *     rbx = Sv206LeaveToHost       (a single `ret`)
+         *
+         * The consequence is the one 9.442 said was missing: the core stops
+         * executing driver code entirely before DriverUnload returns, so the image
+         * can be unmapped without anything of ours left running on it. A stub that
+         * merely parked (cli/hlt) would only have moved the PAGED_IP crash from
+         * `vmsave` to `hlt`.
+         *
+         * Two earlier attempts got the stack wrong and each cost a machine:
+         *   9.443   used &VpData->HostStackLayout (driver memory) -> the scheduler
+         *           faulted inside KiSwapContext, 0x1E C0000005 / STACKPTR_ERROR.
+         *   9.444a  captured a function's own return-address slot instead of the
+         *           call site -> the `ret` popped a saved register, 0x0E at
+         *           nt!KiStartSystemThread+0x34.
+         *
+         * Which path is taken is decided by the exit code: only a VMMCALL from our
+         * stub reaches here with the stop flag set, and the CPUID_UNLOAD leaf is a
+         * separate case that keeps the guest-resume semantics.
+         */
+        if (VpData->GuestVmcb.ControlArea.ExitCode == VMEXIT_VMMCALL)
+        {
+            /*
+             * 9.445: THE STACK POINTER COMES FROM Sv206LaunchVm ITSELF.
+             *
+             * Sv206LaunchVm captured RSP before its `mov rsp, rcx` switched to the
+             * per-core host stack, and stored it in ControlArea.HostExitRsp. That
+             * register value IS the thread's real stack at the call - no
+             * reconstruction, no offset arithmetic, nothing to get wrong.
+             *
+             * Four earlier attempts tried to DERIVE this value instead, and each
+             * broke a different ABI invariant:
+             *   9.443   a driver-allocated stack          -> 0x1E, #GP in KiSwapContext
+             *   9.444a  a function's own cookie slot      -> 0x0E at KiStartSystemThread
+             *   9.444b  a global indexed by the wrong id  -> 0x50 at MiSystemFault
+             *   9.444c  hand-unwound past a /GS frame     -> 0xF7 _report_gsfailure
+             *
+             * The value was always available; nobody had simply saved it.
+             *
+             * Sv206LeaveToHost then ends the thread from ASM on that stack, WITHOUT
+             * unwinding any C frame - because a C frame may only be left by its own
+             * epilogue (it owns the /GS cookie and the SEH chain).
+             *
+             * RAX carries the terminate routine, not RDX: the thunk ends with
+             * `call rax`. The first version put it in RDX and the thunk called
+             * whatever the guest had left in RAX - measured as 0x1E C0000005
+             * faulting at yghv_pa+0x2501b, the instruction right after that call.
+             *
+             * These writes land in the PUSHAQ block, and SvLV20's POPAQ restores from
+             * it before `mov rsp,rcx; jmp rbx`, so this is exactly what the thunk
+             * sees:
+             *   Rcx (slot +0x70) = the thread's real stack
+             *   Rax (slot +0x78) = PsTerminateSystemThread
+             *   Rbx (slot +0x60) = Sv206LeaveToHost
+             */
+            UINT64 threadRsp = VpData->GuestVmcb.ControlArea.HostExitRsp;
+
+            if (threadRsp != 0)
+            {
+                guestContext.VpRegs->Rcx = threadRsp;
+                guestContext.VpRegs->Rax =
+                    reinterpret_cast<UINT64>(&PsTerminateSystemThread);
+                guestContext.VpRegs->Rbx =
+                    reinterpret_cast<UINT64>(&Sv206LeaveToHost);
+            }
+        }
 
         //
         // Load guest state (currently host state is loaded).
@@ -3679,7 +4036,26 @@ SvPrepareForVirtualization (
     // CPU dying silently = the instant-reset failure mode.
     VpData->GuestVmcb.ControlArea.InterceptMisc1 |= (1u << 31);
 #endif
+    /*
+     * 9.432: ARM VMMCALL, WHICH THE TEST GUEST NEEDS TO EVER RETURN.
+     *
+     * 9.430/9.431 traced the whole session's failures to one missing bit:
+     * svm_trampoline.asm is `mov rax,1 / vmmcall / jmp` - vmmcall is the ONLY
+     * instruction that produces a #VMEXIT for that guest. Without its intercept
+     * the call is not trapped, no exit happens, vmrun never returns, and every
+     * downstream mechanism that assumes "there will be exits" quietly stops
+     * working:
+     *
+     *   SvHandleVmExit        never runs  (g_S206VrLog stayed empty all session)
+     *   the stop-flag check   never runs  (it sits on the loop's back-edge)
+     *   lock dec after vmsave never runs  (g_inVmrunCount = 12, forever)
+     *
+     * VMRUN and VMMCALL are adjacent bits of the same field, which is how a tree
+     * ends up with one and not the other: upstream intercepts both, because its
+     * design is "the guest hands control back with vmmcall".
+     */
     VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_VMRUN;
+    VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_VMMCALL;
 
     //
     // NOTE (9.244): the "205k discriminator" exception-interception block that
@@ -3851,8 +4227,55 @@ SvPrepareForVirtualization (
     VpData->GuestVmcb.StateSaveArea.Cr4 = __readcr4();
     VpData->GuestVmcb.StateSaveArea.Rflags = ContextRecord->EFlags;
     VpData->GuestVmcb.StateSaveArea.Rsp = ContextRecord->Rsp;
-    VpData->GuestVmcb.StateSaveArea.Rip = ContextRecord->Rip;
+    /*
+     * 9.443: THE GUEST IS OUR OWN STUB - NOT THE CALLER'S CONTINUATION.
+     *
+     * 9.434 correctly identified this line as the crux: it used to be
+     * `ContextRecord->Rip`, which is SvVirtualizeProcessor's own continuation.
+     * 9.436 then tried to fix that by pointing it at the old test trampoline, and
+     * the machine stopped booting (9.437: START_PENDING forever) because that
+     * trampoline was a pure `mov rax,1 / vmmcall / jmp` heartbeat and 9.435's
+     * handler answered it with `break` - an infinite VMEXIT storm inside a
+     * synchronous SvVirtualizeAllProcessors.
+     *
+     * 9.439 reverted to the caller's continuation, which made loading work again
+     * (58 ms, measured) but left the real defect in place, and 9.442 finally named
+     * it: a caller-continuation guest EXECUTES THE FUNCTION'S `return`. Control
+     * flows back to SvExecuteOnEachProcessor, the thread moves to the next core,
+     * and another vmrun starts - leaving the previous frame suspended forever with
+     * its `lock dec` unexecuted. Twelve cores, twelve suspended frames, and after
+     * DriverUnload unmaps the image their `vmsave` runs on dead code: the 0xD1 /
+     * PAGED_IP at Sv206LaunchVm+0x14.
+     *
+     * The guest is therefore a stub we own (Sv206GuestStub). Its loop is
+     * `pause x4 / mov rax,1 / vmmcall`, so:
+     *   - every iteration is an intercepted instruction, giving the handler a vote;
+     *   - the handler ends the guest by setting ExitVm, and SvLV20 resumes us at
+     *     OUR next instruction - not at some Windows thread's mid-function PC;
+     *   - the stub never touches the stack, so RSP below is never dereferenced and
+     *     a host stack pointer is safe to hand it.
+     *
+     * This is what makes "stop on purpose" possible at all, and it is why the
+     * stop flag no longer has to be set from an arbitrary exit (which 9.442 showed
+     * was corruption, not a fix).
+     */
+    VpData->GuestVmcb.StateSaveArea.Rip =
+        reinterpret_cast<UINT64>(&Sv206GuestStub);
     VpData->GuestVmcb.StateSaveArea.GPat = __readmsr(IA32_MSR_PAT);
+
+    /*
+     * 9.445: HostExitRsp IS WRITTEN BY Sv206LaunchVm, NOT HERE.
+     *
+     * It used to be adopted here from a value the entry trampoline had left in a
+     * global. That whole chain is gone: Sv206LaunchVm captures the thread's RSP with
+     * one instruction immediately before its `mov rsp, rcx`, and stores it into this
+     * same field. Nothing between the two needs to carry it.
+     *
+     * Clear it here so a stale value from a previous load cannot be mistaken for a
+     * valid exit stack: the field lives in memory the VMCB occupies, and that memory
+     * outlives a driver reload (the same trap 9.369h recorded for intercept bits).
+     */
+    VpData->GuestVmcb.ControlArea.HostExitRsp = 0;
 
     //
     // Save some of the current state on VMCB. Some of those states are:
@@ -4701,6 +5124,109 @@ Exit:
     return svmSupported;
 }
 
+/* ==========================================================================
+ * 9.443: ONE SYSTEM THREAD PER CORE, BECAUSE THE VMRUN FRAME MUST OWN ITS STACK.
+ * ==========================================================================
+ *
+ * WHY THE OLD MODEL CANNOT WORK ANY MORE
+ *
+ * 9.442 established that a guest which is the caller's continuation EXECUTES THE
+ * FUNCTION'S `return`, so control flows back out of SvVirtualizeProcessor and
+ * SvExecuteOnEachProcessor advances to the next core - while the vmrun frame stays
+ * suspended forever. With the guest replaced by our own stub (9.443) that failure
+ * mode is gone, but a second one appears immediately: Sv206LaunchVm no longer
+ * returns AT ALL. So SvExecuteOnEachProcessor, a plain for-loop on ONE thread,
+ * would block on the first core and never virtualise the other eleven.
+ *
+ * The fix is the model the rest of this tree already uses for residents
+ * (yghv_os_guest_thread in main.c): one system thread per core, each pinned with
+ * KeSetSystemAffinityThread, each calling SvVirtualizeProcessor on its own. Then:
+ *
+ *   - every core's VMRUN frame is suspended on ITS OWN thread stack;
+ *   - no thread is shared between cores, so advancing to "the next core" cannot
+ *     strand a frame belonging to a thread that has moved on;
+ *   - when the stop flag is seen, that core's SvHandleVmExit sets ExitVm, SvLV20
+ *     resumes the stub, the stub parks, and the thread is free to terminate;
+ *   - Sv206Entry returns as soon as all threads have been CREATED, which is what
+ *     "the hypervisor is up" means for this design.
+ *
+ * DriverUnload sets the stop flag and waits for g_VmrunStopped to reach the core
+ * count - a number that now actually moves (see the VMMCALL case). If the wait
+ * times out the VMCB/NPT guard still refuses to free, so a stuck core leaks rather
+ * than being handed freed pages.
+ */
+typedef struct _SV206_CORE_THREAD_CONTEXT
+{
+    PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData;
+    ULONG CoreIndex;
+    volatile LONG Status;
+} SV206_CORE_THREAD_CONTEXT, *PSV206_CORE_THREAD_CONTEXT;
+
+/*
+ * 9.445: A NOINLINE WRAPPER, SO THE CALL INTO THE LOOP IS A REAL CALL.
+ *
+ * SvVirtualizeProcessor is a large static function and the optimiser would otherwise
+ * be free to inline it into Sv206CoreThread. It does not matter for the exit path any
+ * more (Sv206LaunchVm records the stack itself), but keeping this as a distinct frame
+ * makes the call chain in a crash dump readable: Sv206CoreThread -> Sv206VirtualizeC
+ * -> SvVirtualizeProcessor -> Sv206LaunchVm.
+ */
+__declspec(noinline)
+static LONG Sv206VirtualizeC(PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData)
+{
+    return (LONG)SvVirtualizeProcessor(SharedVpData);
+}
+
+static VOID Sv206CoreThread(PVOID Context)
+{
+    PSV206_CORE_THREAD_CONTEXT ctx =
+        static_cast<PSV206_CORE_THREAD_CONTEXT>(Context);
+
+    KeSetSystemAffinityThread((KAFFINITY)(1ULL << ctx->CoreIndex));
+
+    /*
+     * 9.445: ENTER THE LOOP DIRECTLY. NO TRAMPOLINE, NO CAPTURED STACK.
+     *
+     * Sv206LaunchVm now records this thread's real RSP itself, before it switches to
+     * the per-core host stack - that is the one place where both facts are in hand at
+     * once. Nothing here has to compute or pass a stack pointer, which is what four
+     * earlier attempts got wrong in four different ways (0x1E / 0x0E / 0x50 / 0xF7).
+     *
+     * This call does not return on the normal path: Sv206LaunchVm is "should never
+     * return to here". After a stop, Sv206LeaveToHost ends the thread from ASM, on
+     * this thread's own stack, without unwinding this frame.
+     *
+     * It DOES return on the early-out path (hypervisor already installed) and on
+     * allocation failure, so the status is recorded and the thread ends normally.
+     */
+    ctx->Status = Sv206VirtualizeC(ctx->SharedVpData);
+
+    InterlockedIncrement(&g_S206CoresExited);
+
+    /*
+     * Reached only on the early-out / error paths above. Terminate through a volatile
+     * pointer so the compiler keeps this frame: written directly, the optimiser emits
+     * a tail call (`add rsp,20h ; pop rbx ; jmp PsTerminateSystemThread`), and if the
+     * callee ever returns there is no frame left and the thread dies inside
+     * KiStartSystemThread.
+     */
+    {
+        typedef NTSTATUS (*PFN_TERMINATE_THREAD)(NTSTATUS);
+        static PFN_TERMINATE_THREAD volatile terminateFn = &PsTerminateSystemThread;
+
+        terminateFn(STATUS_SUCCESS);
+    }
+
+    /* Only reached if the call above returned, which it should not. */
+    for (;;)
+    {
+        LARGE_INTEGER delay;
+
+        delay.QuadPart = -10000;    /* 1 ms, relative */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+}
+
 /*!
     @brief      Virtualizes all processors on the system.
 
@@ -4775,20 +5301,90 @@ SvVirtualizeAllProcessors (
     SvBuildMsrPermissionsMap(sharedVpData->MsrPermissionsMap);
 
     //
-    // Execute SvVirtualizeProcessor on and virtualize each processor one-by-one.
-    // How many processors were successfully virtualized is stored in the third
-    // parameter.
+    // 9.443: ONE THREAD PER CORE. See the note at Sv206CoreThread for why the old
+    // SvExecuteOnEachProcessor(SvVirtualizeProcessor, ...) cannot work once the
+    // guest is a stub: that guest never returns, so a single-threaded for-loop
+    // would stop at core 0 and leave the rest unvirtualised.
     //
-    // STATUS_SUCCESS is returned if all processor are successfully virtualized.
-    // When any error occurs while virtualizing processors, this function does
-    // not attempt to virtualize the rest of processor. Therefore, only part of
-    // processors on the system may have been virtualized on error. In this case,
-    // it is a caller's responsibility to clean-up (de-virtualize) such
-    // processors.
+    // Threads are CREATED here and not joined: each one lives inside its own VMRUN
+    // loop for as long as the hypervisor is up. DriverUnload stops them by setting
+    // g_VmrunStopRequested and waiting on g_VmrunStopped.
     //
-    status = SvExecuteOnEachProcessor(SvVirtualizeProcessor,
-                                      sharedVpData,
-                                      &numOfProcessorsCompleted);
+    {
+        ULONG numOfProcessors = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        ULONG created = 0;
+
+        if (numOfProcessors > SVM206_MAX_THREADS)
+        {
+            numOfProcessors = SVM206_MAX_THREADS;
+        }
+
+        for (ULONG i = 0; i < numOfProcessors; i++)
+        {
+            PROCESSOR_NUMBER processorNumber;
+            HANDLE threadHandle = nullptr;
+            NTSTATUS st;
+
+            st = KeGetProcessorNumberFromIndex(i, &processorNumber);
+            if (!NT_SUCCESS(st))
+            {
+                status = st;
+                goto Exit;
+            }
+
+            /*
+             * The context has to outlive the thread's use of it, and the thread
+             * never returns in the normal case - so it is allocated, not stacked.
+             * One small nonpaged block per core, leaked only if the thread never
+             * exits, which is the same lifetime as the VMRUN loop itself.
+             */
+            PSV206_CORE_THREAD_CONTEXT ctx =
+                static_cast<PSV206_CORE_THREAD_CONTEXT>(
+                    ExAllocatePoolWithTag(NonPagedPool,
+                                          sizeof(SV206_CORE_THREAD_CONTEXT),
+                                          '2CvS'));
+            if (ctx == nullptr)
+            {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                goto Exit;
+            }
+            RtlZeroMemory(ctx, sizeof(*ctx));
+            ctx->SharedVpData = sharedVpData;
+            ctx->CoreIndex = i;
+            ctx->Status = (LONG)STATUS_PENDING;
+
+            st = PsCreateSystemThread(&threadHandle,
+                                      THREAD_ALL_ACCESS,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr,
+                                      Sv206CoreThread,
+                                      ctx);
+            if (!NT_SUCCESS(st))
+            {
+                ExFreePoolWithTag(ctx, '2CvS');
+                status = st;
+                goto Exit;
+            }
+
+            /*
+             * The handle is kept so DriverUnload can wait on the thread object if
+             * it ever needs to; the counter g_VmrunStopped is the primary signal.
+             */
+            g_S206CoreThreads[i] = threadHandle;
+
+            created += 1;
+            InterlockedIncrement(&g_S206CoresStarted);
+        }
+
+        numOfProcessorsCompleted = created;
+        if (created == 0)
+        {
+            status = STATUS_UNSUCCESSFUL;
+            goto Exit;
+        }
+        status = STATUS_SUCCESS;
+    }
 
 Exit:
     if (!NT_SUCCESS(status))

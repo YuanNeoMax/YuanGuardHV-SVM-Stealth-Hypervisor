@@ -82,6 +82,25 @@ POPAQ macro
 ;
 Sv206LaunchVm proc frame
         ;
+        ; 9.445: SAVE THE THREAD'S REAL RSP BEFORE SWITCHING AWAY FROM IT.
+        ;
+        ; This is the only place that has both facts at once: RSP is still the
+        ; thread's own stack, and RCX is the HostStackLayout pointer (which sits at
+        ; offset 0 of the VPD, so the VPD address is also the VMCB address).
+        ;
+        ; The saved value is what a stopped core returns to. Everything 9.443-9.444
+        ; tried to reconstruct by hand - the address where a `call` pushed its return
+        ; address, one or two frames up - is simply this register, captured before
+        ; anything touches it.
+        ;
+        ; Stored at VPD+0x6110 = GuestVmcb.ControlArea.HostExitRsp (the yghv-private
+        ; slot carved out of the VMCB's architectural hole). Note RCX points at
+        ; HostStackLayout, i.e. VPD+0x5FD0, so the VPD base is RCX-5FD0.
+        ;
+        mov     rax, rsp
+        mov     qword ptr [rcx - 5FD0h + 6110h], rax
+
+        ;
         ; Update the current stack pointer with the host RSP. This protects
         ; values stored on stack for the hypervisor from being overwritten by
         ; the guest due to a use of the same stack memory.
@@ -335,5 +354,176 @@ SvInvlpgaByVa proc
     invlpga rax, ecx
     ret
 SvInvlpgaByVa endp
+
+;
+; ============================================================================
+; 9.443: THE 206 GUEST STUB — A GUEST WE OWN AND CAN STOP ON PURPOSE.
+; ============================================================================
+;
+; WHY THIS EXISTS (9.442)
+;
+; The 206 guest used to be `StateSaveArea.Rip = ContextRecord->Rip`, i.e. the
+; continuation of SvVirtualizeProcessor itself. That is the upstream "transparent
+; virtualisation" semantic, and it has a consequence that took this session a very
+; long time to see: the guest RUNS TO THE END OF THAT FUNCTION and executes its
+; `return`. Control then flows back into SvExecuteOnEachProcessor's for-loop, the
+; thread is pinned to the next core, and a NEW vmrun starts - while the previous
+; vmrun frame is still on the stack and its `lock dec` never runs. Twelve cores
+; means twelve permanently suspended vmrun frames. When DriverUnload returns and
+; the OS unmaps the image, those frames execute `vmsave` on a dead code page:
+; exactly the 0xD1 / PAGED_IP at Sv206LaunchVm+0x14 this machine kept producing.
+;
+; The measurement that proves the diagnosis (9.441's exit counter):
+;     exits = 213,601      the loops cycle normally - nothing is stuck
+;     vmmcall = 0          the guest is real kernel code, not a stub
+;     invmrun = 12         a live snapshot of twelve healthy, nested loops
+;
+; WHY A STUB FIXES IT
+;
+; The loop can only be left safely at a point we control. SvLV20 resumes the guest
+; with `mov rsp, rcx; mov ecx,'SSVM'; jmp rbx`, so whatever RIP the guest had is
+; where execution continues, with RCX and RBX consumed. That is harmless if the
+; RIP is inside code we wrote (it simply continues our loop) and catastrophic if it
+; is mid-function in an arbitrary Windows thread. A stub makes it harmless.
+;
+; THE PROTOCOL
+;
+;   guest:  vmmcall                        ; "tick"
+;   host :  SvHandleVmExit -> VMEXIT_VMMCALL
+;             if (stop requested)  ExitVm = TRUE   -> SvLV20 -> resume at +next
+;             else                 (continue)       -> SvLV10 -> vmrun again
+;
+; When ExitVm is set, SvLV20 resumes the guest at NRip with EFER.SVME already
+; cleared. The guest then falls out of the loop and executes `ret`-like idle code
+; that must never be reached by a live core - so the loop's exit path parks on a
+; `hlt` guarded by `cli`, and the owning thread terminates from the host side.
+;
+; RSP: the stub never touches the stack. It is given the host stack pointer by
+; SvPrepareForVirtualization (StateSaveArea.Rsp = ContextRecord->Rsp), and since
+; it neither pushes nor calls, that value is never dereferenced. That is the one
+; property that makes a stub safe to enter on a stack that belongs to the host.
+;
+Sv206GuestStub proc
+    ; A short spin between ticks keeps this from being a pure VMEXIT storm. Each
+    ; iteration still exits, so the stop flag is observed within one spin, but the
+    ; exit rate is bounded rather than maximal.
+Sv206GuestTick:
+    pause
+    pause
+    pause
+    pause
+    mov     rax, 1              ; YGHV_CMD_HEARTBEAT - "I am alive, check the flag"
+    vmmcall                     ; <-- the ONLY intercepted instruction in the loop
+    jmp     Sv206GuestTick
+
+    ; Reached only when the handler set ExitVm and SvLV20 resumed us here with
+    ; SVM already disabled.
+    ;
+    ; THIS MUST NOT PARK, AND THE REASON IS THE WHOLE POINT OF 9.443.
+    ;
+    ; Parking (cli/hlt) would leave this core executing code from the driver image
+    ; after DriverUnload returns - which is the PAGED_IP crash this design exists to
+    ; remove, just moved from `vmsave` to `hlt`. A stub that parks has not solved
+    ; anything; it has only renamed the fault.
+    ;
+    ; Instead the ExitVm path hands us a HOST stack pointer and a HOST continuation
+    ; address (SvHandleVmExit sets VpRegs->Rcx and VpRegs->Rbx for that purpose).
+    ; SvLV20 then does `mov rsp, rcx; jmp rbx`, so control leaves the guest for good
+    ; and lands in C code running on this core's own host stack. That continuation
+    ; terminates the thread, so nothing of ours is left executing when the image is
+    ; unmapped.
+    ;
+    ; This label is therefore unreachable by design. It is kept as a `ud2` so that
+    ; if the protocol is ever broken, the failure is an immediate, attributable
+    ; exception at a known address rather than a silent fall through into whatever
+    ; bytes happen to follow.
+Sv206GuestParked:
+    ud2
+Sv206GuestStub endp
+
+;
+; ============================================================================
+; 9.444: LEAVING THE GUEST ON THE THREAD'S OWN STACK.
+; ============================================================================
+;
+; 9.443 pointed SvLV20 at a C function (Sv206GuestExited) and the machine died with
+; 0x1E C0000005 / STACKPTR_ERROR. The stack showed the #GP inside KiSwapContext,
+; reached from PsTerminateSystemThread. The cause is structural, not a bug in that
+; function:
+;
+;   SvLV20 does `mov rsp, rcx`, and 9.443 gave it &VpData->HostStackLayout - a
+;   stack THIS DRIVER allocated. A context switch saves RSP into the KTHREAD and
+;   restores it later; from a foreign stack the scheduler's frame lands where it
+;   cannot survive, and the switch faults.
+;
+; So the exit must land on the thread's REAL stack. That stack is still intact:
+; Sv206CoreThread called SvVirtualizeProcessor, which called Sv206LaunchVm, and all
+; those frames are sitting on it. The VMRUN loop never unwound them, but they are
+; still there - one `ret` away.
+;
+; This thunk is the exit target. The ExitVm path hands SvLV20:
+;   rcx = the thread RSP saved by Sv206CoreThread immediately before its call
+;   rbx = Sv206LeaveToHost
+;
+; SvLV20 then does `mov rsp, rcx; mov ecx,'SSVM'; jmp rbx`, landing here on the real
+; stack, with interrupts already enabled (the ExitVm path restored RFLAGS) and SVM
+; already disabled. All that is left is to unwind the frames the VMRUN loop left
+; behind and return to Sv206CoreThread, which terminates the thread from a context
+; where every kernel API is legal.
+;
+; This thunk must not call anything: it only moves RSP and returns.
+Sv206LeaveToHost proc
+    ;
+    ; ARRIVE ON THE THREAD'S REAL STACK AND END THE THREAD FROM ASM.
+    ;
+    ; SvLV20 has already done `mov rsp, rcx` with the value Sv206LaunchVm captured
+    ; before it switched stacks, so RSP is now the thread's own stack pointer as it
+    ; was at the call into Sv206LaunchVm - i.e. [rsp] is that call's return address
+    ; and everything above it is the live C frames (SvVirtualizeProcessor,
+    ; Sv206VirtualizeC, Sv206CoreThread).
+    ;
+    ; WHAT NOT TO DO, AND WHY (four machines)
+    ;
+    ; 9.443-9.444 tried to `ret` or `jmp` into those C frames to unwind them by hand.
+    ; Every attempt broke a different ABI invariant:
+    ;   9.443   returned onto a driver-allocated stack  -> 0x1E, #GP in KiSwapContext
+    ;   9.444a  returned to a function's own cookie slot -> 0x0E at KiStartSystemThread
+    ;   9.444b  indexed the saved RSP wrongly           -> 0x50 at MiSystemFault
+    ;   9.444c  hand-unwound past a /GS frame           -> 0xF7 _report_gsfailure
+    ;
+    ; The lesson is not "compute the offset better". It is that a C function's frame
+    ; may only be left by ITS OWN epilogue: it owns the /GS cookie, the SEH chain and
+    ; the alignment. So this thunk does not touch those frames at all - it ends the
+    ; thread from here, on the correct stack, and lets the scheduler discard them.
+    ;
+    ; That is legal because we are on the thread's real stack with interrupts enabled
+    ; and SVM already off (the ExitVm path cleared EFER.SVME and restored RFLAGS).
+    ;
+    ; 9.445's first version missed one detail and cost a fifth machine: 0x1E C0000005
+    ; faulting at THIS thunk's own `hlt`. A bare `call rax` pushes its return address
+    ; at [rsp-8], which is the slot just below the stack pointer Sv206LaunchVm's
+    ; caller expects untouched - and if the terminate routine ever returns, execution
+    ; walks into whatever that push displaced.
+    ;
+    ; So the call is made BELOW the saved pointer, on a frame with the shadow space
+    ; the x64 ABI guarantees: `sub rsp,28h` = 0x20 shadow + 8 alignment. Nothing at or
+    ; above the original RSP is written.
+    ;
+    ; Rax holds PsTerminateSystemThread, placed there by SvHandleVmExit, so this file
+    ; needs no kernel import.
+    ;
+    sub     rsp, 28h
+    xor     ecx, ecx                ; STATUS_SUCCESS
+    call    rax                     ; terminate the thread - does not return
+    ;
+    ; Not reached. If it ever is, restore and park without touching anything.
+    ;
+    add     rsp, 28h
+Sv206LeavePark:
+    hlt
+    jmp     Sv206LeavePark
+Sv206LeaveToHost endp
+
+;
 
         end

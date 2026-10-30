@@ -13471,3 +13471,900 @@ Sv206Entry -> SvVirtualizeAllProcessors -> SvVirtualizeProcessor(每核)
 `svm_trampoline_test_guest` 的代码在 `svm_core.c` 或 ASM 里，看它是不是"跑一下就走"。
 
 **这次不再改代码。先读那个 guest 的源码。**
+
+---
+
+#### 9.431 ★★★★ 最终答案：guest 靠 `vmmcall` 退出，而 **VMMCALL 拦截位从未被武装**
+
+**guest 的真身（`svm_trampoline.asm`，20 行）**
+
+```asm
+svm_trampoline_test_guest:
+    mov rax, 1          # YGHV_CMD_HEARTBEAT
+    vmmcall             # <- 它靠这条产生 VMEXIT
+svm_trampoline_test_guest_resume:
+    jmp svm_trampoline_test_guest
+svm_trampoline_test_guest_end:
+```
+
+**它不执行普通指令：它每次都执行 `vmmcall`，然后跳回开头。**
+
+**而 VMMCALL 拦截位从未被武装**
+
+`svm_simplevm206.hpp` 里 `InterceptMisc2` 只定义了两个位：
+
+```c
+#define SVM_INTERCEPT_MISC2_VMRUN       (1UL << 0)    /* 总 bit32 */
+#define SVM_INTERCEPT_MISC2_RDTSCP      (1UL << (39 - 32))  /* 总 bit39 */
+```
+
+**没有 VMMCALL 的位定义**（它应在 bit 2，总 bit 34）。而 9.402 从 VMCB 读到的
+`InterceptMisc2 = 0x03` 正是 bit0|bit1 —— **VMRUN 和 VMLOAD/VMSAVE，没有 VMMCALL**。
+
+**所以完整链条闭合了**
+
+```
+guest 执行 vmmcall
+  -> VMMCALL 未拦截 -> 按 AMD APM，未被拦截的 VMMCALL 产生 #UD（行为属未定义/异常）
+  -> guest 没有 #UD 处理路径
+  -> 不产生 #VMEXIT
+  -> vmrun 永不返回
+  -> lock dec 永不执行
+  -> g_inVmrunCount = 12，永远
+```
+
+**这就是今晚全部 29 次重启的根因。**
+
+| 观察 | 解释 |
+|---|---|
+| `g_S206VrLog = 0` | `SvHandleVmExit` 一次不跑（没有 VMEXIT）|
+| `snap_vmrun_stopped = 0` | stop flag 检查点在回边，回边永不执行 |
+| `g_inVmrunCount = 12` | `vmmcall` 不产生出口，`vmrun` 不返回 |
+| 卸载 14 步走完（`step=120`）| `DriverUnload` 是系统线程，不在 guest 里 |
+| `PAGED_IP`（`0xD1`/`0x7F`）| 驱动 unmap 后，卡在 vmrun 里的核执行已失效代码 |
+| `0x101`（9.428 之后）| 无界等待挂住，禁中断上下文跑满 → watchdog |
+| **三种 stop-check 改动都不生效** | 全都依赖"有 VMEXIT"，而那正是缺失的前提 |
+| **改 `npt_cleanup` / `svm_core_cleanup` 都不影响** | 崩溃在 `vmrun`，释放与否都不是原因 |
+
+**修法（第一次真正对症，而且只有一行）**
+
+在 `SvPrepareForVirtualization` 里武装 VMMCALL 拦截：
+
+```c
+/* VMMCALL = 总 bit 34 = Misc2 bit 2 */
+#define SVM_INTERCEPT_MISC2_VMMCALL     (1UL << 2)
+...
+VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_VMMCALL;
+```
+
+**加上这一位，`vmmcall` 就会产生 `VMEXIT_VMMCALL`（0x81），于是：**
+- `vmrun` 返回 → `vmsave` 执行 → `lock dec` 执行 → `g_inVmrunCount` 归零
+- `SvHandleVmExit` 跑起来 → `g_S206VrLog` 有记录 → stop flag 检查点生效
+- `DriverUnload` 的等待能等到 → 不挂死、不崩
+
+**为什么这一位从来没被武装**
+
+因为 `SVM_INTERCEPT_MISC2_VMRUN` 被武装了（bit0），而 VMMCALL 就在它旁边两位。
+上游 SimpleSvm 的设计是**让 guest 用 `vmmcall` 主动退出**——它一定武装了 VMMCALL。
+本树抄了近一半：抄了 VMRUN 拦截，漏了 VMMCALL。
+
+**这是 9.378 那个"ack 从未被写"的同类**：一个前提从未成立，而所有下游逻辑都建立在它上面。
+
+**风险评估**
+
+加这一位是**装载时的单次写**，不改变任何指令路径，也不碰卸载。
+唯一的风险是"如果 guest 真的在意未被拦截的 VMMCALL 的返回值" —— 但它只是
+`mov rax,1; vmmcall; jmp`，不检查返回值。
+
+**如果它错了，会在加载阶段立刻暴露**（`g_S206VrLog` 应该有记录），
+而不是等 29 次重启。
+
+---
+
+#### 9.434 ★★★★★ guest 根本不是 trampoline —— RIP 指向 `SvVirtualizeProcessor` 自己的续行
+
+**决定性读法（`SvPrepareForVirtualization` 第 337 行附近）**
+
+```c
+VpData->GuestVmcb.StateSaveArea.Rip = ContextRecord->Rip;
+```
+
+`ContextRecord` 是 `SvVirtualizeProcessor` 里 `RtlCaptureContext(contextRecord)` 抓的，
+**抓的是那个函数当下的 RIP** —— 也就是 `SvVirtualizeProcessor` 自己执行到哪了。
+
+而它在 `RtlCaptureContext` 之后做的是：
+
+```c
+if (SvIsSimpleSvmHypervisorInstalled() == FALSE) {
+    SvPrepareForVirtualization(vpData, sharedVpData, contextRecord);
+    Sv206LaunchVm(&vpData->HostStackLayout.GuestVmcbPa);   // 从此"不返回"
+    SV_DEBUG_BREAK();
+    KeBugCheck(MANUALLY_INITIATED_CRASH);                  // <- 若返回，到这里
+}
+```
+
+**所以 guest 的入口是 `SvVirtualizeProcessor` 自己捕获的那一点，不是 `svm_trampoline_test_guest`。**
+
+那段代码是 `SvVirtualizeProcessor` 的**函数体续行**，它包含 `SV_DEBUG_BREAK()` 和
+`KeBugCheck` —— **没有任何 `vmmcall`**。
+
+**这才是 `g_inVmrunCount = 12` 的最终解释**
+
+```
+guest RIP = SvVirtualizeProcessor 的续行（不是 trampoline）
+  -> 那段代码不执行 vmmcall
+  -> 也不执行任何被拦截的指令
+  -> vmrun 永不返回
+  -> lock dec 永不执行
+  -> g_inVmrunCount = 12，永远
+```
+
+**而 `svm_trampoline_test_guest` 那三条指令（`mov rax,1; vmmcall; jmp`），
+在 206 主线上从未被用作 guest 入口。**
+
+它属于**另一条路径**（`svm_core.c` 的 `svm_prepare_vcpu` + `svm_vmrun_trampoline`），
+那条路径本树也走，但 `g_resident_thread_count` 为 0 说明它没启动。
+
+**所以今晚的 29 次崩溃，根本原因是：206 主线的 guest 入口是"函数自己的续行"，
+而那段代码没有任何退出点。**
+
+**这解释了一切，且比 9.431 的解释更根本**
+
+| 之前以为 | 实际 |
+|---|---|
+| guest 是 trampoline，靠 vmmcall 退出（9.431）| guest 是 `SvVirtualizeProcessor` 的续行 |
+| 缺 VMMCALL 拦截（9.432/9.433）| 加不加都一样，因为 guest 不执行 vmmcall |
+| `g_S206VrLog = 0` | 没有 VMEXIT，续行代码不触发任何拦截 |
+
+**9.432/9.433 的两次改动为什么没有效果，现在有了确定答案**
+
+不是位号错（虽然 bit2 确实错了，9.433 的修正是对的），
+而是**那条被拦截的指令从来不在 guest 的执行流里**。
+
+**这意味着 206 主线这个设计本身不成立**
+
+把"调用者自己的续行"当作 guest 入口，等于让虚拟化后的 CPU 去执行
+**hypervisor 自己的代码**，而那段代码期待的是 host 环境（栈、GDT、CR3 都是 host 的）。
+它要么立刻三重故障、要么陷入某个不返回的循环。
+
+**而 29 次崩溃的所有表现，都是这个设计的后果。**
+
+**真正要改的是"guest 入口应该是什么"**
+
+上游 SimpleSvm 同样用 `RtlCaptureContext`，但它**没有"永不返回"的问题**——
+因为它的设计是：捕获点之后的代码**就是**那个要继续执行的正常代码，
+`vmrun` 返回时从那里继续，这是**透明的虚拟化**（guest == host 自己）。
+
+本树把它当"启动一个 guest"用 —— **两件事被混为一谈。**
+
+**这一条我不能再往下推了**，因为它涉及"206 主线到底想做什么"这个设计意图，
+而那需要作者的决定，不是一次改动。
+
+**今晚这里是能到达的最深处**
+
+从"卸载顺序错"一路挖到"guest 入口是 hypervisor 自己的续行代码"——
+每一步都被后一步推翻，而每一步都有实测数据支撑（29 次重启、3 份可读 dump、
+带快照的进度页）。
+
+**下次开工的起点**
+
+不是改卸载、不是改拦截位，而是回答：
+**206 主线的 guest 入口应该是什么？** 是
+(a) 透明虚拟化（guest = 调用者续行，上游语义），还是
+(b) 一个真正的测试 guest（`svm_trampoline_test_guest`）？
+
+选 (a) → 那么 `vmrun` 返回是正常路径，需要检查"返回后为什么没继续"。
+选 (b) → 那么 `SvPrepareForVirtualization` 必须显式设置 `Rip = svm_trampoline_test_guest`。
+
+**这一次不是猜 —— `StateSaveArea.Rip = ContextRecord->Rip` 这行代码就是答案本身。**
+
+---
+
+#### 9.437 设 guest 入口为 trampoline 后，**加载阶段就挂住了**
+
+**现场**
+
+```
+yghvpa: STATE 2 = START_PENDING     （卡在 sc start，不是 sc stop）
+sc.exe stop: 1052 "该服务此刻不可控制"
+flow_g1 文件存在但内容为空          （脚本的 sc start 从未返回）
+机器未重启，20 分钟无 bugcheck
+```
+
+**这是"加载挂死"，比之前所有的"卸载崩溃"都更糟**
+
+之前 29 次都是：加载成功 → 卸载崩溃。这次是**加载就挂住**。
+
+`DriverEntry` 在 `Sv206Entry` 里**同步**做虚拟化（`SvVirtualizeAllProcessors`），
+所以 guest 一旦不返回，**启动路径本身就不返回** —— SCM 看到的就是 `START_PENDING` 永驻。
+
+**为什么这次挂住**
+
+guest RIP 现在指向 `svm_trampoline_test_guest`：
+
+```asm
+svm_trampoline_test_guest:
+    mov rax, 1
+    vmmcall          <- 必须被拦截才能返回
+    jmp svm_trampoline_test_guest
+```
+
+而我同时做了两件事：武装 VMMCALL（bit1）+ 补 `case VMEXIT_VMMCALL`。
+
+**如果这两件都对了，`vmmcall` 会 trap → `SvHandleVmExit` → 我的 case 记录并 `break`
+→ 循环继续 → guest 再次 `vmmcall` → 无限 VMEXIT 风暴。**
+
+**这才是挂住的真正原因**：不是"没生效"，而是**生效了但造成了每轮一次 VMEXIT 的忙循环**，
+而 `Sv206Entry` 同步等它返回 —— 它永远不返回。
+
+**用户态测得的行为正好符合**：`START_PENDING`（`SvVirtualizeAllProcessors` 的
+`SvExecuteOnEachProcessor` 在第一个核上就再也没回来）。
+
+**这解释了为什么 `case VMEXIT_VMMCALL: break;` 是错的**
+
+`break` 只跳出 switch，然后 `SvHandleVmExit` 返回 `guestContext.ExitVm`（FALSE），
+ASM 侧 `test al,al` → 非零？不 → `jmp SvLV10` → 再次 `vmrun` → guest 再次 `vmmcall`。
+**每轮循环一次 VMEXIT，永不停止。** 而 `SvVirtualizeProcessor` 期待的是"某次退出时
+`ExitVm=TRUE`"，那需要 `CPUID_UNLOAD_SIMPLE_SVM`。
+
+**所以正确的 case 行为应该是：让 `ExitVm = TRUE`，终止这个核的 guest。**
+
+因为 `Sv206Entry` 的目的是"虚拟化建立起来并返回"，不是"让 guest 永远跑"。
+上游 SimpleSvm 的 `SvDriverEntry` 就是这样：`SvVirtualizeAllProcessors` 会返回，
+因为 guest 的 `vmmcall` 会让 `ExitVm` 置真、`vmrun` 返回、`Sv206LaunchVm` 走到 `SvLV20`、
+回到 `SvVirtualizeProcessor` 的 `Exit` 标签、`status = STATUS_SUCCESS`。
+
+**所以 9.435 的 case 应该改成终止而不是继续**
+
+```c
+case VMEXIT_VMMCALL:
+    InterlockedIncrement64(&g_S206Vmmcalls);
+    guestContext.ExitVm = TRUE;   /* 不是 break —— 让它走 SvLV20 真正退出 */
+    break;
+```
+
+**但这里有一个必须承认的后果**
+
+如果每个核的 guest 都在第一次 `vmmcall` 就退出，那么 `SvVirtualizeAllProcessors` 返回后
+**没有任何核在虚拟化状态下运行** —— 也就是 206 主线"虚拟化机器"这个目的没有达成。
+
+**而 `g_inVmrunCount` 会归零**（因为 `vmsave` 执行了），卸载也就不会崩。
+
+**这两个结果是矛盾的**：要么"虚拟化真的在跑"（则卸载时必须处理活 guest），
+要么"虚拟化建好就撤"（则 206 主线名不副实）。
+
+**这就是 9.434 留下的那个设计问题，现在变成了必须回答的**：
+**206 主线到底想让 guest 做什么？**
+
+- 如果它想"透明虚拟化整个 OS"（上游语义），那 guest 不该是 trampoline，
+  而该是**调用者续行** —— 也就是我 9.436 改掉的那个东西。
+- 如果它只想"验证虚拟化能建起来"，那 trampoline + `ExitVm=TRUE` 是对的，
+  但那样就没有"常驻虚拟化"。
+
+**所以 9.436 的改动方向错了。** 它把一个"透明虚拟化"的语义硬换成了"测试 guest"，
+而 `Sv206Entry` 的其余部分（`SvVirtualizeAllProcessors` 同步返回、`npt` 全铺）
+都是按"透明虚拟化"写的。
+
+**结论：回滚 9.436，保留 9.435 的 case 但改成 `ExitVm = TRUE`**
+
+回滚理由：`Rip = ContextRecord->Rip` 是上游语义的一部分，改它等于换设计。
+保留 case 的理由：万一将来真的用 trampoline，这个 case 是必需的，且它现在无害
+（没有 trampoline guest 就不会有 `VMEXIT_VMMCALL`）。
+
+**机器需要重启才能清掉 `START_PENDING` 的服务。**
+
+---
+
+#### 9.439 ★★★★★ 执行回滚：guest 入口恢复为调用者续行，VMMCALL 改为终止；构建 7/7 全绿
+
+**这一节做的是 RESUME_PROMPT 第 10 节那三步，不是新实验。**
+
+**改动（只碰 `svm_simplevm206.cpp`，两个位置）**
+
+| 位置 | 之前（3690dba） | 现在 | 理由 |
+|---|---|---|---|
+| `SvPrepareForVirtualization` 的 `StateSaveArea.Rip` | `&svm_trampoline_test_guest[0]`（206 门内） | `ContextRecord->Rip` | 回滚 9.436 |
+| `case VMEXIT_VMMCALL` | `InterlockedIncrement64; break;` | `InterlockedIncrement64; ExitVm = TRUE; break;` | 9.435 的 case 语义改对 |
+| 文件顶部 | `extern "C" const uint8_t svm_trampoline_test_guest[];` | 删除 | 已无引用 |
+
+**为什么 9.436 必须回滚 —— 不是"方向可疑"，是已测挂死**
+
+9.436 把 guest 换成 trampoline，而 9.435 的 case 是 `break`（继续循环）。两者合起来是：
+
+```
+guest: mov rax,1 / vmmcall        -> #VMEXIT
+case:  Inc 计数器; break          -> SvHandleVmExit 返回 ExitVm=FALSE
+ASM:   test al,al -> jz -> jmp SvLV10 -> vmrun    -> 再次 #VMEXIT
+```
+
+**vmmcall 是心跳，不是退出请求。** 所以这是一个每秒几十万次的 VMEXIT 风暴，
+`SvVirtualizeAllProcessors` 永不返回，`Sv206Entry` 同步等它，于是 `sc start` 永不返回
+—— 正是 9.437 测到的 `START_PENDING`。
+
+而 `Sv206Entry` 里其余每一处都是按"透明虚拟化"写的：`SvVirtualizeAllProcessors`
+同步返回、`SvDevirtualizeProcessor` 用**调用者自己的** CPUID 离开 guest、
+ExitVm 路径把 guest 的 RSP 交回给 `mov rsp, rcx`。**一个永不返回的测试 guest 与这三条全冲突。**
+所以 9.436 不是"另一个方向"，是与整棵树的语义矛盾。
+
+**case 改成 `ExitVm = TRUE` 后的语义**
+
+它走的是 CPUID_UNLOAD 的同一条出口：`__svm_vmload` → `__stgi` → 清 `EFER.SVME` → `SvLV20`。
+一条出口路径，不是两条 —— 这正是 9.39x 家族一直在争的那个性质。
+
+**并且它现在是惰性的**：guest 恢复成调用者续行后，Windows 内核不发 `vmmcall`，
+没有东西会到达这个 case。保留它的理由是语义正确 + 避免被拦下的指令掉进
+`default:` 造出 0xE2。`g_S206Vmmcalls` 保留：为 0 证明位没生效，非 0 证明位生效了。
+
+**构建（不是 md5 判据）**
+
+```
+[PASS] IOCTL parity: C=42 PowerShell=42 Java=42
+[PASS] IOCTL constants: device type=0x5947 METHOD=0 ACCESS=0 across C/PS/Java/JNI
+[PASS] Command parity: PowerShell=63 Java=18
+[PASS] Safety checks: pause-under-lock scope, STATUS_DEVICE_BUSY, 0x5AA naming, ...
+[PASS] IRQL contract: reachability-derived island set; no gate, no unpaired hide, ...
+[PASS] Page layout: no hidden table shares a page with guard state; ...
+ALL SOURCE CHECKS PASS / ALL MAP CHECKS PASS
+[YuanGuardHV] Build SUCCESS: bin\yuanguard_hv.sys
+SHA256 251c600e935da466e03f0f948eb6aa437eaf474db626908d52c6151941f333da
+```
+
+**二进制层面复核（不信源码，信产物）**
+
+用 `dumpbin /disasm` 反汇编新 `.sys`，两处都验到了：
+
+```
+; RIP 从 ContextRecord 取（r13 = ContextRecord，+0xF8 = Rip 字段），不是 trampoline
+14002 2B89:  mov  eax, dword ptr [r13+44h]        ; 别的字段
+14002 2BA2:  mov  rax, qword ptr [r13+000000F8h] ; <- ContextRecord->Rip
+14002 2BA9:  mov  qword ptr [r14+000006578h], rax ; -> StateSaveArea.Rip
+
+; VMMCALL case：计数 + ExitVm=TRUE（dil 是 guestContext.ExitVm 的低字节）
+14002 3B38:  lock inc qword ptr [14005FFE0h]      ; g_S206Vmmcalls
+14002 3B40:  mov  dil, 1                          ; ExitVm = TRUE
+14002 3B43:  jmp  14002 4065                      ; -> 出口
+
+; 全二进制里 svm_trampoline_test_guest 的引用数 = 0
+```
+
+**这一步没有解决卸载问题，也不要当成解决了**
+
+9.434 那个问题仍然开着，而且现在措辞更准了：
+
+> 9.434 说"这行之后没有任何被拦截指令"——那描述的是**这个函数剩下的三行**，
+> 不是那三行 return 进去的内核代码。guest 是调用者续行，它下一件事就是执行真实内核指令，
+> CPUID / CR3 写 / MSR / NPF 都会来。所以 `g_S206VrLog` 整场为空、`g_inVmrunCount` 停在 12
+> **仍然是未解释的**，只是不再是"因为 guest 选错了"。
+
+**另外，本轮读代码时发现一个独立缺陷（未修，只记录）**
+
+9.383 把 `guestContext.VpRegs->Rcx` 从 `VpData->GuestVmcb.StateSaveArea.Rsp` 改成了 `'SSVM'`，
+目的是让 `SvDevirtualizeProcessor` 的 `registers[2] != 'SSVM'` 检查通过。
+
+但 ASM 的 `SvLV20` 第一条就是 **`mov rsp, rcx`** —— 它把 `'SSVM'`（0x4D565353）
+当成栈指针用，随后 `mov ecx,'SSVM'` / `jmp rbx`。也就是说每次走 ExitVm 出口，
+**栈指针都被设成一个非规范/未映射的地址**。反汇编确认该赋值确实进了产物：
+
+```
+14002 40AD:  mov qword ptr [r14+70h], 5353564Dh   ; VpRegs->Rcx = 'SSVM'
+14002 4C30:  mov rsp, rcx                          ; SvLV20 第一句
+```
+
+9.383 的注释说"RSP 不丢，因为 SvDevirtualizeProcessor 只读 EAX:EDX"——
+那句话对**被调用方**成立，对 **SvLV20 自己**不成立。这是一个待验证的候选根因，
+按铁律「只修用户报告过的问题」，本轮不动它。
+
+**机器状态**：`yghvpa` 仍 `START_PENDING`，`sc stop` 返回 1052。**需要重启**才能清掉。
+重启后第一件事是 `sc start yghvpa` 验证加载不再挂死（这才能证明 9.436 的回滚生效）。
+
+---
+
+#### 9.440 ★★★★★ 复核 9.434 因果链的四个支点：两个不是测量，一个是死变量
+
+**这一节不改代码，只读代码 + 读产物。目的是把「实测」和「推断」分开 —— 因为
+`RESUME_PROMPT` 第 4.1 节那条链是后续所有修法的前提，而它引用的四个读数里，
+有两个根本不测量它所声称的东西。**
+
+**支点 1：`g_S206VrLog` 整场为空 —— 这不是「没有 VMEXIT」的证据**
+
+`RESUME_PROMPT` 4.1 与 9.434 都写：「`g_S206VrLog` 整场为空 ⇒ `SvHandleVmExit` 一次没跑
+⇒ 没有 VMEXIT」。
+
+**读写入点**（`svm_simplevm206.cpp:2651`）：
+
+```c
+vr = yghv_protect_on_npf_write_bare(curCr3, Cpl, gpa, &rearmGpa, &flip);
+/* 9.255: verdict telemetry */
+if (g_S206VrIdx + 2 <= 64) {
+    g_S206VrLog[g_S206VrIdx] = gpa;
+    g_S206VrLog[g_S206VrIdx + 1] = (UINT64)vr | (TF << 3);
+    g_S206VrIdx += 2;
+}
+```
+
+**全文件只有这一个写入点**（grep 确认：162/163 是定义，183-191 是 flush，2651-2657 是唯一写）。
+它在 **NPF 写裁决分支内部**，而那个分支只有在 `yghv_protect` 装了目标页时才有内容。
+
+所以：
+
+| 这个日志为空能推出什么 | 推不出什么 |
+|---|---|
+| 没有「受保护页的写 NPF」 | **不能**推出「没有 VMEXIT」 |
+
+一台**没有 arm 任何保护页**的机器，即使 VMEXIT 跑了一千万次，这个日志也必然为空。
+**它是一个「保护引擎有没有被打过」的仪表，不是「虚拟机有没有退出过」的计数器。**
+
+**支点 2：`snap_vmrun_stopped = 0` —— 这是一个恒等式，不是测量**
+
+`g_VmrunStopped` 的**唯一递增点**在 `Sv206VmrunShouldExit()`（`svm_simplevm206.cpp:835`）：
+
+```c
+extern "C" int Sv206VmrunShouldExit(VOID)
+{
+    if (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) == 0) return 0;
+    InterlockedIncrement(&g_VmrunStopped);   /* <-- 全树唯一一处 */
+    return 1;
+}
+```
+
+而 `Sv206VmrunShouldExit` **在产物里零引用**：
+
+```
+map:   0001:00022340  Sv206VmrunShouldExit  0000000140023340  svm_simplevm206.obj
+产物:  dumpbin /disasm | grep -c "1400223340h"   ->   0
+```
+
+因为 **9.419 把 ASM 循环里的检查整个删掉了**（`svm_simplevm206_x64.asm:130-145`：
+「THE INLINE CHECK IS GONE - 9.417 PROVED IT DOES NOT HELP」），而 C 侧的函数和计数器
+**没有跟着删**。它现在是死代码，链接器 `/OPT:NOREF` 保留了符号，但没有任何 call/jmp 指向它。
+
+**结论：`g_VmrunStopped` 永远是 0，无论发生什么。**
+`snap_vmrun_stopped = 0`、`stopped=0`、`stopped >= active ? 1 : 0 → 0` 全部是恒等式。
+
+这直接推翻 `main.c:5047` 那个判据的有效性：
+
+```c
+if (stopped == 0 && resident_threads_at_entry == 0) {
+    /* "walk skipped: nothing was running" */
+    yghv_s206_power_callback_release();
+    yghv_ut_mark_val(22, 0);
+}
+```
+
+`stopped == 0` 这一半**永远为真**。所以「什么都没在跑」这个结论，实际只由
+`resident_threads_at_entry == 0` 一个条件支撑 —— 而 9.405 的读数说明
+resident 机制本来就没启用（`snap_resident_threads = 0` 也是恒等式，见下）。
+
+**支点 3：`snap_resident_threads = 0` 也不是测量**
+
+`svm_core_resident_threads_for_trace()` 读的是 `g_resident_thread_count`，
+而 `svm_core.c` 里 resident 机制在 206-B 模式下**根本没启动**
+（`main.c:5521` 注释：「Residents are not started」）。
+
+所以 9.405 那条「snap_resident_threads = 0 ⇒ never started（not 'cleared here'）」是对的，
+**但它对「有没有东西在跑」没有任何判别力** —— 206 的 VMRUN 循环跑在
+`SvExecuteOnEachProcessor` 的**调用线程**上，不是 resident 线程。
+
+**支点 4：`g_inVmrunCount = 12` —— 这个是真的，而且它是最硬的一条**
+
+`lock inc` 在 `vmrun` 之前、`lock dec` 在 `vmsave` 之后，都在 ASM 桩里，
+没有条件分支。12 个核都 inc 了但都没 dec ⇒ **12 个核确实都没有从 vmrun 返回过**。
+反汇编确认这两条指令都在（`14002 4B7A: lock inc` / `14002 4B87: lock dec`）。
+
+**这是四个支点里唯一一个真正的测量。**
+
+---
+
+**四个支点重新归类后，9.434 的因果链变成这样**
+
+```
+【实测】g_inVmrunCount = 12                    12 个核都没从 vmrun 返回
+【实测】step = 120 DONE                        DriverUnload 走完了
+【实测】PAGED_IP 崩溃桶                        卸载后执行了失效代码页
+【实测】g_S206Vmmcalls（9.439 新增，待跑）       vmmcall 到底有没有被拦
+---
+【非测量】g_S206VrLog = 0                     只说明"没有受保护页的写 NPF"
+【非测量】snap_vmrun_stopped = 0              恒等式（唯一递增点无调用者）
+【非测量】snap_resident_threads = 0           恒等式（206 不启动 resident）
+【推断】  "所以没有 VMEXIT"                    ← 这一环从来没有被测量支撑
+```
+
+**「没有 VMEXIT」这个中间结论，是被两个恒等式和一个错位仪表「证明」的。**
+
+而这恰好解释了 9.439 之前的困惑：如果 VMEXIT 其实在跑，那
+`g_inVmrunCount = 12` 该怎么解释？答案是 **`lock dec` 在 `vmsave` 之后，
+而崩溃在 `vmrun` 的操作数字节（+0x14）** —— 核从来没走到 `lock dec`。
+但这不是因为「没有 VMEXIT」，而是因为**核卡在 vmrun 里面出不来，原因另有其处**。
+
+---
+
+**★ 由此浮出一个比 9.434 更早、更硬、且一直被忽略的候选：9.383 的 `Rcx = 'SSVM'`**
+
+这一条在 9.439 的提交信息里记过，这里补全证据链。
+
+**事实**
+
+`SvHandleVmExit` 的 ExitVm 出口（`svm_simplevm206.cpp:3372-3373`）设：
+
+```c
+guestContext.VpRegs->Rax = (UINT64)VpData & MAXUINT32;
+guestContext.VpRegs->Rbx = VpData->GuestVmcb.ControlArea.NRip;
+guestContext.VpRegs->Rcx = 'SSVM';        /* 9.383 改的，原来是 StateSaveArea.Rsp */
+guestContext.VpRegs->Rdx = (UINT64)VpData >> 32;
+```
+
+**ASM 侧（`svm_simplevm206_x64.asm:299-324`，SvLV20）**
+
+```asm
+SvLV20:
+        mov rsp, rcx          ; <-- RCX 被当成"原 guest 栈指针"用
+        mov ecx, 'SSVM'
+        jmp rbx
+```
+
+**产物确认（`dumpbin /disasm:nobytes`）**
+
+```
+14002 40AD:  mov qword ptr [r14+70h], 5353564Dh   ; VpRegs->Rcx = 'SSVM'
+14002 4C30:  mov rsp, rcx                          ; SvLV20 第一句
+```
+
+（`r14` = GuestRegisters 基址，`+0x70` 是 Rcx 槽位；`POPAQ` 之后 `pop rcx` 把它装回 RCX。）
+
+**所以：每一次走 ExitVm 出口，`rsp` 都被设成 `0x4D565353`。**
+
+`0x4D565353` 不是规范地址（bit 47 ≠ bits 48-63），在 x64 上**任何** `push`/`pop`/`call`/`ret`
+都会立刻 `#GP`。而 `jmp rbx` 跳回 `NRip` —— 那是 guest 里 CPUID 的下一条指令 ——
+执行的第一件事几乎必然是碰栈。
+
+**9.383 的注释为什么错**
+
+> 「RSP is not lost: SvDevirtualizeProcessor only reads EAX:EDX for the VPD address.」
+
+这句话对**被调用方** `SvDevirtualizeProcessor` 成立（它确实只读 EAX/EDX/ECX）。
+但 `mov rsp, rcx` 发生在 **`SvLV20` 里、`jmp rbx` 之前**，与 `SvDevirtualizeProcessor`
+无关。**9.383 论证了一个不相关的事实。**
+
+**它可能解释的东西**
+
+| 观察 | 用 `rsp = 'SSVM'` 解释 |
+|---|---|
+| `PAGED_IP` 崩溃（9.427）| 不直接解释；但 `#GP` 在 VM-exit 之后、驱动 unmap 前后都可能 |
+| `g_inVmrunCount = 12` | 不解释（`lock dec` 在 `vmsave` 后，与 rsp 无关）|
+| 9.413/9.414/9.416 三次 0x139/0x7F | **可能相关**：栈已经坏了，再加任何栈操作都放大 |
+| `0x1E PRIVILEGED_INSTRUCTION` | **可能相关**：非规范 rsp 上的操作 |
+
+**所以它不是一个已经证明的根因，是一个从未被评估过的、由 9.383 亲手引入的栈损坏。**
+它必须在任何「卸载顺序」讨论之前被排除 —— 因为**在一个 rsp 是垃圾的上下文里，
+所有关于顺序和时序的推理都不成立。**
+
+**修法（未实施，等用户点名）**
+
+上游原样是 `VpRegs->Rcx = StateSaveArea.Rsp`。`'SSVM'` 的用途是让
+`SvDevirtualizeProcessor` 的 `registers[2] != 'SSVM'` 检查通过 —— 但那个检查
+**已经在 CPUID leaf 自己的 `registers[2] = 'SSVM'` 里满足了**（`svm_simplevm206.cpp:1649`，
+9.378 修的），根本不需要 ExitVm 出口再写一次。
+
+也就是说：**9.383 这一行既是栈损坏，又是冗余的。**
+
+---
+
+**本节结论**
+
+1. `RESUME_PROMPT` 4.1 的因果链，中间一环（「没有 VMEXIT」）**没有测量支撑**；
+2. `g_VmrunStopped` 与 `g_resident_thread_count` 在 206-B 下都是恒等式，
+   任何以它们为判据的分支（`main.c:5047`）实际只由单条件决定；
+3. `g_S206VrLog` 是保护引擎仪表，不是 exit 计数器 —— 要看 exit，
+   必须用 9.439 新增的 `g_S206Vmmcalls`（且它只覆盖 vmmcall）；
+4. **真正缺的是一个无条件的 VMEXIT 计数器。** 在这棵树上，
+   「有没有 VMEXIT」这个最基本的问题，目前**没有任何仪表能回答**。
+   这是比修任何 bug 都优先的事 —— 符合本项目第 13 节那句「先建观测，再改代码」。
+
+---
+
+#### 9.441 ★★★★★ 三处改动一条主线：9.399/9.406 把被 9.383 污染的读数当成了「机制无效」
+
+**这一节是 9.440 的直接后果。9.440 说「有三个读数不是测量」，9.441 说「其中一个读数
+导致了一条被误删的机制」。**
+
+### 9.441.1 改动清单
+
+| # | 文件 | 改动 | 性质 |
+|---|---|---|---|
+| 1 | `svm_simplevm206.cpp` | `VpRegs->Rcx` 回滚为 `StateSaveArea.Rsp` | **修栈损坏** |
+| 2 | `main.c` | 反虚拟化遍历恢复为**无条件默认** | **恢复被误删的机制** |
+| 3 | `main.c` + cpp | 等待改等 `g_inVmrunCount`；新增 `g_S206Exits` | **补仪表** |
+
+### 9.441.2 改动 1：`rsp = 0x4D565353`
+
+9.383 把 ExitVm 出口的 `VpRegs->Rcx` 从 guest RSP 改成 `'SSVM'`，
+为的是让 `SvDevirtualizeProcessor` 的 `registers[2] != 'SSVM'` 通过。
+
+**但 ASM 的顺序是这样的**（`svm_simplevm206_x64.asm`）：
+
+```asm
+        test al, al
+        POPAQ                  ; pop rcx —— 从 GuestRegisters 恢复 RCX
+        jnz SvLV20
+SvLV20:
+        mov rsp, rcx           ; <-- RSP = 0x4D565353
+        mov ecx, 'SSVM'        ; <-- 然后 ECX 才拿到 magic
+        jmp rbx
+```
+
+`POPAQ` 在分支**之前**，所以 `mov rsp, rcx` 拿到的正是 9.383 写进去的值。
+`0x4D565353` 在 x64 上不是规范地址（bit47 与 bit48-63 不符），
+**下一条碰栈的指令立刻 `#GP`**，而 `jmp rbx` 跳进的内核代码第一件事就是碰栈。
+
+**而且这一行是冗余的**：`SvLV20` 自己就有 `mov ecx,'SSVM'`；
+CPUID leaf 自己也写 `registers[2] = 'SSVM'`（9.378）。
+9.383 的注释「RSP is not lost: SvDevirtualizeProcessor only reads EAX:EDX」
+对**那个被调用方**成立，但 `mov rsp, rcx` 发生在 `SvLV20` 里、`jmp rbx` 之前，
+与它无关。**9.383 论证了一个不相关的事实，并因此把栈指针交给了垃圾。**
+
+**产物验证**
+
+```
+改前: 14002 40AD: mov qword ptr [r14+70h], 5353564Dh   ; Rcx = 'SSVM'
+改后: 14002 4096: mov rax, qword ptr [rbx+000065D8h]   ; StateSaveArea.Rsp
+      14002 409D: mov qword ptr [r14+70h], rax
+```
+
+### 9.441.3 改动 2：遍历不是坏的那一环，它触发的出口才是
+
+**9.399/9.406 读了什么（读得对）**
+
+```
+最后一次戳 = COOP_UNLOAD        （Sv206CoopUnload 没返回）
+BUGCHECK    = 0x7F double fault
+崩溃地址    = SvDevirtualizeAllProcessors+0xC0
+```
+
+**它们得出的结论（不成立）**：「pin 到核上跑 CPUID 本身不安全，所以跳过遍历」。
+
+**为什么不成立**：遍历不坏，**它触发的出口坏**。每次 CPUID 退出都走 `SvLV20`，
+而 `SvLV20` 第一句 `mov rsp, rcx` 拿的是 `'SSVM'`。
+**「遍历处双故障」正是「出口栈指针是垃圾」从外面看到的样子**：
+遍历 pin 线程 → CPUID 陷入 → handler 走 ExitVm 分支 → `mov rsp, 0x4D565353`
+→ 在能记录任何东西之前就炸了。
+
+**还有一个结构性的理由，遍历必须是默认**
+
+它是**唯一**能以**合法寄存器覆盖范围**到达运行中 VMRUN 循环的机制：
+`SvDevirtualizeProcessor` 跑 `__cpuidex`，guest 正处在一条**声明
+RAX/RBX/RCX/RDX 被破坏**的指令里 —— 恰好是 `SvLV20` 用来交还恢复状态的那四个寄存器。
+
+**从 `SvHandleVmExit` 设 stop flag 没有这种许可**：它得在**任意指令边界**
+覆盖 RCX/RBX，而那是不确定的 Windows 代码、寄存器还是活的。
+那是**静默损坏**，不是修复。**所以 flag 路径从一开始就不可能对。**
+
+**原判据为什么每次都跳过遍历**
+
+```c
+if (stopped == 0 && resident_threads_at_entry == 0) { /* skip walk */ }
+```
+
+9.440 证明这两个条件**都是恒真的**：
+- `stopped == 0` —— `g_VmrunStopped` 无写入者（唯一递增点零调用者）；
+- `resident_threads_at_entry == 0` —— 206-B 不启动 resident。
+
+**所以这个分支每次都进，遍历每次都跳过。** 这是一个「看起来像深思熟虑的决定」的 bug。
+
+### 9.441.4 改动 3：等待等错了计数器，以及补上唯一的 exit 仪表
+
+**等待等错了**
+
+原等待等 `g_VmrunStopped` 达到核数。该计数器**没有写入者** ⇒ 每次都空转满
+2000 次再落空，**看起来完全像「循环拒绝停止」**。
+改为遍历之后等 `g_inVmrunCount` 归零（`lock inc` 在 vmrun 前、`lock dec` 在
+vmsave 后，无条件、产物确认在 `Sv206LaunchVm+0x0A` / `+0x18`）。
+
+**顺序也反过来了，这是实质**：先发 stop flag（便宜、无害），**再跑遍历**，
+**最后等**。因为遍历才是起作用的那一环，等待要测量它的效果。
+
+**补上唯一的 exit 仪表**
+
+```c
+/* SvHandleVmExit 的第一条语句，任何分支之前 */
+InterlockedIncrement64(&g_S206Exits);
+```
+
+这是本树第一个能回答「到底有没有 VMEXIT」的仪表（9.440 指出此前三个读数
+分别是恒等式或错位仪表）。三种读数对应三种完全不同的修法，见 8.2。
+
+卸载时在**发 stop 请求之前** dump 三个数（之后 dump 会混淆「有退出」和「stop 生效」）：
+
+```
+s206 exits at unload
+s206 vmmcall at unload
+s206 invmrun at unload
+```
+
+### 9.441.5 构建与产物验证
+
+```
+ALL SOURCE CHECKS PASS
+ALL MAP CHECKS PASS
+[YuanGuardHV] Build SUCCESS: bin\yuanguard_hv.sys
+```
+
+产物验证（`dumpbin /disasm:nobytes`，不信源码信产物）：
+
+```
+1) [r14+70h] ← SSVM 已消失；Rcx 现从 [rbx+65D8h] 取
+2) SvLV20 顺序: pop rcx -> mov rsp,rcx -> mov ecx,SSVM -> jmp rbx   （正确）
+3) g_S206Exits 在 SvHandleVmExit 入口无条件 lock inc
+4) Sv206CoopUnload 调用点前无任何条件跳转（遍历已无条件）
+   1400016C7: call 1400020600   ; mark(0x14) = COOP_UNLOAD
+   1400016CC: call 1400023150   ; Sv206CoopUnload  <-- 无条件
+```
+
+### 9.441.6 这一步还没被实机证明
+
+**三处改动都是「让机制恢复到能工作的状态」，不是「证明问题已解决」。**
+实机验证顺序（重启后）：
+
+```powershell
+sc.exe query yghvpa          # 应为 STOPPED（重启清掉 START_PENDING）
+sc.exe start yghvpa          # 加载：9.437 那次在这里挂死
+sc.exe query yghvpa          # 应为 RUNNING
+sc.exe stop yghvpa           # 卸载：29 次崩溃在这里
+```
+
+**三种结果分别意味着**
+
+| 现象 | 含义 | 下一步 |
+|---|---|---|
+| `start` 挂死 | guest 仍然不产生可用的退出 | 查 `g_S206Exits`（若为 0 则 9.434 成立）|
+| `start` 成功、`stop` 崩 | 出口修好了但仍有其它问题 | 读 `s206 exits at unload` + unload-trace |
+| `start`+`stop` 都成功 | **9.383 的栈损坏就是卸载崩溃的根因** | 跑 G25 13/13 回归 |
+
+---
+
+#### 9.442 ★★★★★ exit 计数器第一次运行，推翻了 9.434 的核心结论，并暴露出真正的根因
+
+**9.441 的改动已实机跑通：加载成功，卸载蓝屏。两个结果都有价值。**
+
+### 9.442.1 实机结果
+
+```
+23:10:53  sc start yghvpa   -> RUNNING，耗时 58ms          ← 9.437 的 START_PENDING 挂死已消失
+23:12:31  sc stop  yghvpa   -> 0xD1 DRIVER_IRQL_NOT_LESS_OR_EQUAL
+           Arg1 = fffff805d32b4b94   (指令地址)
+           Arg2 = 0x0C               (IRQL 12)
+           Arg3 = 0x8                (8 字节)
+           SYMBOL_NAME = yghv_pa+24b94
+           FAILURE_BUCKET = AV_CODE_AV_STACKPTR_ERROR_PAGED_IP_yghv_pa!unknown_function
+```
+
+**崩溃指令**（`dumpbin` 产物反汇编，`Sv206LaunchVm` 从 `0x24b80` 起）：
+
+```asm
+0000000140024B80: mov  rsp, rcx          ; +0x00  切到 host 栈
+0000000140024B83: mov  rax, [rsp]        ; +0x03  rax = GuestVmcbPa
+0000000140024B87: vmload rax             ; +0x07
+0000000140024B8A: lock inc [g_inVmrunCount] ; +0x0A
+0000000140024B91: vmrun  rax             ; +0x11
+0000000140024B94: vmsave rax             ; +0x14  <-- 崩溃在这里
+0000000140024B97: lock dec [g_inVmrunCount] ; +0x17  <-- 从未执行
+```
+
+**`vmsave` 的 `rax` = `0x00000290afd000`**（dump 寄存器），是一个物理地址。
+崩溃在 `vmsave` 对它的嵌套页表遍历里，而 `PAGED_IP` 说明**驱动代码页已失效**。
+
+### 9.442.2 三个读数，三个结论
+
+9.441 新加的 exit 计数器第一次给出答案：
+
+```
+s206 exits at unload  = 0x34261 = 213,601
+s206 vmmcall at unload = 0
+s206 invmrun at unload = 12
+```
+
+| 读数 | 9.434 的说法 | **实测** |
+|---|---|---|
+| exits | 「永不产生 #VMEXIT」 | **213,601 次** —— 9.434 的核心结论是错的 |
+| vmmcall | 「guest 靠 vmmcall 退出」 | **0 次** —— 排除了整个 trampoline 假设族 |
+| invmrun | 「12 核卡死在 vmrun」 | 12，但**不是卡死**，见下 |
+
+**`vmmcall = 0` 是决定性的**：拦截位武装着（9.432/9.433），21 万次退出里一次 vmmcall
+都没有 —— 因为 guest 执行的是**真实内核代码**，内核不发 `vmmcall`。
+
+### 9.442.3 ★ 真正的根因：guest 是「调用者续行」导致 12 个 vmrun 帧永久悬挂
+
+**这是本项目最关键的发现，它把之前所有观察串起来了。**
+
+`SvVirtualizeProcessor` 的结构是：
+
+```c
+RtlCaptureContext(contextRecord);          // 抓 RIP/RSP
+...
+SvPrepareForVirtualization(vpData, ..., contextRecord);
+    // 其中：StateSaveArea.Rip = ContextRecord->Rip   <-- guest 入口 = 本函数续行
+Sv206LaunchVm(&vpData->HostStackLayout.GuestVmcbPa);
+    // "This function should never return to here."
+```
+
+**guest 入口是 `SvVirtualizeProcessor` 自己的续行**，所以：
+
+```
+vmrun 启动
+  -> guest 从 SvVirtualizeProcessor 的续行开始执行（以 guest 身份）
+  -> 跑完 SvDebugPrint / status = STATUS_SUCCESS
+  -> 执行 Exit 标签的 ExFreePoolWithTag
+  -> 执行 return status            <-- 以 guest 身份返回！
+  -> 控制流回到 SvExecuteOnEachProcessor 的 for 循环
+  -> 线程被 pin 到下一个核
+  -> 再次调用 SvVirtualizeProcessor -> 再次 vmrun
+  -> 但上一次的 vmrun 帧还挂在栈上，lock dec 从未执行
+```
+
+**12 核走完 = 12 个永久悬挂的 vmrun 帧。** 每核的 `vpData` 独立分配，
+所以 12 个 `HostStackLayout` 各自持有一个永不返回的帧 —— 栈不增长，但帧全在。
+
+**这解释了一切**：
+
+| 观察 | 解释 |
+|---|---|
+| `invmrun = 12` | 12 个核各有一个悬挂帧，`lock inc` 执行了、`lock dec` 永不执行 |
+| `exits = 213601` | 当前正在最内层 `vmrun` 里那个核在正常退出（guest 跑内核代码，CPUID/CR3/NPF 都在拦） |
+| 加载 58ms 成功 | `SvExecuteOnEachProcessor` 确实走完了 12 核（每核的 guest 都 return 了）|
+| 卸载必崩 | 12 个悬挂帧在 unmap 后执行 `vmsave`，代码页已失效 -> `PAGED_IP` |
+| 9.413/9.414/9.416 三次 0x139/0x7F | 在已经坏掉的栈/帧上再加栈操作 |
+
+**9.434 的推理错在哪**：它说「这行之后没有拦截指令」——对**这个函数剩下的三行**成立，
+但那三行 `return` 之后进入的是 `SvExecuteOnEachProcessor` 和整个内核，
+VMEXIT 一直在发生。**它把「函数剩余部分」当成了「guest 的全部生命周期」。**
+
+### 9.442.4 为什么 stop flag 救不了它（这一条否掉了一整族修法）
+
+`SvLV20` 的语义**不是「返回宿主」**，而是**「把控制权交还 guest 并关掉 SVM」**：
+
+```asm
+SvLV20:
+        mov rsp, rcx     ; RCX = StateSaveArea.Rsp = GUEST 的栈
+        mov ecx, 'SSVM'
+        jmp rbx          ; RBX = ControlArea.NRip = GUEST 的下一条指令
+```
+
+对 `CPUID_UNLOAD` 这是**正确**的：guest 正停在 `__cpuidex` 里，NRip 是它的下一条，
+跳回去正好完成指令，寄存器覆盖也合法（CPUID 声明 RAX/RBX/RCX/RDX 被破坏）。
+
+**对 stop flag 这是错的**：guest 停在**任意指令边界**、寄存器都是活的，
+`jmp rbx` 会让它带着被破坏的 RCX/RBX、在 SVM 已关闭的状态下从函数中间继续跑。
+**那是静默损坏任意 Windows 线程。**
+
+**所以「在 `SvHandleVmExit` 里看到标志就 ExitVm」这条路走不通。**
+9.441 曾短暂采用它，9.442 撤回并记录了理由。
+
+### 9.442.5 真正的修法：guest 不能是「调用者续行」
+
+根因是**语义冲突**，不是某一行代码：
+
+> **「透明虚拟化」要求 guest = 调用者续行，于是 `SvVirtualizeProcessor` 会以 guest
+> 身份 return，控制流继续往前走 —— 而「常驻 VMRUN 循环」要求控制流停在循环里。**
+
+这两个要求不能同时满足。上游 SimpleSvm 没暴露这个矛盾，因为它的设计是
+**「虚拟化建好就通过 CPUID_UNLOAD 撤掉」**，从没打算常驻。
+
+**可选方案（需要用户拍板，不是代码能推出来的）**
+
+| 方案 | 做法 | 代价 |
+|---|---|---|
+| **(A) 接受上游语义：不做常驻** | 虚拟化 12 核后立即通过 `CPUID_UNLOAD` 逐核退出，`Sv206Entry` 只验证"能建起来" | 206 主线名不副实；但卸载**必定**干净，且这是上游验证过的路径 |
+| **(B) 真正的常驻：guest 必须是专用循环** | `StateSaveArea.Rip` 指向一个专用 guest 桩（不是 trampoline 心跳，而是**只在收到停止指令时才退出**的循环），并且 `SvExecuteOnEachProcessor` 改成**每核一个独立线程**（不是同线程逐核），这样 12 个循环各自拥有自己的线程和栈 | 改动大；9.436 的失败说明"换成测试 guest"本身不难，难的是**配套的退出协议** |
+| **(C) 保持现状但让悬挂帧无害** | 卸载时**不 unmap 驱动**（把驱动钉在内存里），让 12 个悬挂帧永远不被执行 | 泄漏整个驱动映像；不是干净卸载，只是把崩溃推迟 |
+
+**推荐 (A) 作为下一步**：它是唯一**已被上游验证**、且能让"加载/卸载都干净"成立的路径。
+等 (A) 跑通、G25 13/13 回归通过之后，再决定要不要为常驻做 (B) 的大改。
+
+**9.442.6 已确认仍然正确的改动（保留）**
+
+| 改动 | 状态 |
+|---|---|
+| `Rcx` 回滚为 `StateSaveArea.Rsp`（9.441） | **保留** —— 修掉 `rsp = 0x4D565353`，加载从挂死变 58ms 成功 |
+| `g_S206Exits` 无条件 exit 计数器（9.441） | **保留** —— 本轮全部结论都来自它 |
+| 反虚拟化遍历恢复为无条件（9.441） | **保留** —— 它负责释放 VPD，跳过会泄漏；但它**不是**停止机制 |
+| 等待改等 `g_inVmrunCount`（9.441） | 保留，但**它永远等不到 0**（悬挂帧不 dec），所以只是记录用 |
+| stop flag 在 `SvHandleVmExit` 里设 `ExitVm`（9.442 短暂采用） | **已撤回** —— `SvLV20` 是「回 guest」不是「回宿主」 |
