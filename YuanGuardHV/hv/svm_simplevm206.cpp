@@ -777,48 +777,81 @@ static volatile LONG   g_BpInt3Intercept = 0;
  * Setting that from here means the loop takes the SAME path a CPUID_UNLOAD takes:
  * __svm_vmload, __svm_stgi, clear EFER.SVME, return. One exit path, not two.
  */
-static volatile LONG   g_VmrunStopRequested = 0;
+/*
+ * 9.416: NOT static any more - the ASM loop reads it directly.
+ *
+ * 9.414 called a C helper from SvLV10 and the machine died with 0x139 / 0x7F
+ * double fault. 9.415 worked out why: a C function's prolog (stack probe, SEH
+ * frame) expects a normal kernel context, and a VM-exit frame has no valid SEH
+ * chain. So the check cannot be a call - it has to be inline instructions against
+ * memory whose address the assembler knows at link time.
+ *
+ * That is the only reason these two lost their `static`: an external symbol is
+ * addressable from the .asm. Nothing else about them changed, and the semantics
+ * (request stays set until a fresh load) are unchanged from 9.412.
+ */
+extern "C" { volatile LONG g_VmrunStopRequested = 0; }
 /* How many VMRUN loops have taken the exit. The waiter needs a NUMBER, not a
  * flag: "I asked them to stop" and "they stopped" are different facts, and this
  * session lost 15 machines to confusing the two. */
-static volatile LONG   g_VmrunStopped;
+/* 9.416: non-static and extern "C" for the same reason as g_VmrunStopRequested -
+ * the ASM loop increments it directly, without a call. */
+extern "C" { volatile LONG g_VmrunStopped = 0; }
 
 /*
- * 9.411: the ASM loop calls this once per iteration (see SvLV10 in
- * svm_simplevm206_x64.asm). It must be callable with GIF clear and no locks,
- * which is why it is a plain interlocked read. Returns 1 when the loop should
- * leave; the ASM side then jumps to SvLV20, the same exit the handler uses.
+ * 9.414: called once per VMRUN-loop iteration, from SvLV10 in
+ * svm_simplevm206_x64.asm. Only interlocked reads - no kernel API - so it is
+ * callable with GIF clear inside the VM-exit frame. That is the requirement that
+ * forced this into the ASM loop: the previous location (SvHandleVmExit) only runs
+ * on a #VMEXIT, and the guest restarts from the same RIP, so it never ran.
  *
- * Note it also COUNTS the exit, so g_VmrunStopped becomes a real measurement of
- * "how many loops left" instead of a value only one path ever wrote.
+ * Returns 1 when the loop should leave; the ASM then takes the normal SvLV20
+ * exit, the same one the handler uses, so there is still exactly one exit path.
+ *
+ * The request is NOT cleared here (9.412). Consuming it would mean the first core
+ * to arrive stops and the rest keep running - the "stopped=1 / active=12" shape.
  */
 extern "C" int Sv206VmrunShouldExit(VOID)
 {
     if (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) == 0)
         return 0;
 
-    /*
-     * 9.412: THE REQUEST IS NOT CLEARED HERE, AND THAT TOOK A SECOND LOOK.
-     *
-     * The first version of this function consumed the flag:
-     *
-     *     InterlockedExchange(&g_VmrunStopRequested, 0);
-     *
-     * That is exactly the shape that produced one stopped loop out of twelve in
-     * the 9.400 readout: the first core to reach the check would clear the request,
-     * and the other eleven then saw 0 and kept running. A "stop" that only stops
-     * whoever arrives first is not a stop signal - it is a race with a winner.
-     *
-     * So the request stays set for the whole teardown. The per-core counter is
-     * what records progress, and the waiter already compares it against the core
-     * count. Clearing happens only in yghv_s206_vmrun_stop_clear(), which runs at
-     * a point (fresh load) where no loop exists.
-     *
-     * Double counting from one core is handled on the ASM side: it jumps to
-     * SvLV20 after the first 1, so this is called at most once per core per exit.
-     */
     InterlockedIncrement(&g_VmrunStopped);
     return 1;
+}
+
+/*
+ * 9.422: A GLOBAL COUNT OF CORES THAT ARE INSIDE vmrun RIGHT NOW.
+ *
+ * 9.421 established the real crash instruction: `vmsave rax` at Sv206LaunchVm+0xD,
+ * the first instruction after vmrun returns. It writes the guest state back into
+ * the VMCB whose physical address is in rax - and if svm_core_cleanup has already
+ * freed that VMCB, the write faults at DISPATCH (0xD1, 8 bytes).
+ *
+ * The race is therefore not "the loop would not stop". It is:
+ *
+ *     core A: inside vmrun, guest running
+ *     core B: DriverUnload -> svm_core_cleanup frees A's VMCB
+ *     core A: vmrun returns, executes vmsave -> writes freed memory
+ *
+ * No check placed on the loop's back-edge can help, because vmsave runs BEFORE the
+ * back-edge. What is needed is the other side of the constraint: the teardown must
+ * know whether anyone is still inside vmrun.
+ *
+ * Not per-core: VIRTUAL_PROCESSOR_DATA has no core index (HostStackLayout carries
+ * GuestVmcbPa/HostVmcbPa/Self/Padding1/Reserved1 only), so the ASM cannot index a
+ * per-core array. A global count needs no index and answers the only question
+ * DriverUnload has: "is anybody inside".
+ *
+ * The ASM does `lock inc` before vmrun and `lock dec` after it - two stores with
+ * no branch, no call, touching neither rsp nor rcx, so they are safe in this frame
+ * in a way the 9.416 conditional check was not.
+ */
+extern "C" { volatile LONG g_inVmrunCount = 0; }
+
+extern "C" int yghv_s206_invmrun_count(VOID)
+{
+    return (int)InterlockedCompareExchange(&g_inVmrunCount, 0, 0);
 }
 
 extern "C" void yghv_s206_vmrun_stop_request(VOID)
@@ -2113,18 +2146,23 @@ SvHandleVmExit (
      * and clears EFER.SVME. A second exit path would be a second thing to get
      * right, and this tree has already paid for that kind of duplication.
      */
-    if (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) != 0)
-    {
-        /* Only the CPUID-shaped exit path knows how to leave cleanly; for any
-         * other exit code, setting ExitVm would hit the NT_ASSERT below
-         * (ExitCode == VMEXIT_CPUID). So the flag is recorded and acted on at the
-         * next CPUID exit - which arrives within one guest heartbeat. */
-        if (VpData->GuestVmcb.ControlArea.ExitCode == VMEXIT_CPUID)
-        {
-            guestContext.ExitVm = TRUE;
-            InterlockedIncrement(&g_VmrunStopped);
-        }
-    }
+    /*
+     * 9.414: THE STOP CHECK MOVED INTO THE ASM LOOP (SvLV10).
+     *
+     * It used to live here, inside the #VMEXIT handler. Measured on 9.410: after
+     * all 14 DriverUnload steps reached DONE, a core was still looping, and
+     * g_VmrunStopped was 0 - this code had never run once, because the guest is
+     * restarted from the same RIP on every iteration and never reaches a CPUID.
+     *
+     * The check now happens once per loop iteration, before vmload, where the
+     * stack invariants allow a call. See the note at SvLV10 in
+     * svm_simplevm206_x64.asm - including why the r11/call version (9.413) died
+     * with 0x139.
+     *
+     * Nothing is left here on purpose: a second check would double-count
+     * g_VmrunStopped and make the readout mean two different things again.
+     */
+    (void)0;
 
     //
     // Load some host state that are not loaded on #VMEXIT.

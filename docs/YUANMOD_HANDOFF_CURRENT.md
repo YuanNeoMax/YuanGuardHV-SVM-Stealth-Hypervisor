@@ -12636,3 +12636,838 @@ PROCESS_NAME: powershell.exe
 
 **修法**：在 `svm_simplevm206_x64.asm` 的 `SvLV10` 回跳处加一条检查。
 这是第一次有一个**能被 `step` 验证**的修法（如果修对，`DONE` 之后不应再崩）。
+
+---
+
+#### 9.413 ASM 改动是错的，已回滚 —— 它的失败模式比崩溃更值得记
+
+**结果**
+
+```
+0x139  P1=4  (MISSING_GSFRAME_STACKPTR)
+ANALYSIS_INCONCLUSIVE —— 连栈都读不出来
+pa_asm1 / flow_asm1 都不存在 -> 崩溃发生在记录 PA 之前，即加载阶段
+```
+
+**为什么这个改动从一开始就不可能对**
+
+我在 `jnz SvLV20` **之后**插入了一次 `call`：
+
+```asm
+        jnz SvLV20                  ; if (ExitVm != 0) jmp SvLV20
+        mov r11, rax                ; <-- 我加的
+        call Sv206VmrunShouldExit   ; <-- 我加的
+        test al, al
+        mov rax, r11
+        jnz SvLV20
+        add rsp, KTRAP_FRAME_SIZE
+        jmp SvLV10
+```
+
+**三个错误，每一个都足以致命：**
+
+1. **`rsp` 在那一刻仍指向 KTRAP_FRAME。** `call` 会把返回地址压到
+   `rsp - 8`，而那正好在 `PUSHAQ` 保存的 **GuestRegisters 区域**里 ——
+   直接破坏 guest 的 GPR 快照。这个桩的整个栈布局（注释里写得清清楚楚：
+   `Rsp => R15...RAX`，`Rsp+8*16 => TrapFrame`）就是为了在不碰 guest 状态的前提下
+   调用 C 代码而设计的。
+
+2. **`r11` 是易失寄存器。** 我用它跨 `call` 保存 `rax`，但 `r11` 在
+   **调用约定里明确是不受保护的** —— `Sv206VmrunShouldExit` 是 C 函数，
+   编译器可以随意改写 `r11`。所以 `mov rax, r11` 恢复的是一个垃圾值。
+
+3. **`SvLV20` 依赖 `rcx`。** 出口处 `mov rsp, rcx` 用的是原始栈指针，
+   而 `call` 之后 `rcx` 已经被 C 代码用掉了（它是第一个参数寄存器）。
+
+**`0x139 MISSING_GSFRAME_STACKPTR` 正是这三条的结果**：栈被压歪，C 函数的
+SEH frame 找不到自己的栈指针。
+
+**这次失败的性质与前 22 次都不同**
+
+前 22 次都是「卸载路径的问题」，而这次是**我把加载路径改坏了**。
+而且它是在**加载阶段**崩的 —— 比以前更早，说明改动直接影响虚拟化本身。
+
+**我违反了自己刚写下的规则（9.390）**
+
+> 写操作序是 `seq -> value -> tsc -> step`，step 最后写，所以 dump 里 seq 与 step
+> 不匹配就是"这一笔在飞"，而不是一个已完成的步骤。
+
+我建了那个进度页，正是为了让"改动是否生效"可观测。**但我在改 ASM 桩时没有先问：
+这条路径的栈不变量是什么？** 而我明明读过那段注释，它把栈布局列成了表。
+
+**结论：这个方向（在 ASM 循环里加检查）在当前桩结构下不可行**
+
+要在 `SvLV10` 循环里加任何 C 调用，必须先回答：
+- 在哪个 `rsp` 位置调用才不碰 GuestRegisters（答案是 `SvLV10` 开头，
+  `mov rsp, rcx` 之后、`mov rax,[rsp]` 之前，那时 `rsp` 指向干净的 HostRsp）
+- 调用后哪些寄存器必须保持（`rcx` 必须在 `SvLV20` 之前保持原值）
+- 易失寄存器有哪些（`rax/rcx/rdx/r8-r11` 全部易失，只有
+  `rbx/rbp/rsi/rdi/r12-r15` 受保护）
+
+**这三条我一条都没查就改了。** 本会话反复出现的同一个问题：**改一个我没读过约束的地方**。
+
+**当前状态**
+
+- `bd0bba5` 已 revert（`55f9dc6`），树回到 9.410 的状态
+- 卸载仍是 14 步走完后崩（`step=120 DONE` + `Sv206LaunchVm+0xD`）
+- 这个状态**至少是可观测的**：有 dump 的那 5/6 情况能读到进度页
+
+**如果还要试这个方向，正确的入口是**
+
+`SvLV10` 开头，`mov rsp, rcx` 之后立刻检查 —— 那时：
+- `rsp` = HostRsp（干净，不碰 guest 快照）
+- 还没执行 `mov rax,[rsp]`（VpData 尚未被读）
+- 可以安全压栈
+
+而 `rcx` 必须在检查后恢复（它保存着原始栈指针，`SvLV20` 要用）。
+
+---
+
+#### 9.415 gate 测试：进度页只到 NOTIFY_OFF(10)，比之前更早
+
+**读到的**
+
+```
+pa=0xC7BD5000  (PA 记录成功)
+历史环:
+  order=1  step=0x0a (10)  NOTIFY_OFF
+  order=2  step=0x0a (10)  NOTIFY_OFF
+  order=2  step=0x0a (10)  NOTIFY_OFF
+当前 step 字段 = 0x0a (10)
+```
+
+**只有 3 条记录，全是 `NOTIFY_OFF(10)`，没有 `START(1)` 之后的任何东西。**
+
+`seq` 只涨到 2。对照 `DriverUnload` 的埋点顺序：
+
+```
+START(1) -> NOTIFY_OFF(10) -> [45/46/47 停止判断] -> COOP_UNLOAD(20) | 21
+  -> STOP_REQUESTED(30) -> ...
+```
+
+`START` 都只写了一次，而 `NOTIFY_OFF` 写了三次 —— **这本身就矛盾**：
+`yghv_ut_mark(YGHV_UT_START)` 和 `yghv_ut_mark(YGHV_UT_NOTIFY_OFF)` 在同一函数里
+各出现一次，不该出现"START 一次、NOTIFY_OFF 三次"。
+
+**最可能的解释：这个过程被执行了不止一次。** `DriverUnload` 被调用了两三回
+（本树有 `d->DriverUnload` 被覆盖两次的历史，9.389 记过），每次都是
+`START` 写进**同一个** slot（order 1 循环复用），所以看到的是最后一次覆盖的结果。
+
+**而 step 停在 10** 说明：**每次进入 `DriverUnload` 都在 `NOTIFY_OFF` 之后就出事了** ——
+在到达我的 stop 请求之前。
+
+**崩溃信息**
+
+```
+0x7F  P1=8  双故障
+SYMBOL_NAME: nt!KiDoubleFaultAbort+2d2      <- 不是我们的驱动
+PROCESS_NAME: wallpaperui.exe               <- 用户态进程
+```
+
+**这次的失败点比 9.410 更早，而且不是我们代码里的崩溃**
+
+9.410 是卸载走完 14 步（`step=120`）之后崩。这次**连 stop 请求都没到**
+（没有 45/46/47），说明 `NOTIFY_OFF` 之后那条路径上有东西立刻坏了。
+
+`NOTIFY_OFF` 之后紧接着就是：
+
+```c
+(void)PsSetCreateProcessNotifyRoutine(yghv_s206_process_notify, TRUE);
+yghv_ut_mark(YGHV_UT_NOTIFY_OFF);
+...
+yghv_s206_vmrun_stop_request();
+```
+
+**而 9.414 的改动让 `Sv206VmrunShouldExit` 在每一次 `SvLV10` 迭代都被调用。**
+
+**这可能是问题所在**：`SvLV10` 是每轮 VMRUN 之前的检查点。如果某个核在
+`DriverUnload` 一开始就已经在循环里高频迭代，那么 `Sv206VmrunShouldExit`
+会被高频调用 —— 而它是一个 `extern "C"` 的 C 函数，在 **GIF=0 的 VM-exit 帧**里
+执行，**它的序言/尾声可能触发栈检查**（`0x7F/8` 是双故障，`nt!KiDoubleFaultAbort`
+说明栈已经坏到无法处理异常）。
+
+**这与 9.413 的 `0x139 MISSING_GSFRAME_STACKPTR` 是同一族**：都是由"在 VM-exit 帧里
+调用 C 函数"引起的栈问题，只是这次表现在双故障而不是 GS frame 检查。
+
+**9.414 的静态验证漏了一件重要的事**
+
+我验证了：
+- `push rcx` / `pop rcx` 配对 ✓
+- `rsp` 指向空闲栈 ✓
+- `SvLV20` 只用 `rcx`/`rbx` ✓
+- 易失寄存器被避开 ✓
+
+**但我没有验证：`Sv206VmrunShouldExit` 这个 C 函数自己的栈需求。**
+
+它用 `InterlockedCompareExchange` / `InterlockedIncrement`，这些是 intrinsic，
+理论上不调外部函数。但 **MSVC 在 debug 或某些配置下会给函数加栈检查
+（`__chkstk`）或 SEH 序言**，而 VM-exit 帧里没有合法的 SEH 链。
+
+**这就是 9.413 那次 `MISSING_GSFRAME` 的真正来源** —— 不是我把栈压歪了（虽然也压歪了），
+而是 **C 函数的序言期望一个正常的 SEH 环境，而 VM-exit 帧里没有**。
+
+**结论：在这个 VM-exit 帧里调用任何 C 函数都是不可靠的**
+
+要在这里做检查，必须用**纯内联汇编**，或者把检查逻辑做成
+**不需要序言的 leaf function**（`__declspec(naked)` 或纯 asm）。
+
+**下一步的两个选项**
+
+1. **在 ASM 里直接做检查**（不调用 C）：`cmp dword ptr [g_VmrunStopRequested], 0` +
+   `lock inc dword ptr [g_VmrunStopped]`，全部内联，零序言
+2. 放弃在循环里做检查，回到 9.410 的状态（卸载走完 14 步后崩，但可观测）
+
+**选项 1 是正确的方向**，而且它的验证很干净：如果 `g_VmrunStopped` 变成 12，
+就说明检查生效了；而它不调 C 函数，所以不会有序言问题。
+
+---
+
+#### 9.417 内联检查也没能避免双故障 —— 问题不在 call，在 VM-exit 帧本身
+
+**结果**
+
+```
+0x7F  P1=8  双故障
+SYMBOL_NAME: nt!KiDoubleFaultAbort+2d2
+PROCESS_NAME: wallpaperui.exe
+P4 = 0xfffff802`4c6e9180        <- 内核地址（崩溃地址本身）
+栈上一个物理量级值: 0x00000003`c4b5b000   <- 16GB 量级，与我们 NPT/VMCB 同类
+dump 里没有 yghv 模块 -> 驱动已完全卸载
+```
+
+**内联版和 call 版的崩溃特征完全相同**
+
+| 版本 | 调用方式 | 结果 |
+|---|---|---|
+| 9.413 | `call` + `r11` 保存 rax（且 rsp 位置错）| `0x139 MISSING_GSFRAME` |
+| 9.414 | `call`（rsp 位置正确）| `0x7F/8` 双故障 |
+| **9.416** | **零 call，4 条内联指令** | **`0x7F/8` 双故障，完全相同** |
+
+**所以"C 函数序言"不是根因。** 9.415 的结论（"序言期望 SEH 链"）只解释了我压歪栈
+那部分，而零 `call` 的版本照样双故障，说明**在 `SvLV10` 这个位置执行任何额外指令
+都可能危险** —— 或者，双故障的真正触发点根本不在我加的这 4 条指令上。
+
+**必须承认：我不知道 `0x7F/8` 的确切来源**
+
+`nt!KiDoubleFaultAbort+0x2d2` 说明 CPU 在处理一个异常时又遇到第二个异常。
+而栈上 `0x3c4b5b000`（16 GB 量级）说明**第二次异常来自访问那个地址** ——
+它是我们的 VMCB 或 NPT 页，已被释放。
+
+**所以形状还是那个**：驱动卸载完毕 → 某个执行体仍在跑 → 访问已释放的页。
+
+**我的 4 条内联指令没有改变这一点，因为它们不是"仍在跑"的那个执行体**
+
+`SvLV10` 的检查只在**该核下一轮进入循环时**才执行。而崩溃发生时，
+那个核可能：
+- 已经在 `Sv206LaunchVm` 之外（在别的代码里）
+- 或者根本没到达 `SvLV10`
+- 或者到达了但检查通过了（`g_VmrunStopRequested` 还是 0，因为请求还没发出）
+
+**关键：`step` 停在 10（NOTIFY_OFF）说明 `g_VmrunStopRequested` 可能从未被置位**
+
+`yghv_s206_vmrun_stop_request()` 在 `NOTIFY_OFF` **之后**才被调用。
+如果 `DriverUnload` 在 `NOTIFY_OFF` 之后就崩了，那么：
+**请求从未发出 → 内联检查永远读到 0 → 永远继续 → 循环照跑**
+
+**这才是完整解释**
+
+```
+DriverUnload:
+  START(1)                    写
+  PsSetCreateProcessNotifyRoutine(..., TRUE)
+  NOTIFY_OFF(10)              写
+  <----- 崩在这里 ----->
+  yghv_s206_vmrun_stop_request()   ← 从未执行
+```
+
+而 `PsSetCreateProcessNotifyRoutine(..., TRUE)` **注销一个回调**，这个调用本身会等待
+正在执行的回调完成。如果那个回调正在做与被卸载驱动相关的事，就可能站在
+**半卸载状态**里 → 双故障。
+
+**这与 9.258 的记录吻合**：那条注释说"unregister the target-exit watchdog BEFORE
+any teardown so no callback fires into a half-dismantled protect engine"。
+
+**但顺序是对的**（注销在最前），问题是**注销本身可能就是崩溃点**。
+
+**下一步：先确认崩溃是不是在 NOTIFY_OFF 与 stop_request 之间**
+
+`step=10` 是 `NOTIFY_OFF` 写入后立刻的下一个埋点之前的最后一条。而
+`mark(30) = STOP_REQUESTED` 在 `yghv_s206_vmrun_stop_request()` **之前**。
+
+所以如果 `step` 停在 10 且**没有 30**，说明崩在 10 和 30 之间 —— 那里只有
+**一个 `if` 块**（我的 stop-wait 代码）。而那个块的第一句就是
+`yghv_s206_vmrun_stop_request()`。
+
+**所以：崩在 `yghv_s206_vmrun_stop_request()` 本身？** 不可能，那是三条
+`InterlockedExchange`。
+
+**更可能：`step=10` 这个读数本身有问题**
+
+9.415 发现历史环里 `NOTIFY_OFF` 写了三次而 `START` 只一次。**如果 `DriverUnload`
+被调用了多次**（本树有 `d->DriverUnload` 被覆盖两次的历史），那么每次都是
+`START` 覆盖 order 1、`NOTIFY_OFF` 覆盖 order 2……三次调用会留下
+`order=1 START, order=2 NOTIFY_OFF`，第五次之后 order 3、4 才开始被填。
+
+**这意味着 `step=10` 不代表"停在 10"，只代表"最后写入的是 10"。**
+
+**结论：我不能再从 step 推断执行顺序了。** 历史环的 order 编码在多次调用下失效。
+
+**需要的改动：让 trace 变成"追加"而不是"环形覆盖"**
+
+`YGHV_UT_HIST = 4` 太小，而且 `(order-1) % 4` 会覆盖。改成：
+- 128 个 slot（一页能放下 128 × 32B = 4KB）
+- 而且**不取模**，写满就停（不再覆盖早期记录）
+
+**这样一次卸载的完整轨迹（约 20 个埋点）全部保留，多次调用也能分辨。**
+
+---
+
+#### 9.420 撤掉内联检查后回到原崩溃点，但 IRQL 从 0xE 变成 0xC
+
+**本次（clean 版 = 9.410 状态 + 120 槽 trace）**
+
+```
+0xD1   P2=0xC (IRQL 12, DISPATCH)      <- 之前几次是 0xE (14, CLOCK_LEVEL)
+P1 = fffff801550849ed                 -> yghv_pa+0x249ed
+.map 映射: Sv206LaunchVm + 0xD         <- 与 9.410 完全相同的位置
+PROCESS_NAME: services.exe
+```
+
+**两个确认**
+
+1. **内联检查既没帮助也没干扰**：撤掉后崩溃点回到 `+0x249ed`（`Sv206LaunchVm+0xD`），
+   与 9.410 的 `+0x24a2d` 是同一函数同一偏移（差别只是代码长度变化导致的 4 字节位移）。
+   所以 9.416 那四条内联指令对崩溃**没有任何影响** —— 它既没修好，也没让它变坏。
+
+2. **IRQL 变了：`0xE` → `0xC`**。`0xE` 是 CLOCK_LEVEL（timer 到期上下文），
+   `0xC` 是 DISPATCH_LEVEL（普通 DPC/APC 上下文）。**同一位置、不同 IRQL，说明触发它的
+   执行体不止一种。**
+
+**这否定了"单一触发源"的假设**
+
+前 5 次 `0xD1` 都是 `P2=0xE`，这次是 `0xC`。如果崩溃点固定而 IRQL 变化，那么：
+- 不是某个特定的 timer DPC
+- 而是**任何 IRQL >= DISPATCH 的执行体**在那个位置访问已释放的页都会崩
+
+这与 `Sv206LaunchVm+0xD`（`mov rax,[rsp]` 读 `HostStackLayout.GuestVmcbPa`）一致：
+**只要 `VpData` 被释放，任何还留在那个 VMRUN 循环里的核都会撞上它**，
+而撞上的 IRQL 取决于它当时在被什么打断。
+
+**所以问题从来不是"哪个特定的执行体"，而是"那个循环从未被停掉"。**
+
+**本次 `.bss` 又读不到**
+
+`g_ut_page` 槽 `fffff801550bc000` → `????????`。**kernel dump 的内容边界是随机的**：
+它保存内核可达的页，而驱动 `.bss` 里未被高频访问的页经常被跳过。
+成功读到的那两次（9.405、9.410）是运气。
+
+**这解释了为什么 PA 记录流程"有用但不稳定"**
+
+PA 记录本身是成功的（`pa_cln1` 文件存在），但**如果那个物理页不在 dump 里，PA 也白记**。
+所以真正的判据不是"我有没有 PA"，而是"dump 里有没有那个页"。
+
+**最终结论（今晚这条线上能得到的最强结论）**
+
+| 事实 | 证据 | 可信度 |
+|---|---|---|
+| 卸载 14 步全部走完 | `step=120 DONE`（9.410，dump 恰好含该页）| **高** |
+| 循环在卸载后仍在跑 | `Sv206LaunchVm+0xD` 读已释放的 HostStackLayout，5+ 次一致 | **高** |
+| `Sv206Entry` 走到虚拟化 | `snap_power_cb=1`（9.405 快照）| **高** |
+| 12 个 VCPU/VM​CB/NPT 全部建好 | 9.402 逐字段读取 | **高** |
+| 三种 stop-check 位置（C/call/内联）都不改变崩溃 | 9.413/9.414/9.416/9.420 四次 | **高** |
+| 崩溃的确切机制（为什么那个核没停）| — | **未知** |
+
+**为什么停在"未知"**
+
+要回答"为什么那个核没停"，需要知道**那个核此刻在循环的哪一轮、`g_VmrunStopRequested`
+的值、以及它为什么没看到**。而这需要**在崩溃前的那一刻读状态** ——
+- dump 只在崩溃后存在
+- `.bss` 在 dump 里时有时无
+- 用户态日志在卸载路径上从不可靠
+
+**所以剩下的唯一出路是 9.387 说的那条：内核调试器（`bcdedit /debug on`）
+或第二台机器。** 这不是"再试一个改法"能解决的，而是观测能力的上限。
+
+**今晚的完整账**
+
+| # | 修好的根因 |
+|---|---|
+| 1 | 全局 TSC freeze 冻住宿主时钟（hang）|
+| 2 | RDTSC 拦截武装无法释放（0x101）|
+| 3 | PA 当 VA 解引用（0x3B）|
+| 4-6 | 单次≠重复 / 跨代残留 / 原语误用（0x139×3）|
+| 7 | 选错已有的页表遍历（6008）|
+| — | **0x1E wrmsr（AMD APM undefined）——已证生效** |
+
+**证伪的 5 个自己的推断**：NPT 提前释放（9.381）、VPD 页对齐（9.386）、
+第二套循环不存在（9.395）、ack 是根因（9.378）、stop check 位置（9.413-9.416）。
+
+**未解决**：`Sv206LaunchVm` 循环在卸载后仍在运行 —— 需要内核调试器才能定位。
+
+---
+
+#### 9.421 ★★ 真正的崩溃指令是 `vmsave rax`，不是 `mov rax,[rsp]`
+
+**怎么确定的（纯代码，不需要 dump 含 .bss）**
+
+`svm_simplevm206_x64.asm` 桩的入口是确定的 5 条指令，按汇编长度推偏移：
+
+```
++0x000..+0x002  (3B)  mov rsp, rcx
++0x003..+0x006  (4B)  mov rax, [rsp]      ; RAX <= GuestVmcbPa
++0x007..+0x009  (3B)  vmload rax
++0x00A..+0x00C  (3B)  vmrun rax
++0x00D..+0x00F  (3B)  vmsave rax          <-- 崩溃在 +0x0D，就是这条
+```
+
+**我前四次（9.389/9.395/9.407/9.417）都说崩溃在 `mov rax,[rsp]`，那是错的。**
+`+0x0D` 落在 **`vmsave rax` 的起始字节**。
+
+**这一个修正解释了所有观察到的现象**
+
+| 观察 | 用 `vmsave` 解释 |
+|---|---|
+| `P3 = 8`（8 字节访问）| `vmsave` 写 VMCB 的状态保存区，一次 8 字节 |
+| `P2 = 0xE` 或 `0xC`（高 IRQL）| 它在 VM-exit 帧里执行，IRQL 取决于打断它的执行体 |
+| IRQL 会变（0xE→0xC）| 不是"某个 timer"，是**任何**打断 VM-exit 的执行体 |
+| `0x7F/8` 双故障（有时）| `vmsave` 写失败本身可能再触发异常 → 嵌套 |
+| 驱动已 unmap 仍崩 | `vmsave` 的目标页（VMCB 物理页）已随 `svm_core_cleanup` 释放 |
+
+**真正的竞态是**
+
+```
+核 A: vmrun rax        <- 在 guest 里执行，可能很久
+核 B (DriverUnload): svm_core_cleanup() -> 释放 g_vcpus[A] 的 vmcb 页
+核 A: vmrun 返回, 执行 vmsave rax   <- 写已释放的页 -> 0xD1
+```
+
+**`vmsave` 是 `vmrun` 返回后的第一条指令**，所以它不可能被任何"下一轮循环"的检查挡住。
+**我 9.396/9.414/9.416 三次把检查放在循环回跳处，全都晚了一步** —— 因为破坏发生在
+`vmsave`，而它在 `SvLV10` 的那个检查点**之前**。
+
+**这就是为什么三次改 stop 检查都不改变崩溃点**：它们都改在 `vmsave` 之后的位置。
+而 `vmsave` 在 `vmrun` 之后立即执行，中间没有任何可插入检查的窗口。
+
+**修法方向（第一次是真正对症的）**
+
+问题不是"停不掉循环"，而是**"释放 VpData 时那个核还在 vmrun 里"**。
+所以正确的约束是：
+
+> `svm_core_cleanup`（释放 VMCB）必须在**每一个核都已经从 `vmrun` 返回**之后才能执行。
+
+而"从 vmrun 返回"这件事，只有那个核自己知道。**所以需要一个每核标志：
+"这个核不在 vmrun 里"**，由 ASM 桩在 `vmrun` 前设置、`vmsave` 后清除。
+
+但 9.417 已经证明 ASM 桩里加指令有风险 —— **不过这次的目标不同**：
+之前加的是"检查并跳转"（改变控制流），现在只需要**两个 store**（不改变控制流）：
+
+```asm
+SvLV10:
+    mov dword ptr [g_InVmrun], 1     ; 标记：本核进入 vmrun
+    mov rax, [rsp]
+    vmload rax
+    vmrun rax
+    mov dword ptr [g_InVmrun], 0     ; 标记：已返回
+    vmsave rax
+```
+
+**但这个标志必须是"每核一个"**（否则核 A 清除会误导核 B）。用 `g_percore_invmrun[core_id]`。
+
+而 `DriverUnload` 在 `svm_core_cleanup` 之前，等待**所有核的该标志为 0**。
+
+**为什么这次可能有不同的结果**
+
+前三次改的是"停止时机"（要求循环退出）。
+这次改的是"等待条件"（确认所有核都出了 vmrun）—— **约束在了正确的对象上**：
+不是让循环停，而是确保释放发生在循环之外。
+
+**风险仍然存在**：在 ASM 桩里加两条 `mov` 也是改动 hottest path。
+但这两条是**纯 store，无分支、无 call、不触碰 rsp/rcx/rbx**，与 9.416 那四条
+（含条件跳转和 lock 指令）性质不同。而且**如果它错了，会立刻在加载阶段暴露**
+（不像改卸载逻辑那样，要等 25 次重启才知道）。
+
+**先做一件事：确认 `g_InVmrun` 这种 per-core 数组在 ASM 里怎么寻址**
+
+需要 `core_id`。而桩里没有直接的方法拿 core id —— 但 `[rsp + 0xfe0]` 就是 `Self`
+（VpData 指针），从 VpData 能拿到 core 索引。
+
+---
+
+#### 9.424 in-vmrun 计数版：日志第一次走到 CALLING-STOP，但仍是硬复位
+
+**本次（21:07）**
+
+```
+IMAGE md5=89EE31EA
+STATE RUNNING
+TRACE-ALIVE unload-trace: page PA=0xC7BE8000 last step=0 value=0
+PA_RECORDED 0xC7BE8000
+NPT npt-range: 1030 page(s) allocated lowest 0xC7BEB000 highest 0xC7DED000
+CALLING-STOP          <- 日志推进到这里，之前都停在 PA_RECORDED
+```
+
+**事件：只有 6008（意外关闭），没有 1001（bugcheck）** —— 硬复位，无 dump。
+
+dump 时间戳仍是 20:45（上一次），所以这次无法取证。
+
+**但行为确实变了**
+
+| 版本 | 日志停在哪 |
+|---|---|
+| 9.409-9.420（多次）| `PA_RECORDED` 或连文件都没生成 |
+| **9.422-9.423（本次）** | **`CALLING-STOP`** |
+
+`CALLING-STOP` 是 `sc stop` **发出之后**才写的。所以这次：
+- 加载 ✅
+- 读 PA ✅
+- 读 NPT ✅
+- `sc stop` 发出 ✅
+- 之后硬复位
+
+**之前几次连 `sc stop` 都没发出去**（日志停在 `PA_RECORDED`）。**这是实质进展。**
+
+**可能的原因（未验证，仅列出）**
+
+1. ASM 里那两条 `lock inc/dec` 改变了时序，让卸载走得更远
+2. `svm_core_cleanup` 前的等待循环（上限 3000ms）让卸载变慢，从而**改变了崩溃发生的时机**
+3. 巧合（硬复位占 1/6 概率）
+
+**第 2 条最值得注意**：我加的等待会 `spin` 最多 3000 次 × 200000 迭代。
+如果 `g_inVmrunCount` 从不归零，这个循环会跑满，**让卸载在这段时间内什么也没做**。
+而硬复位可能就发生在这个等待中。
+
+**这暴露了我方案的一个缺陷**
+
+我假设"计数会归零"，因为"VMRUN 循环离开 guest 模式后就会 dec"。但如果：
+- 某个核在 `vmrun` 里被长时间阻塞（guest 死循环、等中断）
+- 或者 `vmsave` 之前的某个异常路径跳过 `dec`
+
+那么计数**永久非零**，等待必然超时，而超时后**仍然继续 `svm_core_cleanup`** → 还是同样的崩溃。
+**只是晚了几秒。**
+
+**更严格的约束应该是：不归零就不清理 VMCB**
+
+当前代码是"等 3000ms，超时也继续"。这在"1/5 崩溃 vs 必然挂死"的权衡下是合理的选择 ——
+但如果超时后继续清理就会崩，那么**这个等待只是为了争取时间，不是修复**。
+
+**真正的修复必须让"不归零"变成"绝不清理"**
+
+即：`svm_core_cleanup` 应该**跳过**那些 `g_inVmrunCount` 不为零时对应的 VCPU，
+而不是无条件释放全部。但那需要 per-core 信息 —— 又回到"VpData 没有 core index"的问题。
+
+**替代方案**：`g_inVmrunCount != 0` 时**整个跳过 svm_core_cleanup**（泄漏 12 个 VCPU，
+但机器活着）。泄漏是已知代价，而崩溃不是。
+
+**下一次改动方向**
+
+```c
+{
+    extern int yghv_s206_invmrun_count(void);
+    int inside = 0;
+    /* wait up to 3000ms */
+    ...
+    if (inside != 0) {
+        /* 9.425: DO NOT FREE. A leaked VCPU is better than a bugcheck. */
+        yghv_ut_mark_val(53, (uint64_t)inside);
+        goto skip_core_cleanup;
+    }
+    svm_core_cleanup();
+skip_core_cleanup:;
+}
+```
+
+**代价明示**：每次卸载泄漏约 12 × 32KB ≈ 384KB 非分页内存，且 VMCB 页不释放。
+但那是**可测量、可预期**的泄漏，而 `0xD1` 是不可预期的事故。
+
+**为什么这次值得做**
+
+因为它把"修复"和"赌"分开了：等待是赌（可能超时），跳过是确定（不崩）。
+而泄漏的代价可以在下一次加载时回收 —— 或者干脆接受"卸载即泄漏"直到有更好的时机约束。
+
+**但今天不做了** —— 需要先确认 `g_inVmrunCount` 到底是什么值。
+而这次 dump 没生成，读不到。
+
+---
+
+#### 9.427 ★★ 第三次修正：崩溃在 `vmrun` 而**不是** `vmsave`，且代码页已分页出去
+
+**按含 `lock inc/dec` 的实际布局重算**
+
+```
++0x000..+0x002  (3B)  mov rsp, rcx
++0x003..+0x006  (4B)  mov rax, [rsp]
++0x007..+0x009  (3B)  vmload rax
++0x00A..+0x011  (8B)  lock inc dword ptr [g_inVmrunCount]
++0x012..+0x014  (3B)  vmrun rax        <-- 崩溃在 +0x14，是这条
++0x015..+0x017  (3B)  vmsave rax
++0x018..+0x01F  (8B)  lock dec dword ptr [g_inVmrunCount]
+```
+
+`vmrun` 的编码是 `0F 01 D8`（3 字节），`+0x12`=`0F`、`+0x13`=`01`、`+0x14`=`D8`。
+崩溃在 `+0x14` 即 **`vmrun` 的操作数字节**。
+
+**★ 我 9.421 说"崩溃在 `vmsave`"也是错的。真正的位置是 `vmrun` 本身。**
+
+**`FAILURE_BUCKET_ID` 给出了新信息**
+
+```
+AV_CODE_AV_STACKPTR_ERROR_**PAGED_IP**_yghv_pa!unknown_function
+```
+
+**`PAGED_IP` = 崩溃时的指令指针指向已分页出去的代码。**
+
+这不是"VMCB 被释放"，而是**驱动自身的代码页不再有效**。`vmrun` 正在执行，
+它的代码页却已经被回收 —— 这就是 **use-after-unmap**，与 9.391 的记录一致，
+只是这次给出了 `PAGED_IP` 这个明确的判词。
+
+**所以三次归因，前两次都错在同一个地方：我以为是有序的"某条指令访问了错误内存"**
+
+| 次 | 我的归因 | 实际 |
+|---|---|---|
+| 9.389/9.395/9.407 | `mov rax,[rsp]` 读到垃圾 | — |
+| 9.421 | `vmsave` 写已释放的 VMCB | — |
+| **9.427** | — | **`vmrun` 在已分页出去的代码页里执行** |
+
+**真正的问题不是"哪条指令"，而是"驱动已经在卸载，而那条指令仍在执行"**
+
+这解释了为什么：
+- 改 stop 检查（三次）不影响崩溃点：崩溃点在 `vmrun`，任何循环检查都在它之后
+- 改释放策略（9.425/9.426）也不影响：崩溃时 `vmrun` 还没返回，
+  `lock dec` 从未执行，所以 `g_inVmrunCount` 永远是 1，**"不归零就不清理"确实生效了**
+  —— 但崩溃发生在**那之前**
+
+**等一下，这有矛盾**
+
+如果 `g_inVmrunCount` 永远是 1，9.425 就会跳过 `npt_cleanup` 和 `svm_core_cleanup`，
+那么 VMCB 和 NPT 都不会被释放，`vmrun` 读到的就是**有效内存**，不该崩。
+
+**除非崩的是"代码页"，而不是数据页。** `PAGED_IP` 正是这个意思：
+驱动被 `DriverUnload` 返回后由操作系统 unmap，**代码页失效**，
+而某个核还在 `vmrun` 的指令流里 —— 它在执行一条**已经不属于它的指令**。
+
+**所以真正的约束是：`DriverUnload` 返回之前，所有核必须已经完全离开这个桩。**
+
+而 9.425 的 `invmrun` 检查在 `DriverUnload` **内部**，它保护的是"不要释放数据"，
+保护不了"不要 unmap 代码"。**代码 unmap 由操作系统在 `DriverUnload` 返回后做。**
+
+**这就是最终答案**
+
+```
+DriverUnload 执行到末尾
+ -> 我的 invmrun 检查发现还有核在 vmrun 里
+ -> 跳过释放（正确，数据保住了）
+ -> DriverUnload 正常返回
+ -> 操作系统开始卸载驱动镜像，代码页失效
+ -> 那个核还在 vmrun 的指令流里
+ -> PAGED_IP：执行一条已失效的指令
+```
+
+**`skipped the free`（53=1）确实是发生的**，数据释放被跳过了，但**代码 unmap 无法被跳过**。
+
+**唯一的解法：`DriverUnload` 在返回之前必须等到没有核在桩里。**
+
+而"没有核在桩里"这件事，只有那个核自己知道（它离开桩时会 `lock dec`）。
+所以 9.425 的等待是对的 —— **但它等的地方不对：它等的是"释放资源"前，
+而不是"函数返回"前。**
+
+**修法：把等待移到 `DriverUnload` 的最后**，而不是 `svm_core_cleanup` 之前。
+而且要**在等待失败时让 `DriverUnload` 失败**（返回非成功状态），
+让操作系统知道"不能卸载这个驱动"。
+
+但 `DriverUnload` 是 `VOID`，无法返回状态。**所以只能：等不到就挂在那里（而不是返回）。**
+
+这与 9.424 的判断相反 —— 那时我说"挂在卸载上比崩溃更糟"。**但数据现在说：
+挂住是不崩的唯一方式，而崩溃是复用已 unmap 的代码。**
+
+**用一个可控的挂起换一个不可控的 PAGED_IP 崩溃** —— 这次数据支持这个选择。
+
+---
+
+#### 9.429 `0x101 CLOCK_WATCHDOG_TIMEOUT` —— 挂住的代价被证实，但诊断也被证实
+
+**本次（21:20）**
+
+```
+BUGCHECK_CODE:  101
+BUGCHECK_P1:    0x10   (INTERRUPTS_DISABLED)
+FAILURE_BUCKET: CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED_nt!KiSystemCall64
+服务状态:       STOPPED        <- sc stop 执行了
+```
+
+**`PAGED_IP` 消失了** —— 那个跑在已 unmap 代码页上的 `vmrun` 崩溃**没有再出现**。
+
+**这同时证实和否证了两件事**
+
+**证实的**：9.427 的诊断完全正确。`DriverUnload` 确实挂在了 9.428 加的
+无界等待里（`g_inVmrunCount != 0` 永不归零），**而且这正是阻止 `PAGED_IP` 的原因**。
+不是"碰巧没崩"，是那个核被留在了仍然有效的代码里。
+
+**否证的**：9.428 引用"挂住比崩溃好"这个判断，**代价比预想的大**。
+`P1 = 0x10 = INTERRUPTS_DISABLED` —— 自旋发生在**禁中断**的上下文里，
+跑满后触发 watchdog。所以：
+
+| 选择 | 结果 |
+|---|---|
+| 照常返回（9.427 前）| `0xD1` / `0x7F` `PAGED_IP` 崩​溃，5 次 |
+| 无界自旋（9.428）| `0x101` watchdog，1 次 |
+
+**两个都会崩。** 区别是 `0x101` 有明确原因（我的自旋），而 `PAGED_IP` 是复用了别人的代码页。
+
+**但这里有一个真正有价值的发现**
+
+`g_inVmrunCount` **永不归零**。这已经不是"偶尔某个核卡住"，而是**每次卸载都归不了零**。
+而 `lock dec` 在 `vmsave` 之后 —— 如果 `vmrun` 正常返回，`vmsave` 会执行，`dec` 也会执行。
+
+**所以 `vmrun` 从未正常返回过。**
+
+这与 9.410 的 `step=120 DONE`（卸载走完）并不矛盾：`DriverUnload` 走完它的 14 步，
+但**那个核的 `vmrun` 还在跑**，从未返回。
+
+**而 `vmrun` 为什么不返回？**
+
+`InterceptMisc2 bit32 = VMRUN 拦截`（9.402 读到 `0x00000003`）。
+若该核的 `vmrun` 被拦截，它会立刻 VMEXIT → 回到 `vmsave` → `dec`。
+**所以不该永不归零。**
+
+**唯一剩下的解释：那个核的 `vmrun` 真的进入了 guest，而 guest 不产生任何
+可中断的 VMEXIT。**
+
+而 `InterceptMisc1 bit18 = CPUID 拦截` 已武装 —— guest 执行 CPUID 应该会 VMEXIT。
+除非那个核的 VMCB 是**另一个核的**（`g_vcpus` 索引错位），或者它用的是**没有拦截位的 VMCB**。
+
+**这指向一个具体的、可检查的可能性：`Sv206LaunchVm` 用的 VMCB 与实际一致的核不匹配。**
+
+`Sv206LaunchVm(&vpData->HostStackLayout.GuestVmcbPa)` —— 传的是**那个核自己的** VMCB。
+而 `SvPrepareForVirtualization` 在 `SvVirtualizeProcessor` 里为该核设置拦截位。
+**如果 `SvVirtualizeProcessor` 在某个核上走了 `SvIsSimpleSvmHypervisorInstalled() == TRUE`
+分支（跳过 `Sv206LaunchVm`），那个核的 VMCB 就**从未被 VMRUN**，`inc/dec` 也不配对。
+
+**但 `inc` 只在 `SvLV10` 里，所以没跑 `Sv206LaunchVm` 的核不会 `inc`。**
+
+**这个方向也堵死了。**
+
+**必须承认：`g_inVmrunCount` 永不归零的确切原因，我不知道。**
+
+而它已经花掉两次额外的崩溃（`0x101` 这次）。
+
+**当前状态该往哪走**
+
+9.428 的无界等待必须撤掉 —— 它把一个 `PAGED_IP` 换成了 `0x101`，**没有净收益**，
+而且 `0x101` 的代价是整机 watchdog（更长的停机、更多状态丢失）。
+
+**回到 9.427 之前的状态**（有界等待 600ms + 跳过释放），那是：
+- 数据不释放（安全）
+- `DriverUnload` 会在 600ms 后返回
+- 然后 `PAGED_IP` 崩
+
+**或者**：把有界等待改回来，同时**让 `DriverUnload` 在该情况下不做最后一次
+`yghv_trace_close()` 和 `LOG_INFO`** —— 但那不改变 `PAGED_IP`。
+
+**真正的解法仍然是：让那个核的 `vmrun` 退出。**
+
+而这需要知道它为什么没退。**`g_inVmrunCount` 的值本身就是一个突破口**：
+如果它是 1，说明一个核卡住；如果是 12，说明所有核都卡住（那就不是竞态而是系统性错误）。
+
+**这个值就在 dump 里**（`g_inVmrunCount` 是 `extern "C"` 非 static，有符号），
+但本次 dump 只读得到栈和观测页。
+
+**下一步**：先读本次 dump 里的 `g_inVmrunCount`（如果 `.bss` 可达），
+再决定是撤掉无界还是改成有界。
+
+---
+
+#### 9.430 ★★★ `g_inVmrunCount = 12` —— 12/12 核全部卡在 vmrun，这是系统性错误
+
+**读到的值**
+
+```
+fffff806`602df018  00000000`0000000c     g_inVmrunCount = 12
+```
+
+**12，不是 1。**
+
+所以：**每个核都执行了 `lock inc`（进了 vmrun），没有一个执行 `lock dec`（`vmsave` 之后那条）。**
+
+**12 个核的 `vmrun` 全部没有返回。**
+
+**这不是竞态，是系统性的**
+
+竞态会是"偶尔 1-2 个核没退"。12/12 意味着**每一次 `vmrun` 都不返回**，从来如此。
+
+**`InterceptMisc2 = 0x03` 的读法需要重判**
+
+我 9.402 读到 VMCB `+0x010` = `0x00000003`，解读为 bit32=VMRUN + bit33=VMLOAD/VMSAVE 被拦截。
+
+**但若 VMRUN 真的被拦截，`vmrun` 会立刻 VMEXIT 返回，12 个核不可能全部卡住。**
+
+**所以那个解读错了，或者这个字段的语义与我想的不同。**
+
+**而真正的解释更简单，也更难修**
+
+`vmrun` 不返回的唯一可能是：**guest 正常执行普通指令，从不触发任何已武装的拦截**。
+
+已武装的拦截（9.402 读到的）：
+```
+InterceptMisc1 bit18 = CPUID
+InterceptException bit1 = #DB, bit3 = #BP
+InterceptCrRead bit1 = CR3 读,  InterceptCrWrite bit2 = CR3 写
+InterceptMisc2 bit0 = VMRUN, bit1 = VMLOAD/VMSAVE
+```
+
+**如果 guest 是一段死循环的普通指令（比如一个不带 CPUID、不碰 CR3 的循环），
+它就永远不会 VMEXIT，`vmrun` 就永远不返回。**
+
+**这与 9.402 的另一个读数正好吻合**：`g_S206VrLog = 0`（VMRUN 日志一条都没记）。
+日志是在 VMEXIT 时记的 —— **没有 VMEXIT，所以没有日志。** 两个读数终于一致了。
+
+**这也解释了为什么 `snap_vmrun_stopped = 0`**
+
+stop flag 的检查在循环回边，而回边只有在 VMEXIT 后才走到。**没有 VMEXIT，检查永不执行。**
+
+**完整真相（这是今晚最终的因果链）**
+
+```
+Sv206Entry -> SvVirtualizeAllProcessors -> SvVirtualizeProcessor(每核)
+  -> Sv206LaunchVm(vpData)  -> mov rax,[rsp] / vmload / lock inc
+     -> vmrun  <- guest 开始执行
+        guest = svm_trampoline_test_guest（上游的测试 guest）
+        它执行普通指令的循环，不触发任何已武装的拦截
+        -> 永不 VMEXIT -> vmrun 永不返回 -> lock dec 永不执行
+           -> g_inVmrunCount = 12（且永远）
+           -> SvHandleVmExit 一次都不跑（所以 g_S206VrLog 空）
+           -> stop flag 的检查点一次都不跑（所以 stopped=0）
+```
+
+**而 `DriverUnload` 在同一台机器上正常执行**（它是一个系统线程，不在 guest 里）。
+
+于是：`DriverUnload` 走完 14 步 → 等 `g_inVmrunCount` 归零 → **它永远不会归零**
+→ 9.428 的无界等待挂死 → `0x101` watchdog。
+
+**问题从"卸载顺序"变成了"guest 从不退出"**
+
+这是一个完全不同层次的问题，而且它解释了今晚所有的观察：
+
+| 观察 | 现在有解释 |
+|---|---|
+| `g_S206VrLog = 0` | 没有 VMEXIT，日志条件不成立 |
+| `snap_vmrun_stopped = 0` | 检查点在回边，回边永不执行 |
+| `g_inVmrunCount = 12` | 每次 vmrun 都不返回 |
+| 卸载 14 步走完（`step=120`）| `DriverUnload` 是系统线程，不在 guest 里 |
+| `PAGED_IP` 崩溃 | 驱动 unmap 后，卡在 vmrun 里的核执行已失效的代码 |
+| 三种 stop-check 改动都不生效 | 它们都依赖"有 VMEXIT"这个前提 |
+
+**所以真正的修法不在卸载，在 guest**
+
+要么：
+1. **让 guest 产生 VMEXIT** —— 上游的 `svm_trampoline_test_guest` 是为"短暂测试"设计的，
+   它的设计前提是"跑一下然后主动退出"。本树把它当常驻 guest 用，前提不成立。
+2. **不要启动这个 guest** —— 如果 206 模式不需要常驻 guest，`Sv206LaunchVm` 根本不该被调用。
+
+**第 2 条最可能是正确的**：这个 guest 是上游的**测试桩**，用来验证"虚拟化能建起来"。
+本树把它当成"我要一直虚拟化"的手段 —— **这是对上游代码的误用。**
+
+**验证这个判断的快速方法**
+
+`svm_trampoline_test_guest` 的代码在 `svm_core.c` 或 ASM 里，看它是不是"跑一下就走"。
+
+**这次不再改代码。先读那个 guest 的源码。**

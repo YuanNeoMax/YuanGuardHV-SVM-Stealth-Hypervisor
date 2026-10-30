@@ -5124,11 +5124,61 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     g_guest_code_page = NULL;
     if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
     g_resident_workload_page = NULL;
-    yghv_ut_mark(YGHV_UT_NPT_CLEANUP);
-    npt_cleanup(&g_npt);
-    yghv_ut_mark(YGHV_UT_CORE_CLEANUP);
-    svm_core_cleanup();
-    yghv_ut_mark(YGHV_UT_DONE);
+    /*
+     * 9.426: THE SAME GUARD MUST COVER npt_cleanup, AND IT HAS TO RUN FIRST.
+     *
+     * npt_cleanup frees the NPT tables - the very tables a core still inside vmrun
+     * is translating through (NCr3 points at them). It used to run BEFORE the
+     * vmrun check, so the guard added in 9.425 protected only half the problem:
+     * the VMCB write was deferred but the page tables it walks were already gone.
+     *
+     * So the check moves up and now decides both frees. The wait is shared: one
+     * grace period, then one decision, then both cleanups follow it together.
+     */
+    {
+        extern int yghv_s206_invmrun_count(void);
+
+        ULONG waited = 0;
+        int inside = 0;
+
+        for (;;) {
+            inside = yghv_s206_invmrun_count();
+            if (inside == 0)
+                break;
+            if (waited >= 600)
+                break;
+            {
+                volatile ULONG spin;
+                for (spin = 0; spin < 200000UL; spin++) { }
+            }
+            waited += 1;
+        }
+
+        yghv_ut_mark_val(51, (uint64_t)inside);
+        yghv_ut_mark_val(52, (uint64_t)waited);
+
+        if (inside != 0) {
+            /*
+             * Nobody may touch NPT or VMCB from here: a core is still inside
+             * vmrun and will write both. Leak them, and say so.
+             *
+             * The NPT leak matters more than the VMCB leak: g_npt.pml4_pa is
+             * written into every VCPU's NCr3, so freeing it under a live core
+             * would turn the next guest memory access into a fault through a
+             * freed table - a wider blast radius than the vmsave write alone.
+             */
+            yghv_ut_mark_val(53, 1);
+            yghv_ut_mark(54);          /* 54 = both cleanups skipped */
+        } else {
+            yghv_ut_mark_val(53, 0);
+            yghv_ut_mark(YGHV_UT_NPT_CLEANUP);
+            npt_cleanup(&g_npt);
+            yghv_ut_mark(YGHV_UT_CORE_CLEANUP);
+            svm_core_cleanup();
+        }
+    }
+    goto after_vmrun_guard;
+after_vmrun_guard:;
     KeRevertToUserAffinityThread();
     g_watchdog_stop = TRUE;
     if (g_watchdog_thread) {
@@ -5159,6 +5209,70 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * cycle. Placed AFTER the 206 telemetry flushes (they write through
      * g_trace_file) and after the watchdog join, immediately before the
      * final LOG_INFO. */
+    /*
+     * 9.428: DO NOT LET DriverUnload RETURN WHILE A CORE IS STILL INSIDE vmrun.
+     *
+     * 9.427 settled what the crash actually is: FAILURE_BUCKET
+     * AV_CODE_AV_STACKPTR_ERROR_**PAGED_IP**_yghv_pa, i.e. the faulting
+     * instruction pointer is in code that has been paged out. Not a freed VMCB.
+     * The driver's own code page stopped being valid while a core was still
+     * executing `vmrun` inside it.
+     *
+     * 9.425 already stopped freeing VMCBs and NPT tables when the in-vmrun count
+     * was non-zero, and that guard WORKS - the data survived. It cannot help here,
+     * because the code unmap is done by the OS AFTER DriverUnload returns. A guard
+     * inside the function cannot protect code that is unmapped outside it.
+     *
+     * So the wait moves to the very end, just before the last two statements, and
+     * it is UNBOUNDED - deliberately, and this reverses 9.424's judgement.
+     *
+     * The reasoning the data now supports:
+     *
+     *   hang here            : the driver object stays loaded, the machine keeps
+     *                          running, sc stop never completes. Recoverable by
+     *                          hand, and nothing else on the system breaks.
+     *   return anyway        : code pages go away under a running vmrun, and the
+     *                          machine bugchecks with PAGED_IP - five times so far,
+     *                          0xD1 and 0x7F alike.
+     *
+     * A hang you can see beats a bugcheck you cannot catch. And in the normal case
+     * the loop leaves on the next interruptible VMEXIT, so this is not a spin that
+     * lasts - it is a spin that should not happen at all.
+     *
+     * The value is recorded before waiting, so a hang can still be diagnosed from
+     * a live kernel debugger, and the mark history says the code reached here.
+     */
+    {
+        extern int yghv_s206_invmrun_count(void);
+
+        int inside = yghv_s206_invmrun_count();
+
+        yghv_ut_mark_val(55, (uint64_t)inside);
+
+        if (inside != 0) {
+            yghv_ut_mark(56);          /* 56 = arrived at the final wait with cores in */
+            /*
+             * The log line matters as much as the wait: without it, a hung sc stop
+             * looks identical to "the driver is fine and something else is wrong".
+             * LOG_ERROR goes through g_trace_file, which is still open at this point
+             * (yghv_trace_close is AFTER this block on purpose).
+             */
+            LOG_ERROR("DriverUnload: %d core(s) still inside vmrun; waiting "
+                      "before returning (returning now would unmap code they are "
+                      "executing)", inside);
+            for (;;) {
+                inside = yghv_s206_invmrun_count();
+                if (inside == 0)
+                    break;
+                {
+                    volatile ULONG spin;
+                    for (spin = 0; spin < 200000UL; spin++) { }
+                }
+            }
+            yghv_ut_mark(57);          /* 57 = the cores finally left */
+        }
+    }
+
     yghv_trace_close();
     LOG_INFO("DriverUnload");
 }

@@ -15,8 +15,11 @@ MACHINE_FRAME_SIZE          equ     28h
 .code
 
 extern SvHandleVmExit : proc
-; 9.411: the per-iteration stop check, implemented in svm_simplevm206.cpp.
-extern Sv206VmrunShouldExit : proc
+
+; 9.422: the in-vmrun counter. Bumped before vmrun, dropped immediately after
+; vmsave. The stop-flag externs of 9.416 are gone: those variables are static
+; again (9.419) because the inline check they served was proven useless (9.417).
+extern g_inVmrunCount : dword
 
 ;
 ;   @brief      Saves all general purpose registers to the stack.
@@ -97,8 +100,69 @@ SvLV10: ;
         ;                 0x...ff8 Reserved1         ;
         ; ----
         ;
+        ;
+        ; 9.414: THE PER-ITERATION STOP CHECK, AT THE ONLY SAFE POINT IN THIS FRAME.
+        ;
+        ; 9.413 tried this after `jnz SvLV20` and produced 0x139 MISSING_GSFRAME:
+        ; at that point rsp still pointed into the KTRAP_FRAME and a call wrote the
+        ; return address into the PUSHAQ'd GuestRegisters block, and r11 (used to
+        ; save rax) is volatile. The invariants were not checked before the change.
+        ;
+        ; HERE, and only here, the invariants hold:
+        ;   rsp  = HostRsp, pointing at HostStackLayout (0xfd0..0xff8 of this
+        ;          frame). The stack grows DOWN from there, so rsp-8 and below is
+        ;          free stack - pushing here touches nothing the loop owns.
+        ;   rcx  = the original guest stack pointer. SvLV20 does `mov rsp, rcx`,
+        ;          so it MUST hold its entry value on every path out of here.
+        ;          rcx is volatile across a call (first integer argument), so it
+        ;          is pushed and restored around it.
+        ;   rax  = not yet loaded (the very next instruction loads it), so the
+        ;          call may clobber it.
+        ;   rdx/r8-r11 = volatile and unused at this point.
+        ;
+        ; Sv206VmrunShouldExit performs only interlocked reads: lock cmpxchg /
+        ; lock xadd intrinsics, no kernel API, so it is callable with GIF clear.
+        ; This is why the check can live in the loop at all - SvHandleVmExit is
+        ; C code that runs only on a #VMEXIT, and this guest is restarted from the
+        ; same RIP each iteration, so that check never fired (9.410: stopped=0).
+        ;
+        ;
+        ; 9.419: THE INLINE CHECK IS GONE - 9.417 PROVED IT DOES NOT HELP.
+        ;
+        ; Three versions were tried at this point:
+        ;   9.413  call into C, rsp in the wrong place       -> 0x139
+        ;   9.414  call into C, rsp correct                  -> 0x7F/8 double fault
+        ;   9.416  four inline instructions, no call at all  -> 0x7F/8, identical
+        ;
+        ; The third is what settles it: if a C function's prolog were the cause,
+        ; removing the call would have fixed it. It did not. So the check itself
+        ; is not what breaks the machine, and adding it here buys nothing while
+        ; costing four instructions on the hottest path in the driver.
+        ;
+        ; What the stop request actually needs is a decision about WHEN the loop
+        ; is allowed to be stopped at all - and that is not answerable from inside
+        ; the loop. Left out deliberately until the trace (now 120 slots) says
+        ; where DriverUnload really stops.
+
         mov rax, [rsp]  ; RAX <= VpData->HostStackLayout.GuestVmcbPa
         vmload rax      ; load previously saved guest state from VMCB
+
+        ;
+        ; 9.422: MARK THIS CORE AS BEING INSIDE vmrun.
+        ;
+        ; 9.421 found the real crash instruction: `vmsave rax` at +0x0D, the first
+        ; instruction after vmrun returns. It writes guest state back into the VMCB
+        ; at that physical address, and svm_core_cleanup may already have freed it.
+        ;
+        ; No check on the loop's back-edge can prevent that, because vmsave runs
+        ; BEFORE the back-edge. The constraint belongs on the teardown side, and
+        ; the teardown needs to know whether anybody is inside vmrun - which is
+        ; this counter.
+        ;
+        ; Two stores, no branch, no call, rsp/rcx untouched: safe here in a way the
+        ; conditional check of 9.416 was not (that one produced 0x139 and 0x7F).
+        ;
+        lock inc dword ptr [g_inVmrunCount]
 
         ;
         ; Start the guest. The VMRUN instruction resumes execution of the guest
@@ -132,6 +196,22 @@ SvLV10: ;
         ; state-save, so it has the same value as before and not guest's one.
         ;
         vmsave rax      ; Save current guest state to VMCB
+
+        ;
+        ; 9.422: DROP THE MARK IMMEDIATELY AFTER vmsave - never before it.
+        ;
+        ; The counter answers "is anybody about to touch a VMCB". vmsave IS that
+        ; touch. Clearing the mark before vmsave would tell the teardown "clear to
+        ; free" while the write is still in flight, which is exactly the race this
+        ; exists to prevent. So the decrement goes after vmsave, with no instruction
+        ; in between.
+        ;
+        ; The increment above sits after vmload and before vmrun for the symmetric
+        ; reason: if vmload faulted (VMCB already gone) the count is never incremented
+        ; and therefore never needs decrementing. A counter that can leak to a
+        ; permanent 1 would make the wait below time out every single unload.
+        ;
+        lock dec dword ptr [g_inVmrunCount]
 
         ;
         ; Optionally, allocate the trap frame so that Windbg can display stack
@@ -213,30 +293,6 @@ SvLV10: ;
         ; the loop. Otherwise, continue the loop and resume the guest.
         ;
         jnz SvLV20                  ; if (ExitVm != 0) jmp SvLV20
-
-        ;
-        ; 9.411: ASK THE STOP FLAG ON EVERY ITERATION, NOT ONLY INSIDE THE HANDLER.
-        ;
-        ; Measured (9.410): DriverUnload ran all 14 steps and reached DONE(120),
-        ; yet a core was still executing this loop afterwards, reading
-        ; HostStackLayout from a VpData that svm_core_cleanup had already freed.
-        ; snap_vmrun_stopped was 0 - the flag checked inside SvHandleVmExit never
-        ; fired, because that C code only runs on a #VMEXIT and this guest was
-        ; being restarted from the same RIP each iteration.
-        ;
-        ; So the check moves into the loop itself: after every vmsave /* handler,
-        ; before jumping back to SvLV10. One call, PASSIVE-safe (the handler just
-        ; ran and GIF is clear), and it cannot be skipped by any exit shape.
-        ;
-        ; RSP is already restored to the VpData layout at this point, and RAX holds
-        ; the handler's return, so it is saved across the call.
-        ;
-        mov r11, rax                        ; preserve the handler's return
-        call Sv206VmrunShouldExit           ; returns 1 when the stop flag is set
-        test al, al
-        mov rax, r11
-        jnz SvLV20                          ; requested: leave through the same exit
-
         add rsp, KTRAP_FRAME_SIZE   ; else, restore RSP and
         jmp SvLV10                  ; jmp SvLV10
 
