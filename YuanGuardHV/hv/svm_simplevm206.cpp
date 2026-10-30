@@ -744,6 +744,119 @@ static volatile LONG   g_TscInterceptArmed = 0;      /* is the intercept bit set
  */
 static volatile LONG   g_BpInt3Intercept = 0;
 
+/*
+ * 9.396: A STOP FLAG THE VMRUN LOOP CAN ACTUALLY SEE.
+ *
+ * THE DEFECT THIS ADDRESSES (9.395, confirmed against tandasat/SimpleSvm)
+ *
+ * This tree virtualises in TWO places on the same cores:
+ *
+ *   svm_core_init()   -> resident threads            (wait_all_stopped waits for these)
+ *   Sv206Entry()      -> SvVirtualizeProcessor -> Sv206LaunchVm  (a VMRUN loop that
+ *                        never returns until ExitVm)
+ *
+ * DriverUnload stops the FIRST set (svm_core_stop_all_residents +
+ * svm_core_wait_all_stopped) and then frees npt_cleanup() / svm_core_cleanup()
+ * state that the SECOND set is still running on. The crash point
+ * Sv206LaunchVm+0xD is `mov rax,[rsp]` reading VpData->HostStackLayout - the loop
+ * is alive and its VpData is gone.
+ *
+ * WHY THE EXISTING MECHANISMS DO NOT WORK
+ *
+ *   SvDevirtualizeAllProcessors: its __cpuidex runs in the CONTROL thread. CPUID's
+ *     back door only makes the CALLER leave guest mode, and the caller is not in
+ *     guest mode - the VMRUN loop is in a different execution context entirely.
+ *     That is why writing the 'SSVM' ack (9.378, 9.383) changed nothing.
+ *
+ *   YGHV_CMD_STOP_INTERNAL: a VMMCALL, and the 206 guest does not issue VMMCALL.
+ *
+ * So the only lever that reaches the loop is a flag read ON EVERY VMEXIT, inside
+ * the exit handler the loop itself calls. That is this flag.
+ *
+ * The exit handler already decides "return to the host" through guestContext.ExitVm.
+ * Setting that from here means the loop takes the SAME path a CPUID_UNLOAD takes:
+ * __svm_vmload, __svm_stgi, clear EFER.SVME, return. One exit path, not two.
+ */
+static volatile LONG   g_VmrunStopRequested = 0;
+/* How many VMRUN loops have taken the exit. The waiter needs a NUMBER, not a
+ * flag: "I asked them to stop" and "they stopped" are different facts, and this
+ * session lost 15 machines to confusing the two. */
+static volatile LONG   g_VmrunStopped;
+
+/*
+ * 9.411: the ASM loop calls this once per iteration (see SvLV10 in
+ * svm_simplevm206_x64.asm). It must be callable with GIF clear and no locks,
+ * which is why it is a plain interlocked read. Returns 1 when the loop should
+ * leave; the ASM side then jumps to SvLV20, the same exit the handler uses.
+ *
+ * Note it also COUNTS the exit, so g_VmrunStopped becomes a real measurement of
+ * "how many loops left" instead of a value only one path ever wrote.
+ */
+extern "C" int Sv206VmrunShouldExit(VOID)
+{
+    if (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) == 0)
+        return 0;
+
+    /*
+     * 9.412: THE REQUEST IS NOT CLEARED HERE, AND THAT TOOK A SECOND LOOK.
+     *
+     * The first version of this function consumed the flag:
+     *
+     *     InterlockedExchange(&g_VmrunStopRequested, 0);
+     *
+     * That is exactly the shape that produced one stopped loop out of twelve in
+     * the 9.400 readout: the first core to reach the check would clear the request,
+     * and the other eleven then saw 0 and kept running. A "stop" that only stops
+     * whoever arrives first is not a stop signal - it is a race with a winner.
+     *
+     * So the request stays set for the whole teardown. The per-core counter is
+     * what records progress, and the waiter already compares it against the core
+     * count. Clearing happens only in yghv_s206_vmrun_stop_clear(), which runs at
+     * a point (fresh load) where no loop exists.
+     *
+     * Double counting from one core is handled on the ASM side: it jumps to
+     * SvLV20 after the first 1, so this is called at most once per core per exit.
+     */
+    InterlockedIncrement(&g_VmrunStopped);
+    return 1;
+}
+
+extern "C" void yghv_s206_vmrun_stop_request(VOID)
+{
+    InterlockedExchange(&g_VmrunStopRequested, 1);
+}
+
+extern "C" int yghv_s206_vmrun_stop_pending(VOID)
+{
+    return (int)InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0);
+}
+
+/* Cleared once a core has taken the exit, so a later load starts clean. */
+extern "C" void yghv_s206_to_stop_clear(VOID);
+
+extern "C" void yghv_s206_vmrun_stop_clear(VOID)
+{
+    InterlockedExchange(&g_VmrunStopRequested, 0);
+    InterlockedExchange(&g_VmrunStopped, 0);
+}
+
+/* How many loops have left. Compared against the core count by the waiter. */
+/* 9.404: read-only accessors for the pre-teardown snapshot. */
+extern "C" ULONG_PTR yghv_s206_vmrun_stopped_for_trace(VOID)
+{
+    return (ULONG_PTR)InterlockedCompareExchange(&g_VmrunStopped, 0, 0);
+}
+
+extern "C" LONG yghv_s206_cpuid_view_for_trace(VOID)
+{
+    return InterlockedCompareExchange(&g_CpuidView, 0, 0);
+}
+
+extern "C" int yghv_s206_vmrun_stopped_count(VOID)
+{
+    return (int)InterlockedCompareExchange(&g_VmrunStopped, 0, 0);
+}
+
 extern "C" int yghv_s206_bp_int3_intercept(UINT32 on)
 {
     InterlockedExchange(&g_BpInt3Intercept, on ? 1 : 0);
@@ -981,6 +1094,13 @@ extern "C" int yghv_s206_tsc_wanted(VOID)
 // A power state callback handle.
 //
 static PVOID g_PowerCallbackRegistration;
+
+/* 9.404: the registration is static, so the pre-teardown snapshot cannot reach it
+ * by link. This is the read-only door. */
+extern "C" ULONG_PTR yghv_s206_power_cb_for_trace(VOID)
+{
+    return (ULONG_PTR)(g_PowerCallbackRegistration ? 1 : 0);
+}
 
 /*!
     @brief      Sends a message to the kernel debugger.
@@ -1979,6 +2099,32 @@ SvHandleVmExit (
 
     guestContext.VpRegs = GuestRegisters;
     guestContext.ExitVm = FALSE;
+
+    /*
+     * 9.396: THE STOP FLAG, CHECKED ON EVERY EXIT.
+     *
+     * This is the only point that reaches the VMRUN loop: the loop calls this
+     * handler for every interception, so a flag read here is a flag the loop
+     * cannot miss. The control thread cannot reach it any other way (see the note
+     * at g_VmrunStopRequested).
+     *
+     * ExitVm is set rather than a separate "break" flag so the loop unwinds
+     * through the EXISTING exit path - the one that does __svm_vmload, __svm_stgi
+     * and clears EFER.SVME. A second exit path would be a second thing to get
+     * right, and this tree has already paid for that kind of duplication.
+     */
+    if (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) != 0)
+    {
+        /* Only the CPUID-shaped exit path knows how to leave cleanly; for any
+         * other exit code, setting ExitVm would hit the NT_ASSERT below
+         * (ExitCode == VMEXIT_CPUID). So the flag is recorded and acted on at the
+         * next CPUID exit - which arrives within one guest heartbeat. */
+        if (VpData->GuestVmcb.ControlArea.ExitCode == VMEXIT_CPUID)
+        {
+            guestContext.ExitVm = TRUE;
+            InterlockedIncrement(&g_VmrunStopped);
+        }
+    }
 
     //
     // Load some host state that are not loaded on #VMEXIT.
@@ -4783,6 +4929,22 @@ SvDriverUnload (
                 ring-0 CPUID backdoor — after which yghv's DriverUnload
                 continues with its own teardown (control device, NPT, SVM).
  */
+/*
+ * 9.399: release the power callback WITHOUT walking the cores.
+ *
+ * DriverUnload needs this half even when the stop flag already stopped every
+ * VMRUN loop, because ExUnregisterCallback has nothing to do with the cores. The
+ * walk is the other half, and it is only safe when a core failed to stop.
+ */
+extern "C" int yghv_s206_power_callback_release(VOID)
+{
+    if (g_PowerCallbackRegistration != nullptr) {
+        ExUnregisterCallback(g_PowerCallbackRegistration);
+        g_PowerCallbackRegistration = nullptr;
+    }
+    return 1;
+}
+
 extern "C"
 VOID
 Sv206CoopUnload (

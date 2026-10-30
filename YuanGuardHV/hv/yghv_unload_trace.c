@@ -25,12 +25,60 @@
 
 #include "yghv_unload_trace.h"
 
+/*
+ * 9.398: A SHORT HISTORY, BECAUSE ONE VALUE SLOT LOSES THE ANSWER.
+ *
+ * The 22nd dump showed seq=5, step=20, value=0. Reading it was impossible for a
+ * reason that had nothing to do with the crash: the two stamps that carried the
+ * numbers I needed (45 = loops stopped, 46 = loops expected) had already been
+ * OVERWRITTEN by the stamp that recorded where it died. One value slot means the
+ * last writer wins, and the last writer is always the one that crashed.
+ *
+ * So the record keeps the last N stamps. Four is enough for "how many stopped,
+ * how many expected, where next, where after" - and 4 * 40 bytes stays trivially
+ * inside the page.
+ */
+#define YGHV_UT_HIST 4
+
+typedef struct {
+    volatile LONG64 seq_order;    /* which stamp this is (1-based) */
+    volatile LONG   step;
+    volatile LONG64 value;
+    volatile LONG64 tsc;
+} yghv_ut_slot_t;
+
 typedef struct {
     volatile LONG64 seq;          /* bumped on every stamp */
     volatile LONG   step;         /* the step, written after seq on purpose */
     volatile LONG   pad;
-    volatile LONG64 value;        /* step-specific number (cores joined, etc.) */
+    volatile LONG64 value;        /* latest value, for a quick read */
     volatile LONG64 tsc;          /* when, so two steps can be ordered in time */
+    yghv_ut_slot_t hist[YGHV_UT_HIST];
+
+    /*
+     * 9.404: A SNAPSHOT AREA THAT THE TEARDOWN CANNOT REWRITE.
+     *
+     * 9.403 recorded that six of eight readouts were USELESS because the value
+     * meant two different things: "never started" and "started, then zeroed by
+     * the very unload we are observing". g_PowerCallbackRegistration and
+     * g_resident_thread_count both suffer from this - the teardown writes NULL
+     * and 0 over the evidence before the machine dies.
+     *
+     * The fix is not to read differently; it is to WRITE FIRST. These fields are
+     * filled at YGHV_UT_START, before any teardown runs, and nothing else ever
+     * touches them. A dump then carries BOTH the pre-teardown truth and the
+     * post-teardown leftovers, and comparing them answers "was it ever set".
+     *
+     * Deliberately NOT part of the history ring: a ring is written on every
+     * stamp, so by the fifth stamp the snapshot would be gone - the same class of
+     * mistake (one slot, many writers) that made the earlier readouts ambiguous.
+     */
+    volatile LONG64 snap_resident_threads;   /* g_resident_thread_count at entry */
+    volatile LONG64 snap_power_cb;           /* g_PowerCallbackRegistration != 0 */
+    volatile LONG64 snap_vcpu_count;         /* g_vcpu_count at entry */
+    volatile LONG64 snap_s203_online;        /* g_s203_online at entry */
+    volatile LONG64 snap_vmrun_stopped;      /* the stop counter at entry */
+    volatile LONG64 snap_cpuid_view;         /* g_CpuidView at entry */
 } yghv_ut_state_t;
 
 typedef union {
@@ -92,6 +140,27 @@ int yghv_ut_init(void) {
     return 1;
 }
 
+/*
+ * 9.404: capture what the teardown is about to destroy. Called ONCE, at entry,
+ * before any field has been cleared. Each source is a plain read, so this is
+ * safe anywhere DriverUnload runs (PASSIVE).
+ */
+void yghv_ut_snapshot_pre_unload(UINT64 resident_threads, UINT64 power_cb_present,
+                                 UINT64 vcpu_count, UINT64 s203_online,
+                                 UINT64 vmrun_stopped, UINT64 cpuid_view) {
+    volatile yghv_ut_state_t *st = UT_STATE;
+
+    if (!st)
+        return;
+
+    st->snap_resident_threads = (LONG64)resident_threads;
+    st->snap_power_cb         = (LONG64)power_cb_present;
+    st->snap_vcpu_count       = (LONG64)vcpu_count;
+    st->snap_s203_online      = (LONG64)s203_online;
+    st->snap_vmrun_stopped    = (LONG64)vmrun_stopped;
+    st->snap_cpuid_view       = (LONG64)cpuid_view;
+}
+
 void yghv_ut_mark_val(uint32_t step, uint64_t value) {
     /*
      * Order matters and is the whole mechanism: seq first, then the payload, then
@@ -100,11 +169,23 @@ void yghv_ut_mark_val(uint32_t step, uint64_t value) {
      * flight" rather than misreading it as a completed step.
      */
     volatile yghv_ut_state_t *st = UT_STATE;
+    LONG64 order;
 
     if (!st)
         return;                     /* not initialised: nothing to record into */
 
-    InterlockedIncrement64(&st->seq);
+    order = InterlockedIncrement64(&st->seq);
+
+    /* Slot first, then the quick-read fields: if the machine dies mid-stamp, the
+     * history (which is what a dump reader walks) is the more complete of the two. */
+    {
+        yghv_ut_slot_t *slot = (yghv_ut_slot_t *)&st->hist[(order - 1) % YGHV_UT_HIST];
+        slot->step = (LONG)step;
+        slot->value = (LONG64)value;
+        slot->tsc = (LONG64)__rdtsc();
+        slot->seq_order = order;
+    }
+
     st->value = (LONG64)value;
     st->tsc = (LONG64)__rdtsc();
     InterlockedExchange(&st->step, (LONG)step);

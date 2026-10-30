@@ -4887,6 +4887,48 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * get before something freed memory a live core was still using.
      */
     yghv_ut_mark(YGHV_UT_START);
+
+    /*
+     * 9.404: SNAPSHOT BEFORE ANYTHING IS CLEARED.
+     *
+     * Every source below is destroyed by this function: g_resident_thread_count
+     * goes to 0 in svm_core_stop_all_residents, g_PowerCallbackRegistration goes
+     * to NULL in Sv206CoopUnload. Reading them after a crash therefore cannot
+     * distinguish "never set" from "set, then cleared here" - which is why the
+     * 9.401/9.402 readouts were ambiguous despite being correct.
+     *
+     * These six values are captured now, into a page that nothing else writes.
+     * A later dump shows both: these (pre-teardown) and the globals (post). The
+     * comparison is the measurement.
+     *
+     * externs instead of includes: these live in modules that pull kernel headers
+     * in a different order, and main.c is the one place that can see them all.
+     */
+    /*
+     * 9.406: the locals are declared OUTSIDE the block on purpose. The decision
+     * further down ("was anything running when we entered?") has to be based on
+     * the value captured HERE, before any teardown cleared it - not on the global,
+     * which by then reads 0 either way.
+     */
+    ULONG_PTR resident_threads_at_entry = 0;
+    {
+        extern ULONG g_vcpu_count;
+        extern volatile LONG g_s203_online;
+        extern ULONG_PTR yghv_s206_power_cb_for_trace(void);
+        extern ULONG_PTR svm_core_resident_threads_for_trace(void);
+        extern ULONG_PTR yghv_s206_vmrun_stopped_for_trace(void);
+        extern LONG yghv_s206_cpuid_view_for_trace(void);
+
+        resident_threads_at_entry = svm_core_resident_threads_for_trace();
+
+        yghv_ut_snapshot_pre_unload(
+            (UINT64)resident_threads_at_entry,
+            (UINT64)yghv_s206_power_cb_for_trace(),
+            (UINT64)g_vcpu_count,
+            (UINT64)g_s203_online,
+            (UINT64)yghv_s206_vmrun_stopped_for_trace(),
+            (UINT64)yghv_s206_cpuid_view_for_trace());
+    }
 #if YGHV_BAREMETAL_STEP == 206 && defined(YGHV_206B_COEXIST)
     /* 9.258: unregister the target-exit watchdog BEFORE any teardown so no
      * callback fires into a half-dismantled protect engine. */
@@ -4895,8 +4937,132 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     /* 9.246: devirtualize all cores (upstream CPUID-backdoor loop) + unregister
      * the vendored power callback BEFORE any yghv teardown frees the NPT the
      * host loops still translate through. */
-    yghv_ut_mark(YGHV_UT_COOP_UNLOAD);
-    { extern void Sv206CoopUnload(void); Sv206CoopUnload(); }
+    /*
+     * 9.397: STOP THE VMRUN LOOPS BEFORE ANY TEARDOWN, AND WAIT FOR THE NUMBER.
+     *
+     * 9.395 established that this tree virtualises twice on the same cores and
+     * that DriverUnload stops only the resident set. The Sv206Entry VMRUN loop
+     * keeps running, and the teardown below frees the VpData and NPT it is still
+     * using - 15 bugchecks at Sv206LaunchVm+0xD.
+     *
+     * The loop can only be reached from inside the exit handler it calls, so the
+     * request is a flag (9.396) and the ACK is a counter. This waits for the
+     * COUNTER, not for the flag: 15 machines were lost to confusing "I asked" with
+     * "they stopped".
+     *
+     * The timeout is deliberate and short. If the loops do not leave, teardown
+     * proceeds anyway - the machine is being unloaded and hanging here forever
+     * would be worse than the crash it is trying to avoid. What the timeout buys
+     * is that a partial stop is VISIBLE (the unload-trace step records how many
+     * left) instead of silent.
+     */
+    {
+        extern void yghv_s206_vmrun_stop_request(void);
+        extern int  yghv_s206_vmrun_stopped_count(void);
+        extern void yghv_s206_to_stop_clear(void);
+
+        ULONG active = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        ULONG waited_ms = 0;
+        int stopped;
+
+        yghv_s206_vmrun_stop_request();
+
+        for (;;) {
+            stopped = yghv_s206_vmrun_stopped_count();
+            if ((ULONG)stopped >= active)
+                break;
+            if (waited_ms >= 2000)
+                break;
+            /*
+             * A plain bounded iteration, NOT __rdtsc.
+             *
+             * __rdtsc is the wrong clock here: this driver owns a TSC offset and
+             * can freeze the clock (Tier 5.1), so a loop that waits on rdtsc would
+             * hang if a freeze were ever left armed. A bounded count is immune to
+             * that and needs no import.
+             */
+            {
+                volatile ULONG spin;
+                for (spin = 0; spin < 200000UL; spin++) { }
+            }
+            waited_ms += 1;
+        }
+
+        /* Record BOTH numbers: how many loops left, and how long it took to stop
+         * waiting. A dump that shows 10 of 12 with a 2000 ms timeout says the
+         * request reaches the loops but two of them never took a CPUID exit - a
+         * completely different bug from "the request was ignored". */
+        yghv_ut_mark_val(45 + 0, (uint64_t)stopped);
+        yghv_ut_mark_val(45 + 1, (uint64_t)active);
+
+        /*
+         * 9.399: ONLY WALK THE CORES IF THE STOP FLAG DID NOT ALREADY WORK.
+         *
+         * The 22nd dump read: seq=5, step=20 (COOP_UNLOAD), and that was the last
+         * stamp - COOP_UNLOAD is written immediately BEFORE Sv206CoopUnload and
+         * the "+5" stamp after it never happened. So Sv206CoopUnload never
+         * returned, and the bugcheck was 0x7F double fault, not 0xD1.
+         *
+         * What was Sv206CoopUnload doing? ExUnregisterCallback (harmless) and then
+         * SvDevirtualizeAllProcessors, which walks every core with
+         * KeSetSystemGroupAffinityThread and runs __cpuidex on each one.
+         *
+         * By then the stop flag has ALREADY made each VMRUN loop leave through
+         * ExitVm - and that path clears EFER.SVME itself before returning. Pinning
+         * the thread to a core that is mid-teardown and executing CPUID there is
+         * how a double fault happens: the ambient state is inconsistent by
+         * construction.
+         *
+         * So the walk is kept ONLY as a fallback for the case it was written for -
+         * a core that ignored the stop request. If every loop reported in, there is
+         * nothing for it to do and real risk in doing it.
+         */
+        yghv_ut_mark_val(47, stopped >= (int)active ? 1 : 0);
+
+        /*
+         * 9.406: ASK "IS ANYTHING RUNNING" BEFORE DECIDING WHETHER TO WALK.
+         *
+         * 9.405 read the pre-teardown snapshot out of the dump and it settled the
+         * question the earlier readouts could not:
+         *
+         *     snap_resident_threads = 0     never started (not "cleared here")
+         *     snap_vmrun_stopped    = 0     zero loops had left when we entered
+         *     snap_power_cb         = 1     Sv206Entry DID reach virtualisation
+         *
+         * And the VMCB showed InterceptMisc2 bit32 SET - VMRUN itself is
+         * intercepted. So the 12 "guests" never execute: every vmrun is immediately
+         * turned into a VMEXIT. That is why g_S206VrLog is empty and why only one
+         * core ever bumped the stop counter during the whole unload.
+         *
+         * The walk is what crashed, five times, always 0x7F/8 at
+         * SvDevirtualizeAllProcessors+0xC0: it pins the thread to each core and
+         * runs __cpuidex while that core is sitting inside a vmrun-intercepted
+         * VMEXIT. The ambient state is inconsistent by construction.
+         *
+         * So the decision is made from the SNAPSHOT, not from the stop counter:
+         * when nothing was running at entry and nothing answered the stop request,
+         * there is no core that needs de-virtualising, and the walk can only do
+         * harm. The callback still has to be undone - that is unrelated to cores.
+         */
+        if (stopped == 0 && resident_threads_at_entry == 0) {
+            extern int yghv_s206_power_callback_release(void);
+            (void)yghv_s206_power_callback_release();
+            yghv_ut_mark(21);
+            yghv_ut_mark_val(22, 0);   /* 22/0 = "walk skipped: nothing was running" */
+        } else if ((ULONG)stopped < active) {
+            /* Something was running and not everything left: the backdoor walk is
+             * the only remaining lever, and it is now the honest fallback rather
+             * than the default. */
+            yghv_ut_mark(YGHV_UT_COOP_UNLOAD);
+            { extern void Sv206CoopUnload(void); Sv206CoopUnload(); }
+            yghv_ut_mark(YGHV_UT_COOP_UNLOAD + 5);
+        } else {
+            /* Every loop stopped through ExitVm. Only the callback needs undoing. */
+            extern int yghv_s206_power_callback_release(void);
+            (void)yghv_s206_power_callback_release();
+            yghv_ut_mark(21);
+        }
+    }
     /* The mark after it is the one that matters: if the dump's last stamp is
      * COOP_UNLOAD and not this, the de-virtualize walk never returned. */
     yghv_ut_mark(YGHV_UT_COOP_UNLOAD + 5);

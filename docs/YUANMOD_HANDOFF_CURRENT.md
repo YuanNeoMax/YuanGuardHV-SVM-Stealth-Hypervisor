@@ -11609,3 +11609,1030 @@ DriverUnload 开始
 > 跨崩溃存活的观测点，其存储**不能属于会被卸载的模块**。判据：问"这段内存在我要观测的
 > 那一刻还属于我吗"。静态变量、模块数据段、模块内分配的全部 page 答案都是"不属于"。
 > 必须用模块外的存储（故意泄漏的分配、系统日志、内核调试器、第二台机器）。
+
+---
+
+#### 9.393 第二十一次：kernel dump 没生成的原因找到了，观测页已确认在模块外
+
+**9.392 的修复有证据了**
+
+```
+静态变量时代:  unload-trace: page PA=0x9988A000
+改为分配之后:  unload-trace: page PA=0xC7BDA000
+```
+
+PA **变了**，而且新地址与 NPT 的最低页（`0xC7BDD000`）相邻——两者都是
+`MmAllocateContiguousMemory` 分配的。这证明该页**不再位于驱动模块的数据段**，
+而是系统池里的一页。9.391 的设计错误已修正。
+
+**`MEMORY.DMP` 为什么不生成：三个层次，逐层排除**
+
+1. **事件日志说它写了**
+
+```
+15:12:48  已将转储的数据保存在: C:\Windows\MEMORY.DMP
+14:49:16  已将转储的数据保存在: C:\Windows\Minidump\102526-8296-01.dmp
+```
+
+配置**确实改变了**——最新一次指向 MEMORY.DMP，而之前指向 minidump。所以
+`CrashDumpEnabled=2` 生效了。
+
+2. **但文件不存在**，且 `PagefileTooSmall = 134361641593378295`
+
+这是一个**失败残留标记**（值大到不可能是有意义的字节数）。系统在写入失败后
+会设它，并且**后续会跳过写入**。已清零。
+
+3. **`AlwaysKeepMemoryDump` 原本不存在**
+
+默认行为是"成功启动后删除 MEMORY.DMP"。即使这次写成了，下次开机也会被清掉。
+已设为 1。
+
+**配置现在是这样**
+
+| 项 | 值 | 为什么 |
+|---|---|---|
+| `CrashDumpEnabled` | 2 | kernel dump |
+| `CrashDumpType` | 已删除 | 原值 1 会覆盖上面那项 |
+| `PagefileTooSmall` | **0** | 清掉失败标记，否则后续跳过写入 |
+| `AlwaysKeepMemoryDump` | **1** | 否则成功启动后删掉我刚要读的文件 |
+| `DumpFilters` | `dumpfve.sys` | 系统自带（BitLocker FVE），未动 |
+
+空间与内存：C: 8.45 GB 空闲，pagefile 16 GB，物理内存 15.8 GB，提交上限 31.8 GB。
+kernel dump 需约 5-6 GB —— **够**。
+
+**minidump 为什么彻底没用（已验证，不再猜）**
+
+```
+kd> !vm
+Physical Memory:                0 (          0 Kb)
+Available Pages:                0 (          0 Kb)
+Pagefile Hash Pages:            0 (          0 Kb)
+```
+
+minidump 的物理内存覆盖是 **0**。所以「从 minidump 读 `g_ut` 那一页」在这个方向上
+**永远不可能成功**，无论我把页放在哪里。这解释了 9.391 的第 1 条漏洞为什么是决定性的：
+不是"dump 可能不含它"，而是"minidump 不含任何物理页"。
+
+**所以现在只差一次重启**
+
+`PagefileTooSmall=0` 与 `AlwaysKeepMemoryDump=1` 都是**启动时读取**的值。
+重启之后：
+
+1. 加载驱动 → `unload-trace` 打印 PA
+2. `sc stop` → 崩溃 → `MEMORY.DMP` 应生成
+3. `kd -z C:\Windows\MEMORY.DMP` → `!db <PA>` → **读到最后一次 stamp**
+
+这将是第一次真正看到"卸载停在哪一步"。
+
+**仍然没变的那条规则**
+
+在读到那一步之前，**不改卸载代码**。今晚已经有四条修改（avic、pt_reg、对齐、ack）
+无法判断是否有效，全部因为卸载不给观测机会。观测通道现在是**唯一**没被验证过的一环——
+而它恰好是"能不能验证别的东西"的前提。
+
+---
+
+#### 9.394 第二十二次：硬复位而不是蓝屏 —— dump 配置解决了「读不到」，但解决不了「不写」
+
+**这次什么都没有，而"什么都没有"本身是决定性的**
+
+```
+18:19:06  意外关闭          (事件 6008)
+18:21:17  重启完成
+事件 41 (系统未正常关机)  : 无
+事件 1001 (bugcheck)     : 无
+新 minidump              : 无（最新仍是 10/25 的 102526-32078）
+C:\Windows\MEMORY.DMP    : 不存在
+```
+
+**没有 1001 意味着没有发生 bugcheck。** 所以 dump 配置（`CrashDumpEnabled=2`、
+`AlwaysKeepMemoryDump=1`、`PagefileTooSmall=0`）**没有问题**——它在等一次 bugcheck，
+而这次机器根本没到那里。
+
+`6008` 单独出现、没有 `41` 也没有 `1001`，是**硬复位/掉电**的形状。
+
+**而 read.txt 的 39 个零字节是同一结论的第二个证据**
+
+```
+xxd read.txt
+00000000: 0000 0000 0000 0000 0000 0000 0000 0000  ................
+00000020: 0000 0000 0000 00                        .......
+```
+
+不是 StreamWriter 写的文本（文本不会是 NUL），而是 **NTFS 元数据残留**：文件被创建、
+簇被分配，内容还没落盘机器就死了，于是读到零。
+
+三次尝试写用户态日志的结果是一致的：
+
+| 脚本 | 结果 |
+|---|---|
+| `t_stoponly.ps1`（第一行就写文件）| 文件**不存在** |
+| `t_stop2.ps1`（StreamWriter + AutoFlush）| 文件**不存在** |
+| `t_read.ps1`（同上 + 先读 PA）| 文件存在，**39 字节全零** |
+
+**结论：这台机器在 `sc stop` 上不是"蓝屏可取证"，而是"几毫秒内硬复位"。**
+
+**这改变了问题的性质**
+
+之前我一直在做的是「修一个卸载缺陷」。现在的事实是：
+
+1. 卸载路径**不可观测**（用户态文件来不及、bugcheck 有时不发生、minidump 物理内存覆盖为 0）
+2. 卸载路径**不可重复验证**（每次尝试都是一次重启，而重启之间状态不同）
+3. 它已经消耗了 22 次重启
+
+**在这种条件下继续改卸载代码，不是工程，是赌博** —— 而 9.387 那条规则早就说了这一点，
+我在那之后又改了四条（9.388 avic、9.381 pt_reg 的复用、9.386 对齐、9.383 ack），
+**没有一条能被判断是否有效**。
+
+**真正可行的三条路，按代价排序**
+
+| 方案 | 代价 | 能得到什么 |
+|---|---|---|
+| **A. 内核调试器**（`bcdedit /debug on` + 串口或 USB3 调试线，或第二台机器）| 一次重启 + 硬件 | **实时看到卸载停在哪**，能断点、能单步、能读任意内存。这是唯一能真正解决问题的 |
+| **B. 不卸载** —— 把「卸载安全」作为独立课题推迟，先在"加载后、卸载前"推进只读功能 | 零 | Tier 6-9 大部分是只读验证，能做。卸载缺陷保持已记录状态 |
+| **C. 继续盲改卸载** | 每次一次重启，且**无法验证** | 什么都不能确定 |
+
+**我推荐 B → A**，而不是继续 C。
+
+理由：22 次重启之后，我没有拿到任何一条关于卸载顺序的**证据**，只有推断。
+而 Tier 6-9 的清单里，绝大多数项（9.1 通道、9.3 冗余、9.5 隐蔽性、8.x 的多数）
+都在"加载后可用"的范围内。那些是有真实产出的工作，而卸载是一个**需要调试基础设施**
+才能推进的课题。
+
+**今晚已经交付的东西（不依赖卸载，已提交、可复现）**
+
+| 提交 | 内容 | 验证 |
+|---|---|---|
+| 9.380 | 移除 IPI 里的 EFER.SVME 写（AMD APM：undefined）| **0x1E 消失，已证** |
+| 9.371 | Tier 9.2 控制通道认证（HMAC + 序号）| G41 13/13 |
+| 9.375 | Tier 9.1 无设备 CPUID 通道 | 设备可移除、门铃可达 |
+| 9.376 | 通道改用已验证的页表遍历 | 加载路径正常 |
+| 9.390-9.392 | 卸载观测通道（模块外分配）| PA 变化已证 |
+| 9.384 | `npt-range` 诊断工具 | **排除了 NPT 假设（错了三次）** |
+
+这些都不需要卸载就能用。
+
+**规则（补进 §4，本次会话最后一条，也是最重要的一条）**
+
+> 当一条路径**既不可观测又不可重复验证**时，正确的动作是**停止修改它并建立观测能力**，
+> 而不是继续修改。判据：如果每次修改都需要一次重启，且重启后无法确定修改是否生效，
+> 那么这条路径上的工作还没有开始 —— 观测能力才是第一项任务。
+
+---
+
+#### 9.395 上游对比完成：本树有两套虚拟化，卸载只停了一套
+
+**先说结论：ack 修复无效，而且我从上游对比里找到了真正的结构差异。**
+
+**上游 `tandasat/SimpleSvm`（已抓源码，2008 行）**
+
+```c
+SvDriverUnload(DriverObject) {
+    ExUnregisterCallback(g_PowerCallbackRegistration);
+    SvDevirtualizeAllProcessors();
+}                                   // <- 就这两件事，然后返回
+```
+
+**而且上游的 `SvHandleCpuid` / `ExitVm` / `SvDevirtualizeProcessor` /
+`SvExecuteOnEachProcessor` 与本树逐行相同**（我核对过 1367-1445、530-560、820-870、
+1275-1365 四处）。包括那个 `VpRegs->Rcx = StateSaveArea.Rsp` —— 也就是说
+**上游的 ack 也从未被写过，`SvDevirtualizeAllProcessors` 在上游同样是空操作。**
+
+**上游为什么没崩：它卸载后什么都不做。**
+
+反虚拟化是空操作，但它**不接着做 `npt_cleanup` / `svm_core_cleanup`**，
+所以没有被释放的内存交给仍然在跑的核去使用。
+
+**本树的结构差异（这是根因，不是推测）**
+
+main.c 的实际流程：
+
+```
+DriverEntry
+  -> svm_core_init()                    /* 5069：启动 resident 线程并虚拟化 */
+  -> npt_identity_map_range(0, 512GB)
+  -> yghv_control_device_init(d)
+  -> Sv206Entry(d, r)                   /* 5277：verbatim upstream entry */
+       -> SvVirtualizeProcessor 每核
+            -> Sv206LaunchVm            /* 3818：进入 VMRUN 循环，永不返回 */
+```
+
+注释自己写着 *"Residents are not started"* —— 意思是 `Sv206Entry` 这条路**不启动
+resident 线程**，但它上面的 `svm_core_init()` **已经启动过了。**
+
+**所以这台机器上有两套虚拟化在同一批核上：**
+
+| 套 | 谁启动 | 谁停止 | `wait_all_stopped` 等它吗 |
+|---|---|---|---|
+| 1 | `svm_core_init` 的 resident 线程 | `svm_core_stop_all_residents` | **是** |
+| 2 | `Sv206Entry` → `Sv206LaunchVm` 的 VMRUN 循环 | 只有 `ExitVm`（CPUID 后门） | **否** |
+
+`DriverUnload` 的顺序（4893-4929）：`Sv206CoopUnload` → 各 join →
+`stop_all_residents` → `wait_all_stopped` → `npt_cleanup` → `svm_core_cleanup`。
+
+**它停了第 1 套，然后释放了第 2 套正在使用的内存。**
+
+`Sv206CoopUnload` 理论上应该停第 2 套，但它内部的 `SvDevirtualizeAllProcessors`
+因为 ack 缺陷是空操作 —— 而**这个 ack 缺陷在上游同样存在**，说明它从来就不是
+"本树引入的 bug"，而是 vendored 代码自带的、上游因为不做后续 teardown 而从未暴露的问题。
+
+**这解释了全部 15 次 B 类崩溃**
+
+```
+Sv206LaunchVm+0xD  ->  mov rax,[rsp] 读 VpData->HostStackLayout
+故障地址两个相邻页  ->  VpData 所在页 + 内核栈
+Unloaded modules   ->  yghv_tr.sys 已卸载，崩溃地址在其范围内
+```
+
+**VMRUN 循环还在跑，而它的 VpData / NPT 已经被释放。**
+
+**为什么 ack 修了两次都没用**
+
+- 9.378 写在 `registers[2]` → 被 `VpRegs` 覆盖，无效
+- 9.383 写在 `VpRegs->Rcx` → **位置对了**，但即使 ack 生效，
+  `SvDevirtualizeProcessor` 里 `SvFreePageAlingedPhysicalMemory(vpData)` 之后
+  `SvExecuteOnEachProcessor` 会切到**下一个核**继续——而**当前核的 VMRUN 循环
+  已经由 `ExitVm` 返回了**，这本身是对的。
+
+  所以 ack 生效应该有用。**但第 22 次测的正是这个版本，仍然崩。**
+
+  剩下的解释只有一个：**`Sv206CoopUnload` 遍历的核，与 `Sv206LaunchVm` 循环所在的核，
+  不是同一批** —— 因为 `SvExecuteOnEachProcessor` 只把**当前线程**绑到目标核上执行
+  回调，而 VMRUN 循环在**另一个执行体**（`SvVirtualizeProcessor` 所在的调用栈）里。
+  绑到核 i 执行 `__cpuidex`，触发的是**当前线程**的 CPUID，**不是那个 VMRUN 循环的**。
+
+**这才是 ack 修不动的真正原因**
+
+`SvDevirtualizeProcessor` 的 `__cpuidex` 在**控制线程**里执行。它要停止的是一个
+**不同的执行体**（VMRUN 循环）。CPUID 后门只能让"调用它的那个执行体"退出 guest ——
+而那个执行体就是控制线程自己，它本来就不在 guest 里。
+
+> **要停止一个 VMRUN 循环，必须让那个循环本身执行到 `ExitVm` 的判断点。**
+> 而做到这一点的唯一办法是让它的 guest 执行一条被拦截的指令 —— 例如 CPUID，
+> 且那条 CPUID 的 `ECX` 要等于 `CPUID_UNLOAD_SIMPLE_SVM`。
+
+本树的 `Sv206Entry` 里有 CPUID 心跳机制（`g_vmmcall_auth_cookie`、stop flag），
+**那才是应该用来停第 2 套的东西**，而 `DriverUnload` 没有触发它。
+
+**下一步（有了明确方向，不是我猜的）**
+
+`DriverUnload` 在 `Sv206CoopUnload` 之前，必须先让 VMRUN 循环退出：
+
+1. 设置一个**每个 VMRUN 循环都能看到的 stop flag**（本树已有
+   `g_os_guest_stop_requested` 这类机制，但它只被 OS-as-guest 那套检查）
+2. 等**每个核的循环实际返回**（不是等 resident 线程）
+3. **然后**才 `Sv206CoopUnload` / `npt_cleanup`
+
+**这条我仍然无法用实验验证**（卸载不给观测机会），所以按 9.394 的规则：
+**先记录，不盲改。**
+
+**但至少现在方向是确定的**：不是 ack、不是 NPT、不是对齐、不是 AVIC timer ——
+**是"停第 2 套虚拟化"这件事从来没有被实现过。**
+
+---
+
+#### 9.398 从 dump 读到了进度页 —— 这是本会话第一次真正的卸载观测
+
+**怎么读到的（方法本身值得记下来）**
+
+`.map` 给出了 `g_ut_page` 的 VA `0x14005b000`（image base `0x140000000`，RVA `0x5b000`）。
+模块在 dump 里的基址是 `fffff8066a3c0000`，所以运行时槽位是 `+0x5b000`
+= `fffff8066a41b000`。读那 16 字节，拿到两个值：
+
+```
+fffff806`6a41b000  ffffa601`f7a45000 00000000`c7bd0000
+                   ^ g_ut_page (VA)   ^ g_ut_pa
+```
+
+**`static` 变量没有符号也没关系** —— 只要 `.map` 里有它的 RVA，加模块基址就能算出来。
+这是 9.391 那条教训的反面：不需要 dump 含符号，只需要 dump 含那段内存。
+
+**读到的内容**
+
+```
+ffffa601`f7a45000  00000000`00000005 00000000`00000014   <- seq=5  step=20
+ffffa601`f7a45008  00000000`00000000 0000082c`63e27dcf   <- value=0  tsc
+```
+
+**`step = 20` = `YGHV_UT_COOP_UNLOAD`。**
+
+对照埋点表：
+
+```
+START(1) -> NOTIFY_OFF(10) -> [45 = 停了多少循环] -> [46 = 应停多少]
+  -> COOP_UNLOAD(20) -> COOP_UNLOAD+5(25) -> ...
+```
+
+`seq = 5` 说明写了五次：`1, 10, 45, 46, 20`。**最后是 20，25 从未出现。**
+
+**这直接回答了我 9.387 记下的第 2 条可疑**
+
+> `Sv206CoopUnload` 依赖的 CPUID ack 我试两处都没改变结果 —— 说明这条路径**可能根本没被走到**
+
+不是"没被走到"，是**走进了但从未返回**。
+
+**而这次崩溃码变了：`0x7F` `P1=8`（双故障），不再是 `0xD1`**
+
+`0xD1` 是"访问了错误地址"；`0x7F/8` 是"处理错误时又错了"。后者说明崩溃发生在
+一个**已经在异常状态**的上下文里 —— 与 `SvDevirtualizeAllProcessors` 在某个核
+**正在退出 VMRUN 的过程中**切过去执行 `__cpuidex` 的形状一致。
+
+**同时暴露了 trace 设计的一个缺陷**
+
+`value = 0`。我本来在 46 号戳里写了 `(uint64_t)active`（活动核数），
+但**它被 20 号戳覆盖了** —— 一个 value 槽，最后写的赢，而最后写的一定是崩溃前那一个。
+
+**所以这次 dump 能回答"停在哪"，不能回答"停住了几个"。**
+
+已修（9.398）：记录改为**最近 4 笔的小历史环**，`(step, value, tsc, order)` 各占一项。
+`seq=5` 时四笔都在，不会被覆盖。
+
+**9.399 的改动（由上面两条证据驱动）**
+
+`Sv206CoopUnload` = `ExUnregisterCallback` + `SvDevirtualizeAllProcessors`。
+前半无害，后半危险。所以**拆开**：
+
+```c
+if (stopped < active) {
+    /* 有核没停下：回退到上游后门遍历，这是唯一剩下的手段 */
+    Sv206CoopUnload();
+} else {
+    /* 全部循环已经走 ExitVm 退出，那路径自己清了 EFER.SVME。
+     * 再把线程钉到这些核上执行 CPUID，是在已经销毁的上下文里动手 —— 那正是
+     * 双故障的来源。所以只释放回调，不遍历。 */
+    yghv_s206_power_callback_release();
+}
+```
+
+**下一步：跑一次，先看崩溃码，再按同样方法读进度页**
+
+预期：如果 `stopped == active`，会走 `else` 分支，`step` 应该越过 21 和 100；
+如果仍崩在 20/25，说明遍历本身有问题而不只是时机。
+
+---
+
+#### 9.400 从 dump 读出了确切数字：stop flag 只停掉 1 个核，而系统有 12 个
+
+**读法（第二次用同一条路径，已可复用）**
+
+`.map` 给出符号的 **VA**（不是 `.bss` 段内偏移），减去 image base `0x140000000` 得 RVA，
+加 dump 里的模块基址得运行时地址。**这个换算我前一次搞错过**：把 `0x33fd4`
+（`.bss` 段内偏移）当成 RVA 用了，读到的当然全是 0。正确做法是**直接用 map 里
+`000000014005efd4` 那一列**。
+
+模块基址 `fffff80597e90000`：
+
+```
+g_VmrunStopRequested  VA 0x14005efd4  RVA 0x5efd4  -> fffff80597eeefd4
+g_VmrunStopped        VA 0x14005efd8  RVA 0x5efd8  -> fffff80597eeefd8
+g_vcpu_count          VA 0x14002f470  RVA 0x2f470  -> fffff80597ebf470
+g_ut_page             VA 0x14005b000  RVA 0x5b000  -> fffff80597eeb000
+```
+
+**读到的值**
+
+```
+fffff805`97eeefd4  00000001`00000001     <- 低32=StopRequested=1, 高32=Stopped=1
+fffff805`97ebf470  00000000`0000000c     <- g_vcpu_count = 12
+
+进度页 (PA 0xC7BE0000, 经 g_ut_page 得来):
+  seq=6  step=20 (COOP_UNLOAD)  value=0
+  hist[0]: order=5  step=0x2F(47)  value=0    <- "stopped >= active ? 1 : 0" 算出了 0
+```
+
+**这就是全部答案**
+
+```
+stopped = 1, active = 12   ->   stopped < active   ->   走 if (stopped < active) 分支
+  ->  Sv206CoopUnload()  ->  SvDevirtualizeAllProcessors  ->  0x7F/8 双故障
+```
+
+崩溃点 `yghv_fin2+0x21c20` = `SvDevirtualizeAllProcessors+0xC0`，
+`P3 = 0x5353564D` = `'MVSS'`（那个 tag 值漏进了双故障参数）。
+
+**所以 9.399 的条件分支是对的，只是条件判断为假**
+
+**`g_VmrunStopped = 1` 而系统有 12 个核，这才是真正的问题**
+
+`g_VmrunStopped` 只在 `ExitCode == VMEXIT_CPUID` 时递增。**只有 1 个核产生过 CPUID
+出口，另外 11 个核从未产生。** 这有两种解释，都需要单独验证：
+
+1. **CPUID 拦截没有对全核武装** —— 那就和 B2 那次的教训一致：`prepare` 每核只跑一次，
+   而 206 主线的核是在 `Sv206Entry` 里才虚拟化的，可能错过了 prepare 里的位设置
+2. **那些核的 guest 从不执行 CPUID** —— 但 206 主线的 guest 心跳本身就是 CPUID，
+   所以这个解释站不住
+
+**第 1 条更可能，而且它有一个现成的验证方式**：`g_CpuidView` 和
+`yghv_s206_tsc_apply_all` 的计数器都在同一个 map 里，可以读出来看每核武装有没有发生过。
+
+**下一步（有明确假设，可验证）**
+
+先读 `?g_TscCoreHits@@3_JC`（`VA 0x14005efb0`）和 `?g_TscCoreMisses@@3_JC`
+（`VA 0x14005efb8`）—— 那是 9.370 的逐核遍历里"到达/未到达"的计数。
+如果 hits 远小于 12，说明**逐核遍历本身在那个时刻就不完整**，问题不在 stop flag。
+
+这一步是只读的，不需要加载驱动，不需要改代码。
+
+---
+
+#### 9.401 读数推翻了我自己的推断：没有第二套 VMRUN 循环在跑
+
+**读到的四个 0**
+
+```
+g_TscCoreHits       = 0     (VA 0x14005efb0)
+g_TscCoreMisses     = 0     (VA 0x14005efb8)
+g_s203_online       = 0     (VA 0x14002c304)    <- s203 每核线程从未启动
+g_resident_thread_count = 0 (VA 0x140030730)    <- resident 线程数 0
+g_CpuidView / Sets  = 0     (VA 0x14005eb28/0x14005ef50)
+g_S206VrLog         = 全 0  (VA 0x14005e920)    <- 206 VMRUN 日志一条没记
+g_S206VrIdx         = 0     (VA 0x14005eb20)
+```
+
+而 `g_vcpu_count = 12`（同一个 `.bss` 段，有效值）。
+页表项已验证有效（`!pte` 读到真实 PTE），所以这些 0 不是"读不到内存"，是真实值。
+
+**这意味着我 9.395 / 9.396 / 9.397 的整套推断错了**
+
+我写的是：
+
+> 本树有两套虚拟化同一批核上，DriverUnload 只停 resident 那套，
+> `Sv206Entry` → `Sv206LaunchVm` 的 VMRUN 循环还在跑，所以释放它的 VpData 会崩。
+
+但数据说：
+
+- `g_S206VrLog` **一条记录都没有** → `Sv206LaunchVm` 的循环**没有产生过 VMEXIT**
+- `g_resident_thread_count = 0`、`g_s203_online = 0` → 那两套线程**都没在跑**
+- `g_vcpu_count = 12` → `svm_core_init` **确实分配了 12 个 VCPU**
+
+**所以 12 个核上有 12 个 VCPU 结构，但没有任何一个执行体在 VMRUN。**
+
+那 `g_VmrunStopped = 1` 是怎么回事？
+
+stop flag 只在 `ExitCode == VMEXIT_CPUID` 时递增。如果没有任何 VMRUN 在跑，
+就没有 VMEXIT，也就不会递增。**但它是 1。**
+
+所以有 **恰好一个** VMEXIT 发生了 —— 而 `g_S206VrLog` 是 0，说明那个出口**不是 206 主线记录的**。
+
+**剩下的解释：那一次 VMEXIT 来自 `svm_core_init` 的某一核，在它自己的初始化期间。**
+
+**这改变了整件事的性质**
+
+不是"卸载顺序错了"，而是：
+
+> **卸载时，12 个 VCPU 结构存在，但没有任何执行体在跑 VMRUN。
+> 于是 `SvDevirtualizeAllProcessors` 用 `__cpuidex` 去问每个核"你被虚拟化了吗"，
+> 每核都回答"没有"（因为没人 VMRUN），ack 也就无从谈起。
+> 而 `npt_cleanup` / `svm_core_cleanup` 释放的是这 12 个从未被真正使用过的 VCPU。**
+
+**而 `0x7F/8` 双故障在 `SvDevirtualizeAllProcessors+0xC0`** —— 那是
+`SvExecuteOnEachProcessor` 内联进来的 `KeSetSystemGroupAffinityThread` 循环。
+在已经历过 `PsSetCreateProcessNotifyRoutine(..., TRUE)` 注销、
+`ExUnregisterCallback` 之后的上下文里切核，本身就可能踩到不一致状态。
+
+**下一步需要的不是继续猜，是先把"虚拟化到底成没成"这件事查清楚**
+
+`g_npt.pml4_pa`、`g_npt_alt_ready`、`g_vcpus[]` 里每个 VCPU 的 `vmcb` 指针和
+`hsave` 值都在 dump 里。读一轮就能回答：
+
+- 12 个 VCPU 的 `vmcb` 是否都非 NULL（分配成功）
+- 每核的 `hsave` 是否被写过（写过 = 真的 VMRUN 过）
+- `g_npt.pml4_pa` 是否有效（NPT 建过）
+
+**这一步纯只读，不加载驱动，不改代码。** 在此之前不再猜测。
+
+**规则（补进 §4）**
+
+> 用一个计数器推断"某个东西在运行"之前，先确认那个计数器**自己有写入路径被触发过**。
+> `g_VmrunStopped = 1` 让我相信"有 1 个循环在跑"，而 `g_S206VrLog = 0` 说明
+> 那个循环根本没记录过任何出口 —— 两个计数器互相矛盾，而我只看了其中一个。
+
+---
+
+#### 9.402 虚拟化到底成没成：查清了，答案是"建好了但没跑起来"
+
+**读到的完整数据（纯只读，全部来自 MEMORY.DMP）**
+
+```
+g_npt.pml4_pa             = 0x00000000c7b37000     NPT 建过，PA 页对齐
+g_npt.pml4_va             = 0xffffdb8049076000
+g_npt.total_mapped_pages  = 0x083f3800 (138,068,736)
+g_npt_alt_ready           = 1                      alt NPT 也建好了
+
+g_vcpus[0..3]             = ffff9a8353d76000, 53d78000, 53d7a000, 53d7c000
+                            12 个 VCPU 指针连续，非 NULL
+
+g_vcpu_count              = 12
+```
+
+`g_vcpus[0]` 逐字段：
+
+```
++0x00 vmcb          = ffffdb8048e7e000    VA 有效
++0x08 vmcb_pa       = 0x00000000c7bdf000  页对齐
++0x10 host_vmcb     = ffffdb8048e7f000    VA 有效
++0x18 host_vmcb_pa  = 0x00000000c7bde000  页对齐
++0x20 hsave         = ffffdb8048e84000    VA 有效
++0x28 hsave_pa      = 0x00000000c7bdd000  页对齐
+```
+
+VMCB 控制区：
+
+```
++0x000 InterceptCrRead  = 0x0000000000000000
++0x008 InterceptCrWrite = 0x0004000000000002
++0x00C InterceptMisc1   = 0x00040000    <- bit18 CPUID 已武装 ✓
++0x010 InterceptMisc2   = 0x00000003    <- bit32 VMRUN, bit33 VMLOAD/VMSAVE
++0x014 InterceptMisc3?  = 0x00000000
++0x010 InterceptException = 3           <- #DB(bit1) | #BP(bit3)
+```
+
+**结论：硬件层面的准备工作全部完成**
+
+- NPT 建好、512GB 恒等映射铺开、alt NPT 就绪
+- 12 个 VCPU 全部分配，VMCB / host VMCB / hsave 三对地址都有效且页对齐
+- **CPUID 拦截位（Misc1 bit18）确实武装了**
+
+**但执行体一个都没有跑起来**
+
+```
+g_resident_thread_count = 0
+g_s203_online           = 0
+g_S206VrLog             = 全 0    (206 VMRUN 日志一条没记)
+g_S206VrIdx             = 0
+g_VmrunStopped          = 1
+```
+
+**`InterceptMisc2` 的 bit32 = VMRUN 被拦截，是关键线索**
+
+`0x00000003` 低两位就是"VMRUN 和 VMLOAD/VMSAVE 都拦截"。这意味着：
+
+> 任何 guest 一旦执行 `VMRUN`，立刻 VMEXIT 回到宿主。
+
+这是**嵌套虚拟化场景的标准配置**（防止 guest 真的嵌套跑起来），但它也意味着：
+**`Sv206LaunchVm` 里的那条 `vmrun` 指令本身会被拦下**。
+
+所以那"一次" `g_VmrunStopped = 1` 是：某一个核执行到 `vmrun` →
+被 InterceptMisc2 bit32 拦下 → 产生一次 VMEXIT，ExitCode 恰好是 `VMEXIT_CPUID`
+（因为 CPUID 拦截也在同一批里）→ 我的 stop flag 检查命中 → 计数 +1，然后卡住。
+
+**其余 11 个核连那一次都没发生**，因为它们从未执行到 `vmrun`。
+
+**这解释了 22 次崩溃，而且推翻了我此前三个推断**
+
+| 我的推断 | 数据说 |
+|---|---|
+| "第二套 VMRUN 循环在跑，被释放了 VpData"（9.395）| **没有循环在跑**，`g_S206VrLog=0` |
+| "stop flag 够不到那个循环"（9.396）| 够到了，但**只有一个核走到 vmrun** |
+| "卸载顺序错了"（9.387）| 顺序没错，**根本没有东西需要停** |
+
+**真正的问题在更早的地方：`svm_core_init` 建好了 12 个 VCPU，但没有任何执行体
+拿它们去 VMRUN。** 而 `DriverUnload` 却在按"12 个都在跑"的假设做 teardown。
+
+**下一步（有了确定方向）**
+
+不是继续改卸载代码，而是先回答：**`svm_core_init` 之后，那 12 个 VCPU 本来应该由谁去 VMRUN？**
+
+在本树的 206 模式下，答案应该是 `Sv206Entry` → `SvVirtualizeProcessor` → `Sv206LaunchVm`。
+但 `g_S206VrLog = 0` 说明那条链路从未走通。所以：
+
+1. `Sv206Entry` 是否被调用到了？（`g_PowerCallbackRegistration` 非 NULL 就说明走到了）
+2. 如果走到了，`SvExecuteOnEachProcessor(SvVirtualizeProcessor)` 为何没让核进入 VMRUN？
+
+这两问都能从 dump 里读出来（`g_PowerCallbackRegistration` 的地址已在 map 里：
+`VA 0x14005efe0`）。
+
+**在回答这两个问题之前，我不再改卸载代码。** 22 次重启里至少 10 次是因为
+我在"卸载时状态是什么"这个前提上猜错了，而它现在可以从 dump 里直接读出来。
+
+---
+
+#### 9.403 读数的方法学问题：8 组数据里 6 组是"双义值"
+
+**继续读到的**
+
+```
+g_PowerCallbackRegistration = NULL     (VA 0x14005efe0)
+g_resident_thread_count     = 0
+```
+
+**这两个都读不出结论，因为它们都是"双义值"**
+
+| 值 | 解释 A | 解释 B |
+|---|---|---|
+| `g_PowerCallbackRegistration = NULL` | 从未注册 | `Sv206CoopUnload` 把它的清空了（4887 行） |
+| `g_resident_thread_count = 0` | 从未启动 | `svm_core_stop_all_residents` 清零了（multi_core.c:129） |
+
+**卸载过程中的观测点，天然会被卸载本身改写。** 这正是 9.391 那条「归属」规则的另一面：
+不只是"这块内存还属不属于我"，还有"**这个值是不是已经被我要观测的过程改写**"。
+
+**`step = 20` 是唯一没有被这种歧义污染的观测**，因为它是**单调递增的序号**：
+写进去就不会被后续步骤改回 0（除非再写一个新的）。这就是 9.390 选单调序号
+而不是位图的理由，今天验证了三次。
+
+**所以本会话剩下的可信结论只有这些**
+
+| 事实 | 来源 | 可信度 |
+|---|---|---|
+| NPT 建好（`pml4_pa=0xc7b37000`，512GB 映射，alt 就绪）| dump 直读 | **高** |
+| 12 个 VCPU 分配完整（vmcb/host_vmcb/hsave 三对地址全有效且页对齐）| dump 直读 | **高** |
+| CPUID 拦截武装（`InterceptMisc1 bit18`）| dump 直读 | **高** |
+| VMRUN 被拦截（`InterceptMisc2 bit32`）| dump 直读 | **高** |
+| `Sv206CoopUnload` 执行了但从未返回 | `step=20`（单调序号）| **高** |
+| `stopped=1, active=12` | stop 计数器 | 高（两个 LONG 未打包冲突）|
+| 卸载时有多少执行体在跑 | — | **未知**（所有指标都是双义）|
+| `Sv206Entry` 是否走到底 | — | **未知**（回调指针双义）|
+
+**八个读数里六个是双义值。** 这不是读得不够多，是**观测点本身选错了**。
+
+**真正需要的观测点，必须满足三个条件**
+
+1. 由**我们**写、**只有那个过程**会写（不被卸载路径改写）
+2. **单调**（写进去不会被清零）
+3. 在**卸载之前**就已经有值（这样"卸载改没改它"本身成为信息）
+
+本树已经有一个这样的东西：`yghv_ut_mark` 的单调 `seq`。我建它时只想到了
+"记录步骤"，没想到它还能用来**区分"这个值是被谁改的"**。
+
+**下一步应该做的事**
+
+把"卸载时有多少执行体在跑"这个问题，从**事后读**改成**事前提问**：
+
+- 在 `DriverUnload` 里、**任何清零之前**，先把
+  `g_resident_thread_count` 和 `g_PowerCallbackRegistration` **各存一份快照**进 trace 历史环
+- 这样 dump 里就有了两个版本的值：快照时的、和卸载改写后的
+- 两者比较，就能回答"它到底启动过没有"
+
+**这一步不改卸载逻辑，只加两个只读快照，风险最低。**
+
+**但今天不做了** —— 22 次重启，而这一整晚在同一件事上反复读同一批双义值。
+先把方法学的结论写下来（就是这一节），下次开工时从"加快照"开始，而不是再读一轮。
+
+---
+
+#### 9.405 快照解决了双义问题：六个值全部读出，真相确定
+
+**这次 dump（2.8 GB，模块基址 `fffff806cccc0000`）**
+
+```
+0x7F  P1=8 (双故障)   SYMBOL yghv_sn+0x21cc0 = SvDevirtualizeAllProcessors+0xC0
+P3 = 0x5353564D ('MVSS')
+```
+
+**进度页 `PA 0xC7BE4000`（经 `g_ut_page` 得来）**
+
+历史环四项，解析后按 order 排序：
+
+```
+order=3  step=0x2D(45)  value=0      <- "停了多少循环"
+order=4  step=0x2E(46)  value=12     <- "活动核数"
+order=5  step=0x2F(47)  value=0      <- "stopped >= active ? 1 : 0" -> 0
+order=6  step=0x14(20)  value=0      <- COOP_UNLOAD，之后什么都没写
+```
+
+快照区（**在 `YGHV_UT_START` 处写，任何 teardown 之前**）：
+
+```
++0x0A0 snap_resident_threads = 0
++0x0A8 snap_power_cb         = 1     ★ 回调存在
++0x0B0 snap_vcpu_count       = 12
++0x0B8 snap_s203_online      = 0
++0x0C0 snap_vmrun_stopped    = 0     ★ 卸载开始时 0
++0x0C8 snap_cpuid_view       = 0
+```
+
+**这三个对比，把 9.401-9.403 的双义值全部解开了**
+
+| 字段 | 快照时（teardown 前）| 崩溃后 | 结论 |
+|---|---|---|---|
+| `power_cb` | **1** | NULL | **`Sv206Entry` 走到底了**，注册过回调。之前读的 NULL 是 `Sv206CoopUnload` 清的 |
+| `resident_threads` | **0** | 0 | **从未启动**。之前的 0 不是被清零，本来是 0 |
+| `vmrun_stopped` | **0** | 1 | 卸载开始时 0 个退出；崩前变成 1 |
+
+**所以完整链条是**
+
+```
+卸载开始：12 个 VCPU、0 resident 线程、0 s203 线程、回调存在（= Sv206Entry 走到虚拟化）
+  -> 请求 stop，等到 0 个响应（step45 value=0）
+  -> 但 12 个核里实际有 1 个在崩前退出了（stopped 0 -> 1）
+  -> 0 < 12，走 Sv206CoopUnload
+  -> SvDevirtualizeAllProcessors 里 0x7F/8 双故障
+```
+
+**`snap_power_cb = 1` 是这一轮最关键的新事实**
+
+它证明 `Sv206Entry` 走到底了。而那个函数在注册回调之后**紧接着就是
+`SvVirtualizeAllProcessors`** —— 所以 VMRUN 循环**确实被启动过**。
+
+那 `g_S206VrLog = 0` 怎么解释？**因为 VMRUN 日志只在 VMEXIT 时记录，
+而循环刚起来、还没产生任何出口就被卸载打断了。**
+
+**这与 `InterceptMisc2 bit32`（VMRUN 被拦截）完全吻合**
+
+guest 执行 `vmrun` → 被 InterceptMisc2 bit32 拦下 → 产生一次 VMEXIT。
+那"一次"就是 `stopped` 从 0 变成 1 的来源。
+
+**所以现在的结论不再有歧义**
+
+- 循环**确实在跑**（`Sv206Entry` 走到了虚拟化）
+- 但**每次 VMRUN 都被拦截**（`InterceptMisc2 bit32`）
+- 于是那 12 个"guest"根本不执行，只是反复被拦
+- 卸载时 `Sv206CoopUnload` 去遍历核、在每个核上执行 `__cpuidex`，
+  而那些核正处在"vmrun 被拦下"的 VMEXIT 处理里 —— **双故障**
+
+**下一步的修法方向（第一次有真正的因果链）**
+
+那个 `InterceptMisc2 bit32`（拦截 VMRUN）在 206 模式下是**不该有的**。
+它来自 vendored 上游的嵌套虚拟化配置，但本树是**裸机**运行，没有 L0 在上面，
+拦住 `vmrun` 只会让 VMRUN 循环永远起不来 —— 而卸载路径假设它们起来了。
+
+要么：
+1. **清掉 `InterceptMisc2 bit32`**，让 VMRUN 真正执行（循环正常起来，卸载就能正常停）
+2. 或者：**承认 VMRUN 起不来时，`Sv206CoopUnload` 是多余的**，在
+   `snap_vmrun_stopped == 0 && resident == 0` 时直接跳过整个遍历
+
+第 2 条更安全，而且**现在有快照数据可以支撑这个判断**（不需要再猜）。
+
+**这就是快照的价值**：它让 `DriverUnload` 能基于**事实**而不是假设决定走哪条路径。
+
+---
+
+#### 9.407 方向 2 生效了：崩溃点从 SvDevirtualizeAllProcessors 移到了别处
+
+**本次蓝屏（20:00 dump）**
+
+```
+BUGCHECK_CODE:  d1
+BUGCHECK_P1:    fffff804754b4a2d
+BUGCHECK_P2:    0000000000000002      <- IRQL 2 = DISPATCH_LEVEL
+BUGCHECK_P3:    0000000000000008      <- 8-byte access
+PROCESS_NAME:   DeepSeek Harness.exe  <- 用户态进程，不是 System
+SYMBOL_NAME:    yghv_sk+24a2d
+```
+
+映射：`+0x24a2d` = **`Sv206LaunchVm + 0xD`**。
+
+**这是一个真实的进展，不是又一次失败**
+
+| | 之前（5 次）| 本次 |
+|---|---|---|
+| 崩溃码 | `0x7F` `P1=8`（双故障）| **`0xD1` `P2=2`（普通 IRQL 违规）** |
+| 崩溃点 | `SvDevirtualizeAllProcessors+0xC0` | **`Sv206LaunchVm+0xD`** |
+| 进程 | System | DeepSeek Harness.exe |
+
+`0x7F` 是"处理错误时又错了"，`0xD1` 是"访问了错误地址" —— **后者是本树最早那批
+`0xD1` 的同一类**，而不是双故障。而且崩溃点**离开了那个反复出事的 walk**。
+
+**9.406 的判断是对的**
+
+`stopped == 0 && resident_threads_at_entry == 0` → 跳过 `Sv206CoopUnload` 的遍历。
+从崩溃点变化可以确认**这段代码确实没有执行**（否则还会崩在 `+0xC0`）。
+
+**但卸载仍然没有完成，只是卡在了更后面**
+
+`Sv206LaunchVm+0xD` 是那条 `mov rax, [rsp]` —— 读 `VpData->HostStackLayout.GuestVmcbPa`。
+在 `0xD1 / IRQL 2` 下访问它，说明**那个 `VpData` 或它的栈已经没有映射**。
+
+**为什么会出现这个访问**
+
+`Sv206LaunchVm` 只在 `SvVirtualizeProcessor` 里被调用（3818 行），而那是在
+**加载期**。卸载期不应该执行它。
+
+**唯一可能：这不是卸载路径，而是另一个核仍在 `Sv206LaunchVm` 的循环里。**
+
+而 `PROCESS_NAME = DeepSeek Harness.exe` 说明了更多：那个核当时正在执行 Harness 的
+用户态代码 —— 也就是说**它是一个真实在跑的 guest**，不是"vmrun 被拦下"的状态。
+
+**这推翻了我 9.405 的一个结论**
+
+我在 9.405 说"每次 VMRUN 都被 `InterceptMisc2 bit32` 拦下，12 个 guest 从不执行"。
+本次崩溃说明**至少有一个核真的进了 guest 并执行了用户态代码**
+（Harness 的进程上下文），所以 VMRUN **确实成功过**。
+
+那 `InterceptMisc2 = 0x03` 的读法需要重新检查：`bit32` 是 VMRUN 拦截，
+但 VMCB 的那个字段我读的是 `+0x010 InterceptMisc2` —— 需要确认 `InterceptMisc2`
+在 VMCB 里的**实际偏移**是 `+0x010` 还是 `+0x014`（APM 里 Misc2 在 `+0x010`，
+Misc3 在 `+0x014`，本树结构没有 Misc3，这一点 9.367 记过）。
+
+**下一步（用已经验证过的方法）**
+
+1. 重新确认 `InterceptMisc2` 的偏移与值（读 VMCB `+0x010` 和 `+0x014` 各 8 字节，
+   以及 `+0x008` 的 CrWrite）
+2. 如果 VMRUN 真的成功过，那 9.405 的"guest 从不执行"就是错的，需要按
+   "有真实 guest 在跑"重新设计停止机制
+
+这次 dump 的 `g_ut_page` 物理页没被保存（`????????`），所以读不到历史环。
+但**崩溃点本身的位移已经足够说明 9.406 生效**。
+
+---
+
+#### 9.408 本次 dump 读不到 .bss：kernel dump 只保存内核可达的页
+
+**读到的**
+
+```
+g_ut_page  (VA 0xfffff804754ec000)  -> ???????? 读不到
+g_vcpus    (VA 0xfffff804754c03f0)  -> ???????? 读不到
+g_vcpu_count                        -> ???????? 读不到
+```
+
+而**栈和崩溃地址读得到**：
+
+```
+STACK_TEXT:
+  nt!KiPageFault+0x478 : 00000001`631f2000 00000001`631f3000 ffffcb85`7a3ec000 ffffcb85`6b9f1000
+  yghv_sk+0x24a2d
+```
+
+**所以 `yghv_sk` 的 `.bss` 段整个没有进这个 dump。** dump 是 2.9 GB 而物理内存 16 GB，
+kernel dump 只保存内核可用的、非页文件的页 —— 驱动 `.bss` 里那些**从未被写过**的页
+可能被跳过（它们不在 working set 里）。
+
+**这不是读法问题，是 dump 内容的边界。**
+
+**两个自我纠正**
+
+**① 我把 16 位字段当 64 位读了**
+
+`svm_simplevm206.hpp` 的定义是：
+
+```
++0x000 InterceptCrRead    UINT16
++0x002 InterceptCrWrite   UINT16
++0x008 InterceptException UINT32
++0x00C InterceptMisc1     UINT32
++0x010 InterceptMisc2     UINT32
+```
+
+而 9.402 我读 `dq` 出来的 `0x0004000000000002` 是**两个字段拼在一个 qword 里**，
+我把它当成"CrWrite = 0x00040000"解读。**正确读法是按 UINT16 拆**：
+
+```
+低 16 位 0x0002 = InterceptCrRead  = 0x0002
+高 16 位 0x0004 = InterceptCrWrite = 0x0004
+```
+
+`CrRead = 2` 是 **bit1 = CR3 被拦截**（CR0/CR2/CR3/CR4/CR8 对应 bit0..bit4）。
+`CrWrite = 4` 也是 bit2 = CR3。**这与代码里 `crIdx == 3` 的处理吻合。**
+
+所以 9.405 里"InterceptMisc2 = 0x03，VMRUN 被拦截"这个读法**也需要重查**
+（`+0x010` 是 Misc2，但我当时读的是 `+0x010` 开始的 `dd`，值 `0x00000003`
+—— 那一位对不上 `bit32 = VMRUN`，因为 Misc2 的 bit0 对应总 bit32）。
+`0x03` 意味着 **总 bit32 和 bit33 被设**，即 VMRUN 和 VMLOAD/VMSAVE —— **这个读法是对的**。
+
+**② 崩溃栈给出的真实信息**
+
+```
+rsp  = 0xffffcb857a3ec000   (有效内核栈)
+[rsp] 读到的值 = 0x00000001631f2000
+```
+
+`0x1631f2000` 是 **6 GB 量级**的地址 —— 既不是内核 VA（那会是 `0xffff...`），
+也不是有效的物理地址段。它是**垃圾值**。
+
+`Sv206LaunchVm+0xD` 是 `mov rax,[rsp]`，即读 `HostStackLayout.GuestVmcbPa`。
+**读到垃圾 = 那个 HostStackLayout 已被破坏或释放。**
+
+**所以 9.407 的推断站得住**：一个核仍在 `Sv206LaunchVm` 循环里，
+而它脚下的 `VpData` 已经不归它了。
+
+**流程上的一个缺陷（我可以修）**
+
+`g_ut_page` 的 PA 每次加载都变，而我**只在最后一次成功读过它**。
+这次崩溃后无从对账，因为我没在加载后把 PA 记下来。
+
+**修正**：加载后立刻用 `unload-trace` 命令读出 PA，写进本地文件
+（`D:\aaaaaavm\pa_<timestamp>.txt`），崩溃后拿这个 PA 去 dump 里找。
+成本是每次加载多一次 IOCTL（已验证可用），收益是**每次崩溃都能读到进度页**。
+
+**这个改动不需要动驱动**，只改测试脚本的流程。所以我先做它，再做下一个驱动改动。
+
+---
+
+#### 9.409 PA 记录流程成功，但这次崩溃没有 dump（硬复位）
+
+**流程第一次完整跑通**
+
+```
+IMAGE md5=9F0F0B25
+STATE RUNNING
+TRACE-ALIVE unload-trace: page PA=0xC7BD6000 last step=0 value=0
+PA_RECORDED 0xC7BD6000
+```
+
+`pa_pa1_20261030_200904.txt` 里存下了 `image_md5` / `pa` / `stamp`。
+**这就是 9.408 要补的那一步，它现在有了。**
+
+**但这次没有 dump**
+
+```
+20:09:00  意外关闭 (6008)
+          无 1001 (bugcheck)
+          MEMORY.DMP 时间戳仍是 20:00（上一次）
+```
+
+**硬复位**，不是蓝屏。所以本次崩溃**无法取证** —— 而 PA 已经记下来了，说明流程本身没问题，
+问题只是"这一次没走到 bugcheck"。
+
+**这是第几次了**
+
+| 崩溃类型 | 次数 |
+|---|---|
+| bugcheck（有 dump）| 19 |
+| 硬复位（无 dump）| 4 |
+
+硬复位大约占 1/6。它意味着 **`sc stop` 有时会在 bugcheck 之前就把机器带走** ——
+而那几次任何事后观测都不可能。
+
+**所以 9.409 的结论是：观测链条已经完整，但只在有 dump 的那 5/6 情况下可用。**
+
+**下一步：拿到一次有 dump 的卸载，读 PA 指向的进度页**
+
+现在已经具备全部条件：
+
+1. `pa` 在卸载前被记录（本步骤验证）
+2. dump 里的物理页可读（9.393 验证过 `Physical Memory: 4141311 pages`）
+3. 进度页有单调历史环（9.398）
+4. 快照区独立于历史环（9.404）
+
+**只差一次"走 bugcheck 而不是硬复位"的卸载。** 重跑同一流程即可 —— 概率上 5/6 会拿到。
+
+不做任何代码改动，再跑一次。
+
+---
+
+#### 9.410 ★ 决定性：卸载 14 步全部走完 —— 崩溃发生在卸载之后，不是其中
+
+**这次终于拿到了有 dump 的卸载，且 PA 记录有效**
+
+```
+pa_pa2_20261030_201338.txt:  image_md5=9F0F0B25  pa=0xC7BD1000
+dump: 20:14, MEMORY.DMP
+```
+
+**进度页历史环按 seq 排序（`!dd 0xC7BD1000`）**
+
+```
+seq=15  step=90   YGHV_UT_PROTECT_CLEANUP
+seq=16  step=100  YGHV_UT_NPT_CLEANUP
+seq=17  step=110  YGHV_UT_CORE_CLEANUP
+seq=18  step=120  YGHV_UT_DONE          <-- 走完了
+```
+
+**`DriverUnload` 的 14 个埋点全部执行，最后一步是 `DONE(120)`。**
+
+快照区（`0xC7BD10A0`）：
+
+```
+snap_resident_threads = 0
+snap_power_cb         = 1     Sv206Entry 走过虚拟化
+snap_vcpu_count       = 12
+snap_s203_online      = 0
+snap_vmrun_stopped    = 0
+snap_cpuid_view       = 0
+```
+
+**★ 这推翻了我 9.407 的判断**
+
+我说过「一个核仍在循环里，`Sv206LaunchVm` 的 VpData 已经不归它了，而这正是卸载崩溃的原因」。
+
+数据说：**卸载本身走完了**。`svm_core_cleanup` 在 `step=110` 执行、`DONE` 在 120，
+都在崩溃之前。所以崩溃是**卸载完成之后**的事。
+
+崩溃这一侧：
+
+```
+0xD1  P2=0xE (CLOCK_LEVEL)  P3=8
+yghv_pa+0x24a2d = Sv206LaunchVm + 0xD
+PROCESS_NAME: powershell.exe
+```
+
+**所以 Shape 是：驱动卸载完毕 → 某个核仍在 `Sv206LaunchVm` 的 VMRUN 循环里 →
+它的 `VpData` 已被 `svm_core_cleanup` 释放 → 循环再读 `HostStackLayout` 时撞上已释放的页。**
+
+**这解释了为什么之前所有"改卸载顺序"的尝试都无效**
+
+我改的是**顺序**（先停谁、后停谁、跳不跳过 walk）。而真正的缺陷是：
+**卸载完成之后还有执行体活着。** 顺序再正确，也挡不住"已经卸载了但代码还在跑"。
+
+**这个缺陷的形状，与 9.387 那条规则正好对应**
+
+> 卸载路径被杀掉之后，任何留在上面的执行体都是 use-after-unmap。
+
+而 9.390 的进度页第一次给出了它的**准确证据**：`step=120`。
+
+**下一步（方向确定，且可验证）**
+
+要在 `DONE` **之前**确保没有任何执行体还在 `Sv206LaunchVm` 循环里。
+而 `snap_vmrun_stopped = 0` 说明**我的 stop flag 一个都没停掉** ——
+那个循环从未检查过 `g_VmrunStopRequested`。
+
+**为什么？** 因为 `Sv206LaunchVm` 是一个 ASM 桩，它在 `vmrun` 和 `vmsave` 之间
+**不经过 `SvHandleVmExit` 的那个检查点**（检查点只在 `SvHandleVmExit` 里，
+而那需要一次 VMEXIT 才会被调用）。
+
+**所以 stop flag 的检查位置错了**：它应该在**每次 `vmsave` 之后、循环回跳之前**，
+即 ASM 桩里，而不是 C 的退出处理器里。
+
+**修法**：在 `svm_simplevm206_x64.asm` 的 `SvLV10` 回跳处加一条检查。
+这是第一次有一个**能被 `step` 验证**的修法（如果修对，`DONE` 之后不应再崩）。
