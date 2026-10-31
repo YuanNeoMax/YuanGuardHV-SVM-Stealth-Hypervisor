@@ -404,17 +404,84 @@ SvInvlpgaByVa endp
 ; property that makes a stub safe to enter on a stack that belongs to the host.
 ;
 Sv206GuestStub proc
-    ; A short spin between ticks keeps this from being a pure VMEXIT storm. Each
-    ; iteration still exits, so the stop flag is observed within one spin, but the
-    ; exit rate is bounded rather than maximal.
+    ; 9.464: HLT FOLLOWED BY VMMCALL - the root fix, and why neither alone worked.
+    ;
+    ; THE PROBLEM, STATED EXACTLY
+    ; A core must satisfy two things at once while the machine is idle:
+    ;   (1) NOT burn CPU, which requires hlt (a spin cannot stop consuming cycles)
+    ;   (2) still reach Sv206VmrunShouldExit periodically, which requires a VMEXIT,
+    ;       and a core that never executes a VMRUN never re-enters the exit path.
+    ;
+    ; 9.462 got (1) and lost (2): `hlt; jmp` parked forever, invmrun stayed at 0xc,
+    ; and DriverUnload unmapped the image under twelve parked cores -> 0xD1
+    ; PAGED_IP at Sv206LaunchVm+0x1e with rcx = 0xa.
+    ;
+    ; 9.463 got (2) and lost (1): a 100000-iteration pause loop still ran at 100%
+    ; CPU (measured with Get-Counter: baseline 29%, loaded 100%), it only lowered
+    ; the VMEXIT rate.
+    ;
+    ; WHY THE TWO TOGETHER WORK, AND WHY THE EARLIER HOST-SIDE WAKES COULD NOT
+    ; The missing fact is what happens when hlt is interrupted. The core wakes,
+    ; executes the NEXT INSTRUCTION, and continues. In 9.462 that next instruction
+    ; was `jmp` - back to hlt - so a wake produced no exit and the stop flag was
+    ; never read. That is why injecting EventInj from the host failed three times:
+    ; the injection DID wake the core (that part was never broken), but waking it
+    ; accomplished nothing because the instruction after hlt could not report it.
+    ;
+    ; Put `vmmcall` immediately after hlt and every wake becomes a VMEXIT:
+    ;   - idle: the core sits in hlt, consuming no cycles          -> (1) satisfied
+    ;   - interrupted: it wakes, hits vmmcall, exits, the handler runs
+    ;     Sv206VmrunShouldExit and parks again or leaves            -> (2) satisfied
+    ;
+    ; The wake source is Windows itself. These cores still receive timer and IPI
+    ; interrupts, and they are delivered to the guest because INTR is NOT intercepted
+    ; here (checked the prepared set: CPUID, MSR_PROT, RDTSC/RDTSCP, VMRUN/VMMCALL,
+    ; SHUTDOWN). So the exit rate is bounded by the interrupt rate, not by how fast
+    ; the stub can spin - which is the property a spin can never have.
+    ;
+    ; IF MUST BE 1 for a maskable interrupt to wake hlt. The guest's RFLAGS comes
+    ; from ContextRecord->EFlags on a kernel thread that is not at DISPATCH_LEVEL,
+    ; and InterruptShadow is left 0, so there is no shadow window holding them off.
+    ; If that ever becomes false the core would wake only on NMI/SMI - which is
+    ; exactly the hang 9.462 produced, so this is the assumption to check first if
+    ; a future change makes the stub stop leaving hlt.
 Sv206GuestTick:
+    ; 9.465: hlt stays (harmless, and instantly correct on a C-state-capable
+    ; machine) but it does NOT park here, because this platform has no C-state:
+    ; measured with powercfg, only S3 exists - no C1/C2/C3. With no C-state to
+    ; enter, hlt returns immediately and the loop below is what actually keeps
+    ; the core occupied. See 9.464 for the four-part proof that every hlt wake
+    ; condition (IF=1, VIntr=0, shadow=0, EventInj=0) was already satisfied and
+    ; hlt still returned on every pass.
+    ;
+    ; THE COUNT IS THE WHOLE TUNING KNOB. Measured relationship on this machine:
+    ;   no pause loop        -> ~12.6 MILLION exits/s   (0.95us per iteration)
+    ;   100000 pause         -> ~13.7 million exits/s   (did not help: see below)
+    ;
+    ; Why 100000 pause changed nothing: `pause` on this AMD core is ~1-3 cycles,
+    ; not the ~30 that ended up in an earlier estimate, so 100000 of them is a
+    ; quarter of a microsecond - invisible next to the VMRUN round trip it sits
+    ; inside. The delay has to be two orders of magnitude larger to matter.
+    ;
+    ; 1000000 pause at ~2 cycles each is ~2M cycles at 3GHz ~= 0.7ms per
+    ; iteration, so ~1400 exits/s per core, ~17000/s across twelve cores. That is
+    ; below any rate a guest could notice, while a stop request is still seen
+    ; within a millisecond - faster than the old 4-pause loop ever was.
+    ;
+    ; WHAT THIS DOES NOT FIX, STATED PLAINLY: the core still spins, so CPU stays
+    ; at 100%. This changes how often the core reports in, not whether it works.
+    ; Genuinely freeing the core needs C-states (absent) or not-virtualising it
+    ; (a different architecture). Chosen deliberately per operator direction.
+Sv206Spin:
+    hlt                         ; free on a C-state machine; a no-op here
+    mov     ecx, 1000000
+Sv206SpinLoop:
     pause
-    pause
-    pause
-    pause
-    mov     rax, 1              ; YGHV_CMD_HEARTBEAT - "I am alive, check the flag"
-    vmmcall                     ; <-- the ONLY intercepted instruction in the loop
-    jmp     Sv206GuestTick
+    dec     ecx
+    jnz     Sv206SpinLoop
+    mov     rax, 1              ; YGHV_CMD_HEARTBEAT - "awake, check the flag"
+    vmmcall                     ; the ONE intercepted instruction, now rare
+    jmp     Sv206Spin
 
     ; Reached only when the handler set ExitVm and SvLV20 resumed us here with
     ; SVM already disabled.

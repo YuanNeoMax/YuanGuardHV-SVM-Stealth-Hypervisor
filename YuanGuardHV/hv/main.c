@@ -5094,6 +5094,29 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
             stopped = yghv_s206_vmrun_stopped_count();
             while ((ULONG)stopped < active && waited < 20000) {
                 volatile ULONG spin;
+
+                /*
+                 * 9.462: KICK AGAIN ON EVERY PASS, NOT ONCE.
+                 *
+                 * The stub parks in `hlt` now, so a core that misses the first
+                 * wake sleeps until something else interrupts it - and nothing
+                 * else will, because Windows does not know it has a core sitting
+                 * inside our guest. Measured without this loop: invmrun = 0xc after
+                 * the stop, i.e. all twelve cores still parked; DriverUnload then
+                 * returned, the image was unmapped, and the parked cores executed
+                 * `hlt` on dead code pages -> 0xD1 PAGED_IP at Sv206LaunchVm+0x1e
+                 * with rcx = 0xa (the value `mov rsp, rcx` had written).
+                 *
+                 * A repeated injection is safe by construction: a core that already
+                 * woke and left increments g_S206CoresExited and is not in the
+                 * registry's parked set next pass, and a core that is still parked
+                 * gets a fresh EventInj.
+                 */
+                {
+                    extern LONG yghv_s206_kick_parked_cores(void);
+                    (void)yghv_s206_kick_parked_cores();
+                }
+
                 for (spin = 0; spin < 200000UL; spin++) { }
                 waited += 1;
                 stopped = yghv_s206_vmrun_stopped_count();
@@ -5329,11 +5352,28 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      * full yghv init further below) instead shares g_npt. */
     {
         extern NTSTATUS Sv206Entry(struct _DRIVER_OBJECT *, PUNICODE_STRING);
+
+        /*
+         * 9.454: the loader_stealth call for THIS branch only.
+         *
+         * The real fix for the shipped build is at the YGHV_206B_COEXIST site
+         * further down - this branch is compiled out under COEXIST, which is why
+         * putting the call only here left it unreachable. Both sites now carry it
+         * so the switch is honest in either configuration.
+         */
+#if YGHV_LOADER_STEALTH
+        yghv_loader_stealth(d, r);
+#endif
         return Sv206Entry(d, r);
     }
 #endif
 
-#if YGHV_LOADER_STEALTH
+#if YGHV_LOADER_STEALTH && !defined(YGHV_206B_COEXIST)
+    /*
+     * The non-coexist build reaches its own init below and needs the call here.
+     * Two sites rather than one because the coexist path returns above and a
+     * single call could not reach both without a branch.
+     */
     yghv_loader_stealth(d, r);
 #endif
 #if !YGHV_UNLOAD_GUARD
@@ -5492,6 +5532,21 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     {
         extern void yghv_guard_set_code_range(uint64_t start, uint64_t size);
         extern int yghv_guard_decoy_init(void);
+        /*
+         * 9.455 (Tier 7.1): remember the image range for the sections report.
+         *
+         * `yghv_guard_set_code_range` already takes these two numbers, but that
+         * stores them as VAs for the RIP whitelist - a different consumer with a
+         * different question. The sections command needs the BASE POINTER + SIZE
+         * to walk PE headers, and it is registered here so both readers see the
+         * same image. A second place computing "our image" is a second answer
+         * waiting to disagree.
+         */
+        {
+            extern void yghv_pa_set_driver_range(PVOID start, uint32_t size);
+            yghv_pa_set_driver_range(d->DriverStart, d->DriverSize);
+        }
+
         yghv_guard_set_code_range((uint64_t)d->DriverStart,
                                   (uint64_t)d->DriverSize);
         (void)yghv_guard_decoy_init();
@@ -5613,6 +5668,28 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         yghv_trace_u64("s206b notify reg rc", (uint64_t)(NTSTATUS)sv);
         if (sv)
             sv = 0;
+
+        /*
+         * 9.454 (Tier 7.1): THIS IS THE SITE THAT MATTERS, AND IT WAS MISSING.
+         *
+         * The yghv_loader_stealth call in this file lives inside
+         * `#if YGHV_BAREMETAL_STEP == 206 && !defined(YGHV_206B_COEXIST)` -
+         * a branch that is EMPTY for the configuration this tree actually ships.
+         * Measured: with YGHV_LOADER_STEALTH=1 the function was emitted into the
+         * binary (`yghv_loader_stealth @ 0x1400137b0` is in the map) but NOTHING
+         * CALLED IT, because the only call site was in the branch we compile out.
+         * So "the module unlink feature exists and is gated off" was true of the
+         * source and false of every binary this tree has ever produced.
+         *
+         * IT MUST RUN HERE, BEFORE Sv206Entry. yghv_unlink_module walks
+         * PsLoadedModuleList looking for DriverObject->DriverStart - that only
+         * finds us while we are still linked, and Sv206Entry is what takes over
+         * the entry point. After it, the window is gone.
+         */
+#if YGHV_LOADER_STEALTH
+        yghv_loader_stealth(d, r);
+#endif
+
         sv = Sv206Entry(d, r);
         yghv_trace_u64("s206b entry rc", (uint64_t)(NTSTATUS)sv);
         if (sv) {

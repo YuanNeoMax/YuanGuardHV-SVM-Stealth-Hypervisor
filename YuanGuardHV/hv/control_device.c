@@ -5,6 +5,9 @@
 #include "mem_pte.h"      /* Phase 1: page-table walk (Engine B foundation) */
 #include "mem_engine.h"   /* Phase 3: dual-engine typed access */
 #include "mem_pa.h"       /* Phase 2: physical frame primitives */
+#include "mem_bench.h"    /* Phase 5 (Tier 1.5): Engine A vs B measurement */
+#include "mem_share.h"    /* Tier 2.4: zero-copy shared window */
+#include "yghv_sections.h" /* Tier 7.1: own PE sections (read-only) */
 #include "mem_selfmap.h"  /* Phase 2b: self-built mapping window */
 #include "mem_coop.h"     /* Phase 7: guard cooperation */
 #include "mem_island.h"   /* Phase 6: island (direct-map) access */
@@ -70,6 +73,347 @@ NTKERNELAPI NTSTATUS ZwFlushBuffersFile(HANDLE FileHandle,
 
 static PDEVICE_OBJECT g_yghv_device = NULL;
 
+/*
+ * 9.457 (Tier 7.1): A REMOVE LOCK, BECAUSE DELETING THE DEVICE DOES NOT CANCEL
+ * THE WORK THAT IS STILL USING IT.
+ *
+ * The crash this fixes: 0x3B C0000005, rip = 0, at
+ * yghv_control_dispatch_cleanup+0x2e. The instruction is
+ * `call qword ptr [yghv_pa+0x28050]`, and +0x28050 is the eleventh slot of the
+ * import address table - `ObfDereferenceObject`. Measured from the dump, that
+ * slot read ZERO, so the call jumped to address 0 and took the machine down.
+ *
+ * A zero IAT slot means the image has already been unmapped: ntoskrnl resolves
+ * the IAT when it loads a driver and clears it when it unloads one. So the fault
+ * was not a bad function pointer, it was OUR CODE RUNNING AFTER OUR IMAGE WAS
+ * GONE - reached through IRP_MJ_CLEANUP, i.e. a file handle being closed.
+ *
+ * The ordering that produced it: `yghv_control_device_cleanup` called
+ * IoDeleteDevice and returned; the driver unloaded; a user-mode handle that had
+ * been open all along was then closed, and the I/O manager dispatched CLEANUP to
+ * a device object whose driver no longer existed. IoDeleteDevice removes the
+ * DEVICE, it does not wait for outstanding IRPs or open handles - that is the
+ * driver's job, and nothing here was doing it.
+ *
+ * So each entry point takes a reference on the way in and releases it on the way
+ * out, and the unload path calls IoReleaseRemoveLockAndWait BEFORE deleting
+ * anything. After it returns, no dispatch routine is running and none can start.
+ *
+ * WHY THIS BELONGS IN THE 7.1 ROUND: the section-hide work is what exercises the
+ * cleanup path (guard entries are read back through the same handle), and a
+ * crash there is indistinguishable from a crash in the hide. Fixing the ordering
+ * first is what makes the next `section-hide 1` experiment readable.
+ */
+static IO_REMOVE_LOCK g_yghv_remove_lock;
+
+/* Acquire for one request. FALSE means the device is being removed: complete
+ * with STATUS_DELETE_PENDING rather than touching anything. */
+static BOOLEAN yghv_ctl_acquire(PDEVICE_OBJECT dev)
+{
+    NTSTATUS st;
+
+    if (!dev)
+        return FALSE;
+
+    st = IoAcquireRemoveLock(&g_yghv_remove_lock, NULL);
+    return NT_SUCCESS(st) ? TRUE : FALSE;
+}
+
+static VOID yghv_ctl_release(PDEVICE_OBJECT dev)
+{
+    if (dev) {
+        IoReleaseRemoveLock(&g_yghv_remove_lock, NULL);
+    }
+}
+
+
+/*
+ * 9.455 (Tier 7.1): the driver's own image range, for the sections report.
+ *
+ * Registered once at DriverEntry (where the DriverObject is in hand), read by the
+ * sections command. Kept here rather than re-derived at IOCTL time because the
+ * dispatcher never receives the DriverObject - and because two ways of computing
+ * "our image" is two answers waiting to disagree.
+ */
+static PVOID    g_driver_start = NULL;
+static uint32_t g_driver_size = 0;
+
+extern void yghv_pa_set_driver_range(PVOID start, uint32_t size)
+{
+    InterlockedExchangePointer(&g_driver_start, start);
+    InterlockedExchange((volatile LONG *)&g_driver_size, (LONG)size);
+}
+
+extern PVOID yghv_pa_driver_start(void)
+{
+    return InterlockedCompareExchangePointer(&g_driver_start, NULL, NULL);
+}
+
+extern uint32_t yghv_pa_driver_size(void)
+{
+    return (uint32_t)InterlockedCompareExchange((volatile LONG *)&g_driver_size, 0, 0);
+}
+
+/*
+ * 9.452 (Tier 7.1): symbolic-link hide/enable, and a way to READ which state we
+ * are in.
+ *
+ * `yghv_link_present` resolves the name through the object namespace instead of
+ * consulting a flag. The difference matters and is the reason this file does not
+ * keep a boolean: a cached flag reports what we asked for, while the namespace
+ * reports what IS - and the failure mode Tier 7.1 is about is exactly "we believe
+ * it is hidden while it is still resolvable". GiST 9.364 went after that class of
+ * bug once already.
+ */
+static volatile LONG64 g_link_hide_changes = 0;
+
+extern LONG64 yghv_link_hide_changes(void)
+{
+    return InterlockedCompareExchange64(&g_link_hide_changes, 0, 0);
+}
+
+/*
+ * 9.452: THE HIDE IS TIMED, AND THAT IS THE WHOLE SAFETY ARGUMENT.
+ *
+ * Measured the hard way, immediately after building the one-way version:
+ * `link-hide on` removes the name the CLIENT ITSELF opens the device through, so
+ * `link-hide off` then failed with ERROR_FILE_NOT_FOUND. User mode cannot reach
+ * `\Device\YuanGuardHV` directly (no `\\.\` prefix means no IoGetDeviceObject
+ * resolution), so there is no second door: a naked removal is a one-way switch
+ * that disables its own undo.
+ *
+ * This driver does have two other channels (the CPUID leaf and the Tier 2.4
+ * shared window), but routing the undo through them means the undo path has a
+ * DIFFERENT reachability than the do path - and an undo you cannot reach on the
+ * same terms as the action is an undo you cannot prove.
+ *
+ * So the removal CARRIES ITS OWN RESTORE: a timer puts the name back after a
+ * bounded interval. Three consequences, each deliberate:
+ *
+ *   1. The window is observable. A guest or scanner looking during it finds no
+ *      name; looking after it finds the name again. That is a real, measurable
+ *      property rather than a claim about a state nobody can inspect.
+ *   2. The machine cannot be stranded. Even if the caller dies mid-operation,
+ *      the timer fires.
+ *   3. The client keeps working. It opens the device, asks for the hide, and can
+ *      re-open once the timer has run - or simply reload the driver.
+ *
+ * The default window is short on purpose. Long enough to measure (a scan takes
+ * milliseconds), short enough that nobody is locked out for long.
+ */
+#define YGHV_LINK_HIDE_MS 5000
+
+static KTIMER g_link_timer;
+static KDPC   g_link_dpc;
+static PIO_WORKITEM g_link_work = NULL;
+static volatile LONG  g_link_timer_armed = 0;
+
+extern void yghv_link_restore_on_unload(void);
+
+/*
+ * The actual restore runs HERE, at PASSIVE, from a work item.
+ *
+ * The first version called IoCreateSymbolicLink straight from the timer DPC and
+ * that is simply illegal: a DPC runs at DISPATCH, and IoCreateSymbolicLink
+ * touches the object namespace, which requires PASSIVE. The timer's only job is
+ * to notice that the window ended and hand off.
+ */
+static VOID yghv_link_work_routine(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    /*
+     * 9.453b: DO NOT FREE THE WORK ITEM HERE.
+     *
+     * The first version freed g_link_work inside this routine and nulled it. Two
+     * problems, both real for this code:
+     *
+     *  - the DPC can fire again while this routine is still running (a second
+     *    `link-hide on` before the first window closed), and IoFreeWorkItem on a
+     *    work item that is queued or running is undefined behaviour;
+     *  - a routine freeing the item it is running on is a lifetime this code
+     *    cannot prove - it would have to be certain nothing ever queues it again.
+     *
+     * So the item is allocated once and released at unload. "Never free" is a
+     * strictly safer lifetime than "free under a race", and the memory at stake is
+     * one small nonpaged block per driver lifetime.
+     */
+    yghv_link_restore_on_unload();
+}
+
+static VOID yghv_link_timer_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    InterlockedExchange(&g_link_timer_armed, 0);
+
+    /*
+     * Hand off to a work item so the namespace call happens at PASSIVE. If the
+     * allocation fails the link simply stays removed until unload - which
+     * yghv_link_restore_on_unload also covers, so the failure degrades to "hidden
+     * for the rest of this session" rather than "hidden forever".
+     */
+    /*
+     * 9.453b: QUEUE ON EVERY WINDOW, NOT ONLY THE FIRST.
+     *
+     * The first version queued only when `g_link_work == NULL`, i.e. only the
+     * FIRST window ever got a restore. A second `link-hide on` left the name
+     * removed with no timer path back - the same one-way trap the whole design
+     * exists to avoid, reintroduced by a lifetime check.
+     *
+     * The item is allocated once and re-QUEUED for each window; IoQueueWorkItem
+     * on an item that is already queued would be wrong, so the guard is on
+     * "queued", not on "allocated".
+     */
+    if (g_link_work == NULL) {
+        g_link_work = IoAllocateWorkItem(g_yghv_device);
+        if (!g_link_work) {
+            LOG_ERROR("link restore: IoAllocateWorkItem failed - name stays "
+                      "removed until unload");
+            return;
+        }
+    }
+    IoQueueWorkItem(g_link_work, yghv_link_work_routine, DelayedWorkQueue, NULL);
+}
+
+extern LONG yghv_link_hide_op(ULONG op)
+{
+    UNICODE_STRING dev_name, link_name;
+    NTSTATUS st;
+    LARGE_INTEGER due;
+
+    RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
+    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+
+    if (op == 1) {
+        st = IoDeleteSymbolicLink(&link_name);
+        if (NT_SUCCESS(st)) {
+            /*
+             * Arm the restore timer. KeInitializeTimer/KeSetTimer must not race
+             * each other, so the initialize happens once and only the due time is
+             * re-armed.
+             */
+            if (InterlockedCompareExchange(&g_link_timer_armed, 1, 0) == 0) {
+                KeInitializeTimer(&g_link_timer);
+                KeInitializeDpc(&g_link_dpc, yghv_link_timer_dpc, NULL);
+                due.QuadPart = -(LONGLONG)YGHV_LINK_HIDE_MS * 10000;
+                KeSetTimer(&g_link_timer, due, &g_link_dpc);
+            } else {
+                due.QuadPart = -(LONGLONG)YGHV_LINK_HIDE_MS * 10000;
+                KeSetTimer(&g_link_timer, due, &g_link_dpc);
+            }
+        }
+    } else if (op == 2) {
+        if (InterlockedExchange(&g_link_timer_armed, 0) != 0) {
+            KeCancelTimer(&g_link_timer);
+        }
+        st = IoCreateSymbolicLink(&link_name, &dev_name);
+    } else {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    InterlockedIncrement64(&g_link_hide_changes);
+    return st;
+}
+
+/*
+ * Is the \??\-space name resolvable right now?
+ *
+ * ObReferenceObjectByName with a NULL type reads the namespace entry. If it
+ * succeeds the link exists; we drop the reference immediately - this is a
+ * question, not a use.
+ */
+static volatile LONG g_link_probe_result = -1;
+
+extern int yghv_link_present(void)
+{
+    UNICODE_STRING link_name;
+    OBJECT_ATTRIBUTES oa;
+    NTSTATUS st;
+    HANDLE h = NULL;
+
+    /*
+     * Resolve the \??\-space name by OPENING it, not by looking at a flag.
+     *
+     * ObReferenceObjectByName needs a declaration this translation unit does not
+     * get from ntddk.h, and inventing one was the first thing tried. ZwOpenSymbolicLinkObject
+     * is declared, is exactly the question being asked ("does this name resolve"),
+     * and needs PASSIVE - which the METHOD_BUFFERED dispatcher gives us. If it ever
+     * moves to a stronger IRQL this probe must move with it rather than silently
+     * report "absent".
+     */
+    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+    InitializeObjectAttributes(&oa, &link_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+
+    st = ZwOpenSymbolicLinkObject(&h, GENERIC_READ, &oa);
+    if (NT_SUCCESS(st)) {
+        ZwClose(h);
+        InterlockedExchange(&g_link_probe_result, 1);
+        return 1;
+    }
+
+    InterlockedExchange(&g_link_probe_result, 0);
+    return 0;
+}
+
+/*
+ * 9.452: PUT THE LINK BACK. Called from DriverUnload, unconditionally.
+ *
+ * WHY THIS EXISTS, AND WHY IT IS A BUG FIX RATHER THAN A CONVENIENCE
+ *
+ * `link-hide on` removes the name that THE CLIENT ITSELF uses to reach the driver
+ * (`\\.\YuanGuardHV`). Measured immediately: after `on`, `link-hide off` failed
+ * with ERROR_FILE_NOT_FOUND - the client could not open the device in order to
+ * ask for the name back. A one-way switch that disables its own undo is not a
+ * feature; it is a trap, and I built it.
+ *
+ * Two ways out of that trap were considered:
+ *
+ *   (a) a second control channel (the CPUID leaf, or the shared window) that does
+ *       not depend on the name. Both exist in this tree, but routing an undo
+ *       through them means the undo path has a different reachability than the do
+ *       path - exactly the asymmetry that makes recovery hard to prove.
+ *   (b) PUT IT BACK ON RELOAD, ALWAYS.
+ *
+ * (b) is chosen, and the reason is the same one this file already uses for
+ * YGHV_NO_DEVICE: the claim has to be MEASURABLE without trading away the ability
+ * to keep working. `link-hide on` is a state you can observe; a driver reload is
+ * a state you always come back from. The unload path restores the name before the
+ * device goes away, so a machine can never be left with a driver whose namespace
+ * entry is missing.
+ *
+ * This also means the hidden state is honest about its scope: it lasts until
+ * unload, and unload cleans up. Nothing persists.
+ */
+extern void yghv_link_restore_on_unload(void)
+{
+    UNICODE_STRING dev_name, link_name;
+    NTSTATUS st;
+
+    RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
+    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+
+    /*
+     * If the link is already present, IoCreateSymbolicLink fails with
+     * STATUS_OBJECT_NAME_COLLISION - that is the normal case and is not an error
+     * worth logging. Only a genuine failure (a different failure status) is.
+     */
+    if (!yghv_link_present()) {
+        st = IoCreateSymbolicLink(&link_name, &dev_name);
+        if (!NT_SUCCESS(st)) {
+            LOG_ERROR("link restore on unload failed 0x%x - name stays missing "
+                      "until the next load", st);
+        } else {
+            LOG_INFO("link restore on unload: name back");
+        }
+    }
+}
+
 typedef struct {
     PEPROCESS owner_process;
     uint64_t owner_cr3;
@@ -116,46 +460,87 @@ static NTSTATUS yghv_control_complete(PIRP irp, NTSTATUS status, ULONG info) {
 }
 
 static NTSTATUS yghv_control_dispatch_default(PDEVICE_OBJECT dev, PIRP irp) {
-    (void)dev;
+    if (!yghv_ctl_acquire(dev)) {
+        return yghv_control_complete(irp, STATUS_DELETE_PENDING, 0);
+    }
+    yghv_ctl_release(dev);
     return yghv_control_complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
 static NTSTATUS yghv_control_dispatch_open(PDEVICE_OBJECT dev, PIRP irp) {
-    (void)dev;
+    if (!yghv_ctl_acquire(dev)) {
+        return yghv_control_complete(irp, STATUS_DELETE_PENDING, 0);
+    }
+    yghv_ctl_release(dev);
     return yghv_control_complete(irp, STATUS_SUCCESS, 0);
 }
 
 static NTSTATUS yghv_control_dispatch_create(PDEVICE_OBJECT dev, PIRP irp) {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    PIO_STACK_LOCATION stack;
     PEPROCESS proc = IoGetRequestorProcess(irp);
     yghv_ctl_ctx_t *ctx;
-    (void)dev;
+
+    if (!yghv_ctl_acquire(dev)) {
+        return yghv_control_complete(irp, STATUS_DELETE_PENDING, 0);
+    }
+    stack = IoGetCurrentIrpStackLocation(irp);
 
     if (!proc) {
         LOG_ERROR("control device: create has no requestor process");
+        yghv_ctl_release(dev);
         return yghv_control_complete(irp, STATUS_ACCESS_DENIED, 0);
     }
     ctx = (yghv_ctl_ctx_t *)ExAllocatePoolWithTag(
         NonPagedPool, sizeof(*ctx), YGHV_TAG);
-    if (!ctx)
+    if (!ctx) {
+        yghv_ctl_release(dev);
         return yghv_control_complete(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
     ctx->owner_process = proc;
     ctx->owner_cr3 = *(volatile uint64_t *)((uint8_t *)proc + 0x028);
     ObReferenceObject(proc);
     stack->FileObject->FsContext = ctx;
+    yghv_ctl_release(dev);
     return yghv_control_complete(irp, STATUS_SUCCESS, 0);
 }
 
 static NTSTATUS yghv_control_dispatch_cleanup(PDEVICE_OBJECT dev, PIRP irp) {
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    yghv_ctl_ctx_t *ctx = (yghv_ctl_ctx_t *)stack->FileObject->FsContext;
-    (void)dev;
+    PIO_STACK_LOCATION stack;
+    yghv_ctl_ctx_t *ctx = NULL;
+
+    /*
+     * 9.457: THIS IS THE ROUTINE THAT CRASHED, so the guard is not decoration.
+     *
+     * The fault was `call ObfDereferenceObject` with a zeroed IAT slot at
+     * yghv_pa+0x105a8 - i.e. this function running after the image was unmapped.
+     * Acquiring first means it either gets a reference (the device is alive, so
+     * the IAT is alive) or it returns STATUS_DELETE_PENDING having touched
+     * nothing. There is no third state where it proceeds into a dead image.
+     */
+    if (!yghv_ctl_acquire(dev)) {
+        return yghv_control_complete(irp, STATUS_DELETE_PENDING, 0);
+    }
+    stack = IoGetCurrentIrpStackLocation(irp);
+
+    /*
+     * Read FsContext EXACTLY once, into a local, and clear the pointer before
+     * using it. Reading it twice is the other half of the same bug class: the
+     * second read can see NULL a concurrent close wrote, and then the
+     * dereference below is on a pointer nobody owns.
+     */
+    if (stack->FileObject) {
+        ctx = (yghv_ctl_ctx_t *)stack->FileObject->FsContext;
+        stack->FileObject->FsContext = NULL;
+    }
 
     if (ctx) {
-        stack->FileObject->FsContext = NULL;
-        ObDereferenceObject(ctx->owner_process);
+        if (ctx->owner_process) {
+            ObDereferenceObject(ctx->owner_process);
+            ctx->owner_process = NULL;
+        }
         ExFreePoolWithTag(ctx, YGHV_TAG);
     }
+    yghv_ctl_release(dev);
     return yghv_control_complete(irp, STATUS_SUCCESS, 0);
 }
 
@@ -191,11 +576,20 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
     PVOID buf;
     NTSTATUS status = STATUS_SUCCESS;
     ULONG info = 0;
-    (void)dev;
+
+    /*
+     * 9.457: take a reference BEFORE touching anything, and refuse once removal
+     * has begun. Between those two, the device object cannot be deleted while
+     * this routine is inside it.
+     */
+    if (!yghv_ctl_acquire(dev)) {
+        return yghv_control_complete(irp, STATUS_DELETE_PENDING, 0);
+    }
 
     stack = IoGetCurrentIrpStackLocation(irp);
     if (!yghv_control_ioctl_authorized(irp)) {
         LOG_ERROR("control device: unauthorized caller rejected");
+        yghv_ctl_release(dev);
         return yghv_control_complete(irp, STATUS_ACCESS_DENIED, 0);
     }
     code = stack->Parameters.DeviceIoControl.IoControlCode;
@@ -721,6 +1115,86 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         status = STATUS_INVALID_PARAMETER;
         break;
     }
+    case IOCTL_YGHV_MEM_BENCH: {
+        /*
+         * 9.449 (Tier 1.5): Engine A vs Engine B on the same range.
+         *
+         * PASSIVE_LEVEL only: yghv_mem_bench allocates a page buffer and calls
+         * MmCopyVirtualMemory, neither of which is legal at DISPATCH.
+         */
+        if (in_len >= sizeof(yghv_ioctl_bench_req_t) &&
+            out_len >= YGHV_BENCH_OUT_QWORDS * sizeof(UINT64)) {
+            yghv_ioctl_bench_req_t *req = (yghv_ioctl_bench_req_t *)buf;
+            UINT64 *out = (UINT64 *)buf;
+            ULONG req_pid = req->pid;
+            ULONG req_pat = req->pat_len;
+            ULONG req_budget = req->page_budget;
+            ULONG_PTR req_start = req->range_start;
+            ULONG_PTR req_end = req->range_end;
+            UCHAR pat[64], msk[64];
+            PEPROCESS proc = NULL;
+            NTSTATUS lst;
+            yghv_bench_result_t bres;
+
+            /* Copy the pattern out of the shared buffer BEFORE writing any
+             * reply: METHOD_BUFFERED gives input and output the same memory, so
+             * a reply store would overwrite the request (the note at the top of
+             * this file's MEM_READ handler exists because this was learned once
+             * already). */
+            RtlCopyMemory(pat, req->pattern, 64);
+            RtlCopyMemory(msk, req->mask, 64);
+
+            if (req_pat == 0 || req_pat > 64) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            if (req_start >= req_end) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+
+            lst = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)req_pid, &proc);
+            if (!NT_SUCCESS(lst) || proc == NULL) {
+                status = STATUS_INVALID_CID;
+                break;
+            }
+
+            if (!yghv_mem_bench(proc, (uint64_t)req_start, (uint64_t)req_end,
+                                pat, msk, req_pat, (uint64_t)req_budget, &bres)) {
+                ObDereferenceObject(proc);
+                status = STATUS_UNSUCCESSFUL;
+                break;
+            }
+
+            ObDereferenceObject(proc);
+
+            out[0] = bres.a_cycles;
+            out[1] = bres.a_reads;
+            out[2] = bres.a_bytes;
+            out[3] = bres.a_hits;
+            out[4] = bres.b_cycles;
+            out[5] = bres.b_reads;
+            out[6] = bres.b_bytes;
+            out[7] = bres.b_hits;
+            out[8] = bres.pages_visited;
+            out[9] = bres.speedup_x100;
+            /*
+             * 9.449: the CR3 the walk actually used.
+             *
+             * The first two runs reported `pages visited = 0` alongside a 26,594x
+             * "speedup" - an artefact, because B had done no work and the timing
+             * could not tell the difference between "fast" and "idle". Exposing the
+             * CR3 lets a caller see WHY the walk found nothing: 0 means we could not
+             * read the target's DTB at all.
+             */
+            out[10] = bres.walk_cr3;
+            info = YGHV_BENCH_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
     case IOCTL_YGHV_MEM_SCAN: {
         /* Phase 4 (2026-10-11): page-table driven signature scan. */
         if (in_len >= sizeof(yghv_ioctl_scan_req_t) &&
@@ -1175,6 +1649,142 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             break;
         }
         status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+    case IOCTL_YGHV_EXITMASK: {
+        /*
+         * 9.448: exit-coverage control and measurement.
+         *
+         * The 206 handler now covers 35 exit codes. Which of them are ARMED
+         * decides which can ever fire, and until this IOCTL there was no way to
+         * change that set or to read back what fired. See the definition in
+         * control_ioctl.h for the wire layout.
+         */
+        extern void  yghv_s206_set_extra_intercepts(UINT32 m1, UINT32 m2);
+        extern void  yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2);
+        extern LONG  yghv_s206_apply_extra_intercepts(void);
+        extern LONG  yghv_s206_exit_codes_observed(void);
+        extern LONG64 yghv_s206_exits_count(void);
+        extern UINT32 yghv_s206_preset_quiet_m1(void);
+        extern UINT32 yghv_s206_preset_quiet_m2(void);
+        extern UINT32 yghv_s206_preset_full_m1(void);
+        extern UINT32 yghv_s206_preset_full_m2(void);
+        extern UINT32 yghv_s206_preset_events_m1(void);
+        extern UINT32 yghv_s206_preset_events_m2(void);
+        extern UINT32 yghv_s206_preset_host_m1(void);
+        extern UINT32 yghv_s206_preset_host_m2(void);
+
+        ULONG op = 0;
+        ULONG m1 = 0, m2 = 0;
+        LONG applied = -1;   /* -1 = no set/clear happened this call */
+
+        if (in_len >= 16) {
+            UINT64 *in = (UINT64 *)buf;
+            op = (ULONG)in[0];
+            m1 = (ULONG)in[1];
+            m2 = (ULONG)in[2];
+        }
+
+        switch (op) {
+        case 1:   /* set explicit mask */
+            yghv_s206_set_extra_intercepts(m1, m2);
+            break;
+        case 2:   /* clear back to the default set */
+            yghv_s206_set_extra_intercepts(0, 0);
+            break;
+        case 3:   /* quiet preset: HLT + PAUSE */
+            yghv_s206_set_extra_intercepts(yghv_s206_preset_quiet_m1(),
+                                           yghv_s206_preset_quiet_m2());
+            break;
+        case 4:   /* full preset: every bit a GUEST can execute */
+            yghv_s206_set_extra_intercepts(yghv_s206_preset_full_m1(),
+                                           yghv_s206_preset_full_m2());
+            break;
+        case 5:   /* events preset: hardware event re-delivery. EXPERIMENTAL. */
+            yghv_s206_set_extra_intercepts(yghv_s206_preset_events_m1(),
+                                           yghv_s206_preset_events_m2());
+            break;
+        case 6:   /* host-insn preset: traps our own VMSAVE/STGI. Self-inflicted. */
+            yghv_s206_set_extra_intercepts(yghv_s206_preset_host_m1(),
+                                           yghv_s206_preset_host_m2());
+            break;
+        case 0:
+        default:
+            break;   /* read back only */
+        }
+
+        if (op >= 1 && op <= 6) {
+            applied = yghv_s206_apply_extra_intercepts();
+        }
+
+        if (out_len >= YGHV_EXITMASK_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            UINT32 rm1 = 0, rm2 = 0;
+            yghv_s206_get_extra_intercepts(&rm1, &rm2);
+            out[0] = (UINT64)rm1;
+            out[1] = (UINT64)rm2;
+            out[2] = (UINT64)(INT64)yghv_s206_exit_codes_observed();
+            out[3] = (UINT64)yghv_s206_exits_count();
+            /*
+             * 9.448b: HOW MANY LIVE VMCBs THE CHANGE REACHED.
+             *
+             * -1 means this call was a read-back and changed nothing. 0 means a
+             * change was requested but no core is virtualized, so it is only in
+             * the statics for the next prepare. A positive number is the count of
+             * VMCB control areas rewritten. Reporting it is the difference between
+             * "the mask took effect" and "the mask was accepted" - the first
+             * version of this command reported the latter and called it the former.
+             */
+            out[4] = (UINT64)(INT64)applied;
+
+            /*
+             * 9.464: THE VMMCALL COUNT, BECAUSE IT IS THE ONLY DIRECT PROOF THAT
+             * THE GUEST STUB IS RUNNING AT ALL.
+             *
+             * Chasing the hlt change I had no way to tell "the stub is parked and
+             * the exits come from somewhere else" apart from "the stub is still
+             * spinning". Both produce a large `total exits` and neither shows up
+             * in `distinct exit codes observed`, which reported 2 either way
+             * (CPUID and VMMCALL are both armed by default, so the count of
+             * DISTINCT codes is 2 no matter which of them dominates).
+             *
+             * vmmcalls counts only the stub's own instruction. If this number does
+             * not grow, the stub is not executing and every hypothesis about hlt
+             * or pause inside it is irrelevant.
+             */
+            {
+                extern LONG64 yghv_s206_vmmcalls_count(VOID);
+                out[5] = (UINT64)yghv_s206_vmmcalls_count();
+            }
+
+            /*
+             * 9.464: the live guest state of one core, because "hlt does nothing"
+             * has three causes and they need different fixes. See
+             * yghv_s206_guest_state in svm_simplevm206.cpp for what each field
+             * rules out.
+             */
+            {
+                extern LONG yghv_s206_guest_state(UINT64 *out);
+                UINT64 gs[5] = { 0, 0, 0, 0, 0 };
+
+                if (yghv_s206_guest_state(gs) && out_len >= 11 * sizeof(UINT64)) {
+                    out[6] = gs[0];   /* Rflags */
+                    out[7] = gs[1];   /* VIntr */
+                    out[8] = gs[2];   /* InterruptShadow */
+                    out[9] = gs[3];   /* EventInj */
+                    out[10] = gs[4];  /* core index */
+                    info = 11 * sizeof(UINT64);
+                } else {
+                    info = 6 * sizeof(UINT64);
+                }
+            }
+            status = STATUS_SUCCESS;
+        } else {
+            /* The set/clear half-succeeded; the read-back did not fit. Reporting
+             * STATUS_BUFFER_TOO_SMALL keeps a caller from believing it read a
+             * mask it never received. */
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
         break;
     }
     case IOCTL_YGHV_GUARD: {
@@ -1772,6 +2382,465 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         status = STATUS_INVALID_PARAMETER;
         break;
     }
+    case IOCTL_YGHV_LINK_HIDE: {
+        /*
+         * 9.452 (Tier 7.1): take the \\.\ name off the enumeration surface.
+         *
+         * WHAT THIS DOES NOT DO: it does not hide the DEVICE. The device object
+         * stays in the driver's device list under \Device\YuanGuardHV, and
+         * IoCreateDevice already linked it there at load. Removing the symbolic
+         * link only removes the name a `\\.\`-style enumeration resolves through.
+         * Saying otherwise would be the exact overclaim Tier 7.1 keeps warning
+         * about.
+         *
+         * The link state is READ BACK from the objects, not remembered in a
+         * variable: a cached flag would say "hidden" while the link was still
+         * resolvable (a failure path that returns success), which is the class of
+         * bug 9.364 went after.
+         */
+        extern PDEVICE_OBJECT g_yghv_device;
+        extern LONG64 yghv_link_hide_changes(void);
+        extern LONG yghv_link_hide_op(ULONG op);
+        ULONG op = 0;
+        LONG rc = 0;
+
+        if (in_len >= sizeof(ULONG)) {
+            op = *(ULONG *)buf;
+        }
+
+        if (op >= 1) {
+            rc = yghv_link_hide_op(op);
+        }
+
+        if (out_len >= YGHV_LINKHIDE_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+
+            /*
+             * Link presence is read from the OBJECT NAMESPACE, not from a cached
+             * flag: ObReferenceObjectByName succeeds on the \??\: name only while
+             * the link exists. A flag would report what we ASKED for; this reports
+             * what IS, which is the difference between a state and a wish.
+             */
+            out[0] = (UINT64)(yghv_link_present() ? 1 : 0);
+            out[1] = (UINT64)(g_yghv_device ? 1 : 0);
+            out[2] = (UINT64)(INT64)rc;
+            out[3] = (UINT64)yghv_link_hide_changes();
+            info = YGHV_LINKHIDE_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+    case IOCTL_YGHV_SHARE: {
+        /*
+         * 9.451 (Tier 2.4): the zero-copy shared window.
+         *
+         * See mem_share.c. Two things a reader should know before using it:
+         *  - the page is DELIBERATELY guest-visible (that is its purpose, and it
+         *    is the one stated conflict with Tier 7.1);
+         *  - the exchange is a seqlock, so a read that raced a write is reported
+         *    as 0 and should be retried, not treated as "no message".
+         */
+        ULONG op = 0;
+        ULONG a = 0, b = 0;
+
+        if (in_len >= 32) {
+            UINT64 *in = (UINT64 *)buf;
+            op = (ULONG)in[0];
+            a = (ULONG)in[1];
+            b = (ULONG)in[2];
+        }
+
+        switch (op) {
+        case 0:   /* init */
+            yghv_share_init();
+            break;
+        case 2: { /* host publishes one message */
+            UINT64 args[4];
+            uint8_t seq = 0;
+
+            args[0] = (UINT64)a;
+            args[1] = (UINT64)b;
+            args[2] = 0;
+            args[3] = 0;
+            yghv_share_host_write(a, args, 3, NULL, 0, &seq);
+            break;
+        }
+        case 1:   /* consume one guest message */
+        case 3:   /* reset */
+        default:
+            break;
+        }
+
+        if (out_len >= YGHV_SHARE_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            yghv_share_stats_t ss;
+
+            if (op == 3) {
+                yghv_share_stats_reset();
+            }
+
+            yghv_share_stats_get(&ss);
+
+            if (op == 1 && ss.up) {
+                /*
+                 * The read result goes in [0], OVERWRITING the "up" field: the
+                 * caller asked for a consume, so "did I get one" is the answer it
+                 * needs first. `ss.up` is still visible in the stats path.
+                 */
+                uint8_t exp = (uint8_t)ss.last_seq;
+                uint32_t kind = 0;
+                UINT64 rargs[4] = { 0, 0, 0, 0 };
+                uint32_t plen = 0;
+                int got = yghv_share_host_read(&exp, &kind, rargs, 4, NULL, 0, &plen);
+
+                out[0] = (UINT64)(got ? 1 : 0);
+                out[1] = (UINT64)kind;
+                out[2] = rargs[0];
+                out[3] = rargs[1];
+                out[4] = (UINT64)exp;
+                out[5] = (UINT64)plen;
+                out[6] = ss.pa;
+                out[7] = ss.page_size;
+                out[8] = ss.payload_max;
+            } else {
+                out[0] = ss.up;
+                out[1] = ss.pa;
+                out[2] = ss.host_writes;
+                out[3] = ss.host_reads;
+                out[4] = ss.seq_mismatch;
+                out[5] = ss.guest_writes_seen;
+                out[6] = ss.last_seq;
+                out[7] = ss.page_size;
+                out[8] = ss.payload_max;
+            }
+            info = YGHV_SHARE_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+    case IOCTL_YGHV_SECTION_HIDE: {
+        /*
+         * 9.456 (Tier 7.1): hide ONE named data section of our own image.
+         *
+         * The refusal for executable sections is not a limitation, it is the
+         * point: a present=0 code page stops our own instruction fetch and this
+         * tree has no ALLOW loop to serve it (9.450b). Refusing by NAME keeps that
+         * from becoming "the index was off by one and we hid .text".
+         */
+        extern PVOID yghv_pa_driver_start(void);
+        extern uint32_t yghv_pa_driver_size(void);
+        extern int yghv_guard_add_va(const void *va, uint32_t len, const char *tag, int hide);
+
+        ULONG idx = 0;
+        UINT64 *out = (UINT64 *)buf;
+
+        if (in_len >= 16) {
+            UINT64 *in = (UINT64 *)buf;
+            idx = (ULONG)in[0];
+        }
+
+        out[3] = (UINT64)idx;
+
+        {
+            yghv_section_info_t si[YGHV_SECTIONS_MAX];
+            uint32_t nsec = 0, pflags = 0, i;
+            uint8_t *base = (uint8_t *)yghv_pa_driver_start();
+            uint32_t size = yghv_pa_driver_size();
+            int parsed = 0, hidden = 0, lastRc = 0;
+
+            /*
+             * 9.456: FILL FIRST, ZERO ONLY ON FAILURE.
+             *
+             * The first version called RtlZeroMemory(&si) AFTER a successful
+             * report, wiping the very data it had just filled; the size loop then
+             * saw zeroed sections and hid 0 pages while returning success.
+             */
+            if (base && size) {
+                if (!yghv_sections_report(base, size, si, YGHV_SECTIONS_MAX,
+                                          &nsec, &pflags)) {
+                    RtlZeroMemory(&si, sizeof(si));
+                    nsec = 0;
+                } else {
+                    parsed = 1;
+                }
+            }
+
+            if (!parsed) {
+                out[0] = 0; out[1] = 0; out[2] = 0x21;
+                info = YGHV_SECTION_HIDE_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            if (idx >= nsec) {
+                out[0] = 0; out[1] = 0; out[2] = 0x22;
+                info = YGHV_SECTION_HIDE_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            if (si[idx].executable) {
+                out[0] = 0; out[1] = 0; out[2] = 0x23;
+                info = YGHV_SECTION_HIDE_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            /*
+             * 9.458: REFUSE THE SECTION THAT HOLDS OUR OWN IMPORT ADDRESS TABLE.
+             *
+             * This refusal is the fix for a bugcheck that came from a CORRECT
+             * instruction: hiding .rdata hid the IAT (it sits at RVA 0x28000, the
+             * first page of .rdata), so the very next `call [IAT slot]` read 0 and
+             * jumped to address 0 - 0x3B C0000005 with rip = 0 at
+             * `call IoAcquireRemoveLockEx`.
+             *
+             * A page we CALL THROUGH cannot be hidden for the same reason a code
+             * page cannot: once it is gone, the instruction following it has no
+             * way to reach anything. The distinction the section report now draws
+             * (executable vs has_iat) is exactly "cannot execute it" vs "cannot
+             * call through it", and both are refusals.
+             */
+            if (si[idx].has_iat) {
+                out[0] = 0; out[1] = 0; out[2] = 0x28;
+                info = YGHV_SECTION_HIDE_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            /*
+             * Page by page, inside the section's OWN size - not the page-rounded
+             * one. Hiding a page past VirtualSize would take a frame that belongs
+             * to whatever the loader put after this section.
+             */
+            for (i = 0; i < si[idx].size; i += 0x1000) {
+                uint32_t left = si[idx].size - i;
+                uint32_t chunk = (left < 0x1000) ? left : 0x1000;
+
+                /*
+                 * yghv_guard_add_va records the object bytes AND arms the hide in
+                 * one step, which is what makes this measurable afterwards: the
+                 * guard list shows tag = the section name and hidden = 1, and
+                 * `npt-view` can confirm guest=0 / host=1 on the same PA.
+                 */
+                lastRc = yghv_guard_add_va(base + si[idx].va + i, chunk,
+                                           si[idx].name, 1);
+                if (lastRc < 0) {
+                    break;
+                }
+                hidden += 1;
+            }
+
+            /*
+             * 9.456: report WHY the count is what it is.
+             *
+             * "hid 0 page(s)" with ok=1 was reachable from three causes and the
+             * first version reported them identically: the section size was zero,
+             * the base pointer was null, or guard_add_va refused. A count without
+             * its reason costs another rebuild+load cycle to interpret.
+             */
+            out[0] = 1;
+            out[1] = (UINT64)hidden;
+            out[2] = (UINT64)(lastRc < 0 ? (UINT64)(-lastRc == 1 ? 0x26 : 0x27)
+                                       : (si[idx].size ? 0 : 0x25));
+            info = YGHV_SECTION_HIDE_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case IOCTL_YGHV_SECTIONS: {
+        /*
+         * 9.455 (Tier 7.1): the driver's own PE sections, read-only.
+         *
+         * Answers only "what sections do I have and which are executable". No NPT
+         * writes, no allocation, no locks - so calling it cannot damage the state
+         * it describes. The hide that consumes this answer comes later; this is
+         * the observation that has to be right first (9.450's discipline).
+         */
+        extern PVOID yghv_pa_driver_start(void);
+        extern uint32_t yghv_pa_driver_size(void);
+
+        uint8_t *base = (uint8_t *)yghv_pa_driver_start();
+        uint32_t size = yghv_pa_driver_size();
+        yghv_section_info_t si[YGHV_SECTIONS_MAX];
+        uint32_t nsec = 0, pflags = 0, i;
+        int parsed = 0;
+
+        if (base && size) {
+            parsed = yghv_sections_report(base, size, si, YGHV_SECTIONS_MAX,
+                                          &nsec, &pflags);
+        }
+
+        /*
+         * Header goes out even when nothing parsed or the buffer is too small for
+         * every entry: the caller learns `parsed` and `count` and can size its
+         * next request. A truncated reply that says it is truncated beats silence.
+         */
+        if (out_len < YGHV_SECTIONS_HDR_QWORDS * sizeof(UINT64)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        {
+            UINT64 *out = (UINT64 *)buf;
+
+            out[0] = (UINT64)(parsed ? 1 : 0);
+            out[1] = (UINT64)pflags;
+            out[2] = (UINT64)nsec;
+            out[3] = (UINT64)size;
+            out[4] = 0;
+
+            if (parsed) {
+                for (i = 0; i < nsec; i++) {
+                    UINT64 *e = &out[YGHV_SECTIONS_HDR_QWORDS +
+                                     i * YGHV_SECTIONS_PER_ENTRY];
+                    const char *nm = si[i].name;
+
+                    if (YGHV_SECTIONS_HDR_QWORDS + (i + 1) * YGHV_SECTIONS_PER_ENTRY >
+                        out_len / sizeof(UINT64)) {
+                        break;
+                    }
+
+                    e[0] = ((UINT64)(uint8_t)nm[0]) |
+                           ((UINT64)(uint8_t)nm[1] << 8) |
+                           ((UINT64)(uint8_t)nm[2] << 16) |
+                           ((UINT64)(uint8_t)nm[3] << 24) |
+                           ((UINT64)(uint8_t)nm[4] << 32) |
+                           ((UINT64)(uint8_t)nm[5] << 40) |
+                           ((UINT64)(uint8_t)nm[6] << 48) |
+                           ((UINT64)(uint8_t)nm[7] << 56);
+                    e[1] = ((UINT64)(uint8_t)nm[8]) |
+                           ((UINT64)(uint8_t)nm[9] << 8) |
+                           ((UINT64)(uint8_t)nm[10] << 16) |
+                           ((UINT64)(uint8_t)nm[11] << 24);
+                    e[2] = (UINT64)si[i].va;
+                    e[3] = (UINT64)si[i].size;
+                    e[4] = (UINT64)si[i].executable;
+                    e[5] = (UINT64)si[i].writable;
+                    e[6] = (UINT64)si[i].has_iat;
+                }
+            }
+
+            info = (ULONG)(YGHV_SECTIONS_HDR_QWORDS * sizeof(UINT64) +
+                           (SIZE_T)nsec * YGHV_SECTIONS_PER_ENTRY * sizeof(UINT64));
+            if (info > out_len) {
+                info = out_len;
+            }
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case IOCTL_YGHV_NPT_VIEW: {
+        /*
+         * 9.450 (Tier 7.1): what would a GUEST see at this physical page.
+         *
+         * The NPT is an identity map, so PA == GPA and one lookup answers it. Read
+         * only: this never writes an entry, which is why it is safe to call on a
+         * page that is mid-hide.
+         */
+        if (in_len >= sizeof(ULONG_PTR) &&
+            out_len >= YGHV_NPT_VIEW_OUT_QWORDS * sizeof(UINT64)) {
+            UINT64 *out = (UINT64 *)buf;
+            UINT64 pa = (UINT64)(*(ULONG_PTR *)buf);
+            UINT64 entry = 0;
+            int st;
+
+            extern npt_mgr_t g_npt;
+            extern int npt_get_entry(npt_mgr_t *m, uint64_t g, uint64_t *out);
+
+            st = npt_get_entry(&g_npt, pa, &entry);
+
+            if (st != STATUS_SUCCESS) {
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
+                out[3] = 0;
+                out[4] = 0;
+                out[5] = 0x11;   /* not identity mapped (no entry reachable) */
+                info = YGHV_NPT_VIEW_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            /*
+             * NPT entry bit layout (AMD NPT, same low 12 bits as a long-mode
+             * PTE): bit0 present, bit1 write, bit2 user, bit63 NX. The NPT uses
+             * "read" as the present bit itself - an entry with present=0 is
+             * simply not readable, which is how exclusion works here
+             * (npt_set_page_perm(g, 0) is what npt_exclude_pa calls).
+             */
+            {
+                UINT64 present = entry & 1ULL;
+                UINT64 writable = (entry >> 1) & 1ULL;
+                UINT64 nx = (entry >> 63) & 1ULL;
+                UINT64 frame = entry & 0x000FFFFFFFFFF000ULL;
+                UINT64 ps = (entry >> 7) & 1ULL;    /* large page */
+
+                out[0] = present;
+                out[1] = (present ? 1ULL : 0ULL) | (writable ? 2ULL : 0ULL) |
+                         ((present && !nx) ? 4ULL : 0ULL);
+                out[2] = frame;
+                out[3] = ps;
+
+                /*
+                 * 9.459: A PAGE CAN BE HIDDEN WITH present STILL SET, AND MY
+                 * VERDICT MISSED IT.
+                 *
+                 * Measured on the first successful section hide: `.pdata` was
+                 * hidden (sys-guard why reported hidden=1 hide_mode=1), yet
+                 * npt-view called it "VISIBLE to the guest" because it only
+                 * recognised present=0 as hiding. hide_mode 1 is YGHV_HIDE_DECOY,
+                 * which keeps the entry PRESENT and points it at a zeroed frame -
+                 * so the guest's map stays continuous and every read returns zeros
+                 * instead of our data.
+                 *
+                 * The second measurement is what named it: for an identity-mapped
+                 * page, out[2] (frame) must equal the pa that was asked for. It did
+                 * not (0x421036000 resolved to 0x42A3C0000), and that mismatch IS
+                 * the decoy. So the honest guest test is not "is it present" but
+                 * "does it still resolve to the frame it is supposed to":
+                 *
+                 *   present=0                      -> hidden by UNMAP
+                 *   present=1 and frame != pa      -> hidden by DECOY
+                 *   present=1 and frame == the 2MB base of pa -> large page, not yet split
+                 *   present=1 and frame == pa      -> genuinely visible
+                 */
+                out[6] = ((present && !ps && frame != (pa & ~(UINT64)0xFFF)) ? 1ULL : 0ULL);
+
+                /*
+                 * 9.450: HOST VISIBILITY IS NOT THE NPT ENTRY - and getting this
+                 * wrong produced a false "LOCKED OUT" on the first run.
+                 *
+                 * The NPT is the GUEST's translation. Our own accesses go
+                 * through the HOST page tables (our CR3), which the NPT never
+                 * touches. So a hidden page is guest-present=0 while remaining
+                 * perfectly readable BY US through the RIP-whitelist ALLOW loop
+                 * - and the first version reported host=0 for those pages,
+                 * i.e. it declared a healthy hide to be the 9.343 lockout.
+                 *
+                 * The honest test is whether the frame can still be read from
+                 * here: try it and say what happened. Reads at DISPATCH are
+                 * fine through yghv_pa_read (MmCopyMemory).
+                 */
+                {
+                    uint8_t probe = 0;
+                    extern int yghv_pa_read(uint64_t pa, void *dst, SIZE_T len);
+
+                    out[4] = (UINT64)yghv_pa_read(frame ? frame : pa, &probe, 1);
+                }
+                out[5] = 0;
+            }
+            info = YGHV_NPT_VIEW_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_BUFFER_TOO_SMALL;
+        break;
+    }
     case IOCTL_YGHV_NPT_REMAP: {
         /* Tier 4 prerequisite: rewrite one NPT entry to a different frame.
          *
@@ -2087,6 +3156,15 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         info = 0;
         yghv_ioctl_log("out", code);   /* only errors are logged (REV-018) */
     }
+    /*
+     * 9.457: release BEFORE completing the IRP.
+     *
+     * Order matters and only one way is correct: if the reference were dropped
+     * after IoCompleteRequest, the unload path could clear the remove lock and
+     * delete the device while this routine still had code to run - which is the
+     * exact shape of the crash this fixes.
+     */
+    yghv_ctl_release(dev);
     return yghv_control_complete(irp, status, info);
 }
 
@@ -2122,6 +3200,13 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
     LOG_INFO("control device: NOT CREATED (YGHV_NO_DEVICE build) - channel only");
     return STATUS_SUCCESS;
 #else
+    /*
+     * 9.457: initialise the remove lock ONCE, before any handler can be reached.
+     * The dispatch routines are assigned a few lines below, so this cannot race
+     * a first request.
+     */
+    IoInitializeRemoveLock(&g_yghv_remove_lock, YGHV_TAG, 0, 0);
+
     RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
     RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
 
@@ -2137,6 +3222,45 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
         IoDeleteDevice(dev);
         return status;
     }
+
+    /*
+     * 9.452 (Tier 7.1): OPTIONAL SYMBOL-LINK REMOVAL.
+     *
+     * Tier 7.1 lists "\\.\YuanGuardHV is a plain-text symbolic link" as an
+     * unhidden exposure, and 9.450 measured it: opening `\\.\YuanGuardHV` from
+     * user mode succeeds while the driver is loaded.
+     *
+     * THE LINK IS CREATED FIRST AND REMOVED AFTER, DELIBERATELY. Creating the
+     * link and immediately deleting it achieves exactly what creating nothing
+     * achieves - except that this way the DoS-name path has existed, so the code
+     * that would fail if it could not create it is exercised, and a failure to
+     * delete is a visible log line rather than a silent "we never created it".
+     * A feature that only ever runs its happy path is a feature whose failure
+     * behaviour is unknown.
+     *
+     * WHAT REMAINS REACHABLE, SAID PLAINLY: the DEVICE still exists at
+     * `\Device\YuanGuardHV`, and IoCreateDevice has already put it in the
+     * driver's device list - nothing here hides that. What the removal buys is
+     * narrower and honest: a `\\.\`-style enumeration (which is how both user
+     * mode and most scanners look) no longer finds the name.
+     *
+     * Gated, because the 67-command client and the regression suite go through
+     * the DoS name - removing it by default would trade a working control plane
+     * for a claim. The same sentence the YGHV_NO_DEVICE block already uses.
+     */
+#if defined(YGHV_HIDE_LINK)
+    {
+        NTSTATUS del = IoDeleteSymbolicLink(&link_name);
+
+        if (NT_SUCCESS(del)) {
+            LOG_INFO("control device: symbol link REMOVED (YGHV_HIDE_LINK) - "
+                     "device still at \\Device\\YuanGuardHV");
+        } else {
+            LOG_ERROR("control device: IoDeleteSymbolicLink failed 0x%x - link REMAINS",
+                      del);
+        }
+    }
+#endif
 
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         driver->MajorFunction[i] = yghv_control_dispatch_default;
@@ -2157,6 +3281,40 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
 void yghv_control_device_cleanup(PDRIVER_OBJECT driver) {
     UNICODE_STRING link_name;
     (void)driver;
+
+    /*
+     * 9.453b: CANCEL THE WINDOW TIMER BEFORE THE DEVICE GOES AWAY.
+     *
+     * The restore work item takes a device object, and a queued item holding a
+     * pointer to a device that is about to be deleted is a use-after-free that
+     * shows up as a bugcheck in an unrelated driver. Cancel first, then free the
+     * item, then delete the device - in that order.
+     */
+    if (InterlockedExchange(&g_link_timer_armed, 0) != 0) {
+        KeCancelTimer(&g_link_timer);
+    }
+    if (g_link_work) {
+        IoFreeWorkItem(g_link_work);
+        g_link_work = NULL;
+    }
+
+    /*
+     * 9.457: WAIT FOR EVERY IN-FLIGHT REQUEST BEFORE DELETING THE DEVICE.
+     *
+     * IoReleaseRemoveLockAndWait sets the "removal" state and waits until every
+     * acquired reference has been released. After it returns, no dispatch routine
+     * is running and none can start, so the deletion below cannot strand one.
+     *
+     * This is the ordering that was missing. IoDeleteDevice alone takes the
+     * device away while IRP_MJ_CLEANUP is still queued behind a user handle; the
+     * driver finishes unloading, the IAT is cleared, and the queued cleanup runs
+     * against an unmapped image - which is the 0x3B C0000005 with rip = 0 that
+     * this round exists to fix.
+     *
+     * It is called exactly once per driver lifetime and must not be called twice:
+     * the second call would wait on a lock nothing can ever release.
+     */
+    IoReleaseRemoveLockAndWait(&g_yghv_remove_lock, NULL);
 
     RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
     IoDeleteSymbolicLink(&link_name);

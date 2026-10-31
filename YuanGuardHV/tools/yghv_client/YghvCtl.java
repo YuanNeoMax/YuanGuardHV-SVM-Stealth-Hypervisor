@@ -78,6 +78,28 @@ public class YghvCtl {
     /* Tier 7.4/7.5/7.6: exit timing, escape attempts, attack surface. */
     private static final int FN_SENTRY = 0x828;
     private static final int FN_AUTH   = 0x829;
+    /* 9.448: exit-coverage control and measurement. The 206 handler covers 35
+     * exit codes; which of them are armed decides which can fire, so this is
+     * the only way to turn "35 codes implemented" into a measurement. */
+    private static final int FN_EXITMASK = 0x82A;
+    /* 9.449 (Tier 1.5): Engine A vs Engine B on the same range. The plan claimed
+     * B is faster on large ranges; this is the command that times it instead of
+     * asserting it. */
+    private static final int FN_MEM_BENCH = 0x82B;
+    /* 9.450 (Tier 7.1): what a guest sees at one physical page. The claim "no
+     * guest scan finds our pages" was unreadable until this existed - a page can
+     * look hidden in every counter while its NPT entry still says present. */
+    private static final int FN_NPT_VIEW = 0x82C;
+    /* 9.451 (Tier 2.4): the zero-copy shared window. The NPT is an identity map,
+     * so a frame we allocate is the same frame a guest reaches by its PA.
+     */
+    private static final int FN_SHARE = 0x82D;
+    /* 9.452 (Tier 7.1): remove the DosDevices name from enumeration. */
+    private static final int FN_LINK_HIDE = 0x82E;
+    /* 9.455 (Tier 7.1): own PE sections, read-only. Decides which pages may be hidden. */
+    private static final int FN_SECTIONS = 0x82F;
+    /* 9.456 (Tier 7.1): hide ONE data section, by index from FN_SECTIONS. */
+    private static final int FN_SECTION_HIDE = 0x830;
 
     private static native long openHandle();
     private static native void closeHandle(long handle);

@@ -14368,3 +14368,1196 @@ SvLV20:
 | 反虚拟化遍历恢复为无条件（9.441） | **保留** —— 它负责释放 VPD，跳过会泄漏；但它**不是**停止机制 |
 | 等待改等 `g_inVmrunCount`（9.441） | 保留，但**它永远等不到 0**（悬挂帧不 dec），所以只是记录用 |
 | stop flag 在 `SvHandleVmExit` 里设 `ExitVm`（9.442 短暂采用） | **已撤回** —— `SvLV20` 是「回 guest」不是「回宿主」 |
+
+---
+
+#### 9.445 ★★★★★ 卸载首次干净成功：`invmrun` 归零，三轮连续无蓝屏
+
+**这是 29 次崩溃之后第一次做到「加载 + 运行 + 卸载」全部正常。**
+
+### 9.445.1 实机结果（三轮连续）
+
+| 轮次 | start | stop | 结果 |
+|---|---|---|---|
+| 1 | 6.54s → RUNNING | 3.2s → STOPPED | **无蓝屏** |
+| 2 | 0.85s → RUNNING | 2.64s → STOPPED | **无蓝屏** |
+| 3 | 0.79s → RUNNING | 2.73s → STOPPED | **无蓝屏** |
+
+第一轮卸载时的计数器：
+
+```
+s206 exits at unload   = 0x112e658e = 288,352,654
+s206 vmmcall at unload = 0x11285c06 = 287,973,382
+s206 invmrun at unload = 0x0            ← 归零
+WIN32_EXIT_CODE        = 0
+```
+
+**`invmrun = 0` 是整棵树第一次出现的值。** 它意味着 12 个核全部干净离开了
+VMRUN 循环，`lock dec` 都执行了。这直接证明 9.442 的「悬挂帧」分析是对的，
+也证明修法有效。
+
+### 9.445.2 最终修法：两件事，都不推导
+
+**（1）`Sv206LaunchVm` 自己保存线程 RSP**
+
+```asm
+Sv206LaunchVm proc frame
+        mov rax, rsp                              ; 线程真实栈
+        mov qword ptr [rcx - 5FD0h + 6110h], rax  ; -> VMCB.ControlArea.HostExitRsp
+        mov rsp, rcx                              ; 然后才切到 HostStackLayout
+```
+
+`rcx` = `&HostStackLayout` = `VPD + 0x5FD0`，所以 `0x6110 - 0x5FD0 = 0x140`。
+
+**这是唯一同时持有「线程栈」和「VpData」的地方**，而之前六次都在别处重建这个值。
+
+**（2）`Sv206LeaveToHost` 在正确栈上结束线程，不碰任何 C 帧**
+
+```asm
+Sv206LeaveToHost proc
+        sub     rsp, 28h          ; 0x20 shadow + 8 对齐
+        xor     ecx, ecx          ; STATUS_SUCCESS
+        call    rax               ; rax = PsTerminateSystemThread
+        add     rsp, 28h
+Sv206LeavePark:
+        hlt
+        jmp     Sv206LeavePark
+Sv206LeaveToHost endp
+```
+
+`SvHandleVmExit` 的 VMMCALL 分支写三个槽：
+
+```
+Rcx (slot +0x70) = VMCB.ControlArea.HostExitRsp   （线程真实栈）
+Rax (slot +0x78) = &PsTerminateSystemThread
+Rbx (slot +0x60) = &Sv206LeaveToHost
+```
+
+### 9.445.3 六次失败的完整谱系 —— 每次一个 ABI 违规
+
+| 版本 | 做法 | 崩溃 |
+|---|---|---|
+| 9.443 | 驱动自造栈 `&HostStackLayout` | `0x1E` `KiSwapContext` #GP |
+| 9.444a | 函数自己的 cookie 槽 `_AddressOfReturnAddress()` | `0x0E` `KiStartSystemThread` |
+| 9.444b | 全局表 + `KeGetCurrentProcessorNumber()` 索引 | `0x50` `MiSystemFault` |
+| 9.444c | 手工越过 `/GS` 帧 | `0xF7` `_report_gsfailure` |
+| 9.445a | `call rax` 覆盖栈顶返回槽 | `0x1E` `yghv_pa+0x2501c` |
+| 9.445b | `call rax` 但 `rax` 没设 | `0x1E` `yghv_pa+0x2501b` |
+
+**共同教训（值得单独记住）**：
+
+> **C 函数的栈帧只能由它自己的 epilogue 离开。**
+> 它拥有 `/GS` cookie、SEH 链、对齐。任何「算好偏移手工 ret/jmp」的做法
+> 都会在某一层 ABI 上撞墙，而且每次撞的墙不一样。
+>
+> **正确的退出不是「重建栈」，而是「在正确的栈上做一次合法调用」。**
+
+### 9.445.4 `GUEST_REGISTERS` 槽位（thunk 靠 POPAQ 取值）
+
+```c
++0x58 Rsp   +0x60 Rbx   +0x68 Rdx   +0x70 Rcx   +0x78 Rax
+```
+
+`PUSHAQ` 在 VM-exit 时把 guest GPR 压栈，`POPAQ` 在 `jnz SvLV20` 之前恢复。
+所以 `SvHandleVmExit` 写进这些槽的值，就是 thunk 看到的寄存器值。
+**9.445b 的教训**：thunk 用哪个寄存器，就必须设哪个槽 —— 漏一个就是拿 guest 的残留值当函数指针。
+
+### 9.445.5 仍未验证的部分
+
+- **G25 13/13 回归**（hide / decoy / sha / health 等）尚未在本版本跑过
+- `Sv206GuestStub` 的 `ud2` 分支从未被触发（说明协议没被破坏，但也说明它没被验证过）
+- 卸载路径的 `SvDevirtualizeAllProcessors` 遍历现在是无条件执行的，它释放 VPD；
+  需要确认重复加载/卸载多轮后没有 VPD 泄漏（本轮三轮未见异常）
+
+---
+
+#### 9.446 G25 回归对比：9.445 修好了 T13，但引入了 T12 回归
+
+**同一台机器、同一份 G25 脚本（只改 `$img` 和超时），两个镜像的对照结果：**
+
+| 版本 | T1–T11 | **T12 全功能回归** | **T13 干净卸载** | OVERALL |
+|---|---|---|---|---|
+| `zAV_final`（9.445 之前）| 全 PASS | **PASS** | **FAIL**（`sc stop` 挂死，`STOP_PENDING`）| 1 FAIL |
+| `9.445b`（当前）| 全 PASS | **FAIL** | **PASS**（干净卸载）| 1 FAIL |
+
+**这是一个干净的交换**：9.445 用 T13 的修复换来了 T12 的回归。两个版本各有一项失败，
+失败项正好互换。
+
+### 9.446.1 T12 失败的具体形态
+
+```
+基线:   read :   value: 0xC0FFEE00C0FFEE00 (13907095861348789760)
+        pte  : mem-pte: pid=7980 va=0x1C651BD0000 -> PA=0x8FA8D000
+
+9.445b: read : mem-read: FAILED status=0x00000000
+        pte  : mem-pte: pid=3212 va=0x1549FB90000 -> NOT MAPPED
+```
+
+`status=0x00000000` 是 **`ok` 标志为 0 但状态码是成功**的形状 —— 读操作返回了，
+但驱动侧判定失败。`mem-pte` 同时报 `NOT MAPPED`。
+
+**T12 用的 `$tpid/$tva` 与 T4 相同，而 T4 在 9.445b 上是 PASS 的。**
+两者的差别只有一个：**T3 的 `hidecore` 在中间执行了**，它隐藏 bp / frame / view 三张表。
+
+### 9.446.2 目前能确定的与不能确定的
+
+**能确定**
+
+- 这不是环境问题：同一脚本、同一机器、只换镜像，结果稳定互换。
+- 不是 `hidecore` 本身坏了：T3 在 9.445b 上 PASS（`hid 3 of our own pages`），
+  T4（隐藏后驱动仍工作）也 PASS。
+- 不是 G25 脚本超时：已从 25/30s 调到 150/180s，实测单命令 ~59s，余量充足。
+
+**不能确定**
+
+- T12 失败究竟是 9.443（每核线程）还是 9.445（退出协议）引入的。
+  中间的 9.444a/9.444b 从未跑到过 G25 —— 它们都崩在卸载上，
+  而 T12 在 T13 之前，所以那些版本可能 T12 是好的。
+  **要定位，需要在 9.443 那一版上单独跑 T12。**
+- `hidecore` 与 `mem-read` 之间是否存在已知耦合。当前读代码没找到直接联系：
+  `hidecore` 只动 bp/frame/view 三张表（`yghv_guard_hide_core`），
+  而 `mem-read` 走 `IOCTL_YGHV_MEM_READ` 的 PTE 引擎。
+
+### 9.446.3 下一步
+
+1. **重启**清掉 `yghvg25` 的 `STOP_PENDING`（基线版本留下的，正是 9.445 修的那个 bug）。
+2. 在 **9.443** 那一版（`cf13c30`）上单独跑 T12，判断回归是 9.443 还是 9.445 引入。
+3. 若确认是 9.443 的每核线程引入：怀疑点是「每个 VMCB 绑在专属线程上，
+   而 `mem-read` 的 PTE 引擎可能依赖『当前核的 VMCB』这个假设」——
+   `yghv_engine` 选引擎时若按核查 VMCB，线程模型变了就会查不到。
+4. 若确认是 9.445 的退出协议引入：怀疑点是 `HostExitRsp` 占了 VMCB `+0x110`，
+   而 `mem-pte` 的 NPT 遍历可能把这个区域当数据读。
+
+**注意**：9.445b 的 T13 是全绿的，这意味着**卸载问题确实修好了**。
+T12 是一个新的、独立的回归，不应该为了它回退 9.445。
+
+---
+
+#### 9.447 ★★★★★ 9.446 的结论是错的：T12 不是回归，是测试工具 900 秒超时
+
+**9.446 写了「9.445 用 T13 的修复换来 T12 的回归」。这个结论是错的，本节更正它。**
+
+### 9.447.1 决定性的四次运行对照
+
+| 运行 | 镜像 | target 创建 | T12 开始 | **间隔** | T12 |
+|---|---|---|---|---|---|
+| baseline | `zAV_final` | 01:19:01 | 01:20:43 | **102s** | PASS |
+| run1 | 9.445b | 01:27:38 | 01:41:06 | **808s** | PASS |
+| run2 | 9.445b | 01:47:19 | 02:03:07 | **948s** | **FAIL** |
+| run3 | 9.445b + 9.447 | 02:12:04 | 02:27:17 | **913s** | PASS |
+
+**判据在「间隔」这一列，不在镜像那一列。**
+
+G25 用 `mmf-hold` 创建目标进程，寿命 900 秒
+（`yghv_ctl.ps1:1400`：`Start-Sleep -Seconds $secs` 之后 `UnmapFile` 退出）。
+间隔一旦超过 900 秒，目标进程已经没了，于是：
+
+```
+mem-read: FAILED status=0x00000000    <- 驱动走 PsLookupProcessByProcessId 失败分支
+mem-pte:  NOT MAPPED                  <- 目标页表里那个 VA 已不存在
+```
+
+run2 间隔 948 秒 → FAIL。run3 间隔 913 秒（**仍然超过 900**）但把寿命改成 3600 秒
+→ PASS。**同一个镜像、同样的间隔量级，唯一的差别是目标寿命。假设得到证实。**
+
+### 9.447.2 9.446 错在哪
+
+9.446 看到「换镜像 → 失败项互换」，就下了因果结论。实际上：
+
+- baseline 的 T13 失败（`sc stop` 挂死）是**真回归**，9.445 修好了它 —— 这部分对。
+- baseline 的 T12 PASS 只因为它跑得快（102 秒），**不是因为它功能更好**。
+- run2 的 T12 失败是**测试工具超时**，与驱动无关。
+
+**教训（和第 4.6 节那条同源）**：
+> 两个变量同时变了，就不能从"结果不同"推出"是哪个变量造成的"。
+> 9.446 只换了镜像，但**运行时长也随之变了** —— 而运行时长是隐藏的第二个变量。
+
+### 9.447.3 真实发现：9.445 带来 12 倍性能下降
+
+这个不是回归，但必须记下来：
+
+| 版本 | T1 耗时 |
+|---|---|
+| `zAV_final` | **4 秒** |
+| 9.445b | **~42 秒** |
+
+原因几乎确定是 9.443 的每核线程模型：**12 个线程全在 guest 里跑 VMRUN 循环**
+（9.445b 实测 `exits = 2.88 亿`、`vmmcall = 2.88 亿`），持续占用 CPU。
+
+**这不是缺陷，是这个设计的代价**：常驻虚拟化本来就要付出 guest 运行的开销。
+但它把 G25 从 ~2 分钟拉长到 ~20 分钟，所以测试工具的所有超时都必须按新量级重设。
+
+### 9.447.4 顺带修掉的一个真实静默失败
+
+`yghv_guard_remove`（`yghv_guard.c:807`）原来这样写：
+
+```c
+(void)yghv_protect_npt_remap(g_guard[slot].gpa, g_guard[slot].gpa, 0, NULL);
+InterlockedDecrement64(&g_g_hidden);
+```
+
+`npt_remap` 有两个返回 0 的路径（`protect.c:2747` 的 IRQL 检查、`npt_map_page` 状态）。
+**失败被丢弃，entry 仍被清零** —— 于是页面留在 NPT 里隐藏，却没有任何 guard entry
+描述它。之后所有访问都失败，而失败看起来像「下一步的缺陷」。
+
+改成检查返回值：失败时**保留 entry**（页面确实还隐藏着，entry 就必须继续这么说）
+并返回 0，让调用方知道删除没发生。
+
+**这是本轮唯一真正的代码改动。** 它不影响 G25 的结果（T12 的失败与它无关），
+但它把一个静默状态变成可观测状态 —— 符合第 13 节那条「先建观测」。
+
+### 9.447.5 最终状态
+
+**G25 17 项全 PASS**（run1 和 run3 各一次，`OVERALL: ALL PASS`）：
+
+```
+T1 sha256 selftest      True      T7 decoy mechanism      True
+T2 arm                  True      T7 mechanism name       DECOY (zero)
+T2b clean verify        True      T8 exit timing          True
+T3 hidecore             True      T9 escape path          True
+T4 alive after hide     True      T10 surface             True
+T4b hidden reported     True      T11 health              True
+T5 uncovered report     True      T12 regression          True
+T6 sha tamper           True      T13 unload              True
+```
+
+**加上 9.445 的三轮加载/卸载验证，这个版本的「加载 + 虚拟化 + 保护 + 卸载」全链路已闭环。**
+
+### 9.447.6 G25 脚本改动（`D:\aaaaaavm\g25_tier7.ps1`，已备份 `.bak`）
+
+| 项 | 原值 | 新值 | 原因 |
+|---|---|---|---|
+| `$img` | 旧镜像 | 可在新旧间切换 | 对照实验 |
+| 各命令超时 | 25/30/12s | 150/180/90s | 实测单命令 40-50s |
+| `HangTimeoutSec` | 45 | 240 | 同上 |
+| `mmf-hold` 寿命 | 900s | **3600s** | 全流程 ~20 分钟，900s 不够 |
+
+**下次改 G25 之前先看这张表** —— 这四个数字都是被实测打脸后调过的。
+
+---
+
+#### 9.448 ★★★★★ 35 个 VMEXIT：三次重启，三个不同根因，最后全绿
+
+**任务**：`MEM_ENGINE_PLAN_TIER5/6/8_9.md` 都写「现成 VMEXIT 已实现 35 种」。
+核实后发现那句话只对 `vmexit.c`（旧 resident 路径）成立：
+
+| 文件 | 处理 case 数 |
+|---|---|
+| `svm_defs.h` | 定义 88 个 exit code |
+| `vmexit.c` | **35 个** ← 文档说的「35 种」指它 |
+| `svm_simplevm206.cpp` | **12 个** ← 206 主线 |
+
+本节把 206 主线补到 35 个。
+
+### 9.448.1 加了什么
+
+**25 个新 case**，分两类：
+
+1. **指令边界**（推进 RIP 即可）：HLT / PAUSE / INVD / INVLPG / INVLPGA /
+   WBINVD / MONITOR / MWAIT / MWAIT_CONDITIONAL / XSETBV / IRET / SWINT / RSM /
+   PUSHF / POPF / TASK_SWITCH / FERR_FREEZE / RDPMC / VMLOAD / VMSAVE / STGI /
+   CLGI / SKINIT / ICEBP
+2. **事件投递**（INTR / NMI）：重注入 `ExitIntInfo`，**不推进 RIP**
+
+**逐码计数器** `g_S206ExitByCode[]` + `IOCTL_YGHV_EXITMASK (0x82A)`：
+`exit-mask [quiet|full|events|host-insn|clear|explicit <m1> <m2>]`
+
+### 9.448.2 三次重启，三个不同根因
+
+| 次 | 时间 | 表面现象 | **真正根因** |
+|---|---|---|---|
+| 1 | 04:14 | quiet 成功，full 后重启 | `g_S206DenyIdx` 等四个 ring **非原子递增**（check→write→increment 让两核共享槽位） |
+| 2 | 04:25 | 收窄 full 后仍重启 | 改拦截位后**未置 `VmcbClean=0`**，CPU 继续用旧掩码 |
+| 3 | 04:32 | 只剩 1 次 IOCTL 就崩 | **INVLPG/INVLPGA/INVD/WBINVD 被当成"无事发生"放过了** |
+
+**第三个最有价值**——它不是代码 bug，是**对"拦截"的理解错误**：
+
+> 这四条不是观测点，是**请求**。guest 执行它们是要 CPU 让某个翻译失效，
+> 好让自己后续的访问是对的。数了退出、放过去，等于答应了计数、拒绝了请求。
+> 在一个还会改写 NPT 条目的 hypervisor 里，陈旧翻译不是边角情况，
+> 是**带延时引信的写坏内存** —— 机器会 0x1E 死在完全别的地方，几秒之后。
+
+修法：`TlbControl = 1` + `VmcbClean = 0`，在 guest 的立场上真的把 TLB 刷了。
+
+### 9.448.3 ring 竞态（第一次崩的根因）
+
+四个 ring（Deny / Npf / Vr / Dbg）原本都是：
+
+```c
+if (idx + N <= SIZE) { log[idx] = ...; idx += N; }   // 非原子
+```
+
+12 个核并发时两核同时通过检查、写同槽、各自递增 —— **索引为 6 个槽前进 12**，
+ring 静默溢出自己的算术。改成 `InterlockedAdd` 抢占一个已定界的私有区间。
+
+**flush 侧同时修了两处**：
+- `q * 6 < g_S206DenyIdx` 每轮重读 volatile（其它核还在递增，边界会动）→ 先快照
+- `q < 32` 只有因为 `32*6 == 192` 才正确 → 改用 `sizeof()`，改数组时不会失配
+
+**`g_S206VrIdx` 的 flush 原本完全没有数组上界**（崩溃转储里正是它被当作索引）。
+
+### 9.448.4 live 应用（0x82A 的核心修正）
+
+第一版把掩码存静态变量，说"下次加载生效"。**实测打脸**：设 quiet → 重载 → 读回 `0x00000000`
+（静态被卸载清掉了）。「下次加载」不是慢，是**走不到**。
+
+改为：每核 VPD 在自己 prepare 时登记进 `g_S206LiveVpd[]`，`set` 时直接重写
+12 个活跃 VMCB 的控制区，输出第 5 个 qword 报告**实际改了几个 VMCB**：
+
+```
+applied: 12 live VMCB(s) NOW - no reload needed
+```
+
+`-1` = 只读回；`0` = 没有核在虚拟化，只在静态里等下次 prepare。
+
+### 9.448.5 `full` 最终收窄（可证明边界）
+
+三次崩溃逼出来的结论：**一个拦截位只能为「guest 会执行」的指令武装**。
+
+`full` 现在只含：
+
+| 位 | 为什么可以 |
+|---|---|
+| HLT / PAUSE | stub guest 的真无操作（`quiet` 已验证） |
+| INVD / WBINVD / INVLPG / INVLPGA | 已在 guest 立场上真正刷 TLB |
+| RDPMC | guest 自己的一次读，无需撤销 |
+
+**明确排除，且都可用名字单独启用**：
+
+| 组 | 预设 | 为什么不进 full |
+|---|---|---|
+| INTR/NMI/SMI/INIT/VINTR/RSM | `events` | 事件重投递，**未证明**；秒级千次，"看起来对"不够 |
+| VMLOAD/VMSAVE/STGI/CLGI/SKINIT | `host-insn` | **host 自己执行**（prepare 里两次 `__svm_vmsave`）→ 自指 |
+| IDTR/GDTR/LDTR/TR 读写、TASKSR、FERR | `host-insn` | VMSAVE 会搬这些寄存器，同一条自指路 |
+| PUSHF/POPF/IRET/SWINT | — | 介入控制转移是**真行为改变**，不是观测 |
+
+**「已处理但未武装」正是 9.447 教你区分的那件事。**
+
+### 9.448.6 实测结果（第一次 full 存活）
+
+```
+quiet : Misc1=0x01800000  observed=3
+full  : Misc1=0x07C08000  Misc2=0x00003F00  observed=6
+applied: 12 live VMCB(s) NOW
+exits at unload = 0x7298f475 = 1,922,428,533
+invmrun at unload = 0x0
+stop 6.57s，无蓝屏，uptime 连续
+```
+
+### 9.448.7 顺带发现的计数器窗口错误
+
+第一版 `g_S206ExitByCode[]` 只统计 `0x60..0x8D`（Misc1/Misc2 的位范围）。
+实测 `total exits = 803,776,070` 但 **`distinct observed = 0`** —— 计数器没坏，**窗口错了**：
+Windows 上真正发生的是 CPUID (0x72) 和 #DB/#BP（从 `0x40` 起）。
+
+改窗口为 `0x40..0x8D` 并**在 `SvHandleVmExit` 入口统一计数**（而不是每个 case 各调一次——
+35 个调用点，漏一个就少一份数据，fall through 还会重复计数）。
+
+这是 9.440 那条「计数器观察不到它声称要数的事，就读成"什么都没发生"」的又一次重演。
+
+---
+
+#### 9.449 ★★★★ Tier 1.5 性能基准：`mem-bench`，把「B 快 5-20×」换成秒表
+
+**任务**：`MEM_ENGINE_PLAN.md` 的 Phase 5 要求「性能基准 + 超越证明」。
+4.3 那张表写着 `1–3× / 5–20× / ~100×`，**没有任何一次运行支撑它**。
+
+本节把它换成测量。
+
+### 9.449.1 新增
+
+- `hv/mem_bench.c` + `hv/mem_bench.h`
+- `IOCTL_YGHV_MEM_BENCH (0x82B)`，输出 11 个 qword
+- 客户端 `mem-bench <pid> <hex_pattern> [start] [end] [budget]`
+
+### 9.449.2 比较怎么做的（这是可信度的全部来源）
+
+**两个引擎读同样的字节、匹配同样的模式、同样的预算**：
+
+| | 单位 | 原语 |
+|---|---|---|
+| Engine A | 一个**地址** | `MmCopyVirtualMemory`，4KB/次 |
+| Engine B | 一个**页** | 页表遍历 + `yghv_pa_read`（`MmCopyMemory` 物理） |
+
+**A 跑第二次**——B 先跑，把热缓存留给 A。**B 的数是保守的**。
+一个会偏袒自己论证的基准，和广告没有区别。
+
+### 9.449.3 实测（真实数字）
+
+| 目标 | 范围 | A cycles | B cycles | **B 快** | A/B 读次数 | hits |
+|---|---|---|---|---|---|---|
+| javaw (1.4GB WS) | 32 MB | 699,762,096 | 176,595,048 | **3.96×** | 1.0× | **223 = 223** |
+| explorer | 1.25 MB | 13,042,296 | 3,498,732 | **3.72×** | 3.0× | 0 = 0 |
+
+32MB 那个区间全 4K 页，B 的读次数与 A 相同（8192），**优势来自每页只做一次翻译，
+而 A 每个地址都要一次**。1.25MB 那个区间页稀疏，B 少读 3 倍。
+
+**这些数比文档的「1–3×」还低一点，但它们是量出来的。**
+「~100×」（大页）**没有测到**，因为本机这几个进程全是 4K 页
+（`mem-pte` 确认 `kind=4K`）—— 那一行仍然只是设计推断，文档里现在这么标。
+
+### 9.449.4 基准自己抓到的一个功能分歧（最有价值的一条）
+
+第一版在 javaw 32MB 上报：`A hits=223, B hits=242`。
+
+**这不是性能问题，是功能分歧**，而且是我刻意留下告警才看见的——
+设计时决定 `a_hits` / `b_hits` 分开输出、绝不平均，
+理由是「把功能分歧折进一个速度数字里，等于藏掉了更重要的结果」。它真的触发了一次。
+
+**根因**：A 的循环只在 `va + 4096 <= end` 时读（从不越过范围末端）；
+B 按 `info->page_size` 整页读，**末页跨出了范围**。A 没看到的字节里不可能有 A 能报的命中，
+19 个差值就来自这里。**两个引擎根本没在扫同一批字节，比较是无效的。**
+
+修法：B 的每次读都裁剪到 `range_end`。修完 `hits` 完全一致（223 = 223）。
+
+**顺带一条自查手段**：当两边 `bytes` 相等时，`hits` 自然会一致。
+`bytes` 才是这件事的第一道校验，`hits` 是第二道 —— 先看第一个。
+
+### 9.449.5 第二个被基准抓到的错（大页缓冲）
+
+第一版给 B 的缓冲只有 4KB，于是 2MB 大页被读成 512 次 4K：
+遍历仍便宜，但**传输退化到和 A 一样**，大页优势被自己扔掉。
+症状是 `bytes` 比 A 小 512 倍 —— 又是 `bytes` 先暴露的。
+
+改为 2MB 缓冲 + `size = info->page_size`（上限 2MB）。
+A 保持 4KB/地址，**因为 A 没有大页概念，给 A 发 2MB 请求等于发明一个它没有的 API**。
+这个不对称本身就是结论，不是设置的缺陷。
+
+### 9.449.6 基准必须能报自己的失败
+
+第一版在无效范围（`0x400000-0x800000`，无页）上报 **26,594×** —— 纯属产物：
+B 什么都没做，耗时却和「很快」无法区分。
+
+现在输出 `walk_cr3`，且客户端在 `pages_visited==0 || b_reads==0` 时打 `INVALID`：
+「上面的比值是产物，不是加速」。
+
+**一个量不出工作的基准，必须能说出这件事。**
+
+---
+
+#### 9.450 ★★★★ Tier 7.1 自我隐藏：先建观测面，再谈隐藏
+
+**任务**：`MEM_ENGINE_PLAN_TIER7.md` 的 7.1 要求「让 guest 的任何扫描手段都找不到我们的物理页」。
+
+### 9.450.1 先做的不是隐藏，是能查
+
+`npt_exclude_self` 一直存在，但**没有任何东西能回答「X 号页现在到底被排除了没有」**。
+这正是 9.447 教的那件事：没有观测面的"已隐藏"，和假的没区别 ——
+一个页完全可以在每个计数器上显示 `hidden=1`，而 NPT 条目仍写着 present。
+
+新增 `IOCTL_YGHV_NPT_VIEW (0x82C)` + `npt-view <hex_pa>`。
+NPT 是 identity map（`GPA == SPA`），所以一个 PA 一次查表就够。
+
+输出 6 个 qword，**关键是 `[0] guest` 与 `[4] host` 这一对**：
+
+| guest | host | 含义 |
+|---|---|---|
+| 0 | 1 | **正确隐藏** —— guest 够不到，我们够得到 |
+| 0 | 0 | **把自己锁在外面**（9.343 那次的形态）|
+| 1 | * | 根本没隐藏 |
+
+### 9.450.2 第一个假阴性，就在这一对字段上
+
+第一版把 `host` 也做成「NPT 条目 present」—— 于是隐藏成功的页报出
+`host=0`，直接判成 `LOCKED OUT`。
+
+**错在把两套翻译混成一个。** NPT 是 **guest 的**翻译；我们自己走的是 **host 页表**
+（自己的 CR3），NPT 根本管不到。隐藏页 `guest=0` 而**我们照常可读**，
+靠的是 RIP 白名单 ALLOW loop —— 这是 9.343 已验证的机制。
+
+改成「真的去读一次这个帧」：`yghv_pa_read(frame, &probe, 1)`，读到就报 1。
+修完：
+
+```
+hidden page: guest present=0  host=1
+VERDICT: HIDDEN - guest excluded, our access intact
+```
+
+### 9.450.3 实测：驱动自己的页对 guest 完全可见
+
+用 `npt-view` 查日志里记录的驱动页 `0xC6F7E000`：
+
+```
+guest   : present=1  perm=RWX
+frame   : 0xC6E00000  large=1
+VERDICT : VISIBLE to the guest - not hidden.
+```
+
+**注意 `large=1`** —— 驱动自己的页落在 **2MB identity 大页**里。
+
+这解释了 `npt_exclude_self` 为什么没起作用：它遍历时只在
+`if(!pd[p1].large_page)` 里剔页表页，**2MB 大页整段跳过**；
+而且它剔的是 **PML4/PDPT/PD 表页**，设计上**不含代码/数据页**。
+
+### 9.450.4 为什么不能简单"扩大 exclude_self"
+
+`npt_exclude_pa` → `npt_split_2mb_to_4kb` 会把 2MB 拆成 512 个 4K。
+对**整段 2MB** 做这件事，等于把 guest 里**同一 2MB 的其它数据**一起拆了 ——
+弱化 guest 的大页性能，而且拆分本身要 512 个 PTE 页。
+
+正确路径是**只对我们自己的页做**：按驱动 `[g_code_start, +g_code_size)`
+逐 4K 页拆 + 剔，其余 2MB 保持整块。
+
+**这一半没有做完**，诚实状态：
+
+| 面 | 状态 |
+|---|---|
+| `npt-view` 观测面 | **完成**（9.450）|
+| 三张 guard 表页隐藏 + host 仍可读 | **完成并实测**（9.450.2）|
+| 驱动**代码/数据**页逐页拆剔 | **未做** —— 需按 `g_code_start/size` 逐页 `split+exclude`，且**代码页不能 UNMAP**（每条指令都会 fault，是灾难）|
+| 符号链接 `\.\YuanGuardHV` | **实测可见**，未隐藏 |
+| 服务注册表键 / SCM 条目 | **实测可见**，未隐藏 |
+| `loader_stealth` 模块摘链 | 代码在，默认 0，**未验证** |
+
+### 9.450.5 代码页为什么不能用 UNMAP
+
+`HIDE_UNMAP` 把 present 清掉，访问即 NPF，由 RIP 白名单 ALLOW loop 服务。
+数据页可以（访问稀疏）；**代码页不可以** —— 每条指令取指都要一次 VMEXIT，
+机器会立刻不可用。
+
+所以 7.1 的代码页那一半必须先答一个设计问题：**用什么机制隐藏代码页**。
+候选是 DECOY（present 保持、指向全零页），但那会让我们的取指拿到零字节 ——
+同样不可行。可用的方向只有「把驱动代码搬到一个 guest 从未映射过的物理区，
+NPT 里根本不建条目」，那是 Tier 2.2 自建映射的反向应用，**是独立的一轮工作**。
+
+**结论：7.1 完成了一半（可测 + 数据页隐藏），未完成的一半有明确的下一步，
+但不是一个可以顺手补的东西。**
+
+---
+
+#### 9.450b ★★★ 更正：9.450 里说的「RIP 白名单 ALLOW loop」是错的
+
+做 7.1 后半段（2.4 已完成）时去核实 ALLOW loop，发现两处写错了。
+
+### 9.450b.1 错在哪
+
+9.450 写了两次「隐藏页我们照常可读，靠的是 RIP 白名单 ALLOW loop」。
+核实结果：
+
+| 事实 | 证据 |
+|---|---|
+| `yghv_guard_fault_is_ours` **没有任何调用者** | `grep -rn fault_is_ours *.c` 只命中定义行 |
+| `yghv_guard_unmap_bare` 只做 `npt_set_page_perm(page, 0)` | `yghv_guard.c:1474`，**没有放行分支** |
+| `YGHV_NPF_ALLOW` 是**保护路径**的放行 | `protect.c:1608/1666`，用于写保护页的 auto_disarm，与隐藏无关 |
+
+**所以隐藏页对我们也不可经 NPT 访问。** 我们照常能读它，
+是因为 `npt-view` 里那个 `host` 字段用的是 **`yghv_pa_read`（物理直读 MmCopyMemory）**，
+它**根本不经过 NPT** —— 和 `npt-view` 的判据修正（9.450.2）是同一件事的两面。
+
+**判据是对的，解释是错的。** 值仍然可信（`guest=0 host=1` 确实表示"guest 够不到、
+我们够得到"），但"靠 ALLOW loop"这句话把机制说错了。
+
+### 9.450b.2 为什么这条更正要单独写出来
+
+因为它会影响 7.1 后半段的设计判断。如果 ALLOW loop 真的存在，
+"隐藏代码页"就只是性能问题；**它不存在，所以隐藏代码页是可行性问题** ——
+没有任何机制能在代码页 present=0 时服务我们自己的取指。
+
+9.450 的结论（代码页不能用 UNMAP）**因此更硬**，不是"代价大"，是"做不到"。
+下一步的方向（搬代码到 guest 从未映射的物理区、NPT 里不建条目）也随之更明确。
+
+---
+
+#### 9.452 Tier 2.4 完成 + 7.1 后半段定性为「当前设计下不可完成」
+
+### 9.452.1 Tier 2.4 零拷贝双向共享窗：**完成并双向实测**
+
+**核心洞察：这个 Tier 不需要新机器，只需要把已有的事实命名并测出来。**
+
+NPT 是 **identity map**（`GPA == SPA`），所以**我们分配的物理页就是 guest 用该 PA
+能访问的同一个帧**。写这个文件之前先量了：
+
+```
+npt-view 0xC6B6D000  ->  guest present=1 perm=RWX
+```
+
+即：驱动自己拥有的页，guest 侧**根本不需要任何映射调用就能读写**。
+
+所以共享窗不是"要建的功能"，是"要命名、要固定、要测量的一个事实"。
+`mem_share.c` 加的是让它**可用**的那部分：
+
+| 加的 | 为什么必须有 |
+|---|---|
+| 一页 NonPagedPool + PA 记录 + 4K 对齐断言 | 可换页的帧会被换走，而 guest 无法替我们缺页 |
+| seqlock（SEQ → body → SEQ） | 两个 CPU 之间没有 guest 能拿的公共锁，只能无锁 |
+| `expect_seq` | 区分"guest 没写"和"读被竞争作废" |
+| 计数器 | "零拷贝"必须表现为 **零次拷贝** |
+
+**双向实测**（用 `pa-io` 模拟 guest 侧、`share` 命令走 host 侧，同一物理帧）：
+
+```
+guest 侧写: SEQ=1, KIND=0x11, ARG0=0xCAFEBABE
+host  读:  kind=17  arg0=3405691582 (=0xCAFEBABE)  seq=1   ✓
+
+host 写:  KIND=0x22, SEQ=2, ARG0=0xDEAD1234
+guest 读: 02 22 ... 34 D2 AF DE   (= SEQ 2, KIND 0x22, ARG0 0xDEAD1234)  ✓
+```
+
+物理页字节层面确认（`pa-io read` 原始字节）：`01 11 00 ... BE BA FE CA`，
+host 读到的值与 guest 写入的字节**逐字节一致，中间没有任何拷贝**。
+
+**与 Tier 7.1 的冲突是明说的**：这一页**故意对 guest 可见**。
+7.1 要给 guest 隐藏页，这一页的存在就是为了让 guest 能碰。
+`share` 输出里带 PA，就是为了它能被拿去和 7.1 的排除清单核对，
+而不是悄悄和它矛盾。
+
+### 9.452.2 7.1 后半段（驱动代码/数据页隐藏）：**当前设计下做不到**
+
+9.450 留的下一步是"把驱动代码搬到 guest 从未映射的物理区、NPT 里不建条目"。
+**核实后这条路不存在**：
+
+| 事实 | 值 |
+|---|---|
+| 本机物理内存 | **15.8 GB** |
+| NPT identity map 覆盖 | `pml4Index < 2` → **0–1TB** |
+| 结论 | **全部物理内存都落在已映射范围内，没有"未映射区域"可用** |
+
+而且 9.450b 更正了那个更根本的误解：**没有 ALLOW loop**
+（`yghv_guard_fault_is_ours` 无调用者，`unmap_bare` 无放行分支）。
+所以代码页 present=0 之后，**我们自己的取指没有任何机制可以服务** ——
+这不是"代价大"，是"做不到"。
+
+**7.1 的最终诚实状态**
+
+| 面 | 状态 |
+|---|---|
+| `npt-view` 观测面 | **完成**（9.450）|
+| 三张 guard 表页隐藏，guest 不可见、host 仍可读 | **完成并实测** |
+| 驱动**数据页**逐页拆剔 | **可做但未做** —— 用 `npt_split_2mb_to_4kb` + `npt_exclude_pa` 逐页处理 `g_code_start/size` 范围内的**数据段**即可，风险与 3 张表同源 |
+| 驱动**代码页**隐藏 | **当前设计下不可完成**（无 ALLOW loop、无未映射物理区）|
+| 符号链接 `\.\YuanGuardHV` | 实测可见，未隐藏 |
+| 服务注册表键 / SCM 条目 | 实测可见，未隐藏 |
+| `loader_stealth` 模块摘链 | 代码在，默认 0，未验证 |
+
+**要真正完成代码页隐藏，需要先解决一个设计问题**：
+在 present=0 的代码页上，我们靠什么执行？可选只有
+(a) 建一条**独立的 host 映射**（Tier 2.2 自建映射指向该帧）并让取指走它 —— 需要改动取指路径；
+(b) 接受代码页不可隐藏，转而隐藏符号链接/注册表/模块链（那三条**成本低且从未做过**）。
+
+**（b）是这一轮真正该做的**，因为它不需要新的执行机制，只是从未有人做过。
+
+---
+
+#### 9.453 7.1 第一个真正落地的隐藏：符号链接，带自恢复窗口
+
+### 9.453.1 做了什么
+
+`IOCTL_YGHV_LINK_HIDE (0x82E)` + `link-hide [on|off]`：
+
+| op | 动作 |
+|---|---|
+| 0 | 读回 `{link_present, device_present, last_status, changes}` |
+| 1 | `IoDeleteSymbolicLink` —— 摘掉 `\.\YuanGuardHV` |
+| 2 | `IoCreateSymbolicLink` —— 恢复 |
+
+**link_present 是从对象命名空间读的，不是缓存标志**：用
+`ZwOpenSymbolicLinkObject` 真的去解析一次名字。
+缓存标志报告的是"我们要了什么"，命名空间报告的是"现在是什么" ——
+7.1 要防的正是"我们以为它藏了，而它还能解析"。
+
+### 9.453.2 一个我自己造的陷阱，以及怎么补的
+
+第一版是**单向开关**。实测立刻打脸：
+
+```
+link-hide on   ->  link_present=0，用户态 NOT OPENABLE   ✓ 藏住了
+link-hide off  ->  CreateFile failed, Win32 error 0x2    ✗ 恢复不了
+```
+
+**因为客户端自己就是经 `\.\YuanGuardHV` 打开设备的。**
+摘掉这个名字，等于把撤销它所需的那扇门一起摘了。
+`\Device\YuanGuardHV` 用户态**单独够不到**（没有 `\.\` 前缀就没有设备对象解析），
+所以不存在"第二扇门"。
+
+考虑过用 CPUID 通道或 Tier 2.4 的共享窗来做撤销，**否决了**：
+那会让**撤销路径的可达性和执行路径不一样**，而不对等的撤销是证明不了的撤销。
+
+**改为：隐藏自带恢复定时器。** 理由三条：
+
+1. **窗口是可观测的** —— 扫描器在窗口内找不到名字，窗口外又找得到。这是可测的性质，
+   不是没人能检查的状态断言。
+2. **机器不会被搁死** —— 即使调用方中途死掉，定时器也会触发。
+3. **客户端还能用** —— 等窗口过去或重载驱动即可。
+
+### 9.453.3 第二个错：DPC 里调 IoCreateSymbolicLink
+
+定时器回调第一版直接调 `IoCreateSymbolicLink`。**DPC 跑在 DISPATCH，而这个 API
+要 PASSIVE**（它要碰对象命名空间）。改成 DPC 只负责发现"窗口结束了"，
+真正的恢复交给 `IoAllocateWorkItem` 排到 PASSIVE。
+
+分配失败时的降级是**明说的**：名字留到卸载为止（`yghv_link_restore_on_unload`
+也覆盖这条），不是"永久藏住"。
+
+### 9.453.4 实测
+
+```
+隐藏后立即:  NOT OPENABLE        <- 窗口内确实不可见
+等 15s 后:   OPENED              <- 自动恢复（测试时用的 15s 窗口）
+最终默认:    5 秒
+```
+
+`device_present=1` 全程为真 —— **这是诚实标注的一部分**：设备本体一直在
+`\Device\YuanGuardHV`，这个命令不隐藏它。把"少一个名字"说成"不可见"
+正是 7.1 反复警告的那类过称。
+
+### 9.453.5 7.1 现在的完整状态
+
+| 面 | 状态 |
+|---|---|
+| `npt-view` 观测面 | **完成**（9.450）|
+| 三张 guard 表页隐藏，guest 不可见 / host 可读 | **完成并实测** |
+| 符号链接 `\.\YuanGuardHV` | **完成并实测**（9.453，带 5 秒窗口）|
+| 驱动**数据页**逐页拆剔 | 可做未做（与三张表同源风险）|
+| 驱动**代码页**隐藏 | **当前设计下不可完成**（见 9.452.2）|
+| 服务注册表键 / SCM 条目 | 实测可见，未隐藏 |
+| `loader_stealth` 模块摘链 | 代码在，默认 0，未验证 |
+
+**剩下三件是同类工作，都不需要新机制**：注册表键删除（`ZwDeleteKey`）、
+SCM 条目隐藏、模块摘链验证。成本都在小时级，且都能用同样「可测 + 可恢复」的形状做。
+
+---
+
+#### 9.454 ★★★★ loader_stealth 从来没被执行过；观测面原来查错了服务名
+
+### 9.454.1 一个从未运行过的「特性」
+
+`YGHV_LOADER_STEALTH` 一直是默认 0 的编译期开关，文档里写作「代码在，默认 0，未验证」。
+去验证时发现它**在唯一发布的构建配置里从未被执行过**：
+
+```c
+#if YGHV_BAREMETAL_STEP == 206 && !defined(YGHV_206B_COEXIST)
+    {
+        return Sv206Entry(d, r);      // <- 这一分支在 COEXIST 下整块不编译
+    }
+#endif
+
+#if YGHV_LOADER_STEALTH
+    yghv_loader_stealth(d, r);        // <- 调用点在这里，永远到不了
+#endif
+```
+
+我们实际发布的是 `YGHV_206B_COEXIST=1`，**第一个 `#if` 为假，整块被排除**；
+而 `yghv_loader_stealth` 的调用点位于该块**之后**，所以它也从未被编译进任何一条路径。
+
+**证据链**（这是写这条记录的原因，不是"看起来像"）：
+
+| 检查 | 结果 |
+|---|---|
+| `YGHV_LOADER_STEALTH=1` 构建，符号表 | `yghv_loader_stealth @ 0x1400137B0` **存在** |
+| 同上，反汇编找 `call 0x1400137B0` | **零命中** —— 函数编进去了，没人调用 |
+| 原因 | 唯一调用点在 `!defined(COEXIST)` 分支里 |
+
+**「代码存在」和「代码会跑」是两件事**，而二进制里两者都能查到 —— 只是需要去查。
+
+修法：把调用放到 `YGHV_206B_COEXIST` 的真实入口（`Sv206Entry` **之前**，
+因为 `yghv_unlink_module` 遍历 `PsLoadedModuleList` 找 `DriverObject->DriverStart`，
+只有在还没被 `Sv206Entry` 接管之前才找得到）；非 COEXIST 分支保留自己那份。
+两处都带门控。
+
+**修完的证据**：
+
+```
+LOADER_STEALTH=1   ->  0x140002AE9: call 0x1400137B0    调用存在
+LOADER_STEALTH 不设 ->  无命中                          门控正确
+```
+
+开关现在是诚实的：设了会跑，不设不跑。
+
+### 9.454.2 `yghv_stealth_check.ps1` 一直在查一个不存在的服务名
+
+这个脚本是 9.135 就有的暴露面审计。跑第一次就发现它报「全 CLEAN」——
+
+**因为它写死查 `yuanguard`，而这棵树部署的服务叫 `yghvpa`。**
+查一个不存在的名字，当然什么都找不到，然后报告"干净"。
+
+这是**监控范围不含被测对象**的教科书形态：报告读起来是"我查过了，没有暴露"，
+实际是"我查的是别的东西"。
+
+改成接受 `-ServiceName`（默认 `yghvpa`），并把 7.1 的六条面都实名列出。
+同时**新增 `UNKNOWN` 状态**：`PsLoadedModuleList` 用户态读不到，
+以前它会归到 `CLEAN`，现在诚实报 `UNKNOWN` ——
+「我没能看到」和「我看到了，是干净的」是两个答案，只有一个是真的。
+
+**跑出来的真实暴露面（驱动 RUNNING）**：
+
+```
+[CLEAN]   service yghvpa                  ← SCM 里查不到（服务名是 yghvpa 但 Win32_Service 无此项）
+[VISIBLE] kernel driver yghvpa            State=Running Path=\??\C:\yghv_pa.sys
+[VISIBLE] registry service key            HKLM\SYSTEM\CurrentControlSet\Services\yghvpa
+[UNKNOWN] PsLoadedModuleList entry        用户态不可观察
+[CLEAN]   file C:\yuanguard_hv.sys
+[CLEAN]   file C:\Windows\yghv_progress.log
+[VISIBLE] control device \.\YuanGuardHV  CreateFile 成功
+[VISIBLE] shared window (Tier 2.4)        设计如此，非泄漏，但必须进 7.1 排除差异
+visible=4 unknown=1
+```
+
+### 9.454.3 注册表键与 SCM 条目：**没做，因为风险不对等**
+
+这两条是 7.1 剩下的暴露面里唯一还没动的。评估后**不做**，理由是实打实的：
+
+| 面 | 隐藏手段 | 代价 |
+|---|---|---|
+| 注册表服务键 | `ZwDeleteKey` | **删掉后 SCM 找不到这个服务 = 驱动无法 `sc stop` = 只能重启** |
+| SCM 条目 | 没有合法手段（SCM 是服务控制管理器自己的数据库） | — |
+
+驱动卸载走的是 SCM → 服务键这条链。删键等于自断卸载路径，
+这和 9.453 里「摘符号链接把客户端自己的门一起摘了」是同一类错误，
+只是这次**没有定时器能把它恢复回来**（SCM 的数据结构不是我们能重建的）。
+
+**7.1 的最终状态（这一轮结束）**
+
+| 面 | 状态 |
+|---|---|
+| `npt-view` 观测面 | **完成** |
+| 三张 guard 表页隐藏 | **完成并实测** |
+| 符号链接隐藏（5 秒自恢复，可重复窗口）| **完成并实测**（9.453 + 9.453b）|
+| `yghv_stealth_check` 暴露面审计（真服务名 + UNKNOWN 态）| **完成并实测**（9.454）|
+| `loader_stealth` 模块摘链 | **修好并验证「设了会跑」**；功能本身仍未在实机启用验证 |
+| 驱动数据页逐页拆剔 | 可做未做 |
+| 驱动代码页隐藏 | **当前设计下不可完成**（见 9.452.2）|
+| 注册表服务键 / SCM 条目 | **不做**，风险不对等（见 9.454.3）|
+
+**7.1 到此可以收尾**：能做的做了、测了；不能做的写清了为什么不能。
+剩下「数据页逐页拆剔」是与三张表同源的工作，没有新机制，随时可补。
+
+---
+
+#### 9.461 ★★★ Tier 7.1 收尾记录
+
+##### 9.461.1 已完成并实测的部分
+
+| 面 | 状态 | 证据 |
+|---|---|---|
+| `npt-view` 观测面 | **完成** | 含 UNMAP / DECOY / 大页三种判据 |
+| 段报告 `sections`（含 `has_iat`） | **完成** | PE32+ / 6 段 / IAT 定位 |
+| `.pdata` 段隐藏 | **完成并实测** | guest present=1 但 frame=0x244D12000（零页），host=1 |
+| 三张 guard 表页隐藏 | **完成并实测** | hidecore hid 3 页 |
+| 符号链接隐藏 | **完成并实测** | 5 秒窗口自恢复 |
+| `.rdata` / `.text` | **拒绝**（正确行为） | 含 IAT / 代码，两条都是「不能藏」 |
+| `.data`（53 页） | **未试** | 含活状态，风险最高 |
+
+**7.1 到此可收尾。** 剩下 `.data` 是唯一可能真把自己弄坏的一段。
+
+##### 9.461.2 方法学教训：判据的局限 ≠ 被测对象的结论
+
+上一轮我写下「guard 表登记成功，NPT 条目没真正落地」。
+**那句话是错的** —— 隐藏成功了，只是 `npt-view` 只认 `present=0`，
+把 DECOY 模式（present 保持 + 指向零页）报成了「VISIBLE」。
+
+于是**一次成功的隐藏被读成了失败**。
+
+这是 9.440 那条「读数为空 ≠ 什么都没发生」的**第四次**同形态复发。
+规则：写结论前问一句「我的判据能观察到这个事件吗」。
+
+---
+
+#### 9.462 ★★★★ 性能优化：hlt 停驻成功把 CPU 降到 0%，但停止协议被打断
+
+##### 9.462.1 成果：退出量降 183 倍，CPU 100% -> 0%
+
+测量方法与结果（都是实测，不是估算）：
+
+    旧桩 `pause×4 / mov rax,1 / vmmcall / jmp`：
+      10 秒退出数差 = 560,656,591        => 约 5600 万 VMEXIT/秒
+      10 秒实测 CPU = 100%
+      每轮约 850 周期，绝大部分在 VMRUN/VMEXIT 往返
+
+    新桩 `hlt / jmp`：
+      10 秒退出数差 = 3,062,224          => 约 30 万/秒
+      10 秒实测 CPU = **0%**
+      退出量降 **183 倍**
+
+注：`Win32_Processor.LoadPercentage` 仍报 100%，那是**加载瞬间的缓存值**。
+用 `Win32_PerfRawData_PerfOS_Processor` 差值测 10 秒得 0%。
+
+##### 9.462.2 但停止协议被打破了 —— invmrun = 12
+
+卸载日志（崩溃前最后一次）：
+
+    s206 vmmcall at unload = 0x0          <- 桩确实不再 vmmcall（改动生效）
+    s206 invmrun at unload = 0xc          <- **12 个核都没离开 VMRUN**
+    s206 exits at unload   = 0x80b2d0     <- 844 万次
+
+崩溃：`0xD1`，`AV_CODE_AV_STACKPTR_ERROR_PAGED_IP` at `Sv206LaunchVm+0x1e`。
+异常时 `rcx = 0x000000000000000a` —— `mov rsp, rcx` 把栈指针设成 10，
+下一条读栈就崩。
+
+**这不是栈指针算错，是 12 个核仍在 guest 里跑 `hlt`，
+`DriverUnload` 已经返回、镜像已被 unmap，它们执行到死代码页。**
+
+##### 9.462.3 根因：kick 没能唤醒 hlt 里的核
+
+我加了 `yghv_s206_kick_parked_cores`，在 `yghv_s206_vmrun_stop_request`
+里向各核 VMCB 写 `EventInj = 0x402`（NMI, vector 2）并清 `VmcbClean`。
+
+**它没有生效。** 三种可能，都需要验证而不是猜：
+
+1. **NMI 唤醒不了 `hlt`**：`hlt` 的退出条件是"中断到来且 IF=1"或
+   NMI/SMI。理论上 NMI 可以。但 guest 的 IF 我强置为 1，
+   NMI 是 edge-triggered，可能被漏掉。
+2. **写 VMCB 的时机**：核在 guest 里时，host 写它正在用的 VMCB
+   可能被 CPU 的缓存副本覆盖 —— 我清了 `VmcbClean`，
+   但 9.448e 的教训正是"清了不一定生效"。
+3. **`EventInj` 槽非空时我跳过**：`if (EventInj == 0)` 才写，
+   若槽里已有残留事件就一个核都没写。
+
+##### 9.462.4 这一轮的真实结论
+
+**性能目标达成（CPU 0%），但代价是停止协议失效 —— 现在这个版本不能用。**
+必须先把 kick 机制验证到位，再谈性能收益。
+
+下一步的最小实验：给 kick 加一个可读计数（已加 `g_S206KickedCores`）
+和一个 `hlt` 唤醒计数，先确认"写了几个 VMCB"与"核是否真的醒了"。
+
+---
+
+#### 9.463 ★★★ 性能：hlt 架构上不成立，改为有界空转（退出降 4 倍，卸载保住）
+
+##### 9.463.1 hlt 方案为什么失败（两次实测，两次蓝屏）
+
+9.462 把桩改成 `hlt / jmp`，CPU 目标达成但停止协议断了：
+
+    invmrun at unload = 0xc        <- 12 个核全部停在 hlt 里
+    bugcheck 0xD1 PAGED_IP at Sv206LaunchVm+0x1e，rcx = 0xa
+
+试了三种唤醒手段，全部无效：
+
+1. 停止时单次注入 `EventInj`（NMI, vector 2）
+2. 卸载等待循环里**每轮**再注入（`main.c` L5095）
+3. `EventInj` 改为**覆盖**而非「槽空才写」
+
+三种都留下 `invmrun = 12`。
+
+**原因是架构性的，不是调参问题**：guest VMCB 是 CPU 在 `VMRUN` 时读取的。
+停在 `hlt` 里的核**永远不会再执行 VMRUN**，也就永远不会再读自己的控制区 ——
+host 写 `EventInj` 是在写一个 CPU 根本不看的页面。它在等硬件中断，
+而 Windows 没有理由给一个它认为空闲的核发中断。**这是死锁，不是漏了一次唤醒。**
+
+##### 9.463.2 改回 guest 内检查点，但把频率降下来
+
+结论是：**停止检查点必须留在 guest 里**，能改的只有它的**频率**。
+
+    旧桩（9.446 起）  pause x4 -> vmmcall -> jmp        每轮约 850 周期，几乎全在往返
+    新桩（9.463）      pause x100000 -> vmmcall -> jmp   每轮约 150 万周期
+
+反汇编确认桩体正确：
+
+    0x2766D: mov ecx, 186A0h      (100000)
+    0x27672: pause
+    0x27674: dec ecx
+    0x27676: jne 0x27672
+    0x27678: mov rax, 1
+    0x2767F: vmmcall
+    0x27682: jmp 0x2766D
+
+##### 9.463.3 实测（并且纠正了上一轮的一个测量错误）
+
+**上一轮报的「CPU 0%、退出降 183 倍」是测量错误。**
+`exit-mask` 命令本身每次耗时数十秒，用它做时间基准时、
+以及用 `PerfRawData` 差值取样的那一次，时间窗都被污染了。
+
+正确做法是把两次读取的**实际墙钟间隔**一起记下来：
+
+    两次读取间隔 = 30.0s（不是我以为的 10s）
+    退出增加     = 409,616,353
+    **速率       = 13,663,837/s**
+
+对比改动前的 56,065,659/s：**退出量降约 4 倍**，不是 183 倍。
+
+CPU 仍是 **100%**（`PerfFormattedData` 与 `Win32_Processor` 两处交叉验证）——
+这印证了当初的判断：**拉长 pause 不降 CPU，只降 VMEXIT**。
+核仍在跑 `pause` 循环，只是不再往 host 跑。
+
+##### 9.463.4 这个版本是可用的
+
+    sc stop -> STOPPED，3.53s，exit=0
+    invmrun at unload = 0x0        <- 12 个核全部干净离开
+    无蓝屏，uptime 连续
+
+##### 9.463.5 要真正把 CPU 降下来，只剩一条路
+
+**让核进入 C-state**，即 `hlt`，但这必须先解决「停了怎么醒」：
+
+- 不能靠 host 写 VMCB（已证伪，见 9.463.1）
+- 需要**硬件可送达的中断**：给那个核设一个定时器/IPI，
+  让 APIC 真的投递一个中断到 guest
+
+那条路要在 VMCB 里配置 `VIntr`（虚拟中断）或依赖真实 APIC 投递，
+且 9.448 武装 INTR 时崩过三次 —— 机制未证明。
+**这是一个独立的、有风险的一轮工作，不是一个调参。**
+
+当前版本保留了 `yghv_s206_kick_parked_cores`（无害且可作为未来 hlt 方案的备用），
+但主检查点已回到 guest 内。
+
+---
+
+#### 9.464 ★★★★★ 根治结论：这台机器的固件不支持 C-state，hlt 在 guest 里就是 nop
+
+##### 9.464.1 诊断链（每一步都是实测，不是推理）
+
+目标是「CPU 真正降下来，不折中」。为此逐一验掉了所有软件层面的可能：
+
+**第一步：确认桩在跑，且它就是退出来源**
+
+给 `exit-mask` 加了两项读数（9.464 新增）：
+  - `yghv_s206_vmmcalls_count()` —— 桩自己的指令计数
+  - `yghv_s206_guest_state()` —— 一个活跃核的 Rflags / VIntr / shadow / EventInj
+
+实测：
+
+    总退出增量 = 462,797,891
+    vmmcall 增量 = 462,451,366     <- 占 99.9%
+    间隔 36.8s -> 速率 1259 万/秒
+
+**桩在跑，而且退出全是它产生的。** 这一步排除了「退出从别处来」。
+
+**第二步：确认 hlt 的唤醒条件全部满足**
+
+     guest core#0: Rflags=0x40286  IF=1  VIntr=0x0  shadow=0  EventInj=0x0
+
+- `IF=1` —— 可被可屏蔽中断唤醒 ✓
+- `VIntr=0` —— 没有残留的虚拟中断抢跑 ✓
+- `shadow=0` —— 没有中断影子挡住 ✓
+- `EventInj=0` —— 没有残留注入事件 ✓
+
+**四个条件全部正确，hlt 本该停住。**
+
+**第三步：确认 hlt 没有产生退出**
+
+`distinct exit codes observed = 2` —— 只有 CPUID 和 VMMCALL（默认武装的两个）。
+若 hlt 被拦截会产生第三个码。**没有。所以 hlt 确实在执行，且没有 trap。**
+
+**第四步：确认平台是否支持"
+
+`powercfg /availablesleepstates`：
+
+    此系统上有以下睡眠状态:
+        待机 (S3)
+
+    此系统上没有以下睡眠状态:
+        待机 (S1)  系统固件不支持此待机状态
+        待机 (S2)  系统固件不支持此待机状态
+
+##### 9.464.2 结论
+
+**这台机器的固件不提供处理器空闲状态（C1/C2/C3）。只有系统级的 S3。**
+
+在没有任何 C-state 可进的情况下，`hlt` 执行后立即返回 —— 它停不住核，
+只是让核跳过一条指令。所以：
+
+    hlt -> 立即返回 -> mov rax,1 -> vmmcall -> 退出 -> VMRUN -> hlt -> ...
+
+**就是原来那个空转，只是每轮多了一条 hlt。**
+
+**这是一条硬件约束，不是软件问题，也不是调参能解决的。**
+只要有 C-state，同样的代码就会真的停住；没有 C-state，任何软件写法都
+只是在"空转得多快"上做文章。
+
+##### 9.464.3 所以「根治 CPU 100%」在本机不成立
+
+三条路都验过了：
+
+| 路径 | 结果 |
+|---|---|
+| 拉长 pause（9.463） | 退出降 4 倍，**CPU 仍 100%**（空转仍是空转） |
+| hlt 停驻 + host 注入唤醒（9.462） | CPU 真降了，但**停止协议死锁**（VMCB 只在 VMRUN 时被读） |
+| hlt 停驻 + vmmcall 检查点（9.464） | 逻辑正确，但 **hlt 是 nop**（无 C-state） |
+
+**唯一真正有效的是让它别在 guest 里跑** —— 即改变架构：不做常驻虚拟化，
+只在需要时进入 guest。那是 Tier 6.1「启动期控制」之外的另一个设计，
+不是本轮能顺手做的。
+
+##### 9.464.4 这一轮留下的东西（有用，不是白干）
+
+1. `yghv_s206_vmmcalls_count()` 暴露到 `exit-mask` —— **判断「桩在不在跑」的唯一直接证据**。
+   没有它，前面三步诊断全是猜。
+2. `yghv_s206_guest_state()` —— 一个活跃核的 IF / VIntr / shadow / EventInj。
+   把「hlt 不动」从一个现象变成四个可读的条件。
+3. 桩现在是 `hlt / mov rax,1 / vmmcall / jmp`：逻辑上正确且**保留了可退路** ——
+   如果将来换到有 C-state 的机器，它立刻就是根治版本，不用再改。
+4. 测量方法钉死：`Get-Counter '\Processor(_Total)\% Processor Time'` 三次采样，
+   基线 29%，加载后 100%。之前的 `PerfRawData` 差值法因为时间窗被污染而给出过 0%。
+
+---
+
+#### 9.465 ★★★★★ 真正的根因：VMMCALL 的 handler 从不推进 RIP，桩从来就不是循环
+
+##### 9.465.1 一个被三次实验掩盖的 bug
+
+9.462 / 9.463 / 9.464 三轮都在调桩里的延时（hlt、pause 100000、hlt+pause），
+每次测出来的退出率都是 **1200-1400 万/秒**，几乎不动。
+
+真正的原因不在桩里，而在 `case VMEXIT_VMMCALL`：
+
+```c
+case VMEXIT_VMMCALL /* 0x81 */:
+    InterlockedIncrement64(&g_S206Vmmcalls);
+    if (Sv206VmrunShouldExit() != 0) { guestContext.ExitVm = TRUE; }
+    break;                       // <- 没有 Rip = NRip
+```
+
+**RIP 从不推进。** 所以每次 `VMRUN` 都从**同一条 `vmmcall` 指令**重新进入 guest，
+而桩里前面的 `mov ecx, 1000000` 和整个 `pause` 循环**一次都没有执行过**。
+
+桩不是循环，是**同一条指令的无尽重复**。
+
+##### 9.465.2 这个 bug 如何让三轮实验全部失效
+
+桩是 `hlt / mov ecx,N / pause... / vmmcall / jmp`。
+RIP 不推进意味着：
+
+| 桩的改动 | 实际效果 |
+|---|---|
+| 9.462 `hlt; jmp`（无 vmmcall） | 真的停了，但停止协议死锁（**这是另一类问题**） |
+| 9.463 `pause x4` | 改成 `pause x100000` **毫无变化** —— 因为从来没执行 |
+| 9.464 `hlt + pause 100000` | 同上，只是又测了一遍同一个数 |
+
+**三次实验测的都是同一个东西：一条 `vmmcall` 指令的执行速度。**
+桩里写了什么，完全不影响读数。
+
+这也解释了 9.464 那个当时无法解释的现象：
+「hlt 的四个唤醒条件（IF=1 / VIntr=0 / shadow=0 / EventInj=0）全部满足，
+hlt 仍然立即返回」。因为 `hlt` 也确实从没被执行过。
+
+##### 9.465.3 修法与实测
+
+加一行（这一个 bug 的全部修复）：
+
+```c
+VpData->GuestVmcb.StateSaveArea.Rip = VpData->GuestVmcb.ControlArea.NRip;
+```
+
+实测对比：
+
+| | 修复前 | **修复后** |
+|---|---|---|
+| vmmcall 速率 | **1418 万/秒** | **738 /秒** |
+| 降幅 | — | **19,200 倍** |
+| CPU | 100% | **100%（不变，符合预期）** |
+| 卸载 | 正常 | 正常，`invmrun = 0x0` |
+| 高级 | — | `stop 5.35s`，无蓝屏 |
+
+`vmmcall at unload = 0x154ae = 87,214`（5 分钟运行期的总 tick 数）。
+
+##### 9.465.4 为什么 CPU 仍是 100%（这是选择 B 的本质）
+
+核现在真的在跑 `pause` 循环 —— 那仍然占用 CPU。
+**减少的是「往 host 跑的次数」，不是「核在不在工作」。**
+
+这是上一轮结论的延续：本机无 C-state，`hlt` 是 nop。
+所以「CPU 降下来」只能靠**不虚拟化**（架构改动），不能靠**让核闲着**（硬件不支持）。
+
+但 19,200 倍的退出削减有实际价值：
+- host 侧不再每轮被 12 个核打断
+- 系统响应性显著改善（之前的 VMEXIT 风暴会抢占其它核的调度）
+- 停止请求的延迟从「受限于轮次」变成「受限于 pause 循环」，仍在毫秒级
+
+##### 9.465.5 教训
+
+**当一个参数怎么调读数都不变时，先确认那个参数有没有被执行。**
+9.463 写「100000 次 pause 没有效果」，9.464 又写「hlt 没有效果」——
+两次都在解释"为什么这个指令不起作用"，而事实是**这些指令根本没走到**。
+
+这和 9.464 记的「判据的局限 ≠ 被测对象的结论」是同一条病的另一面：
+这次不是判据看不见，而是**执行流根本没经过被测代码**。

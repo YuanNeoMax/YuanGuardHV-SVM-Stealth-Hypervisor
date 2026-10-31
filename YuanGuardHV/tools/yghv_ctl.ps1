@@ -1738,6 +1738,108 @@ try {
                              -InBytes ([BitConverter]::GetBytes([uint32]$sel)) | Out-Null
             Write-Host ("mem-engine: set to $v")
         }
+        'mem-bench' {
+            # 9.449 (Tier 1.5): Engine A vs Engine B, same range, same pattern.
+            #
+            # This replaces "B should be 5-20x faster" with a stopwatch. Both
+            # engines read the same bytes and match the same pattern; A pays one
+            # MmCopyVirtualMemory per ADDRESS, B pays one walk per PAGE plus one
+            # physical read.
+            #
+            # usage: mem-bench <pid> <hex_pattern> [start_hex] [end_hex] [budget]
+            #
+            # HOW TO READ IT
+            #   reads  A's unit is an address, B's is a page. On a range with holes
+            #          B's count is smaller by the number of absent pages - that IS
+            #          the page-table-driven claim, in numbers.
+            #   hits   printed SEPARATELY, never averaged. If A and B disagree, the
+            #          disagreement is the finding; folding it into a speed number
+            #          would hide the more important result.
+            #   faster B ran FIRST, so A had the warmer cache. Above 1.00x means B
+            #          won despite that.
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'mem-bench: usage: mem-bench <pid> <hex_pattern> [start_hex] [end_hex] [budget]'
+            }
+            $bpid = [uint32]::Parse($Arg1)
+            $toks = ("$Arg2" -split '[\s,]+') | Where-Object { $_ -ne '' }
+            $patLen = $toks.Count
+            if ($patLen -lt 1 -or $patLen -gt 64) { throw 'mem-bench: pattern must be 1..64 bytes' }
+
+            $pat = New-Object byte[] 64
+            $msk = New-Object byte[] 64
+            for ($i = 0; $i -lt $patLen; $i++) {
+                if ($toks[$i] -eq '??') { $pat[$i] = 0; $msk[$i] = 0 }
+                else {
+                    $pat[$i] = [Convert]::ToByte(($toks[$i] -replace '^0x',''), 16)
+                    $msk[$i] = 0xFF
+                }
+            }
+
+            $bstart = [uint64]0x10000
+            $bend   = [uint64]0x7FFFFFFF0000
+            if ($null -ne $Arg3) { $bstart = [Convert]::ToUInt64(($Arg3 -replace '^0x',''), 16) }
+            if ($null -ne $Arg4) { $bend   = [Convert]::ToUInt64(($Arg4 -replace '^0x',''), 16) }
+            $budget = 0
+            if ($null -ne $Arg5) { $budget = [uint32]::Parse($Arg5) }
+
+            # yghv_ioctl_bench_req_t is 160 bytes, not 152:
+            #   pid(4) pat_len(4) page_budget(4) flags(4) = 16
+            #   range_start(8) range_end(8)             = 32
+            #   pattern[64]                             = 96
+            #   mask[64]                                = 160
+            # Copying mask at offset 96 into a 152-byte buffer is what threw
+            # "destination array is not long enough" on the first attempt.
+            $req = New-Object byte[] 160
+            [BitConverter]::GetBytes($bpid).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint32]$patLen).CopyTo($req, 4)
+            [BitConverter]::GetBytes([uint32]$budget).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint32]0).CopyTo($req, 12)
+            [BitConverter]::GetBytes([uint64]$bstart).CopyTo($req, 16)
+            [BitConverter]::GetBytes([uint64]$bend).CopyTo($req, 24)
+            $pat.CopyTo($req, 32)
+            $msk.CopyTo($req, 96)
+
+            # 11 qwords = 88 bytes. Asking for less produces STATUS_BUFFER_TOO_SMALL
+            # (0x7A), not a truncated reply - the driver refuses rather than lies.
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82B)) `
+                                     -InBytes $req -OutputLength 88
+
+            $ac  = [BitConverter]::ToUInt64($out, 0)
+            $ar  = [BitConverter]::ToUInt64($out, 8)
+            $ab  = [BitConverter]::ToUInt64($out, 16)
+            $ah  = [BitConverter]::ToUInt64($out, 24)
+            $bc  = [BitConverter]::ToUInt64($out, 32)
+            $brd = [BitConverter]::ToUInt64($out, 40)
+            $bb  = [BitConverter]::ToUInt64($out, 48)
+            $bh  = [BitConverter]::ToUInt64($out, 56)
+            $pv  = [BitConverter]::ToUInt64($out, 64)
+            $sp  = [BitConverter]::ToUInt64($out, 72)
+            $wcr3 = [BitConverter]::ToUInt64($out, 80)
+
+            Write-Host ("mem-bench: pid={0} range=0x{1:X}-0x{2:X} pattern={3} byte(s)" -f $bpid, $bstart, $bend, $patLen)
+            Write-Host ("  A (api) : {0} cycles, {1} reads, {2} bytes, {3} hits" -f $ac, $ar, $ab, $ah)
+            Write-Host ("  B (pte) : {0} cycles, {1} reads, {2} bytes, {3} hits  (pages visited {4})" -f $bc, $brd, $bb, $bh, $pv)
+            Write-Host ("  faster  : {0:N2}x  (B ran first, so A had the warmer cache)" -f ($sp / 100.0))
+            Write-Host ("  walk    : cr3=0x{0:X}" -f $wcr3)
+
+            if ($pv -eq 0 -or $brid -eq 0) {
+                Write-Host '  INVALID : B visited 0 pages / read 0 bytes, so the ratio above is'
+                Write-Host '            an artefact, NOT a speedup. Check the walk CR3 (0 = the'
+                Write-Host '            target DTB could not be read) and the range.'
+            }
+
+            if ($ar -gt 0 -and $brd -gt 0) {
+                Write-Host ("  reads   : A/B = {0:N1}x more reads for A" -f ($ar / [double]$brd))
+            }
+            if ($ah -ne $bh) {
+                Write-Host ("  WARNING : hits DISAGREE (A={0} B={1}) - a functional finding," -f $ah, $bh)
+                Write-Host  '            worth more than the timing above.'
+            }
+            if ($ac -gt 0 -and $bc -gt 0 -and $sp -lt 100) {
+                Write-Host '  NOTE    : B was not faster here. That is a result, not a failure -'
+                Write-Host '            the range has too few absent pages for the walk to pay off.'
+            }
+        }
         'mem-scan' {
             # Phase 4 (2026-10-11): page-table driven signature scan.
             # usage: mem-scan <pid> <hex_pattern> [max_results] [writable] [exec]
@@ -1850,7 +1952,7 @@ try {
             # the ALT table and register an observer (mem-view).
             # usage: mem-cache [set <gpa> <mode> | setalt <gpa> <mode> | reset <gpa>]
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x822)) -OutputLength 48
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x822)) -OutputLength 88
                 Write-Host ("mem-cache: tracked={0} sets={1} resets={2} failures={3}" -f `
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
                     [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40))
@@ -2366,6 +2468,98 @@ try {
             $ours = [BitConverter]::ToUInt64($o2, 0)
             Write-Host ("npt-range: 0x{0:X} -> {1}" -f $pa, $(if($ours){'IS one of our NPT pages'}else{'not an NPT page'}))
         }
+        'exit-mask' {
+            # 9.448: exit-coverage control and measurement.
+            #
+            # The 206 handler covers 35 exit codes. Which of them are ARMED
+            # decides which can ever fire, and a case whose bit is not armed can
+            # never fire - so "the case exists" and "the case works" differ by
+            # exactly the counters this command reads.
+            #
+            # usage: exit-mask                     (read back)
+            #        exit-mask quiet                 (arm HLT + PAUSE)
+            #        exit-mask full                  (arm every defined bit)
+            #        exit-mask set <m1hex> <m2hex>   (arm an explicit mask)
+            #        exit-mask clear                 (back to the default set)
+            #
+            # THE MASK IS NOT LIVE: the bits are OR'd into each VMCB at prepare
+            # time, so a new mask takes effect on the next load. Said out loud
+            # rather than silently half-applied.
+            $op = 0; $m1 = [uint64]0; $m2 = [uint64]0; $ap = [int64]-1
+            # -not [string]::IsNullOrWhiteSpace, not just $null -eq: an explicit
+            # empty argument (``exit-mask ''``) must read back, not fall through
+            # to the "unknown option" throw.
+            if (-not [string]::IsNullOrWhiteSpace("$Arg1")) {
+                # Deliberately NOT a switch: the parity checker derives the
+                # command list from lines shaped like `'name' {`, so a switch
+                # whose cases look like commands would report those words as
+                # commands of this client. if/elseif cannot be misread that way.
+                $v = "$Arg1".ToLower()
+                if ($v -eq 'quiet') { $op = 3 }
+                elseif ($v -eq 'full') { $op = 4 }
+                elseif ($v -eq 'events') { $op = 5 }
+                elseif ($v -eq 'host-insn') { $op = 6 }
+                elseif ($v -eq 'clear') { $op = 2 }
+                elseif ($v -eq 'explicit') {
+                    $op = 1
+                    if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                        throw 'exit-mask: explicit needs <m1hex> <m2hex>'
+                    }
+                    $m1 = [Convert]::ToUInt64(($Arg2 -replace '^0[xX]',''), 16)
+                    $m2 = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]',''), 16)
+                }
+                else {
+                    throw 'exit-mask: use quiet|full|clear|explicit <m1> <m2>'
+                }
+            }
+
+            if ($op -ne 0) {
+                $req = New-Object byte[] 16
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$m1).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint32]$m2).CopyTo($req, 12)
+                # The driver's reply is 5 qwords (the 5th reports how many live
+                # VMCBs the change reached), and STATUS_BUFFER_TOO_SMALL (0x7A)
+                # is what a too-small OutputLength produces - not a silent
+                # truncation. 40 bytes on BOTH calls, not 32 on this one.
+                $rr = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82A)) `
+                                       -InBytes $req -OutputLength 40
+                $ap = [BitConverter]::ToInt64($rr, 32)
+            }
+
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82A)) -OutputLength 88
+            $rm1 = [BitConverter]::ToUInt64($out, 0)
+            $rm2 = [BitConverter]::ToUInt64($out, 8)
+            $obs = [BitConverter]::ToUInt64($out, 16)
+            $tot = [BitConverter]::ToUInt64($out, 24)
+            if ($op -eq 0) { $ap = [BitConverter]::ToInt64($out, 32) }
+            # 9.464: the stub's own instruction count - the only direct proof that
+            # the guest stub is executing at all.
+            $vmm = [BitConverter]::ToUInt64($out, 40)
+            $grf = [BitConverter]::ToUInt64($out, 48)
+            $gvi = [BitConverter]::ToUInt64($out, 56)
+            $gsd = [BitConverter]::ToUInt64($out, 64)
+            $gev = [BitConverter]::ToUInt64($out, 72)
+            $gix = [BitConverter]::ToUInt64($out, 80)
+            Write-Host ("exit-mask: extra Misc1=0x{0:X8}  Misc2=0x{1:X8}" -f $rm1, $rm2)
+            if ($op -ne 0) {
+                if ($ap -lt 0) {
+                    Write-Host '  applied: (read-back only, nothing changed)'
+                } elseif ($ap -eq 0) {
+                    Write-Host '  applied: 0 live VMCBs - no core is virtualized, so this'
+                    Write-Host '           mask is only staged for the next prepare.'
+                } else {
+                    Write-Host ("  applied: {0} live VMCB(s) NOW - no reload needed" -f $ap)
+                }
+            }
+            Write-Host ("  distinct exit codes observed={0}  total exits={1}" -f $obs, $tot)
+            Write-Host ("  vmmcall (stub ticks)={0}" -f $vmm)
+            Write-Host ("  guest core#{0}: Rflags=0x{1:X}  IF={2}  VIntr=0x{3:X}  shadow={4}  EventInj=0x{5:X}" -f $gix, $grf, $(if($grf -band 0x200){1}else{0}), $gvi, $gsd, $gev)
+            if ($rm1 -eq 0 -and $rm2 -eq 0) {
+                Write-Host '  no extra bits armed - 25 of the 35 handled codes cannot'
+                Write-Host '  fire this run. Use: exit-mask quiet (HLT+PAUSE) or full'
+            }
+        }
         'sys-auth' {
             # 9.371 (Tier 9.2): authenticated control commands.
             #
@@ -2702,10 +2896,25 @@ try {
                 [Array]::Copy($tb, 0, $req, 32, $n)
             }
             if ($op -eq 3) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req -OutputLength 256
+                # 9.460: SIZE THE BUFFER FROM THE REPORTED COUNT, NOT A GUESS.
+                #
+                # 256 bytes was enough for three entries (8 + 3*80 = 248) and
+                # produced IndexOutOfRangeException on the fourth. Worse, the
+                # first version had a DUPLICATED `for` line, so the exception
+                # arrived while the header line had already printed "4 page(s)" -
+                # i.e. the count and the rows disagreed and nothing said why.
+                #
+                # Asking for a size big enough for the header plus the maximum the
+                # driver will ever return means the loop can never overrun: YGHV_GUARD_MAX
+                # entries at 80 bytes. 8 + 32*80 = 2568.
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req -OutputLength 2600
                 $n = [BitConverter]::ToUInt64($out, 0)
+                $maxRows = [math]::Floor(($out.Length - 8) / 80)
+                if ($n -gt $maxRows) {
+                    Write-Host ("sys-guard list: driver reports {0} page(s) but only {1} fit in the reply" -f $n, $maxRows)
+                    $n = $maxRows
+                }
                 Write-Host ("sys-guard list: {0} page(s)" -f $n)
-                for ($i = 0; $i -lt $n; $i++) {
                 for ($i = 0; $i -lt $n; $i++) {
                     # 9.363: stride is 10 qwords = 80 bytes, per the C side
                     # (control_device.c case 3):
@@ -2728,7 +2937,6 @@ try {
                         [BitConverter]::ToUInt64($out,$o+8),
                         [BitConverter]::ToUInt64($out,$o+16),
                         [BitConverter]::ToUInt64($out,$o+24), $tg)
-                }
                 }
                 return
             }
@@ -3055,7 +3263,7 @@ try {
             #   mem-watch snapshot [max]   non-destructive: read the same window again
             #   mem-watch reset
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x820)) -OutputLength 48
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x820)) -OutputLength 88
                 Write-Host ("mem-watch: pages={0} hits={1} recorded={2} dropped={3} seq={4}" -f `
                     [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8),
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
@@ -3156,7 +3364,7 @@ try {
                 # Zero-length input: the driver treats that as "read diagnostics".
                 # (Note: the parameter is -InBytes; an unknown name is silently
                 # ignored by PowerShell and the call goes out with no input.)
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x821)) -OutputLength 48
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x821)) -OutputLength 88
                 Write-Host ("mem-time: pages={0} snapshots={1} switches={2} failures={3}" -f `
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
                     [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40))
@@ -3182,7 +3390,7 @@ try {
             [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
             [BitConverter]::GetBytes([uint64]$a).CopyTo($req, 8)
             [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
-            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x821)) -InBytes $req -OutputLength 48
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x821)) -InBytes $req -OutputLength 88
             $ok  = [BitConverter]::ToUInt64($out, 0)
             $cur = [BitConverter]::ToInt64($out, 8)
             Write-Host ("mem-time: {0} {1}  current={2} pages={3} snapshots={4} switches={5}" -f `
@@ -3250,6 +3458,305 @@ try {
                 Write-Host ("mem-view: cr3=0x{0:X} -> ncr3=0x{1:X}" -f $a, [BitConverter]::ToUInt64($out,0))
             } else {
                 Write-Host ("mem-view: {0} {1}" -f $v, $(if([BitConverter]::ToUInt64($out,0)){'OK'}else{'FAILED'}))
+            }
+        }
+        'link-hide' {
+            # 9.452 (Tier 7.1): take the \\.\ name off the enumeration surface.
+            #
+            # usage: link-hide            (read back)
+            #        link-hide on         (remove IoDeleteSymbolicLink)
+            #        link-hide off        (restore IoCreateSymbolicLink)
+            #
+            # WHAT THIS BUYS AND WHAT IT DOES NOT
+            #   buys     a `\\.\`-style enumeration no longer resolves the name -
+            #            that is where user mode and most scanners look.
+            #   does NOT hide the DEVICE. It stays in the driver's device list at
+            #            \Device\YuanGuardHV. Calling that "invisible" would be the
+            #            overclaim Tier 7.1 keeps warning about.
+            #
+            # WARNING: the rest of this client goes through \\.\YuanGuardHV. After
+            # `on`, the client cannot reach the driver - use `off` from a session
+            # that still holds the handle, or reload the driver.
+            $op = 0
+            if ($null -ne $Arg1) {
+                $v = "$Arg1".ToLower()
+                if ($v -eq 'on') { $op = 1 }
+                elseif ($v -eq 'off') { $op = 2 }
+                else { throw 'link-hide: use on|off' }
+            }
+
+            if ($op -ne 0) {
+                $req = [BitConverter]::GetBytes([uint32]$op)
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82E)) `
+                                      -InBytes $req -OutputLength 32
+            } else {
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82E)) -OutputLength 32
+            }
+
+            $lp = [BitConverter]::ToUInt64($r, 0)
+            $dp = [BitConverter]::ToUInt64($r, 8)
+            $rc = [BitConverter]::ToInt64($r, 16)
+            $ch = [BitConverter]::ToUInt64($r, 24)
+
+            Write-Host ("link-hide: link_present={0}  device_present={1}  changes={2}" -f $lp, $dp, $ch)
+            if ($rc -ne 0) {
+                Write-Host ("  last op status = 0x{0:X8}" -f $rc)
+            }
+            if ($lp -eq 1) {
+                Write-Host '  \\.\YuanGuardHV RESOLVES - enumerable.'
+            } else {
+                Write-Host '  \\.\YuanGuardHV does not resolve - name removed.'
+                Write-Host '  (the DEVICE is still at \Device\YuanGuardHV - not hidden)'
+            }
+        }
+        'share' {
+            # 9.451 (Tier 2.4): the zero-copy shared window.
+            #
+            # The NPT is an identity map, so a frame the driver allocates is the
+            # SAME frame a guest reaches by touching its physical address.
+            # Nothing is copied - what this adds is the handshake and the proof.
+            #
+            # usage: share            (stats: PA, counters)
+            #        share init       (bring the window up)
+            #        share read       (consume one guest message)
+            #        share write <kind> [arg]
+            #        share reset
+            #
+            # NOTE ON TIER 7.1: this page is DELIBERATELY guest-visible. 7.1 hides
+            # pages from the guest; this one exists so the guest can touch it. The
+            # PA is printed so it can be audited against the 7.1 exclusion list
+            # rather than quietly contradicting it.
+            $op = 0; $ka = [uint64]0; $kb = [uint64]0
+            if ($null -ne $Arg1) {
+                $v = "$Arg1".ToLower()
+                if ($v -eq 'init') { $op = 0 }
+                elseif ($v -eq 'read') { $op = 1 }
+                elseif ($v -eq 'reset') { $op = 3 }
+                elseif ($v -eq 'write') {
+                    $op = 2
+                    if ($null -eq $Arg2) { throw 'share: write needs <kind> [arg]' }
+                    $ka = [uint64]::Parse($Arg2)
+                    if ($null -ne $Arg3) { $kb = [uint64]::Parse($Arg3) }
+                }
+                else { throw 'share: use init|read|write <kind> [arg]|reset' }
+            }
+
+            if ($op -ne 0 -or $null -ne $Arg1) {
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$ka).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64]$kb).CopyTo($req, 16)
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82D)) `
+                                      -InBytes $req -OutputLength 72
+            } else {
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82D)) -OutputLength 72
+            }
+
+            $o0 = [BitConverter]::ToUInt64($r, 0)
+            $o1 = [BitConverter]::ToUInt64($r, 8)
+            $o2 = [BitConverter]::ToUInt64($r, 16)
+            $o3 = [BitConverter]::ToUInt64($r, 24)
+            $o4 = [BitConverter]::ToUInt64($r, 32)
+            $o5 = [BitConverter]::ToUInt64($r, 40)
+            $o6 = [BitConverter]::ToUInt64($r, 48)
+            $o7 = [BitConverter]::ToUInt64($r, 56)
+            $o8 = [BitConverter]::ToUInt64($r, 64)
+
+            if ($op -eq 1) {
+                if ($o0 -eq 1) {
+                    Write-Host ("share read: GOT message kind={0} arg0={1} arg1={2} seq={3}" -f $o1, $o2, $o3, $o4)
+                } else {
+                    Write-Host 'share read: nothing new (seq unchanged or a write raced the read)'
+                }
+                Write-Host ("  window pa=0x{0:X}" -f $o6)
+            } else {
+                Write-Host ("share: up={0}  pa=0x{1:X}  page={2}  payload_max={3}" -f $o0, $o1, $o7, $o8)
+                Write-Host ("  host writes={0} reads={1}  guest writes seen={2}  seq-mismatch={3}" -f $o2, $o3, $o5, $o4)
+                Write-Host ("  last seq={0}" -f $o6)
+                if ($o0 -eq 0) {
+                    Write-Host '  window is DOWN - run: share init'
+                }
+            }
+        }
+        'sections' {
+            # 9.455 (Tier 7.1): the driver's own PE sections, read-only.
+            #
+            # The last 7.1 item is "exclude the driver's data pages from the guest
+            # NPT". That CANNOT be done for CODE pages - present=0 stops our own
+            # fetch and there is no ALLOW loop (9.450b) - so the hide has to know
+            # which sections are executable. This answers that and nothing else.
+            #
+            # parsed=0 means "treat every page as unhideable", NOT "nothing to
+            # hide": guessing which pages are data is how a code page gets
+            # excluded and the machine dies in a fetch fault.
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82F)) -OutputLength 784
+
+            $parsed = [BitConverter]::ToUInt64($out, 0)
+            $pflag  = [BitConverter]::ToUInt64($out, 8)
+            $nsec   = [BitConverter]::ToUInt64($out, 16)
+            $isize  = [BitConverter]::ToUInt64($out, 24)
+
+            $kind = switch ($pflag) { 1 {'PE32'} 2 {'PE32+'} default {'unknown'} }
+            Write-Host ("sections: parsed={0}  fmt={1}  image=0x{2:X} byte  sections={3}" -f $parsed, $kind, $isize, $nsec)
+
+            if ($parsed -eq 0) {
+                Write-Host '  PARSE FAILED - treat every page as UNHIDEABLE (do not guess)'
+                return
+            }
+
+            $hideable = 0
+            $locked = 0
+            for ($i = 0; $i -lt [int]$nsec; $i++) {
+                # 7 qwords per entry (9.458 added has_iat), 8 bytes each.
+                $b = 40 + $i * 56
+                $lo = [BitConverter]::ToUInt64($out, $b)
+                $hi = [BitConverter]::ToUInt64($out, $b + 8)
+                $nm = ''
+                for ($k = 0; $k -lt 8; $k++) {
+                    $ch = ($lo -shr (8 * $k)) -band 0xFF
+                    if ($ch -ne 0) { $nm += [char]$ch }
+                }
+                for ($k = 0; $k -lt 4; $k++) {
+                    $ch = ($hi -shr (8 * $k)) -band 0xFF
+                    if ($ch -ne 0) { $nm += [char]$ch }
+                }
+                $va  = [BitConverter]::ToUInt64($out, $b + 16)
+                $sz  = [BitConverter]::ToUInt64($out, $b + 24)
+                $ex  = [BitConverter]::ToUInt64($out, $b + 32)
+                $iat = [BitConverter]::ToUInt64($out, $b + 48)
+
+                $pages = [math]::Ceiling($sz / 4096)
+                if ($ex -eq 1) {
+                    $verdict = 'CODE - must NOT be hidden'
+                    $locked += [int]$pages
+                } elseif ($iat -eq 1) {
+                    $verdict = 'HOLDS THE IAT - must NOT be hidden'
+                    $locked += [int]$pages
+                } else {
+                    $verdict = 'data - hideable'
+                    $hideable += [int]$pages
+                }
+
+                Write-Host ("  [{0}] {1,-9} va=0x{2:X6} size=0x{3:X6} ({4,3} pages)  {5}" -f $i, $nm, $va, $sz, $pages, $verdict)
+            }
+            Write-Host ("  totals: hideable={0} page(s)  must-stay-visible={1} page(s)" -f $hideable, $locked)
+        }
+        'section-hide' {
+            # 9.456 (Tier 7.1): hide ONE data section of our own image.
+            #
+            # usage: section-hide <index>     (index comes from `sections`)
+            #
+            # WHY ONE AT A TIME, BY NAME
+            #   Hiding all 62 data pages at once is one experiment with 62 chances
+            #   to lock ourselves out, and a failure arrives as a bugcheck in
+            #   whatever code touched the page first - not as "section X is unsafe".
+            #
+            # SUGGESTED ORDER: .reloc first (the loader consumed it, nothing reads
+            # it afterwards), then .rdata/.pdata, and .data LAST (it holds live
+            # state and is the one that can actually hurt).
+            #
+            # Refusals are named: 0x21 not parsed / 0x22 bad index /
+            # 0x23 section is EXECUTABLE (refused on purpose) / 0x25 size zero /
+            # 0x26 guard_add_va: APC disabled / 0x27 guard_add_va: bad VA.
+            if ($null -eq $Arg1) { throw 'section-hide: usage: section-hide <index>' }
+            $idx = [uint64]::Parse($Arg1)
+
+            $req = New-Object byte[] 16
+            [BitConverter]::GetBytes($idx).CopyTo($req, 0)
+
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x830)) `
+                                    -InBytes $req -OutputLength 32
+
+            $ok  = [BitConverter]::ToUInt64($out, 0)
+            $hid = [BitConverter]::ToUInt64($out, 8)
+            $rc  = [BitConverter]::ToUInt64($out, 16)
+            $e   = [BitConverter]::ToUInt64($out, 24)
+
+            if ($ok -eq 1) {
+                Write-Host ("section-hide: index={0} -> hid {1} page(s)" -f $e, $hid)
+                if ($rc -ne 0) {
+                    $rx = switch ($rc) {
+                        0x25 { 'section size is ZERO - nothing to hide (wrong index?)' }
+                        0x26 { 'guard_add_va refused: APC disabled in this context' }
+                        0x27 { 'guard_add_va refused: bad VA (MmGetPhysicalAddress returned 0)' }
+                        default { ("code 0x{0:X}" -f $rc) }
+                    }
+                    Write-Host ("  WHY ZERO: {0}" -f $rx)
+                } else {
+                    Write-Host '  verify with: sys-guard list   and   npt-view <pa of the page>'
+                }
+            } else {
+                $why = switch ($rc) {
+                    0x21 { 'not parsed - image headers unreadable' }
+                    0x22 { 'index out of range' }
+                    0x23 { 'section is EXECUTABLE - refused (no ALLOW loop to serve a fetch fault)' }
+                    0x24 { 'guard table full' }
+                    0x28 { 'section HOLDS OUR IAT - refused (hiding it would zero our own import calls)' }
+                    default { ("code 0x{0:X}" -f $rc) }
+                }
+                Write-Host ("section-hide: index={0} REFUSED {1}" -f $e, $why)
+            }
+        }
+        'npt-view' {
+            # 9.450 (Tier 7.1): what would a GUEST see at this physical page.
+            #
+            # The NPT is an identity map, so one PA is one GPA. Read-only: this
+            # never writes an entry, so it is safe to call on a page mid-hide.
+            #
+            # usage: npt-view <hex_pa>
+            #
+            # HOW TO READ IT
+            #   guest    present=0 means the guest CANNOT reach this frame - that is
+            #            what hiding means here.
+            #   host     must still be 1, or we locked OURSELVES out. The pair
+            #            (guest=0, host=1) is correct hiding; (0,0) is the 9.343
+            #            failure; (1,*) means not hidden at all.
+            if ($null -eq $Arg1) { throw 'npt-view: usage: npt-view <hex_pa>' }
+            $pa = [Convert]::ToUInt64(($Arg1 -replace '^0x',''), 16)
+            $req = [BitConverter]::GetBytes([uint64]$pa)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82C)) `
+                                     -InBytes $req -OutputLength 56
+
+            $pres = [BitConverter]::ToUInt64($out, 0)
+            $perm = [BitConverter]::ToUInt64($out, 8)
+            $frame = [BitConverter]::ToUInt64($out, 16)
+            $large = [BitConverter]::ToUInt64($out, 24)
+            $hostv = [BitConverter]::ToUInt64($out, 32)
+            $code  = [BitConverter]::ToUInt64($out, 40)
+            $decoy = [BitConverter]::ToUInt64($out, 48)
+
+            if ($code -ne 0) {
+                Write-Host ("npt-view: pa=0x{0:X} -> state=0x{1:X} (not identity mapped)" -f $pa, $code)
+                return
+            }
+
+            $permStr = @()
+            if ($perm -band 1) { $permStr += 'R' }
+            if ($perm -band 2) { $permStr += 'W' }
+            if ($perm -band 4) { $permStr += 'X' }
+            if ($permStr.Count -eq 0) { $permStr = @('none') }
+
+            Write-Host ("npt-view: pa=0x{0:X}" -f $pa)
+            Write-Host ("  guest   : present={0}  perm={1}" -f $pres, ($permStr -join ''))
+            Write-Host ("  frame   : 0x{0:X}  large={1}" -f $frame, $large)
+            Write-Host ("  host    : {0}" -f $hostv)
+
+            # 9.459: a hidden page can keep present=1 (DECOY). The test is not
+            # "is it present" but "does it still resolve to its own frame".
+            if ($large -eq 1) {
+                Write-Host '  VERDICT : LARGE PAGE - not split, so the 4K page is not hidden'
+                Write-Host '            (frame shown is the 2MB base, not this page)'
+            } elseif ($pres -eq 0) {
+                if ($hostv -eq 1) {
+                    Write-Host '  VERDICT : HIDDEN (UNMAP) - guest excluded, our access intact.'
+                } else {
+                    Write-Host '  VERDICT : LOCKED OUT - guest and host both excluded (9.343).'
+                }
+            } elseif ($decoy -eq 1) {
+                Write-Host '  VERDICT : HIDDEN (DECOY) - entry stays present but points at a'
+                Write-Host '            zeroed frame; the guest reads zeros, not our data.'
+            } else {
+                Write-Host '  VERDICT : VISIBLE to the guest - not hidden.'
             }
         }
         'npt-remap' {

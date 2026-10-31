@@ -241,6 +241,210 @@ typedef struct {
    Output: [0] status 1=ok, [1] previous spa, [2] new spa */
 #define IOCTL_YGHV_NPT_REMAP \
     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x81E, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+/*
+ * 9.448: exit-coverage control and measurement.
+ *
+ * The 206 handler covers 35 exit codes; which of them are ARMED decides which can
+ * ever fire. This IOCTL is the only way to change that set, and the only way to
+ * read back which fired.
+ *
+ * Zero-length input -> read 4 qwords:
+ *     [0] armed Misc1 mask
+ *     [1] armed Misc2 mask
+ *     [2] distinct exit codes observed so far (of 0x60..0x8D)
+ *     [3] total exits counted (g_S206Exits)
+ *
+ * 16-byte input {ULONG op, pad, ULONG m1, ULONG m2}:
+ *     op 0 = read back (same as zero-length)
+ *     op 1 = set the extra Misc1/Misc2 intercept bits (OR'd into every VMCB)
+ *     op 2 = clear the extra bits (back to the pre-9.448 set)
+ *     op 3 = arm "quiet"  (HLT + PAUSE only: the two that prove idle exits work)
+ *     op 4 = arm "full"   (every Misc1/Misc2 bit this tree defines)
+ *
+ * WHY NOT ARMED BY DEFAULT: HLT fires on every idle transition and PAUSE on every
+ * spinlock contention path, so arming them turns idle time into exits. This tree
+ * is already ~12x slower than the pre-9.445 build (12 cores sit in guest VMRUN
+ * loops), so the default build keeps exactly the set it had.
+ */
+#define IOCTL_YGHV_EXITMASK \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x82A, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_EXITMASK_OUT_QWORDS 11
+
+/*
+ * 9.449 (Tier 1.5): Engine A vs Engine B, head to head, on the same range.
+ *
+ * The plan claimed B is faster on large ranges and on large pages. This is the
+ * command that TIMES it instead of asserting it. See mem_bench.c for how the
+ * comparison is kept fair: same bytes, same pattern, same budget, and A runs
+ * second so B gets the colder cache.
+ *
+ * Input is the same shape as MEM_SCAN so a caller can reuse its request, plus a
+ * per-engine page budget:
+ *   {ULONG pid, ULONG pat_len, ULONG page_budget, ULONG flags,
+ *    ULONG_PTR range_start, ULONG_PTR range_end, UCHAR pattern[64], UCHAR mask[64]}
+ *
+ * Output (10 QWORDs), field for field yghv_bench_result_t:
+ *   [0] a_cycles  [1] a_reads  [2] a_bytes  [3] a_hits
+ *   [4] b_cycles  [5] b_reads  [6] b_bytes  [7] b_hits
+ *   [8] pages_visited  [9] speedup_x100  [10] walk_cr3
+ *
+ * a_hits and b_hits are SEPARATE on purpose. A functional disagreement between
+ * the engines is a finding worth more than the timing, so it must be visible
+ * rather than averaged into the performance number.
+ *
+ * speedup_x100 = a_cycles * 100 / b_cycles, integer hundredths so no float
+ * crosses the IOCTL boundary. Above 100 means B was faster WITH the warmer cache
+ * going to A.
+ */
+#define IOCTL_YGHV_MEM_BENCH \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x82B, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_BENCH_OUT_QWORDS 11
+
+/*
+ * 9.450 (Tier 7.1): ASK THE NPT WHAT A GUEST WOULD SEE AT ONE PHYSICAL PAGE.
+ *
+ * Tier 7.1's claim is "no guest scan can find our physical pages". Until this
+ * command there was no way to READ that claim: npt_exclude_self existed, but
+ * nothing could answer "is page X actually excluded right now". Re-hiding without
+ * being able to check is how a page ends up in the guard table's DECOY mode while
+ * the NPT entry still says present - a state that looks hidden from every
+ * counter and is visible to the guest.
+ *
+ * Input:  {ULONG_PTR pa}   (the NPT is an identity map, so PA == GPA)
+ * Output (6 QWORDs):
+ *   [0] entry present    1 = the guest can reach this frame
+ *   [1] permission       bit0 read, bit1 write, bit2 execute (0 = excluded)
+ *   [2] frame mapped     should equal pa under identity mapping
+ *   [3] large-page       1 = still a 2MB entry, so no split happened
+ *   [4] host-visible     1 = WE can still reach it (our mapping intact)
+ *   [5] state code       0 ok / 0x11 not identity mapped / 0x12 unknown
+ *
+ * The PAIR [0] and [4] is the point: guest-invisible AND host-visible is hidden
+ * correctly. Guest-invisible and host-invisible means we locked ourselves out
+ * (the 9.343 failure). Guest-VISIBLE means not hidden at all.
+ */
+#define IOCTL_YGHV_NPT_VIEW \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x82C, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_NPT_VIEW_OUT_QWORDS 7
+
+/*
+ * 9.451 (Tier 2.4): the zero-copy shared window.
+ *
+ * The NPT is an identity map, so a frame this driver allocates is the SAME frame
+ * a guest reaches by touching its physical address. Nothing needs copying or
+ * mapping - what was missing is a handshake and a way to prove the exchange
+ * happened. This is that.
+ *
+ * Zero-length input -> 9 qwords of statistics:
+ *   [0] up (1 = window live)   [1] PA the GUEST must use   [2] host writes
+ *   [3] host reads             [4] seq mismatches          [5] guest writes seen
+ *   [6] last seq               [7] page size               [8] max payload
+ *
+ * 32-byte input {ULONG op, pad, a, b}:
+ *   op 0 = init      bring the window up (PASSIVE, idempotent)
+ *   op 1 = read      consume one guest message; fills out[0]=1 on success,
+ *                    out[1]=kind, out[2..5]=args, out[6]=seq
+ *   op 2 = write     publish a host message with kind a and one arg b
+ *   op 3 = reset
+ *
+ * A note the client can act on: the window is DELIBERATELY guest-visible. Tier
+ * 7.1 hides pages from the guest; this page exists so the guest can touch it. The
+ * PA is reported in [1] precisely so it can be audited against the 7.1 exclusion
+ * list instead of quietly contradicting it.
+ */
+#define IOCTL_YGHV_SHARE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x82D, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_SHARE_OUT_QWORDS 9
+
+/*
+ * 9.452 (Tier 7.1)：转身把控制面的"名字"从枚举面上摘下来。
+ *
+ * 9.450 的实测结论：驱动加载时 `\\.\YuanGuardHV` 明文可打开。
+ * 这个命令让那件事变成可切换、可测的状态：
+ *
+ *   op 0 = 读回   -> 4 qwords {link_present, device_present, last_error, changes}
+ *   op 1 = 摘链   -> IoDeleteSymbolicLink（设备本体仍在 \Device\YuanGuardHV）
+ *   op 2 = 恢复   -> IoCreateSymbolicLink
+ *
+ * 必须说清这一条能买到什么、买不到什么：摘掉之后 `\\.\` 枚举找不到这个名字，
+ * 这是用户态和大多数扫描器看的地方；但**设备对象本身仍然在**驱动设备列表里，
+ * 这个命令不隐藏它。把"少一个名字"说成"不可见"就是这一节要避免的事。
+ *
+ * 默认不摘，因为 67 条客户端命令和回归套件都经 `\\.\` 走。
+ * 默认摘等于拿一个能用的控制面换一句话。
+ */
+#define IOCTL_YGHV_LINK_HIDE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x82E, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_LINKHIDE_OUT_QWORDS 4
+
+/*
+ * 9.455 (Tier 7.1): the driver's own PE sections, read-only.
+ *
+ * The last 7.1 item is "exclude the driver's data pages from the guest NPT".
+ * That cannot be done for CODE pages (present=0 stops our own fetch and there is
+ * no ALLOW loop - see 9.450b), so the hide must know which sections are
+ * executable. This command answers that and nothing else: no NPT writes, no
+ * allocation, no locks.
+ *
+ * Zero-length input -> 5 header qwords, then 6 qwords per section:
+ *   [0] parsed (1)    [1] PE flag (1=PE32, 2=PE32+)   [2] section count
+ *   [3] image size    [4] reserved
+ *   per section: [0..1] name (16 bytes, NUL padded)
+ *                [2] va   [3] size   [4] executable   [5] writable
+ *
+ * A caller must treat "parsed == 0" as "everything is unhideable", NOT as
+ * "nothing to hide": guessing which pages are data is how a code page ends up
+ * excluded and the machine dies in a fetch fault.
+ */
+#define IOCTL_YGHV_SECTIONS \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x82F, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_SECTIONS_HDR_QWORDS 5
+#define YGHV_SECTIONS_PER_ENTRY  7
+#define YGHV_SECTIONS_MAX        32
+
+/*
+ * 9.456 (Tier 7.1): hide ONE named data section, by walking the PE report.
+ *
+ * WHY NAMED, AND WHY ONE AT A TIME
+ *
+ * The sections report proves 62 of our 101 pages are data and 39 are code. Hiding
+ * all 62 in one call would be a single experiment with 62 chances to lock ourselves
+ * out, and a failure would arrive as a bugcheck in whatever code touched the page
+ * first - not as "section X is unsafe to hide".
+ *
+ * So the unit is one section, chosen by name. `.reloc` is the natural first one:
+ * the loader consumed it at load time and nothing reads it afterwards, so hiding
+ * it is the cheapest possible proof that the mechanism works on our own image at
+ * all. If `.reloc` survives a hide and a busy period, `.rdata`/`.pdata` are next,
+ * and `.data` last - `.data` holds live state and is the one that can actually
+ * hurt.
+ *
+ * Input:  {ULONG_PTR va_offset, ULONG len}  -- actually {ULONG_PTR delta, ULONG pad}
+ *         where `delta` selects the section by its index in the sections report,
+ *         NOT by address: the client should pass what `sections` printed so it
+ *         cannot aim at a page the report never described.
+ *
+ * Output (4 QWORDs):
+ *   [0] ok (1)          [1] pages hidden this call
+ *   [2] refusal code    [3] section index echoed
+ *
+ * refusal codes: 0x21 not parsed / 0x22 index out of range / 0x23 section is
+ * executable (refused on purpose) / 0x24 guard table full.
+ */
+#define IOCTL_YGHV_SECTION_HIDE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x830, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_SECTION_HIDE_OUT_QWORDS 4
+typedef struct {
+    ULONG     pid;
+    ULONG     pat_len;
+    ULONG     page_budget;
+    ULONG     flags;
+    ULONG_PTR range_start;
+    ULONG_PTR range_end;
+    UCHAR     pattern[64];
+    UCHAR     mask[64];
+} yghv_ioctl_bench_req_t;
 typedef struct {
     ULONG_PTR gpa;
     ULONG_PTR spa;
