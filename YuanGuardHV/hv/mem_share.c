@@ -71,6 +71,24 @@ static volatile LONG64 g_share_last_seq = 0;
 #define SH_OFF_SEQ     0u
 #define SH_OFF_KIND    1u
 #define SH_OFF_STATUS  2u
+/*
+ * 9.481: THE PAYLOAD LENGTH HAD NO FIELD, SO THE READER INVENTED ONE.
+ *
+ * The page carried SEQ/KIND/STATUS/ARGS/PAYLOAD and nothing else. `host_read`
+ * then filled `*payload_len_out = max_payload` - the CALLER'S buffer size, not
+ * the number of bytes the publisher actually wrote. A publisher that sent 10
+ * bytes made the reader report "you have 4032 bytes of payload", i.e. the
+ * consumer would go on to parse 4022 bytes of stale data from the previous
+ * message as if they were part of this one.
+ *
+ * "Copy at most N bytes" and "here is how many there were" are two different
+ * numbers and the page needs both. This slot is the second one. SH_MAX_PAYLOAD
+ * is 4032, which does not fit in one byte, so the field is 16-bit and occupies
+ * bytes 3..4 - still inside the reserved padding between STATUS and ARGS, so no
+ * offset above it moves and an old reader/writer still finds KIND, STATUS, ARGS
+ * and PAYLOAD exactly where they were.
+ */
+#define SH_OFF_PLEN    3u        /* uint16 payload length, published with SEQ */
 #define SH_OFF_ARGS    8u        /* four qwords: 8..39   */
 #define SH_OFF_PAYLOAD 64u       /* 448 bytes: 64..511   */
 
@@ -150,6 +168,34 @@ int yghv_share_host_write(uint32_t kind, const uint64_t *args, uint32_t nargs,
 
     g_share_va[SH_OFF_KIND] = (uint8_t)kind;
     g_share_va[SH_OFF_STATUS] = SH_ST_IDLE;
+    /* 9.481: publish the ACTUAL payload length, not the caller's capacity - see
+     * the note on SH_OFF_PLEN. 16-bit because SH_MAX_PAYLOAD is 4032; clamped
+     * anyway so a future larger window cannot silently wrap this field. */
+    {
+        uint16_t plen = (payload_len > 0xFFFFu) ? 0xFFFFu : (uint16_t)payload_len;
+
+        g_share_va[SH_OFF_PLEN]     = (uint8_t)(plen & 0xFF);
+        g_share_va[SH_OFF_PLEN + 1] = (uint8_t)(plen >> 8);
+    }
+
+    /*
+     * 9.478: A COMPILER BARRIER BEFORE PUBLISHING SEQ.
+     *
+     * The protocol is "write the body, THEN bump SEQ". x86 does not reorder
+     * store-to-store in hardware, so this looks safe - but the COMPILER may move
+     * an ordinary store across another ordinary store, and every write on this
+     * page is a plain byte store. The compiler could publish SEQ before the
+     * payload copy lands, and the consumer would then read a NEW sequence number
+     * with an OLD body: exactly the torn read the seqlock exists to prevent.
+     *
+     * `volatile` does not help: it orders volatile accesses against each other,
+     * not the RtlCopyMemory above against the SEQ store below (a call is only a
+     * compiler barrier until it is inlined, and it can be).
+     *
+     * _ReadWriteBarrier() is the right primitive: compiler-only, which is all x86
+     * needs for store-store ordering, and it emits no instruction.
+     */
+    _ReadWriteBarrier();
 
     /*
      * SEQ last, and every bump is a real change (0 is skipped so a zeroed page
@@ -204,8 +250,38 @@ int yghv_share_host_read(uint8_t *expect_seq, uint32_t *kind, uint64_t *args,
     if (payload && max_payload) {
         RtlCopyMemory(payload, g_share_va + SH_OFF_PAYLOAD, max_payload);
     }
-    if (payload_len_out)
-        *payload_len_out = max_payload;
+    /*
+     * 9.481: REPORT THE PUBLISHED LENGTH, NOT `max_payload`.
+     *
+     * This used to be `*payload_len_out = max_payload`, i.e. it answered "how
+     * much room did you give me" when the caller asked "how much did I get". A
+     * 10-byte message made the consumer parse 4022 bytes of the PREVIOUS
+     * message's leftovers as part of this one.
+     *
+     * The value is clamped to max_payload because the publisher may have written
+     * more than this caller can hold - the copy above was already clipped, so
+     * reporting the larger number would describe bytes the caller does not
+     * have.
+     */
+    if (payload_len_out) {
+        uint16_t plen = (uint16_t)(g_share_va[SH_OFF_PLEN] |
+                                  ((uint16_t)g_share_va[SH_OFF_PLEN + 1] << 8));
+
+        *payload_len_out = (plen > max_payload) ? max_payload : (uint32_t)plen;
+    }
+
+    /*
+     * 9.478: THE SAME BARRIER ON THE READ SIDE, IN THE OTHER DIRECTION.
+     *
+     * The seqlock read is "SEQ, body, SEQ again". Without a compiler barrier the
+     * compiler may HOIST the second SEQ read above the body copies - the two
+     * reads then observe the same value almost always, and the retry-on-change
+     * check becomes decoration while torn bodies pass through it.
+     *
+     * This barrier is what makes the second read actually happen after the copies
+     * rather than wherever the optimiser preferred.
+     */
+    _ReadWriteBarrier();
 
     /*
      * The second read is the entire synchronisation. If it differs, the guest was
@@ -250,4 +326,31 @@ void yghv_share_stats_reset(void)
     InterlockedExchange64(&g_share_host_reads, 0);
     InterlockedExchange64(&g_share_seq_mismatch, 0);
     InterlockedExchange64(&g_share_guest_writes_seen, 0);
+}
+
+/*
+ * 9.487: THE SHARED PAGE IS RELEASED ON UNLOAD - it was not, and that is a leak
+ * of one non-paged frame per load.
+ *
+ * `yghv_share_init` allocates the frame once (the `g_share_va == NULL` guard stops
+ * a second allocation on a re-init), so a long-running session does not grow.
+ * But nothing ever freed it: unload, reload, unload, reload leaked 4 KB of
+ * NON-PAGED pool each cycle. Non-paged pool is the one resource a driver cannot
+ * ask the OS to reclaim, and this driver also pins frames for protection - so a
+ * slow leak here competes directly with the mechanism the project exists for.
+ *
+ * Order matters: drop `up` FIRST so no caller can enter `host_write`/`host_read`
+ * between the free and the pointer clearing, then free, then clear both the
+ * pointer and the recorded PA. A stale `g_share_pa` would let a caller still
+ * believe there is a window at a frame that now belongs to somebody else.
+ */
+void yghv_share_down(void)
+{
+    InterlockedExchange(&g_share_up, 0);
+
+    if (g_share_va) {
+        ExFreePoolWithTag(g_share_va, 'Yshr');
+        g_share_va = NULL;
+    }
+    g_share_pa = 0;
 }

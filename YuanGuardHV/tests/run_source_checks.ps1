@@ -14,7 +14,32 @@ $scripts = @(
     'ioctl_parity.ps1',
     'command_parity.ps1',
     'safety_checks.ps1',
-    'irql_contract_check.ps1'
+    'irql_contract_check.ps1',
+    # 9.469: every #VMEXIT case in SvHandleVmExit must satisfy its RIP contract.
+    # VMMCALL violated it for a long time and nothing noticed, because the
+    # violation has no failure mode - the machine boots, runs, unloads cleanly,
+    # and a counter moves. The only symptom is that a parameter has no effect,
+    # which reads as "that instruction is a no-op here" (9.464 concluded exactly
+    # that about hlt, wrongly). This check is what makes such a hole visible.
+    'exit_rip_contract.ps1',
+    # 9.483: a reply-size constant that grows while a client call site does not
+    # follow is the shape behind three separate defects in this tree:
+    #   sys-guard list  256 bytes vs 8 + 32*80 = 2568
+    #   exit-mask        40 on the SET path vs 88 on the read-back path
+    #   sys-guard why    40 vs the driver's 64-byte gate
+    # All three reported FAILURE while the driver was healthy - the worst way to
+    # be wrong, because the user concludes the feature does not work. The two
+    # numbers live in different files, in different languages, and neither
+    # compiler can see the other side.
+    'ioctl_buffer_size.ps1',
+    # 9.486: a table that is NOT COMPACTED must not be scanned up to its live
+    # count. Five tables in hv/ shared this shape - mem_bp, mem_cache, mem_time,
+    # mem_view, mem_watch - and removing a slot in the MIDDLE made every entry
+    # above it unreachable, while the count and every list still agreed. The
+    # symptom is "a breakpoint/page/cache entry silently stops working", which no
+    # error code reports. protect.c is explicitly allowed: it compacts on removal
+    # (`pages[i] = pages[count-1]`), so there its count IS a true extent.
+    'count_as_extent.ps1'
 )
 
 foreach ($script in $scripts) {

@@ -2518,12 +2518,20 @@ try {
                 [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
                 [BitConverter]::GetBytes([uint32]$m1).CopyTo($req, 8)
                 [BitConverter]::GetBytes([uint32]$m2).CopyTo($req, 12)
-                # The driver's reply is 5 qwords (the 5th reports how many live
-                # VMCBs the change reached), and STATUS_BUFFER_TOO_SMALL (0x7A)
-                # is what a too-small OutputLength produces - not a silent
-                # truncation. 40 bytes on BOTH calls, not 32 on this one.
+                # 9.482: 88 BYTES, NOT 40 - the driver now replies with 11 qwords.
+                #
+                # YGHV_EXITMASK_OUT_QWORDS grew 5 -> 6 -> 11 as the vmmcall
+                # counter and the guest-state block were added. The read-back call
+                # below was updated each time; THIS call was not. Setting a mask
+                # therefore asked for 40 bytes, the driver's `out_len >= 11 qwords`
+                # test failed, and it returned STATUS_BUFFER_TOO_SMALL - so
+                # `applied` (out[4]) was never delivered and `exit-mask quiet`
+                # reported a failure it had actually performed.
+                #
+                # Both calls use the same size now because they hit the same
+                # handler, whose reply shape does not depend on the op.
                 $rr = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x82A)) `
-                                       -InBytes $req -OutputLength 40
+                                       -InBytes $req -OutputLength 88
                 $ap = [BitConverter]::ToInt64($rr, 32)
             }
 
@@ -2865,7 +2873,19 @@ try {
                 $req7 = New-Object byte[] 32
                 [BitConverter]::GetBytes([uint64]7).CopyTo($req7, 0)
                 [BitConverter]::GetBytes([uint64]$a).CopyTo($req7, 8)
-                $o7 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req7 -OutputLength 40
+                # 9.484: 64 BYTES, NOT 40 - the driver refuses anything smaller.
+                #
+                # control_device.c `case IOCTL_YGHV_GUARD` gates on
+                # `out_len >= 8 * sizeof(UINT64)`, i.e. 64 bytes. This call asked
+                # for 40 and read offsets 0..32, so the offsets FIT (40 >= 32+8)
+                # while the driver's own gate did not - meaning it returned
+                # STATUS_BUFFER_TOO_SMALL and none of those offsets were ever
+                # delivered.
+                #
+                # A size that satisfies "what I read" but not "what the driver
+                # sends" is the shape that keeps recurring here: the call looks
+                # self-consistent and the feature looks broken.
+                $o7 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -InBytes $req7 -OutputLength 64
                 $why    = [BitConverter]::ToUInt64($o7, 0)
                 $isTgt  = [BitConverter]::ToUInt64($o7, 8)
                 $slot   = [BitConverter]::ToInt64($o7, 16)
@@ -3535,8 +3555,28 @@ try {
                 elseif ($v -eq 'write') {
                     $op = 2
                     if ($null -eq $Arg2) { throw 'share: write needs <kind> [arg]' }
-                    $ka = [uint64]::Parse($Arg2)
-                    if ($null -ne $Arg3) { $kb = [uint64]::Parse($Arg3) }
+                    # 9.479: ACCEPT 0x LIKE EVERY OTHER COMMAND IN THIS CLIENT.
+                    #
+                    # `[uint64]::Parse('0xCAFEBABE')` throws FormatException, so
+                    # `share write 0x11 0xCAFEBABE` failed with a .NET parser error
+                    # instead of doing the write - while `npt-view 0x...`,
+                    # `sys-guard add 0x...` and `exit-mask` all accept hex. One
+                    # command reading hex and its neighbour not doing so is how a
+                    # client teaches people to distrust it.
+                    #
+                    # Done inline (not via a helper function) because a `function`
+                    # declared inside this switch arm would leak into the caller's
+                    # scope and stay defined for the rest of the session.
+                    $ka = if ($Arg2 -match '^0[xX]') {
+                              [uint64]::Parse($Arg2.Substring(2),
+                                  [System.Globalization.NumberStyles]::HexNumber)
+                          } else { [uint64]::Parse($Arg2) }
+                    if ($null -ne $Arg3) {
+                        $kb = if ($Arg3 -match '^0[xX]') {
+                                  [uint64]::Parse($Arg3.Substring(2),
+                                      [System.Globalization.NumberStyles]::HexNumber)
+                              } else { [uint64]::Parse($Arg3) }
+                    }
                 }
                 else { throw 'share: use init|read|write <kind> [arg]|reset' }
             }
@@ -3595,6 +3635,7 @@ try {
             $pflag  = [BitConverter]::ToUInt64($out, 8)
             $nsec   = [BitConverter]::ToUInt64($out, 16)
             $isize  = [BitConverter]::ToUInt64($out, 24)
+            $iunp   = [BitConverter]::ToUInt64($out, 32)
 
             $kind = switch ($pflag) { 1 {'PE32'} 2 {'PE32+'} default {'unknown'} }
             Write-Host ("sections: parsed={0}  fmt={1}  image=0x{2:X} byte  sections={3}" -f $parsed, $kind, $isize, $nsec)
@@ -3602,6 +3643,16 @@ try {
             if ($parsed -eq 0) {
                 Write-Host '  PARSE FAILED - treat every page as UNHIDEABLE (do not guess)'
                 return
+            }
+
+            # 9.474: the IAT was located but NO section contains it. section-hide
+            # refuses everything in that state (0x28), because hiding a page whose
+            # IAT role we cannot see is exactly how 9.458 crashed
+            # (rip=0 from `call [IAT slot]` reading a zeroed entry).
+            if ($iunp -eq 1) {
+                Write-Host '  *** IAT NOT PLACED IN ANY SECTION - section-hide will REFUSE everything'
+                Write-Host '      (truncated section table or unusual linker layout; hiding is'
+                Write-Host '       unsafe while we cannot tell which page holds the IAT)'
             }
 
             $hideable = 0
@@ -3692,6 +3743,7 @@ try {
                     0x23 { 'section is EXECUTABLE - refused (no ALLOW loop to serve a fetch fault)' }
                     0x24 { 'guard table full' }
                     0x28 { 'section HOLDS OUR IAT - refused (hiding it would zero our own import calls)' }
+                    0x29 { 'IAT NOT LOCATED in any section - refusing everything (no index will work)' }
                     default { ("code 0x{0:X}" -f $rc) }
                 }
                 Write-Host ("section-hide: index={0} REFUSED {1}" -f $e, $why)
