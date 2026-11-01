@@ -39,7 +39,27 @@ $scripts = @(
     # symptom is "a breakpoint/page/cache entry silently stops working", which no
     # error code reports. protect.c is explicitly allowed: it compacts on removal
     # (`pages[i] = pages[count-1]`), so there its count IS a true extent.
-    'count_as_extent.ps1'
+    'count_as_extent.ps1',
+    # 9.488: every handler that writes the reply buffer must test out_len first.
+    # `case IOCTL_YGHV_SECTION_HIDE` wrote `out[3] = idx` unconditionally - under
+    # METHOD_BUFFERED the buffer is max(in_len, out_len), so a caller sending only
+    # input would have had four qwords written past the allocation. The shipped
+    # client always sends 32 bytes, which is why it never fired; a polite client
+    # is not an interface property.
+    'ioctl_output_bounds.ps1',
+    # 9.491: PowerShell turns an undefined variable into $null WITHOUT A WARNING,
+    # so a typo'd name makes a guard silently dead. Measured: `mem-bench` tested
+    # `$brid` where the variable is `$brd`, so `$null -eq 0` (FALSE) meant the
+    # second half of the INVALID test never ran, and a meaningless ratio was
+    # printed as a speedup.
+    # 9.501: four client commands called sc.exe with the literal service name
+    # 'yuanguard'; the service is 'yghvpa' and the registry has never held that
+    # name (measured: sc config yuanguard -> 1060). They never worked, and no
+    # checker looked at an ARGUMENT to an external tool - every existing one
+    # reads a different part of the file. This one requires every sc operand to
+    # be a variable, and it carries a self-test that plants the original bug.
+    'service_name_check.ps1',
+    'client_undefined_vars.ps1'
 )
 
 foreach ($script in $scripts) {
