@@ -404,6 +404,166 @@ typedef struct {
 #define YGHV_SECTIONS_MAX        32
 
 /*
+ * 9.508 (Tier 7.1): which of OUR OWN sections holds this physical page.
+ *
+ * The .data hide needs this before it may try anything. `sections` reports
+ * RVAs; the NPT works in PAs; only the kernel knows where the image was loaded,
+ * so only the kernel can join the two. This joins them and nothing else.
+ *
+ * Input:  one ULONG_PTR - the physical page to ask about. The low 12 bits are
+ *         ignored (asked per PAGE, like npt-view).
+ * Output: 6 header qwords, then 5 qwords per section the image parsed:
+ *   [0] parsed (1)         [1] PE flag (1=PE32, 2=PE32+)
+ *   [2] section count      [3] image base PA
+ *   [4] image PA span end  [5] index of the section containing the queried
+ *         page, or 0xFFFFFFFF when the page is outside the image (or nothing
+ *         parsed)
+ *   per section: [0] pa_lo  [1] pa_hi  [2] rva  [3] size  [4] flags
+ *                flags bit0 = executable (must NOT be hidden)
+ *                      bit1 = writable
+ *                      bit2 = contains the IAT (must NOT be hidden either)
+ *
+ * Read only: no NPT writes, no allocation, no locks. Safe at PASSIVE, and safe
+ * to call on a page that is mid-hide.
+ *
+ * THE SPAN IS ARITHMETIC. pa_lo = MmGetPhysicalAddress(base_va) + RVA, and
+ * pa_hi = pa_lo + size. A page inside that range is a CANDIDATE, not a verdict:
+ * confirm with npt-view before hiding anything. Saying so here rather than
+ * letting the caller assume the range is exact is the whole point of building
+ * an observation before an action.
+ */
+#define IOCTL_YGHV_PA_TO_SECTION \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x831, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_PA2SEC_HDR_QWORDS   6
+#define YGHV_PA2SEC_PER_ENTRY    5
+#define YGHV_PA2SEC_NONE         0xFFFFFFFFULL
+
+/*
+ * 9.510 (Tier 7.1): the RAW NPT entry for one page - the evidence a npt-view
+ * verdict should be argued from.
+ *
+ * WHY IT EXISTS: a DECOY-hidden page stays present, so a guest read raises NO
+ * #NPF and no counter moves. 9.509 could only judge a 54-page hide by "ran
+ * without a BSOD". The hardware already recorded the missing fact - AMD's NPT
+ * entry has an A (accessed) bit at position 5 and a D (dirty) bit at position 6,
+ * set BY THE CPU when it walks that entry. So "was this hidden page ever read"
+ * was always answerable; it needed a way to read the raw entry, and to clear
+ * A/D so that "read since T" is answerable rather than "read ever".
+ *
+ * Input:
+ *   {ULONG_PTR pa}                 read only (low 12 bits ignored)
+ *   {ULONG_PTR pa, UINT64 clr}     clear those low bits on that leaf
+ *                                  (ONLY bit5 A and bit6 D accepted)
+ * Output (4 qwords):
+ *   [0] status: 1 ok, 0 = entry not reachable (or the clear mask was refused)
+ *   [1] entry BEFORE the optional clear (raw 64-bit)
+ *   [2] entry AFTER  (equals [1] when nothing was cleared)
+ *   [3] mask actually cleared (0 on a read-only call)
+ *
+ * A mask outside (A|D) is REFUSED, and the refused mask is echoed in [1] so the
+ * caller sees what it asked for. Those two bits are history; present / writable /
+ * NX are availability, and a command that can touch the second by accident is
+ * how a diagnostic becomes an outage.
+ *
+ * The clear writes the raw leaf through npt_write_entry(), which refuses large
+ * pages - so A/D on an unsplit 2MB entry is not silently applied to one 4K page.
+ *
+ * Read only when `clr` is 0. PASSIVE only (npt_get_entry walks tables).
+ */
+#define IOCTL_YGHV_NPT_RAW \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x832, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_NPT_RAW_OUT_QWORDS  4
+#define YGHV_NPT_BIT_ACCESSED    (1ULL << 5)
+#define YGHV_NPT_BIT_DIRTY       (1ULL << 6)
+#define YGHV_NPT_AD_MASK         (YGHV_NPT_BIT_ACCESSED | YGHV_NPT_BIT_DIRTY)
+
+/*
+ * 9.511 (Tier 7.1): the same raw-entry read, batched over a page range.
+ *
+ * WHY IT EXISTS: 9.510's observer was one page per call, so measuring the 54
+ * .data pages cost 109 round trips (~1.5 hours). A measurement that expensive
+ * does not get run, and a judgement nobody runs is not a judgement.
+ *
+ * Input:  {ULONG_PTR start, UINT64 count, UINT64 op}
+ *   op 0 = read only
+ *   op 1 = clear A|D on each page, then report the entry as it was BEFORE the
+ *          clear (so the caller learns what the hardware had recorded)
+ *
+ * Output: 2 header qwords, then ONE qword per page visited:
+ *   [0] pages actually visited   [1] pages requested
+ *   per page: the raw 64-bit entry
+ *
+ * THE CLAMP IS REPORTED, not hidden: out[0] < out[1] means the reply ran out of
+ * room. A scan that silently covered 40 of 54 pages would be read as "the other
+ * 14 were unreachable", which is a different and wrong claim.
+ *
+ * op is limited to read / clear-A|D on purpose. A batch that could clear
+ * PRESENT would hide 512 pages in one call with no per-page confirmation - the
+ * exact shape 9.456 refused for section-hide.
+ *
+ * PASSIVE only; walks tables. Read-only when op == 0.
+ */
+#define IOCTL_YGHV_NPT_RAW_SCAN \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x833, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_NPT_SCAN_HDR_QWORDS 2
+
+/*
+ * 9.515 (performance instrumentation): the per-exit-code counters.
+ *
+ * WHY: 9.513 found 22,816 exits/s of which vmmcall was 539/s. The remaining
+ * 22,277 were attributed to CPUID BY INFERENCE - a comment says CPUID and
+ * VMMCALL are the two armed codes, so "everything else must be CPUID". That is
+ * not a measurement, and it became load-bearing the moment 9.514 changed the
+ * stub and the exit rate rose 45x.
+ *
+ * The counters already existed (g_S206ExitByCode over [0x40, 0x8D], reachable
+ * via yghv_s206_exit_count_of). They had no command. This is that command.
+ *
+ * Output: 2 header qwords, then ONE qword per code in [0x40, 0x8D]:
+ *   [0] base code (0x40)   [1] number of entries that followed
+ *   entry i = counter for code (base + i)
+ *
+ * Read-only: no mask change, no VMCB write, no allocation. PASSIVE only.
+ */
+#define IOCTL_YGHV_EXIT_CODES \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x834, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_EXIT_CODES_HDR_QWORDS 2
+#define YGHV_EXIT_CODES_LO 0x40
+#define YGHV_EXIT_CODES_HI 0x8D
+
+/*
+ * 9.521 (performance): the cost of ONE #VMEXIT inside the handler, in TSC ticks.
+ *
+ * WHY: 9.520 measured 22,700 exits/s across twelve cores and throughput 6.3x
+ * slower than unloaded. What was never measured is how long a single exit takes
+ * inside SvHandleVmExit - and every optimisation idea ("fewer exits", "cheaper
+ * exits", "merge interrupts") depends on that number. It had only been inferred
+ * from CPU utilisation, which cannot see inside a function.
+ *
+ * The pair is taken at the handler entry and at its single `Exit:` label, so no
+ * path escapes. The total INCLUDES the instrumentation itself (~2 TSC reads and
+ * one InterlockedAdd64 per exit); it is not corrected, because that correction
+ * was never measured either.
+ *
+ * Output (3 qwords):
+ *   [0] total TSC ticks accumulated
+ *   [1] sample count actually accumulated (NOT the exit count - the sanity gate
+ *       can skip a sample, so dividing by your own exit count would mix two
+ *       different denominators)
+ *   [2] current TSC, so the caller can compute a frequency instead of assuming
+ *       one: TSC ticks at a FIXED rate regardless of core P-state, so "cycles"
+ *       and "cycles at 3.6GHz" are only the same thing while the clock is pinned.
+ *
+ * in: {UINT64 op} - 0 = read, 1 = reset (read returns the values from BEFORE the
+ * reset, so one call can both report a window and start the next one).
+ *
+ * PASSIVE only.
+ */
+#define IOCTL_YGHV_HANDLER_COST \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x835, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_HANDLER_COST_OUT_QWORDS 3
+
+/*
  * 9.456 (Tier 7.1): hide ONE named data section, by walking the PE report.
  *
  * WHY NAMED, AND WHY ONE AT A TIME

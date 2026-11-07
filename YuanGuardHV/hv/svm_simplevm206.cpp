@@ -1392,6 +1392,167 @@ extern "C" LONG yghv_s206_exit_codes_observed(VOID)
  */
 extern "C" { volatile LONG64 g_S206Exits = 0; }
 
+/*
+ * 9.525: HOW MANY CORES TO VIRTUALISE, read from the registry at prepare.
+ *
+ * This exists because the cost curve is superlinear (44.3x for 12 cores, not
+ * 11x - 9.524) and a two-point measurement cannot say where the knee is. This
+ * machine has 6 physical and 12 logical cores, so the question "what happens
+ * at 6" is the one that decides whether the fix is core pairing or contention,
+ * and changing a compile-time constant per sample would mean one rebuild per
+ * point.
+ *
+ * Absent, zero, or unreadable -> all cores: the default behaviour is
+ * UNCHANGED, which is the only acceptable default for a parameter a boot
+ * depends on.
+ */
+/*
+ * 9.526: COUNT PHYSICAL CORES, NOT LOGICAL PROCESSORS.
+ *
+ * Measured (12-thread benchmark, every logical processor loaded):
+ *   6 cores -> 1.7x     <- this machine, and the best point by far
+ *   12 cores -> 11.6x   <- what "all processors" gives you
+ *
+ * RelationProcessorCore returns ONE record per physical core, and each record
+ * carries a Mask listing all the SMT siblings that belong to it. Counting the
+ * records is therefore the physical core count, with no CPUID decoding and no
+ * assumption that SMT is 2-way.
+ *
+ * Returns 0 on failure, and every caller treats 0 as "use the supplied
+ * available count instead" - a topology query that fails must not silently
+ * reduce how much of the machine is virtualised.
+ */
+extern "C" ULONG yghv_s206_physical_cores(VOID)
+{
+    ULONG  len    = 0;
+    ULONG  count  = 0;
+    PUCHAR buf    = nullptr;
+    NTSTATUS st;
+
+    /* First call learns the required size and is expected to fail. */
+    st = KeQueryLogicalProcessorRelationship(nullptr, RelationProcessorCore,
+                                             nullptr, &len);
+    if (st != STATUS_BUFFER_TOO_SMALL && st != STATUS_INFO_LENGTH_MISMATCH)
+    {
+        return 0;
+    }
+
+    buf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, len, 'pCvS');
+    if (buf == nullptr) return 0;
+
+    st = KeQueryLogicalProcessorRelationship(nullptr, RelationProcessorCore,
+                                             (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf,
+                                             &len);
+    if (NT_SUCCESS(st))
+    {
+        /*
+         * The array is a sequence of VARIABLE-LENGTH records - the EX type
+         * carries a Size field for exactly this reason, so advancing by
+         * sizeof() would walk off the last record and count garbage.
+         */
+        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX it =
+            (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf;
+        PUCHAR end = buf + len;
+        while ((PUCHAR)it < end && it->Size != 0)
+        {
+            if (it->Relationship == RelationProcessorCore) count += 1;
+            it = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+                 ((PUCHAR)it + it->Size);
+        }
+    }
+
+    ExFreePoolWithTag(buf, 'pCvS');
+    return count;
+}
+
+extern "C" ULONG yghv_s206_core_limit(ULONG available)
+{
+    UNICODE_STRING  path;
+    OBJECT_ATTRIBUTES attrs;
+    HANDLE          key = nullptr;
+    ULONG           value = 0;
+    ULONG           size  = sizeof(value);
+    NTSTATUS        st;
+
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\System\\CurrentControlSet"
+                                L"\\Services\\yghvpa\\Parameters");
+    InitializeObjectAttributes(&attrs, &path,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
+
+    st = ZwOpenKey(&key, KEY_QUERY_VALUE, &attrs);
+    if (!NT_SUCCESS(st))
+    {
+        /* 9.526: no Parameters key -> PHYSICAL cores, the measured optimum.
+         * 12-thread load: 6 cores 1.7x vs 12 cores 11.6x. Falling back to
+         * `available` here would keep the 11.6x behaviour as the default. */
+        ULONG phys = yghv_s206_physical_cores();
+        return (phys != 0 && phys < available) ? phys : available;
+    }
+
+    {
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, L"CoreCount");
+        st = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                             nullptr, 0, &size);
+        /* The first call is expected to fail: it is how the size is learned. */
+        if (st == STATUS_BUFFER_OVERFLOW || st == STATUS_BUFFER_TOO_SMALL)
+        {
+            void *buf = ExAllocatePoolWithTag(NonPagedPool, size, 'mCvS');
+            if (buf != nullptr)
+            {
+                st = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                     buf, size, &size);
+                if (NT_SUCCESS(st))
+                {
+                    KEY_VALUE_PARTIAL_INFORMATION *kv =
+                        static_cast<KEY_VALUE_PARTIAL_INFORMATION *>(buf);
+                    if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG))
+                    {
+                        value = *reinterpret_cast<ULONG *>(kv->Data);
+                    }
+                }
+                ExFreePoolWithTag(buf, 'mCvS');
+            }
+        }
+    }
+
+    ZwClose(key);
+
+    if (value == 0)
+    {
+        /* 9.526: 0 also means "no explicit override" -> physical cores. */
+        ULONG phys = yghv_s206_physical_cores();
+        return (phys != 0 && phys < available) ? phys : available;
+    }
+    if (value > available) value = available;
+    return value;
+}
+
+
+/*
+ * 9.521: HANDLER-COST INSTRUMENTATION.
+ *
+ * Two shared accumulators updated once per exit. The contention is real (~22,700
+ * InterlockedAdd64 per second) but small next to what it measures, and the
+ * measurement it produced (0.31us/exit = 0.7% of the machine) is what moved this
+ * tree from "optimise the handler" to "optimise the core count".
+ */
+extern "C" { volatile LONG64 g_S206HandlerTscTotal = 0; }
+extern "C" { volatile LONG64 g_S206HandlerTscCount = 0; }
+
+extern "C" void yghv_s206_handler_tsc_read(UINT64 *total, UINT64 *count)
+{
+    *total = (UINT64)InterlockedCompareExchange64(&g_S206HandlerTscTotal, 0, 0);
+    *count = (UINT64)InterlockedCompareExchange64(&g_S206HandlerTscCount, 0, 0);
+}
+
+extern "C" void yghv_s206_handler_tsc_reset(VOID)
+{
+    InterlockedExchange64(&g_S206HandlerTscTotal, 0);
+    InterlockedExchange64(&g_S206HandlerTscCount, 0);
+}
+
+
 extern "C" LONG yghv_s206_cores_started(VOID)
 {
     return InterlockedCompareExchange(&g_S206CoresStarted, 0, 0);
@@ -2877,6 +3038,7 @@ SvHandleVmExit (
 {
     GUEST_CONTEXT guestContext;
     KIRQL oldIrql;
+    UINT64 s521_tsc0 = 0;   /* 9.521: LOCAL, so concurrent cores cannot collide */
 
     /*
      * 9.441: THE EXIT COUNTER, FIRST STATEMENT, NO BRANCH BEFORE IT.
@@ -2901,6 +3063,19 @@ SvHandleVmExit (
      * would have read zero while the total counter read 800 million.
      */
     S206ExitCount(VpData->GuestVmcb.ControlArea.ExitCode);
+
+    /*
+     * 9.521: HANDLER COST, START.
+     *
+     * MEASURED RESULT: 0.31us per exit (1,119-1,138 TSC ticks over two windows).
+     * With 22,700 exits/s across twelve cores that is 0.7% of the machine - so the
+     * cost being chased is NOT in here. The pair stays because that number is the
+     * thing that redirects every future optimisation effort.
+     *
+     * The start value is a LOCAL because two cores can run this function
+     * concurrently for different VpData. Only the two accumulators are shared.
+     */
+    s521_tsc0 = __rdtsc();
 
     guestContext.VpRegs = GuestRegisters;
     guestContext.ExitVm = FALSE;
@@ -4596,6 +4771,27 @@ tsc_policy_done:;
     }
 
 Exit:
+    /*
+     * 9.521: HANDLER COST, END.
+     *
+     * `Exit:` is the ONLY way out of this function - every case breaks or falls
+     * through to it - so no path escapes uncounted. A second return anywhere would
+     * silently skew every reading from that day on.
+     *
+     * The value INCLUDES this instrumentation (~2 TSC reads + 1 contended
+     * InterlockedAdd64). It is NOT subtracted: that correction was never measured
+     * either, and an invented correction reads as more precision than exists.
+     */
+    {
+        UINT64 tsc1 = __rdtsc();
+        UINT64 d    = tsc1 - s521_tsc0;
+        if (s521_tsc0 != 0 && d != 0 && d < 100000000ULL)
+        {
+            InterlockedExchangeAdd64(&g_S206HandlerTscTotal, (LONG64)d);
+            InterlockedIncrement64(&g_S206HandlerTscCount);
+        }
+    }
+
     NT_ASSERT(VpData->HostStackLayout.Reserved1 == MAXUINT64);
     return guestContext.ExitVm;
 }
@@ -5093,7 +5289,7 @@ SvPrepareForVirtualization (
      * one more thing that can disagree with the thread it belongs to. The guest
      * here is a bounded spin, which has no interest in IF either way.
      */
-    VpData->GuestVmcb.StateSaveArea.Rflags = ContextRecord->EFlags;
+    VpData->GuestVmcb.StateSaveArea.Rflags = ContextRecord->EFlags | 0x200ULL; /* 9.516: IF=1, hlt must be wakeable */
     VpData->GuestVmcb.StateSaveArea.Rsp = ContextRecord->Rsp;
     /*
      * 9.443: THE GUEST IS OUR OWN STUB - NOT THE CALLER'S CONTINUATION.
@@ -5357,7 +5553,8 @@ SvExecuteOnEachProcessor (
     //
     // Get a number of processors on this system.
     //
-    numOfProcessors = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    numOfProcessors = yghv_s206_core_limit(
+        KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));   /* 9.525 */
 
     for (i = 0; i < numOfProcessors; i++)
     {
@@ -6179,7 +6376,8 @@ SvVirtualizeAllProcessors (
     // g_VmrunStopRequested and waiting on g_VmrunStopped.
     //
     {
-        ULONG numOfProcessors = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        ULONG numOfProcessors = yghv_s206_core_limit(
+            KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));   /* 9.525 */
         ULONG created = 0;
 
         if (numOfProcessors > SVM206_MAX_THREADS)

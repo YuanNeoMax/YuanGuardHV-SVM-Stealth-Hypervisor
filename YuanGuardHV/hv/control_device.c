@@ -1651,6 +1651,84 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         status = STATUS_INVALID_PARAMETER;
         break;
     }
+    case IOCTL_YGHV_HANDLER_COST: {
+        /*
+         * 9.521: how many TSC ticks one #VMEXIT costs inside the handler.
+         *
+         * Read and (optionally) reset in the same call: the reply carries the
+         * values from BEFORE the reset, so a caller can report a window and
+         * start the next one without a gap where samples are lost.
+         */
+        extern void yghv_s206_handler_tsc_read(UINT64 *total, UINT64 *count);
+        extern void yghv_s206_handler_tsc_reset(VOID);
+
+        if (out_len < YGHV_HANDLER_COST_OUT_QWORDS * sizeof(UINT64)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        {
+            UINT64 *out = (UINT64 *)buf;
+            UINT64 total = 0, count = 0;
+            UINT64 op = 0;
+
+            if (in_len >= sizeof(UINT64)) {
+                op = *(UINT64 *)buf;
+            }
+
+            yghv_s206_handler_tsc_read(&total, &count);
+            out[0] = total;
+            out[1] = count;
+            out[2] = __rdtsc();
+
+            if (op == 1) {
+                yghv_s206_handler_tsc_reset();
+            }
+            info = YGHV_HANDLER_COST_OUT_QWORDS * sizeof(UINT64);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case IOCTL_YGHV_EXIT_CODES: {
+        /*
+         * 9.515: per-exit-code counters - the instrument that was missing.
+         *
+         * 9.513 measured 22,816 exits/s of which vmmcall was 539/s and called the
+         * rest "CPUID" BY INFERENCE (a comment says those are the two armed
+         * codes, therefore everything else must be the other one). That
+         * inference became load-bearing in 9.514, when a pure `hlt` stub was
+         * expected to park and instead raised the exit rate 45x with C1 still at
+         * zero. The question "which codes are actually firing" is answerable -
+         * the counters have been in the kernel since 9.448 and simply had no
+         * command. Read-only: nothing here changes a mask or a VMCB.
+         */
+        extern LONG64 yghv_s206_exit_count_of(UINT64 code);
+
+        if (out_len < YGHV_EXIT_CODES_HDR_QWORDS * sizeof(UINT64)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        {
+            UINT64 *out = (UINT64 *)buf;
+            UINT64 base = YGHV_EXIT_CODES_LO;
+            UINT64 span = (YGHV_EXIT_CODES_HI - YGHV_EXIT_CODES_LO) + 1;
+            UINT64 cap = (out_len / sizeof(UINT64)) - YGHV_EXIT_CODES_HDR_QWORDS;
+            UINT64 n = 0, i;
+
+            for (i = 0; i < span && n < cap; i++) {
+                out[YGHV_EXIT_CODES_HDR_QWORDS + n] =
+                    (UINT64)yghv_s206_exit_count_of(base + i);
+                n++;
+            }
+
+            out[0] = base;
+            out[1] = n;
+            info = (ULONG)((YGHV_EXIT_CODES_HDR_QWORDS + n) * sizeof(UINT64));
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
     case IOCTL_YGHV_EXITMASK: {
         /*
          * 9.448: exit-coverage control and measurement.
@@ -2807,6 +2885,263 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             if (info > out_len) {
                 info = out_len;
             }
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case IOCTL_YGHV_PA_TO_SECTION: {
+        /*
+         * 9.508 (Tier 7.1): the join between "which section" and "which page".
+         *
+         * WHY THIS EXISTS AT ALL: 9.455 built the section report so the .data hide
+         * could tell data from code. That report speaks RVA. The NPT speaks PA. The
+         * translation needs the image's load address, which only the kernel has - so
+         * the hide would have been guessing, and guessing which page is data is the
+         * exact way 9.458 crashed (hid its own IAT, rip=0 from `call [IAT slot]`).
+         *
+         * READ ONLY. No NPT write, no allocation, no lock - so it may be called on a
+         * page that is mid-hide without changing the answer it is asked for.
+         */
+        extern PVOID yghv_pa_driver_start(void);
+        extern uint32_t yghv_pa_driver_size(void);
+        extern PHYSICAL_ADDRESS MmGetPhysicalAddress(void *BaseAddress);
+
+        uint8_t *base = (uint8_t *)yghv_pa_driver_start();
+        uint32_t size = yghv_pa_driver_size();
+        yghv_section_info_t si[YGHV_SECTIONS_MAX];
+        uint32_t nsec = 0, pflags = 0, iat_unplaced = 0, i;
+        int parsed = 0;
+        uint64_t base_pa = 0, want_pa = 0;
+        uint32_t found = (uint32_t)YGHV_PA2SEC_NONE;
+
+        if (out_len < YGHV_PA2SEC_HDR_QWORDS * sizeof(UINT64)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (in_len < sizeof(ULONG_PTR)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        want_pa = (uint64_t)(*(ULONG_PTR *)buf) & ~(uint64_t)0xFFFULL;
+
+        if (base && size) {
+            parsed = yghv_sections_report(base, size, si, YGHV_SECTIONS_MAX,
+                                          &nsec, &pflags, &iat_unplaced);
+            if (parsed) {
+                base_pa = (uint64_t)MmGetPhysicalAddress((void *)base).QuadPart;
+                /*
+                 * The match is done on the arithmetic span, and the FIRST matching
+                 * section wins. Sections do not overlap in RVA space, so "first" is
+                 * "the only" for a well-formed image; a corrupt one gets an answer
+                 * rather than a walk past the table.
+                 */
+                for (i = 0; i < nsec; i++) {
+                    uint64_t lo = base_pa + (uint64_t)si[i].va;
+                    uint64_t hi = lo + (uint64_t)si[i].size;
+                    if (si[i].size && want_pa >= lo && want_pa < hi) {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        {
+            UINT64 *out = (UINT64 *)buf;
+            out[0] = (UINT64)(parsed ? 1 : 0);
+            out[1] = (UINT64)pflags;
+            out[2] = (UINT64)nsec;
+            out[3] = (UINT64)base_pa;
+            out[4] = (UINT64)(parsed ? (base_pa + (uint64_t)size) : 0);
+            out[5] = (UINT64)found;
+
+            if (parsed) {
+                for (i = 0; i < nsec; i++) {
+                    UINT64 *e = &out[YGHV_PA2SEC_HDR_QWORDS +
+                                     i * YGHV_PA2SEC_PER_ENTRY];
+                    uint64_t lo;
+                    uint64_t flags;
+
+                    if (YGHV_PA2SEC_HDR_QWORDS + (i + 1) * YGHV_PA2SEC_PER_ENTRY >
+                        out_len / sizeof(UINT64)) {
+                        break;
+                    }
+
+                    lo = base_pa + (uint64_t)si[i].va;
+                    flags = ((uint64_t)si[i].executable << 0) |
+                            ((uint64_t)si[i].writable   << 1) |
+                            ((uint64_t)si[i].has_iat    << 2);
+
+                    e[0] = (UINT64)lo;
+                    e[1] = (UINT64)(lo + (uint64_t)si[i].size);
+                    e[2] = (UINT64)si[i].va;
+                    e[3] = (UINT64)si[i].size;
+                    e[4] = flags;
+                }
+            }
+
+            info = (ULONG)(YGHV_PA2SEC_HDR_QWORDS * sizeof(UINT64) +
+                           (SIZE_T)nsec * YGHV_PA2SEC_PER_ENTRY * sizeof(UINT64));
+            if (info > out_len) {
+                info = out_len;
+            }
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case IOCTL_YGHV_NPT_RAW_SCAN: {
+        /*
+         * 9.511 (Tier 7.1): the 9.510 observer, batched over a page range.
+         *
+         * 54 x snapshot + 1 x flush + 54 x read was ~1.5 hours of round trips.
+         * A measurement that costs 109 round trips does not get run - so it is
+         * one call now.
+         *
+         * op 0 reads; op 1 clears A|D and reports the entry as it was BEFORE the
+         * clear (that is the value that answers "was it read"). Nothing else is
+         * writable: a batch that could clear PRESENT would hide 512 pages in one
+         * call with no per-page confirmation, which is what 9.456 refused.
+         *
+         * The clamp is REPORTED (out[0] vs out[1]). A reply that silently covered
+         * 40 of 54 pages would be read as "the other 14 were unreachable".
+         */
+        extern npt_mgr_t g_npt;
+        extern int npt_get_entry(npt_mgr_t *m, uint64_t g, uint64_t *out);
+        extern int npt_write_entry(npt_mgr_t *m, uint64_t g, uint64_t v);
+
+        if (in_len < 2 * sizeof(ULONG_PTR) + sizeof(UINT64)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (out_len < YGHV_NPT_SCAN_HDR_QWORDS * sizeof(UINT64)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        {
+            UINT64 *in = (UINT64 *)buf;
+            UINT64 start = in[0] & ~(UINT64)0xFFFULL;
+            UINT64 want = in[1];
+            UINT64 op = in[2];
+            UINT64 cap = (out_len / sizeof(UINT64)) - YGHV_NPT_SCAN_HDR_QWORDS;
+            UINT64 n = 0, i;
+            UINT64 *out = (UINT64 *)buf;
+
+            if (op != 0 && op != 1) {
+                out[0] = 0;
+                out[1] = want;
+                info = YGHV_NPT_SCAN_HDR_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            for (i = 0; i < want && n < cap; i++) {
+                UINT64 pa = start + (i << 12);
+                UINT64 entry = 0;
+
+                if (!NT_SUCCESS(npt_get_entry(&g_npt, pa, &entry))) {
+                    /*
+                     * Not reachable: record 0 for this page and MOVE ON. Skipping
+                     * and shortening the reply would shift every later page's index,
+                     * so the caller could not tell which page a value belonged to.
+                     */
+                    out[YGHV_NPT_SCAN_HDR_QWORDS + n] = 0;
+                } else if (op == 1) {
+                    out[YGHV_NPT_SCAN_HDR_QWORDS + n] = entry;   /* BEFORE the clear */
+                    (void)npt_write_entry(&g_npt, pa,
+                                          entry & ~(UINT64)YGHV_NPT_AD_MASK);
+                } else {
+                    out[YGHV_NPT_SCAN_HDR_QWORDS + n] = entry;
+                }
+                n++;
+            }
+
+            out[0] = n;
+            out[1] = want;
+            info = (ULONG)((YGHV_NPT_SCAN_HDR_QWORDS + n) * sizeof(UINT64));
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case IOCTL_YGHV_NPT_RAW: {
+        /*
+         * 9.510 (Tier 7.1): the raw entry, and optionally clearing A/D.
+         *
+         * WHY: a DECOY-hidden page stays PRESENT, so a guest read does not raise
+         * #NPF and every counter in this tree stays at zero whether it was read
+         * or not. 9.509 was left able to judge a 54-page hide only by "it ran
+         * a day without a BSOD", which is luck. The hardware already records
+         * exactly the missing fact: the NPT entry's A bit (bit 5) is set BY THE
+         * CPU when it walks that entry (npt.h carries accessed/dirty as
+         * bitfields). So the observation existed all along; what was missing
+         * was a way to READ it - and to CLEAR it, so that "accessed since T"
+         * is answerable rather than "accessed ever".
+         *
+         * THE CLEAR IS DELIBERATELY NARROW. Only A and D may be cleared; anything
+         * else is refused and echoed back. Those two bits are history; present /
+         * writable / NX are availability, and a command that could touch the
+         * second by accident is how a diagnostic becomes an outage.
+         *
+         * npt_write_entry() writes the raw leaf and REFUSES large pages, so A/D
+         * on an unsplit 2MB entry is not silently applied to one 4K page - it
+         * reports "not reachable" instead.
+         */
+        extern npt_mgr_t g_npt;
+        extern int npt_get_entry(npt_mgr_t *m, uint64_t g, uint64_t *out);
+        extern int npt_write_entry(npt_mgr_t *m, uint64_t g, uint64_t v);
+
+        if (out_len < YGHV_NPT_RAW_OUT_QWORDS * sizeof(UINT64)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (in_len < sizeof(ULONG_PTR)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        {
+            UINT64 *out = (UINT64 *)buf;
+            UINT64 pa = (UINT64)(*(ULONG_PTR *)buf) & ~(UINT64)0xFFFULL;
+            UINT64 clr = 0;
+            UINT64 before = 0, after = 0;
+            int st;
+
+            if (in_len >= sizeof(ULONG_PTR) + sizeof(UINT64)) {
+                clr = *(UINT64 *)((UCHAR *)buf + sizeof(ULONG_PTR));
+            }
+
+            out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+
+            if (clr & ~(UINT64)YGHV_NPT_AD_MASK) {
+                out[1] = clr;      /* echo the refused mask */
+                info = YGHV_NPT_RAW_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            st = npt_get_entry(&g_npt, pa, &before);
+            if (st != STATUS_SUCCESS) {
+                info = YGHV_NPT_RAW_OUT_QWORDS * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            after = before;
+            if (clr) {
+                UINT64 want = before & ~(clr & (UINT64)YGHV_NPT_AD_MASK);
+                if (NT_SUCCESS(npt_write_entry(&g_npt, pa, want))) {
+                    (void)npt_get_entry(&g_npt, pa, &after);
+                    out[3] = (clr & (UINT64)YGHV_NPT_AD_MASK);
+                } else {
+                    after = before;   /* write refused (large page / no leaf) */
+                }
+            }
+
+            out[0] = 1;
+            out[1] = before;
+            out[2] = after;
+            info = YGHV_NPT_RAW_OUT_QWORDS * sizeof(UINT64);
             status = STATUS_SUCCESS;
         }
         break;

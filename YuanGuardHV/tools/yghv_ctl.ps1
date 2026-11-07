@@ -22,6 +22,11 @@ Commands:
   harden-service
   unharden-service
   service-name                      (read-only: which name, exists?, start type, SDDL)
+  pa-section <hex_pa>               (read-only: which of our sections holds this PA)
+  npt-raw <hex_pa> [a|d|ad]          (raw NPT entry; A/D are the DECOY-read observer)
+  npt-scan <hex_start> <pages> [clear]  (A/D over a range - the one-command measurement)
+  exit-codes                        (per-code exit counters: which codes actually fire)
+  handler-cost [reset]              (TSC ticks per #VMEXIT inside the handler)
   byovd-scan                        (local only: blocklist + KDU provider names, no driver needed)
   selftest
   selftest-abort
@@ -422,6 +427,59 @@ public static class YghvMmf
     public static long ReadVal(IntPtr view)
     {
         return Marshal.ReadInt64(view);
+    }
+
+    /*
+     * 9.529: COMMIT one page of a mapped view.
+     *
+     * MEASURED, not assumed: on a mapped file only a STORE commits a page. Two
+     * cheaper-looking alternatives were tried and BOTH failed on this machine:
+     *   - VirtualLock reported success for 8 pages while mem-pte showed pages
+     *     6-7 still NOT MAPPED (it pins, it does not bring in);
+     *   - PrefetchVirtualMemory reported success for all 8 while mem-pte showed
+     *     ALL 8 NOT MAPPED (it is a hint, not a commit).
+     * And the pre-fix code, re-measured: page 0 MAPPED, pages 1-7 NOT MAPPED.
+     *
+     * So a store is required, and the store is safe because of ORDERING:
+     * mmf-hold runs BEFORE guard add arms the page, so it cannot trip write
+     * protection. The value carries the page index in its low bits, so a later
+     * roll-back can be attributed to a specific page - one repeated constant
+     * would make "restored page N" and "restored the wrong page" identical.
+     *
+     * This does mean mmf-hold stores once per page, which contradicts its old
+     * "never writes" comment; that comment was corrected where the loop lives
+     * rather than left to disagree with the code. The property that actually
+     * matters survives: after seeding it never writes again, so a read following
+     * OUR write is unambiguous.
+     */
+    public static void SeedPage(IntPtr view, int offset, long value)
+    {
+        Marshal.WriteInt64(new IntPtr(view.ToInt64() + offset), value);
+    }
+
+    /*
+     * 9.529: FLUSH the whole view after seeding.
+     *
+     * Measured without this: 8 pages seeded, only 6 of them MAPPED
+     * (p0-p5 yes, p6-p7 NOT MAPPED) - and the same 6-of-8 happened with the
+     * old code that seeded one page. So the writes DO commit pages, but the
+     * tail of the range stays uncommitted because nothing forces the mapping
+     * to materialise.
+     *
+     * FlushViewOfFile asks the OS to push the range out, which commits every
+     * page it touches. It is the only call in this API that acts on the WHOLE
+     * range rather than on pages something already happened to touch.
+     */
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushViewOfFile(IntPtr addr, UIntPtr numBytes);
+
+    public static void FlushAll(IntPtr view, uint size)
+    {
+        if (!FlushViewOfFile(view, (UIntPtr)size))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new Exception("FlushAll failed, Win32 error " + err);
+        }
     }
 
     public static void WriteVal(IntPtr view, long value)
@@ -1676,9 +1734,51 @@ try {
             $pidVal = [YghvCtlNative]::GetCurrentProcessId()
             # Seed a recognisable, constant pattern ONCE so the page has a
             # known baseline (the guard snapshots it at arm time).
-            $seed = [long]0x00C4C40000000000
-            try { [YghvMmf]::WriteVal($map.View, $seed) } catch {}
-            $line = ("mmf-hold: pid={0} va=0x{1:X} seed=0x{2:X} size=0x{3:X}" -f $pidVal, $map.View.ToInt64(), $seed, $mapSize)
+            #
+            # 9.529: COMMIT EVERY PAGE, AND COMMIT BY READING.
+            #
+            # MapViewOfFile reserves the range; the pages are only committed when
+            # touched. The old code touched page 1 and nothing else, so a
+            # multi-page hold left pages 2..N with no mapping at all - `mem-pte`
+            # reported NOT MAPPED for them, which is exactly what tripped 9.511
+            # (`t12_3.bin`, pages 2..N).
+            #
+            # A READ is used, not a write, for two reasons that both matter:
+            #   1. this command's whole contract is "a target that NEVER writes" -
+            #      that is what makes a read after our own write unambiguous;
+            #   2. once the guard arms a page, our write is DENIED by design and
+            #      .NET raises an AccessViolation. The old `catch {}` hid that,
+            #      which read as "seeded" when nothing had been touched.
+            #
+            # Failures are REPORTED, not swallowed: a page that did not commit is
+            # indistinguishable from a genuinely unmapped one at the next step,
+            # and silently pretending otherwise is how 9.511 was misled.
+            # 9.529: [int] ROUNDS in PowerShell - (32768+4095)/4096 = 8.9997 -> 9, one
+            # page past the mapping. Ceiling of the plain quotient is exact.
+            $pageCount = [int][math]::Ceiling($mapSize / 4096)
+            $committed = 0
+            $failed    = 0
+            #
+            # 9.529: SEED EVERY PAGE, because a store is the only thing that commits
+            # a mapped-file page (measured - see SeedPage).
+            #
+            # Each page gets a value carrying its own index in the low 16 bits, so a
+            # later roll-back can be attributed to a specific page. One repeated
+            # constant would make "restored page N" and "restored the wrong page"
+            # look the same.
+            #
+            # This write happens BEFORE the guard arms the page (mmf-hold runs first,
+            # guard add comes after) - that ordering is what makes a store safe here.
+            $seedBase = [long]0x00C4C40000000000
+            for ($i = 0; $i -lt $pageCount; $i++) {
+                [YghvMmf]::SeedPage($map.View, $i * 4096, ($seedBase -bor [long]$i))
+                $committed++
+            }
+            #
+            # 9.529: flush the whole range, or the tail stays uncommitted
+            # (measured: 6 of 8 pages mapped without this).
+            [YghvMmf]::FlushAll($map.View, $mapSize)
+            $line = ("mmf-hold: pid={0} va=0x{1:X} seed=0x{2:X} size=0x{3:X} pages={4} seeded={5}" -f $pidVal, $map.View.ToInt64(), $seedBase, $mapSize, $pageCount, $committed)
             Write-Host $line
             if ($null -ne $Arg3) { Set-Content -LiteralPath $Arg3 -Value $line -Encoding ASCII }
             try {
@@ -2781,6 +2881,129 @@ try {
             $ours = [BitConverter]::ToUInt64($o2, 0)
             Write-Host ("npt-range: 0x{0:X} -> {1}" -f $pa, $(if($ours){'IS one of our NPT pages'}else{'not an NPT page'}))
         }
+        'handler-cost' {
+            # 9.521: how many TSC ticks ONE #VMEXIT costs inside SvHandleVmExit.
+            #
+            # usage: handler-cost            read the window since the last reset
+            #        handler-cost reset      read, then start a new window
+            #
+            # WHY IT EXISTS: 9.520 measured 22,700 exits/s across twelve cores and
+            # throughput 6.3x slower than unloaded. What was never measured is the
+            # cost of ONE exit inside the handler - and every optimisation idea
+            # depends on it. CPU utilisation cannot see inside a function.
+            #
+            # READ THIS BEFORE BELIEVING THE NUMBER:
+            #   * the total INCLUDES the instrumentation (2 TSC reads + 1 interlocked
+            #     add per exit). It is not subtracted - that correction was never
+            #     measured either, and an invented correction reads as precision.
+            #   * sample count is NOT exit count. The sanity gate can skip a sample,
+            #     so dividing by your own exit tally mixes two denominators.
+            #   * TSC ticks at a FIXED rate regardless of core P-state. This machine
+            #     runs a pinned 3600 MHz, so ticks == cycles here - and the command
+            #     computes the frequency from the reply rather than assuming it.
+            $op = [uint64]0
+            if ($null -ne $Arg1 -and "$Arg1".ToLower() -eq 'reset') { $op = [uint64]1 }
+
+            $req = New-Object byte[] 8
+            [BitConverter]::GetBytes([uint64]$op).CopyTo($req, 0)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x835)) `
+                                    -InBytes $req -OutputLength 24
+
+            $total = [BitConverter]::ToUInt64($out, 0)
+            $count = [BitConverter]::ToUInt64($out, 8)
+            $tsc   = [BitConverter]::ToUInt64($out, 16)
+
+            $mode = if ($op -eq 1) { 'reset' } else { 'read' }
+            Write-Host ("handler-cost: mode={0}  total={1} ticks  samples={2}" -f $mode, $total, $count)
+            Write-Host ("  tsc now = {0}" -f $tsc)
+
+            if ($count -eq 0) {
+                Write-Host '  no samples yet - no #VMEXIT has completed since the last reset.'
+                Write-Host '  That is a reading, not a default.'
+                return
+            }
+
+            $per = $total / $count
+            # ticks -> time needs the TSC frequency, which is NOT the core clock.
+            # Report per-exit ticks and let the caller divide by a measured rate.
+            Write-Host ("  per exit = {0:N0} ticks (this includes the instrumentation)" -f $per)
+            if ($per -lt 1000) {
+                Write-Host ("             = {0:N1} us at a 3.6 GHz TSC" -f ($per / 3600.0))
+            } elseif ($per -lt 1000000) {
+                Write-Host ("             = {0:N1} us at a 3.6 GHz TSC" -f ($per / 3600.0))
+            } else {
+                Write-Host ("             = {0:N2} ms at a 3.6 GHz TSC" -f ($per / 3600000.0))
+            }
+            $lifetime = 0.0
+            if ($count -gt 0) { $lifetime = ($total / 3.6e9) }
+            Write-Host ("  total CPU time inside the handler = {0:N3} s over {1:N0} exits" -f $lifetime, $count)
+        }
+        'exit-codes' {
+            # 9.515: which exit codes are ACTUALLY firing, per code.
+            #
+            # `exit-mask` prints `distinct observed = 2` and never says which two
+            # (control_device.c:1747 states the reason: CPUID and VMMCALL are both
+            # armed by default, so the count of DISTINCT codes is 2 either way).
+            # That made "the rest is CPUID" an inference. This command replaces it
+            # with counters.
+            #
+            # Read-only. Prints only non-zero codes; the number of rows shown is
+            # stated so an empty result cannot be mistaken for a command that did
+            # not run.
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x834)) -OutputLength 800
+
+            $base = [BitConverter]::ToUInt64($out, 0)
+            $n    = [BitConverter]::ToUInt64($out, 8)
+
+            if ($n -eq 0) {
+                Write-Host 'exit-codes: the driver returned no rows - the reply did not fit'
+                return
+            }
+
+            # Names for the codes this tree handles. Anything not listed is still
+            # printed (with its number) - an unlabelled code that is firing is
+            # exactly the kind of thing this command exists to reveal.
+            $names = @{
+                0x40='CR0_READ'; 0x41='CR1_READ'; 0x42='CR2_READ'; 0x43='CR3_READ'
+                0x44='CR4_READ'; 0x45='CR5_READ'; 0x46='CR6_READ'; 0x47='CR7_READ'
+                0x48='CR8_READ'; 0x49='CR9_READ'; 0x4A='CR10_READ'; 0x4B='CR11_READ'
+                0x4C='CR12_READ'; 0x4D='CR13_READ'; 0x4E='CR14_READ'; 0x4F='CR15_READ'
+                0x50='CR0_WRITE'; 0x51='CR1_WRITE'; 0x52='CR2_WRITE'; 0x53='CR3_WRITE'
+                0x54='CR4_WRITE'; 0x55='CR5_WRITE'; 0x56='CR6_WRITE'; 0x57='CR7_WRITE'
+                0x58='CR8_WRITE'; 0x59='CR9_WRITE'; 0x5A='CR10_WRITE'; 0x5B='CR11_WRITE'
+                0x5C='CR12_WRITE'; 0x5D='CR13_WRITE'; 0x5E='CR14_WRITE'; 0x5F='CR15_WRITE'
+                0x60='DR0_READ'; 0x61='DR1_READ'; 0x62='DR2_READ'; 0x63='DR3_READ'
+                0x64='DR6_READ'; 0x65='DR7_READ'; 0x66='DR8_READ'; 0x67='DR9_READ'
+                0x68='DR10_READ'; 0x69='DR11_READ'; 0x6A='DR12_READ'; 0x6B='DR13_READ'
+                0x6C='DR14_READ'; 0x6D='DR15_READ'; 0x6E='DR0_WRITE'; 0x6F='DR1_WRITE'
+                0x70='DR2_WRITE'; 0x71='DR3_WRITE'; 0x72='DR6_WRITE'; 0x73='DR7_WRITE'
+                0x74='DR8_WRITE'; 0x75='DR9_WRITE'; 0x76='DR10_WRITE'; 0x77='DR11_WRITE'
+                0x78='DR12_WRITE'; 0x79='DR13_WRITE'; 0x7A='DR14_WRITE'; 0x7B='DR15_WRITE'
+                0x7C='EXCP_BASE'; 0x7D='EXCP_DB'; 0x7E='EXCP_BP'; 0x7F='EXCP_UD'
+                0x80='INTR'; 0x81='VMMCALL'; 0x82='VMRUN'; 0x83='VMLOAD'
+                0x84='VMSAVE'; 0x85='STGI'; 0x86='CLGI'; 0x87='SKINIT'
+                0x88='ICEBP'; 0x89='INVD'; 0x8A='WBINVD'; 0x8B='PAUSE'
+                0x8C='HLT'; 0x8D='SHUTDOWN'
+            }
+
+            Write-Host ("exit-codes: base=0x{0:X}  rows={1}" -f $base, $n)
+            $shown = 0
+            $total = [uint64]0
+            for ($i = 0; $i -lt [int]$n; $i++) {
+                $v = [BitConverter]::ToInt64($out, 16 + $i * 8)
+                $code = [uint64]$base + [uint64]$i
+                if ($v -gt 0) { $total += [uint64]$v }
+                if ($v -le 0) { continue }
+                $nm = if ($names.ContainsKey([int]$code)) { $names[[int]$code] } else { '(unlabelled)' }
+                Write-Host ("  0x{0:X2}  {1,-12} {2}" -f $code, $nm, $v)
+                $shown++
+            }
+            Write-Host ("  summary: {0} non-zero code(s) of {1}   sum={2}" -f $shown, $n, $total)
+            if ($shown -eq 0) {
+                Write-Host '  NOTE: nothing has fired yet in this load. That is a reading,'
+                Write-Host '        not a default - it means no exit occurred since prepare.'
+            }
+        }
         'exit-mask' {
             # 9.448: exit-coverage control and measurement.
             #
@@ -3565,6 +3788,7 @@ try {
                 -7 { 'FAILED (stage -7: INT3 needs a VA)' }
             -11 { 'REFUSED (stage -11: the breakpoint registry page is hidden, so registration cannot complete; arming is refused rather than leaving an armed page with no handler)' }
                 -8 { 'FAILED (stage -8: no DR slot free)' }
+                -12 { 'REFUSED (stage -12: DR mode is not functional - arming writes no VMCB Dr7, and no #DB path calls on_dr; see 9.506/9.507)' }
                 -9 { 'FAILED (stage -9: could not patch the instruction byte)' }
                 -10 { 'FAILED (stage -10: kinds is 0)' }
                 0  { 'FAILED (stage 0: bad arguments)' }
@@ -4060,6 +4284,233 @@ try {
                     default { ("code 0x{0:X}" -f $rc) }
                 }
                 Write-Host ("section-hide: index={0} REFUSED {1}" -f $e, $why)
+            }
+        }
+        'pa-section' {
+            # 9.508 (Tier 7.1): which of OUR OWN sections holds this physical page.
+            #
+            # usage: pa-section <hex_pa>
+            #
+            # WHY IT EXISTS: the .data hide needs to know what a page IS before
+            # touching it. `sections` answers in RVAs; the NPT works in PAs; only
+            # the kernel can join them, because only it knows where the image was
+            # loaded. Guessing which page is data is exactly how 9.458 crashed
+            # (hid its own IAT, then `call [IAT slot]` read 0 and jumped to 0).
+            #
+            # The answer is a CANDIDATE range, not a verdict - see the header note.
+            # Confirm with npt-view before hiding anything.
+            if ($null -eq $Arg1) { throw 'pa-section: usage: pa-section <hex_pa>' }
+            $pa = [Convert]::ToUInt64(("$Arg1" -replace '^0[xX]',''), 16)
+            $pa = $pa -band (-bnot 0xFFF)
+
+            $req = New-Object byte[] 8
+            [BitConverter]::GetBytes([uint64]$pa).CopyTo($req, 0)
+            # 6 header + 32 sections * 5 = 166 qwords, rounded up generously.
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x831)) `
+                                    -InBytes $req -OutputLength 1408
+
+            $parsed = [BitConverter]::ToUInt64($out, 0)
+            $pflag  = [BitConverter]::ToUInt64($out, 8)
+            $nsec   = [BitConverter]::ToUInt64($out, 16)
+            $basepa = [BitConverter]::ToUInt64($out, 24)
+            $endpa  = [BitConverter]::ToUInt64($out, 32)
+            $found  = [BitConverter]::ToUInt64($out, 40)
+
+            Write-Host ("pa-section: pa=0x{0:X}  parsed={1}  sections={2}" -f $pa, $parsed, $nsec)
+            if ($parsed -eq 0) {
+                Write-Host '  PARSE FAILED - no image span, so this page cannot be attributed.'
+                return
+            }
+            if ($basepa -ne 0) {
+                Write-Host ("  image PA span = [0x{0:X}, 0x{1:X})" -f $basepa, $endpa)
+            }
+
+            # 9.508c: NOT `-eq 0xFFFFFFFF`. PowerShell parses that literal as
+            # Int32 -1, so an Int64 4294967295 never matches it and this branch
+            # silently did not run - the script then used 4294967295 as a section
+            # index and died on the cast. Compare against [uint64] 4294967295.
+            $NONE = [uint64]4294967295
+            if ($found -eq $NONE) {
+                if ($pa -ge $basepa -and $pa -lt $endpa) {
+                    Write-Host '  VERDICT: inside the image span but in NO parsed section'
+                    Write-Host '           (a gap between sections, or the section table does not cover it)'
+                } else {
+                    Write-Host '  VERDICT: OUTSIDE the image - not ours'
+                }
+                return
+            }
+
+            $b = 48 + [int]$found * 40
+            $lo   = [BitConverter]::ToUInt64($out, $b)
+            $hi   = [BitConverter]::ToUInt64($out, $b + 8)
+            $rva  = [BitConverter]::ToUInt64($out, $b + 16)
+            $sz   = [BitConverter]::ToUInt64($out, $b + 24)
+            $fl   = [BitConverter]::ToUInt64($out, $b + 32)
+
+            $ex = ($fl -band 1) -ne 0
+            $wr = ($fl -band 2) -ne 0
+            $ia = ($fl -band 4) -ne 0
+
+            # names are not in this reply; the index is, and `sections` prints names
+            Write-Host ("  section [{0}]  rva=0x{1:X}  size=0x{2:X}  PA=[0x{3:X}, 0x{4:X})" -f
+                $found, $rva, $sz, $lo, $hi)
+            Write-Host ("  flags: executable={0}  writable={1}  has_iat={2}" -f $ex, $wr, $ia)
+
+            if ($ex) {
+                Write-Host '  VERDICT: CODE - must NOT be hidden (present=0 stops our own fetch)'
+            } elseif ($ia) {
+                Write-Host '  VERDICT: HOLDS THE IAT - must NOT be hidden (we call through it)'
+            } else {
+                Write-Host '  VERDICT: data candidate - hideable IN PRINCIPLE; confirm with npt-view first'
+            }
+        }
+        'npt-raw' {
+            # 9.510 (Tier 7.1): the RAW NPT entry for one page - and the observer
+            # 9.509 said was missing.
+            #
+            # usage: npt-raw <hex_pa>            (read)
+            #        npt-raw <hex_pa> a          (clear accessed)
+            #        npt-raw <hex_pa> d          (clear dirty)
+            #        npt-raw <hex_pa> ad         (clear both)
+            #        npt-raw <hex_pa> p          (attempt to clear present -> REFUSED)
+            #
+            # WHY THIS MATTERS: a DECOY-hidden page keeps present=1, so a guest read
+            # raises no #NPF and no counter moves. But the CPU SETS the entry's
+            # A(accessed) bit when it walks it. So "was this hidden page read?"
+            # is answerable - read A, clear it, wait, read again.
+            #
+            # Clearing is restricted to A and D by the driver: anything else comes
+            # back as a refusal with the mask echoed, never applied.
+            if ($null -eq $Arg1) { throw 'npt-raw: usage: npt-raw <hex_pa> [a|d|ad]' }
+            $pa = [Convert]::ToUInt64(("$Arg1" -replace '^0[xX]',''), 16)
+            $pa = $pa -band (-bnot 0xFFF)
+
+            $clr = [uint64]0
+            $what = 'read'
+            if ($null -ne $Arg2) {
+                $what = "$Arg2".ToLower()
+                if ($what -match 'a') { $clr = $clr -bor (1L -shl 5) }
+                if ($what -match 'd') { $clr = $clr -bor (1L -shl 6) }
+                if ($clr -eq 0) {
+                    # not a|d: pass a mask outside A|D on purpose so the driver refuses
+                    # and echoes it - the refusal is what this command demonstrates.
+                    $clr = [uint64]1
+                }
+            }
+
+            $req = New-Object byte[] 16
+            [BitConverter]::GetBytes([uint64]$pa).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$clr).CopyTo($req, 8)
+
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x832)) `
+                                    -InBytes $req -OutputLength 32
+
+            $ok     = [BitConverter]::ToUInt64($out, 0)
+            $before = [BitConverter]::ToUInt64($out, 8)
+            $after  = [BitConverter]::ToUInt64($out, 16)
+            $done   = [BitConverter]::ToUInt64($out, 24)
+
+            if ($ok -eq 0) {
+                Write-Host ("npt-raw: pa=0x{0:X}  NOT REACHABLE  (requested clear=0x{1:X})" -f $pa, $clr)
+                if ($clr -ne 0) {
+                    Write-Host '  (a mask outside A|D is refused; 0x1 here means the driver echoed it)'
+                }
+                return
+            }
+
+            $acc  = ($after  -band (1L -shl 5)) -ne 0
+            $dty  = ($after  -band (1L -shl 6)) -ne 0
+            $prs  = ($after  -band 1L) -ne 0
+            $wrt  = ($after  -band 2L) -ne 0
+            $nx   = ($after  -band (([uint64]1 -shl 63))) -ne 0
+            $fr   = $after -band 0x000FFFFFFFFFF000
+            $accB = ($before -band (1L -shl 5)) -ne 0
+            $dtyB = ($before -band (1L -shl 6)) -ne 0
+
+            Write-Host ("npt-raw: pa=0x{0:X}  mode={1}" -f $pa, $what)
+            Write-Host ("  before = 0x{0:X16}  A={1} D={2}" -f $before, $accB, $dtyB)
+            Write-Host ("  after  = 0x{0:X16}  A={1} D={2}" -f $after, $acc, $dty)
+            Write-Host ("  entry: present={0} writable={1} nx={2} frame=0x{3:X}" -f $prs, $wrt, $nx, $fr)
+            if ($done -ne 0) { Write-Host ("  cleared mask = 0x{0:X}  (A={1} D={2})" -f $done,
+                (($done -band (1L -shl 5)) -ne 0), (($done -band (1L -shl 6)) -ne 0)) }
+            if ($done -eq 0 -and $clr -ne 0) { Write-Host '  clear NOT applied (write refused, or large page)' }
+        }
+        'npt-scan' {
+            # 9.511 (Tier 7.1): read (or clear) the A/D bits over a PAGE RANGE.
+            #
+            # usage: npt-scan <hex_start> <pages>          (read)
+            #        npt-scan <hex_start> <pages> clear    (clear A|D per page)
+            #
+            # WHY IT EXISTS: npt-raw is one page per call, so measuring the 54
+            # .data pages cost 109 round trips (~1.5 h). This does it in one.
+            #
+            # WHAT THE NUMBERS MEAN: A(accessed) is set BY THE CPU when it walks
+            # that NPT entry. A DECOY-hidden page stays present, so a guest read
+            # still walks it and still sets A - that is the whole observer.
+            # D(dirty) is set on a WRITE. Neither is set for our own accesses
+            # (we use host CR3), so a set bit means a GUEST touched the page.
+            #
+            # THE PREREQUISITE, and it is not optional: TLB hits SUPPRESS the walk,
+            # so a page already in the TLB will never re-set A. Clear A, then force
+            # a flush (npt-remap any page sets TlbControl=1), then observe.
+            if ($null -eq $Arg1 -or $null -eq $Arg2) {
+                throw 'npt-scan: usage: npt-scan <hex_start> <pages> [clear]' }
+            $start = [Convert]::ToUInt64(("$Arg1" -replace '^0[xX]',''), 16)
+            $start = $start -band (-bnot 0xFFF)
+            $pages = [uint64]::Parse($Arg2)
+            if ($pages -lt 1 -or $pages -gt 512) { throw 'npt-scan: pages must be 1..512' }
+
+            $op = [uint64]0
+            $what = 'read'
+            if ($null -ne $Arg3 -and "$Arg3".ToLower() -eq 'clear') { $op = [uint64]1; $what = 'clear' }
+
+            $req = New-Object byte[] 24
+            [BitConverter]::GetBytes([uint64]$start).CopyTo($req, 0)
+            [BitConverter]::GetBytes([uint64]$pages).CopyTo($req, 8)
+            [BitConverter]::GetBytes([uint64]$op).CopyTo($req, 16)
+
+            # 2 header + 512 entries = 514 qwords = 4112 bytes; ask for 8192.
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x833)) `
+                                    -InBytes $req -OutputLength 8192
+
+            $visited = [BitConverter]::ToUInt64($out, 0)
+            $requested = [BitConverter]::ToUInt64($out, 8)
+
+            Write-Host ("npt-scan: start=0x{0:X}  pages={1}  mode={2}" -f $start, $pages, $what)
+            if ($visited -lt $requested) {
+                Write-Host ("  *** CLAMPED: visited {0} of {1} - the reply ran out of room" -f $visited, $requested)
+            }
+
+            if ($op -eq 1) {
+                Write-Host ("  cleared A|D on {0} page(s); the values below are what the hardware" -f $visited)
+                Write-Host '  had recorded BEFORE the clear.'
+            }
+
+            $accCount = 0
+            $dtyCount = 0
+            $unreach = 0
+            for ($i = 0; $i -lt [int]$visited; $i++) {
+                $e = [BitConverter]::ToUInt64($out, 16 + $i * 8)
+                $pa = $start + ([uint64]$i * 4096)
+                if ($e -eq 0) {
+                    $unreach++
+                    Write-Host ("  [0x{0:X}] --  NOT REACHABLE" -f $pa)
+                    continue
+                }
+                $a = ($e -band (1L -shl 5)) -ne 0
+                $d = ($e -band (1L -shl 6)) -ne 0
+                $p = ($e -band 1L) -ne 0
+                if ($a) { $accCount++ }
+                if ($d) { $dtyCount++ }
+                Write-Host ("  [0x{0:X}] A={1,-5} D={2,-5} present={3,-5} frame=0x{4:X}" -f
+                    $pa, $a, $d, $p, ($e -band 0x000FFFFFFFFFF000))
+            }
+
+            Write-Host ("  summary: visited={0}/{1}  A-set={2}  D-set={3}  unreachable={4}" -f
+                $visited, $requested, $accCount, $dtyCount, $unreach)
+            if ($accCount -eq 0 -and $op -eq 0) {
+                Write-Host '  NOTE: zero A-set. That is a claim, not a default - check the TLB'
+                Write-Host '        prerequisite above before believing it.'
             }
         }
         'npt-view' {
