@@ -51,7 +51,31 @@ extern "C" void Sv206LeaveToHost(VOID);
 #define SVM206_MAX_THREADS 64
 static HANDLE g_S206CoreThreads[SVM206_MAX_THREADS] = { 0 };
 static volatile LONG g_S206CoresStarted = 0;
-static volatile LONG g_S206CoresExited = 0;
+/*
+ * 9.557: DEAD VARIABLE - kept only so nothing breaks, and labelled so it
+ * cannot mislead. Audit result: 0 writers and 0 readers. 9.555 repointed both
+ * accessors and the Sv206CoreThread increment at g_S206CoresExitedAsm, and the
+ * ASM exit path increments that alias directly.
+ *
+ * Do not use this. g_S206CoresExitedAsm is the live one.
+ */
+static volatile LONG g_S206CoresExited = 0;   /* DEAD - see the note above */
+
+/*
+ * 9.555: the ASM half of the exit path needs to increment this.
+ *
+ * Sv206LeaveToHost terminates the thread from Assembly with
+ * `call PsTerminateSystemThread`, so control never returns to Sv206CoreThread
+ * line 6737 where this counter is otherwise incremented. The unload waiter in
+ * main.c compares it against the core count, so it was never satisfied and
+ * every unload burned its whole budget (~4 s, measured).
+ *
+ * A non-static alias rather than making the static non-static: the rest of
+ * 9.557: this file no longer uses g_S206CoresExited (the audit found zero
+ * writers and zero readers); everything points at the alias below. The ASM gets a
+ * name without the two views drifting apart.
+ */
+extern "C" { volatile LONG g_S206CoresExitedAsm = 0; }
 
 /*
  * 9.445: WHERE THE EXIT STACK POINTER COMES FROM - AND WHY NOTHING HERE TRACKS IT.
@@ -516,6 +540,56 @@ typedef struct _VIRTUAL_PROCESSOR_DATA
     DECLSPEC_ALIGN(PAGE_SIZE) VMCB HostVmcb;
     DECLSPEC_ALIGN(PAGE_SIZE) UINT8 HostStateArea[PAGE_SIZE];
 } VIRTUAL_PROCESSOR_DATA, *PVIRTUAL_PROCESSOR_DATA;
+/*
+ * 9.542: THE IRETQ FRAME, OVERLAID ON THE FREE TAIL OF StackContents.
+ *
+ * 9.541 tried to APPEND a field to HostStackLayout and crashed with
+ * 0x1E / C000001D (illegal instruction). Cause: HostStackLimit carries
+ * DECLSPEC_ALIGN(PAGE_SIZE), so any growth rounds the union up by a WHOLE PAGE and
+ * GuestVmcb / HostVmcb / HostStateArea each move one page later - while the asm
+ * addresses them with constants computed from the OLD layout (5FD0h, 6110h,
+ * KTRAP_FRAME_SIZE equ 190h). The static_assert failed and reported it; the assert
+ * was edited instead of read, and the crash followed.
+ *
+ * THIS VERSION ADDS NO MEMBER. StackContents is 11.6 KB that nothing in this tree
+ * references (no reads, no writes - only the definition). RSP points at
+ * GuestVmcbPa, i.e. at the top of TrapFrame, so the LAST bytes of StackContents are
+ * the free stack immediately below RSP. The frame overlays them:
+ *
+ *     StackContents[ .................... ][ Rip Cs Rflags Rsp Ss ]
+ *                                          ^ sizeof(StackContents) - sizeof(slot)
+ *
+ * sizeof(VIRTUAL_PROCESSOR_DATA): unchanged. Every offset: unchanged.
+ *
+ * ORDER IS THE ARCHITECTURAL IRETQ ORDER. A struct with the right fields in the
+ * wrong order loads CS out of what it believed was RSP - a fault that looks like
+ * memory corruption rather than like a layout mistake.
+ *
+ * NOTHING USES IT YET: step 1 is layout only, and the exit is still
+ * `mov rsp,rcx ; jmp rbx`. A slot that changes nothing is the only way to prove the
+ * layout before anything depends on it.
+ */
+typedef struct _S206_IRET_SLOT
+{
+    UINT64 Rip;
+    UINT64 Cs;
+    UINT64 Rflags;
+    UINT64 Rsp;
+    UINT64 Ss;
+} S206_IRET_SLOT, *PS206_IRET_SLOT;
+
+/*
+ * The address is COMPUTED from the array, never hand-written: if StackContents ever
+ * changes size, this follows it. A literal offset would silently point into the
+ * middle of something else - which is 9.541's failure mode in miniature.
+ */
+static PS206_IRET_SLOT Sv206IretSlot(PVIRTUAL_PROCESSOR_DATA vp)
+{
+    return reinterpret_cast<PS206_IRET_SLOT>(
+                &vp->HostStackLayout.StackContents[
+                    sizeof(vp->HostStackLayout.StackContents) - sizeof(S206_IRET_SLOT)]);
+}
+
 static_assert(sizeof(VIRTUAL_PROCESSOR_DATA) == KERNEL_STACK_SIZE + PAGE_SIZE * 3,
               "VIRTUAL_PROCESSOR_DATA Size Mismatch");
 
@@ -1393,6 +1467,133 @@ extern "C" LONG yghv_s206_exit_codes_observed(VOID)
 extern "C" { volatile LONG64 g_S206Exits = 0; }
 
 /*
+ * 9.543: DOES ANYTHING REACH THE EARLY-RETURN PATH?
+ *
+ * SvVirtualizeProcessor already contains the reference implementation's pattern:
+ * RtlCaptureContext, then "if not installed do the VMRUN", then return - so the
+ * second pass through the function exits immediately. That second pass is what
+ * makes the C frame survive; without it, iretq jumps out of a frame nobody
+ * returns through, which is what 0x139 was.
+ *
+ * The question this counts answers is whether that path is REACHABLE in the mode
+ * under test. Stub guests resume into SvVirtualizeProcessor on every VMRUN resume,
+ * so g_S206EarlyReturns climbs. A real Windows guest never comes back through this
+ * function at all, so it will stay flat - and that difference is the actual
+ * difference between the two modes, not the iretq instruction.
+ *
+ * Read-only telemetry: two increments, no branch, no structure change.
+ */
+extern "C" { volatile LONG64 g_S206VirtualizeEntries = 0; }
+
+/*
+ * 9.544 STAGE A: THE EXPLICIT SECOND-PASS FLAG.
+ *
+ * The reference implementation decides "first pass or second pass" with a flag set
+ * by the first pass itself:
+ *     if (Vcpu->Virtualized) return;          // Type2-AMD-HV svm.c
+ * Ours decides it by probing CPUID 40000000h for the hypervisor vendor string -
+ * which answers a DIFFERENT question ("is a hypervisor present?") that happens to
+ * agree only while the guest never returns here (stub mode: entries=6, early=0, so
+ * the branch was never exercised in the agreeing case either).
+ *
+ * Stage A adds the flag but does NOT let it decide anything yet: the branch below
+ * still requires the probe to say "not installed" AND the flag to say "first pass".
+ * If the two ever disagree the OLD answer wins and g_S206FlagDisagrees records it,
+ * so a silent divergence shows up as a counter instead of as a changed boot path.
+ *
+ * The flag is set at exactly the point the probe would first have returned TRUE -
+ * right before VMRUN - which is where the reference implementation sets it too.
+ */
+/*
+ * 9.545: PER-CORE, not global.
+ *
+ * 9.544 measured disagreements on 4 of 6 cores between this flag and the CPUID
+ * probe, because one core setting a global flag made every later core look like a
+ * second pass while its own CPUID still said "no hypervisor".
+ *
+ * The reference implementation keeps this per-VCPU (if (Vcpu->Virtualized) return);
+ * this is the same idea without touching VIRTUAL_PROCESSOR_DATA, whose union rounds
+ * up by a whole page when it grows (9.541 -> 0x1E), moving every hard-coded asm
+ * offset with it.
+ *
+ * Indexed by KeGetCurrentProcessorNumber(), clamped, so an out-of-range core uses
+ * the conservative answer (first pass) rather than indexing past the array.
+ */
+extern "C" { volatile LONG g_S206SecondPass[SVM206_MAX_VPD] = { 0 }; }
+
+/*
+ * 9.546: WHAT THE GUEST ACTUALLY STARTED AT.
+ *
+ * RealGuestMode sets the guest Rip from ContextRecord->Rip, which IS the output of
+ * RtlCaptureContext inside SvVirtualizeProcessor. So the guest should resume just
+ * after that call, fall through the CPUID probe and reach the early return. Measured
+ * early-returns is 0, so one of the assumptions is wrong and this records which.
+ *
+ * First-core-only: six cores writing one record would describe whichever core won
+ * the race, not the configuration. g_S206GuestRipSeen counts writers so the caller
+ * knows whether the record is a single core's or a collision.
+ */
+extern "C" { volatile LONG64 g_S206GuestRipSet = 0; }
+extern "C" { volatile LONG64 g_S206GuestRspSet = 0; }
+extern "C" { volatile LONG64 g_S206GuestFirstExitRip = 0; }
+extern "C" { volatile LONG g_S206RealModeAtSetup = 0; }   /* 9.546: LONG, used with 32-bit interlocked */
+extern "C" { volatile LONG g_S206GuestRipWriters = 0; }
+extern "C" { volatile LONG g_S206GuestFirstExitTaken = 0; }
+
+extern "C" void yghv_s206_guest_start_record(UINT64 *ripSet, UINT64 *rspSet,
+                                             UINT64 *firstExitRip, UINT64 *realMode,
+                                             UINT64 *writers, UINT64 *exitTaken)
+{
+    *ripSet        = (UINT64)InterlockedCompareExchange64(&g_S206GuestRipSet, 0, 0);
+    *rspSet        = (UINT64)InterlockedCompareExchange64(&g_S206GuestRspSet, 0, 0);
+    *firstExitRip  = (UINT64)InterlockedCompareExchange64(&g_S206GuestFirstExitRip, 0, 0);
+    *realMode      = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206RealModeAtSetup, 0, 0);
+    *writers       = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206GuestRipWriters, 0, 0);
+    *exitTaken     = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206GuestFirstExitTaken, 0, 0);
+}
+
+extern "C" void yghv_s206_guest_start_reset(VOID)
+{
+    InterlockedExchange64(&g_S206GuestRipSet, 0);
+    InterlockedExchange64(&g_S206GuestRspSet, 0);
+    InterlockedExchange64(&g_S206GuestFirstExitRip, 0);
+    InterlockedExchange(&g_S206GuestRipWriters, 0);
+    InterlockedExchange(&g_S206GuestFirstExitTaken, 0);
+}
+
+
+extern "C" { volatile LONG64 g_S206SecondPassReads = 0; }
+
+extern "C" { volatile LONG64 g_S206FlagDisagrees = 0; }
+
+
+extern "C" { volatile LONG64 g_S206EarlyReturns = 0; }
+
+extern "C" void yghv_s206_virtualize_counts(UINT64 *entries, UINT64 *early,
+                                             UINT64 *secondPass, UINT64 *disagrees)
+{
+    UINT64 marked = 0;
+    UINT32 i;
+
+    *entries    = (UINT64)InterlockedCompareExchange64(&g_S206VirtualizeEntries, 0, 0);
+    *early      = (UINT64)InterlockedCompareExchange64(&g_S206EarlyReturns, 0, 0);
+    *disagrees  = (UINT64)InterlockedCompareExchange64(&g_S206FlagDisagrees, 0, 0);
+
+    /*
+     * 9.545: report HOW MANY CORES are marked, not the value of one global. With a
+     * single flag "1" was ambiguous - it could mean one core or all of them. The
+     * count is what distinguishes "only core 0 got virtualized" from "all six did".
+     */
+    for (i = 0; i < SVM206_MAX_VPD; i++)
+    {
+        if (InterlockedCompareExchange(&g_S206SecondPass[i], 0, 0) != 0) marked += 1;
+    }
+    *secondPass = marked;
+}
+
+
+
+/*
  * 9.525: HOW MANY CORES TO VIRTUALISE, read from the registry at prepare.
  *
  * This exists because the cost curve is superlinear (44.3x for 12 cores, not
@@ -1494,6 +1695,20 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
     ULONG           size  = sizeof(value);
     NTSTATUS        st;
     LONG            hit;
+
+    /*
+     * 9.552: PINNED OFF AT COMPILE TIME.
+     *
+     * The registry below is still read (the code path and its comments stay honest),
+     * but the answer is discarded. Four 0xD1 bugchecks in one session, every one on a
+     * driver code page, and the machine then came back with a BIOS "Remove disks or
+     * other media" prompt. A mode that a single `reg add` can arm must not stay
+     * armable while its stop path is not understood.
+     *
+     * The experiment and its measured result are kept: with the flag the early-return
+     * path fires (entries=6, early-returns=6); the stub path never reaches it (0).
+     */
+    return 0;
 
     hit = InterlockedCompareExchange(&cached, -1, -1);
     if (hit != -1) return (int)hit;
@@ -1627,9 +1842,41 @@ extern "C" LONG yghv_s206_cores_started(VOID)
     return InterlockedCompareExchange(&g_S206CoresStarted, 0, 0);
 }
 
+/*
+ * 9.556: HOW MANY CORES ACTUALLY HOLD A VPD.
+ *
+ * The unload waiter in main.c compared g_S206CoresExited against
+ * KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) - 12 here - while 206
+ * virtualizes six cores. An unsatisfiable bound is why every unload cost ~2-4 s no
+ * matter how correct the counter was (9.555 fixed the counter; the time did not
+ * move, which is what exposed the bound).
+ *
+ * This is the number the waiter should compare against: the cores that exist, not
+ * the logical CPUs the machine happens to have.
+ */
+extern "C" int yghv_s206_vpd_count(VOID)
+{
+    int n = 0;
+    UINT32 i;
+
+    for (i = 0; i < SVM206_MAX_VPD; i++)
+    {
+        if (g_S206LiveVpd[i] != NULL) n += 1;
+    }
+    return n;
+}
+
 extern "C" LONG yghv_s206_cores_exited(VOID)
 {
-    return InterlockedCompareExchange(&g_S206CoresExited, 0, 0);
+    /*
+     * 9.555: read the ALIAS, not the static.
+     *
+     * The exit path increments g_S206CoresExitedAsm from Assembly (Sv206LeaveToHost,
+     * immediately before terminating the thread). Reading the static here would
+     * report 0 forever on that path - an accessor that lies is worse than no
+     * accessor, because the next investigation would trust it.
+     */
+    return InterlockedCompareExchange(&g_S206CoresExitedAsm, 0, 0);
 }
 
 extern "C" { volatile LONG g_VmrunStopRequested = 0; }
@@ -1638,7 +1885,17 @@ extern "C" { volatile LONG g_VmrunStopRequested = 0; }
  * session lost 15 machines to confusing the two. */
 /* 9.416: non-static and extern "C" for the same reason as g_VmrunStopRequested -
  * the ASM loop increments it directly, without a call. */
-extern "C" { volatile LONG g_VmrunStopped = 0; }
+/*
+ * 9.557: NEVER INCREMENTED. Audit result: one writer, and it is the zero write
+ * in yghv_s206_vmrun_stop_clear; there is no InterlockedIncrement anywhere.
+ * 9.419 deleted the ASM-side check that used to count here, and the comment at
+ * the VMEXIT_VMMCALL case still claims this is incremented there - it is not.
+ *
+ * The stopped count comes from g_S206CoresExitedAsm now. Kept because
+ * yghv_s206_vmrun_stopped_for_trace still reads it and a diagnostic that reports
+ * a constant zero is honest as long as it is labelled as one.
+ */
+extern "C" { volatile LONG g_VmrunStopped = 0; }   /* DEAD - see the note above */
 
 /*
  * 9.414: called once per VMRUN-loop iteration, from SvLV10 in
@@ -1810,7 +2067,8 @@ extern "C" int yghv_s206_vmrun_stopped_count(VOID)
      * back through the entry trampoline. That is the only number that means what the
      * caller thinks it means.
      */
-    return (int)InterlockedCompareExchange(&g_S206CoresExited, 0, 0);
+    /* 9.555: ASM increments the alias; read the same object. */
+    return (int)InterlockedCompareExchange(&g_S206CoresExitedAsm, 0, 0);
 }
 
 /* 9.441: the exit counter's read-only door, for the pre-teardown snapshot and
@@ -3134,6 +3392,37 @@ SvHandleVmExit (
     S206ExitCount(VpData->GuestVmcb.ControlArea.ExitCode);
 
     /*
+     * 9.546: the Rip the guest was FOUND at on its first exit.
+     *
+     * This is the direct evidence for "where did it actually resume": StateSaveArea
+     * .Rip at #VMEXIT is the instruction that caused the exit. If that address is not
+     * inside SvVirtualizeProcessor, the guest never resumed there and no amount of
+     * early-return wiring could have helped.
+     */
+    /*
+     * 9.548: PER-EXIT PROBE DISABLED - single-variable isolation test.
+     *
+     * 9.547 (from the dump): RealGuestMode dies at Sv206LaunchVm+0x1E on `vmsave`,
+     * P3=8 instruction-fetch, and vmrun HAD returned. 9.546 had just added an
+     * InterlockedIncrement on the FIRST LINE of this handler - every exit, at
+     * DISPATCH/HIGH_LEVEL, GIF already clear - and the crash appeared immediately
+     * after, in a mode that 9.539 had run for 30 seconds.
+     *
+     * Disabled rather than deleted so the experiment can be re-run either way. If
+     * RealGuestMode starts now, the probe was the cause; if it still dies at
+     * vmsave, the probe is exonerated.
+     *
+     * Cost of disabling: the first-exit Rip is no longer recorded. The setup-side
+     * record (cold path, once per core) is untouched, so `guest-start` still shows
+     * the Rip the guest was handed.
+     */
+    if (0 && InterlockedIncrement(&g_S206GuestFirstExitTaken) == 1)
+    {
+        InterlockedExchange64(&g_S206GuestFirstExitRip,
+                              (LONG64)VpData->GuestVmcb.StateSaveArea.Rip);
+    }
+
+    /*
      * 9.521: HANDLER COST, START.
      *
      * MEASURED RESULT: 0.31us per exit (1,119-1,138 TSC ticks over two windows).
@@ -4402,8 +4691,15 @@ tsc_policy_done:;
      * resuming an arbitrary kernel thread mid-function, which is exactly what the
      * old caller-continuation guest was.
      *
-     * g_VmrunStopped is incremented here so the unload waiter has a number that
-     * actually moves. It counts CORES THAT HAVE LEFT, not ticks.
+     * 9.557: THE NEXT TWO LINES WERE WRONG - corrected, not deleted, because the
+     * mistake is the useful part. This comment used to read "g_VmrunStopped is
+     * incremented here so the unload waiter has a number that actually moves."
+     * Nothing in this case increments g_VmrunStopped; 9.419 removed that and the
+     * audit (9.557) found the variable has no increment anywhere in the tree.
+     *
+     * What this case actually contributes to a stop is ExitVm: Sv206VmrunShouldExit
+     * reads the stop request, and ExitVm sends SvLV20 down the exit path, where
+     * Sv206LeaveToHost increments g_S206CoresExitedAsm as the core leaves for good.
      */
     case VMEXIT_VMMCALL /* 0x81 */:
         InterlockedIncrement64(&g_S206Vmmcalls);
@@ -5415,6 +5711,26 @@ SvPrepareForVirtualization (
         VpData->GuestVmcb.StateSaveArea.Rip =
             reinterpret_cast<UINT64>(&Sv206GuestStub);
     }
+
+    /*
+     * 9.546: record what the guest was actually handed (first writer wins).
+     *
+     * Without this, "the guest resumed at ContextRecord->Rip" is an assumption, and
+     * the whole early-return model rests on it. Recording the value makes it a
+     * reading - and if the real value is not what the code says it should be, that
+     * is the answer to why early-returns never climbs.
+     */
+    {
+        if (InterlockedIncrement(&g_S206GuestRipWriters) == 1)
+        {
+            InterlockedExchange64(&g_S206GuestRipSet,
+                                  (LONG64)VpData->GuestVmcb.StateSaveArea.Rip);
+            InterlockedExchange64(&g_S206GuestRspSet,
+                                  (LONG64)VpData->GuestVmcb.StateSaveArea.Rsp);
+            InterlockedExchange(&g_S206RealModeAtSetup,
+                                yghv_s206_real_guest_mode() ? 1 : 0);
+        }
+    }
     VpData->GuestVmcb.StateSaveArea.GPat = __readmsr(IA32_MSR_PAT);
 
     /*
@@ -5509,6 +5825,9 @@ SvVirtualizeProcessor (
     NT_ASSERT(ARGUMENT_PRESENT(Context));
     _Analysis_assume_(ARGUMENT_PRESENT(Context));
 
+    /* 9.543: how many times this function is entered at all. */
+    InterlockedIncrement64(&g_S206VirtualizeEntries);
+
     // YGHV C0 local patch (2026-09-18): Win10 19045 has no ExAllocatePool2
     // (Win11+); zeroing reproduces Pool2's guaranteed-zero return.
     contextRecord = static_cast<PCONTEXT>(ExAllocatePoolWithTag(
@@ -5552,6 +5871,54 @@ SvVirtualizeProcessor (
     // processor, SvIsSimpleSvmHypervisorInstalled returns TRUE, and this
     // function exits with STATUS_SUCCESS.
     //
+    /*
+     * 9.543: THE EARLY RETURN IS ALREADY HERE - counting it, not adding it.
+     *
+     * This is the reference implementation's exact shape: SvIsSimpleSvmHypervisor
+     * Installed() reads CPUID 40000000h, which our handler answers with the
+     * "SimpleSvm   " vendor string, so the second pass falls straight through to
+     * `return STATUS_SUCCESS` at the bottom. When that happens the C frame is
+     * resumed INTO and unwound normally - which is why iretq does not fault there
+     * and does fault in a mode where this never fires.
+     */
+    /*
+     * 9.544 STAGE A: consult the explicit flag AS WELL AS the probe, and let the
+     * PROBE decide. Behaviour is therefore identical to before this change; the
+     * flag is only being brought up and watched.
+     *
+     * Why both: if CPUID and the flag ever disagree, taking the flag would change
+     * the boot path in a way nothing had measured. Taking the probe keeps the
+     * shipped behaviour and turns the disagreement into g_S206FlagDisagrees, which
+     * virt-counts exposes. A divergence that is visible is a fact; one that silently
+     * changes behaviour is a crash waiting to be blamed on something else.
+     */
+    {
+        BOOLEAN installed = SvIsSimpleSvmHypervisorInstalled();
+        /*
+         * 9.545: read THIS core's flag. Out-of-range clamps to the conservative
+         * answer ("first pass") - an unmapped core must not be treated as already
+         * virtualized, or it would be skipped without ever running setup.
+         */
+        ULONG   thisCore = KeGetCurrentProcessorNumber();
+        LONG    secondPass;
+        if (thisCore >= SVM206_MAX_VPD) thisCore = SVM206_MAX_VPD - 1;
+        secondPass = InterlockedCompareExchange(&g_S206SecondPass[thisCore], 0, 0);
+        InterlockedIncrement64(&g_S206SecondPassReads);
+
+        /* They should agree: installed <=> second pass. Record it when they do not. */
+        if ((installed != FALSE) != (secondPass != 0))
+        {
+            InterlockedIncrement64(&g_S206FlagDisagrees);
+        }
+        else if (secondPass != 0)
+        {
+            /* Agreed, and it IS the second pass: this is the reference shape. */
+            InterlockedIncrement64(&g_S206EarlyReturns);
+            status = STATUS_SUCCESS;
+            goto Exit;
+        }
+    }
+
     if (SvIsSimpleSvmHypervisorInstalled() == FALSE)
     {
         SvDebugPrint("Attempting to virtualize the processor.\n");
@@ -5568,6 +5935,25 @@ SvVirtualizeProcessor (
         // within the guest should be intercepted, ie, triggers #VMEXIT.
         //
         SvPrepareForVirtualization(vpData, sharedVpData, contextRecord);
+
+        /*
+         * 9.544: SET THE FLAG BEFORE VMRUN - the same place the reference
+         * implementation sets Virtualized.
+         *
+         * If the guest ever resumes into this function, it now sees "second pass" and
+         * returns through the normal epilogue instead of running setup again. In stub
+         * mode that resume never happens, so setting it changes nothing - which is
+         * exactly what the stage-A measurement is meant to confirm.
+         */
+        /*
+         * 9.545: set THIS core's flag only. A global write here is what made the
+         * other five cores look like second passes before they had run setup.
+         */
+        {
+            ULONG coreForFlag = KeGetCurrentProcessorNumber();
+            if (coreForFlag >= SVM206_MAX_VPD) coreForFlag = SVM206_MAX_VPD - 1;
+            InterlockedExchange(&g_S206SecondPass[coreForFlag], 1);
+        }
 
         //
         // Switch to the host RSP to run as the host (hypervisor), and then
@@ -5598,6 +5984,12 @@ Exit:
         //
         SvFreePageAlingedPhysicalMemory(vpData);
     }
+    /*
+     * 9.544: the unconditional increment is GONE. 9.543 put it here and it counted
+     * every successful return - including the first-pass setup path - which would
+     * have made "early returns" look healthy in exactly the mode where none happen.
+     * The count now increments only on the branch that actually is the second pass.
+     */
     return status;
 }
 
@@ -6332,6 +6724,29 @@ static LONG Sv206VirtualizeC(PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData)
     return (LONG)SvVirtualizeProcessor(SharedVpData);
 }
 
+/*
+ * 9.551: one intercepted instruction, called from the real-guest path only.
+ *
+ * Sv206TickVmmcall is a leaf in svm_simplevm206_x64.asm that executes a single
+ * `vmmcall` and returns. It exists because the only other `vmmcall` in this tree is
+ * inside Sv206GuestStub - instructions the GUEST runs, which C cannot call.
+ *
+ * Why the real-guest path needs it: that path returns out of SvVirtualizeProcessor
+ * inside the guest, so VMRUN never unwinds and g_S206CoresExited never rises from
+ * the host side. main.c waits on exactly that counter before DriverUnload returns;
+ * when it times out the image is unmapped under a live core and the next instruction
+ * after `vmrun` - `vmsave` - faults: 0xD1 at Sv206LaunchVm+0x1E, measured twice.
+ *
+ * A single tick gives the handler an exit to answer, which is the same protocol stub
+ * mode has used since 9.443.
+ */
+extern "C" void Sv206TickVmmcall(VOID);
+
+static VOID yghv_s206_real_guest_tick(VOID)
+{
+    Sv206TickVmmcall();
+}
+
 static VOID Sv206CoreThread(PVOID Context)
 {
     PSV206_CORE_THREAD_CONTEXT ctx =
@@ -6356,7 +6771,44 @@ static VOID Sv206CoreThread(PVOID Context)
      */
     ctx->Status = Sv206VirtualizeC(ctx->SharedVpData);
 
-    InterlockedIncrement(&g_S206CoresExited);
+    /*
+     * 9.551: ON THE REAL-GUEST PATH, GIVE THE STOP HANDSHAKE SOMETHING TO ANSWER.
+     *
+     * Reaching this line means Sv206VirtualizeC returned. In stub mode that only
+     * happens after VMRUN unwound (the stub took its `vmmcall`, the handler set
+     * ExitVm, SvLV20 resumed past the loop), so the counter below is an honest "this
+     * core is out". In RealGuestMode it happens because the GUEST executed the
+     * function's own `return` - VMRUN never unwound, and the core is still inside
+     * the VMRUN loop with the image about to be unmapped under it.
+     *
+     * The difference matters because main.c waits for this counter to reach the core
+     * count before DriverUnload returns. Stub mode reaches it; real-guest mode
+     * incremented it from inside the guest and then terminated the thread there, so
+     * VMRUN stayed suspended - measured as 0xD1 at Sv206LaunchVm+0x1E (`vmsave`, the
+     * first instruction after `vmrun`).
+     *
+     * So on this path, tick once before terminating. That `vmmcall` is intercepted
+     * (it is in the prepared set), the handler runs Sv206VmrunShouldExit, and the
+     * EXISTING exit protocol takes the core out properly: ExitVm -> SvLV20 -> NRip,
+     * which is the stub's own loop head, and from there Sv206LeaveToHost ends the
+     * thread from the host side exactly as 9.445 designed.
+     *
+     * Opt-in on the same flag that created the need: with RealGuestMode off, the
+     * code below is the proven path byte-for-byte.
+     */
+    if (yghv_s206_real_guest_mode())
+    {
+        /*
+         * One vmmcall, nothing else. Not in a loop: if the handler decides not to
+         * stop yet it returns to the instruction after this one, and the loop would
+         * spin here on a core whose guest already finished - which is a livelock, not
+         * a fix. A single tick is enough because the stop request is already set by
+         * the time DriverUnload reaches the waiter.
+         */
+        yghv_s206_real_guest_tick();
+    }
+
+    InterlockedIncrement(&g_S206CoresExitedAsm);   /* 9.555: same object as the ASM inc */
 
     /*
      * Reached only on the early-out / error paths above. Terminate through a volatile

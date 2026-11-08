@@ -564,6 +564,53 @@ typedef struct {
 #define YGHV_HANDLER_COST_OUT_QWORDS 3
 
 /*
+ * 9.543 (refactor step 3 diagnostic): is the RtlCaptureContext early-return path
+ * REACHABLE in the mode under test?
+ *
+ * SvVirtualizeProcessor already has the reference implementation's shape -
+ * RtlCaptureContext, "if not installed then VMRUN", then return - so a second pass
+ * through the function exits immediately and the C frame is properly unwound. That
+ * second pass is what makes iretq safe there and unsafe in a mode where it never
+ * happens.
+ *
+ * Output (2 qwords):
+ *   [0] times SvVirtualizeProcessor was entered
+ *   [1] times it returned via the early-return tail
+ *
+ * Stub mode: both climb, with [1] close to [0] (every VMRUN resume re-enters).
+ * Real-guest mode: [1] stays flat, because a Windows thread never comes back
+ * through this function - which is the actual difference between the modes.
+ *
+ * Read-only. PASSIVE only.
+ */
+#define IOCTL_YGHV_VIRT_COUNTS \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x836, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_VIRT_COUNTS_OUT_QWORDS 4  /* 9.544: +secondPass +disagrees */
+
+/*
+ * 9.546 (refactor stage C diagnostic): what the guest actually started at.
+ *
+ * RealGuestMode hands the guest ContextRecord->Rip - the output of RtlCaptureContext
+ * inside SvVirtualizeProcessor - so the guest ought to resume just past that call,
+ * fall through the CPUID probe and reach the early return. Measured: early-returns
+ * stays 0. Recording the values decides between "it never started there", "it started
+ * there but never came back", and "it came back but the probe said not-installed".
+ *
+ * Output (6 qwords):
+ *   [0] Rip written into the VMCB       (first core only)
+ *   [1] Rsp written into the VMCB       (first core only)
+ *   [2] Rip seen on the FIRST #VMEXIT   (where the guest actually was)
+ *   [3] RealGuestMode at setup (0/1)
+ *   [4] number of cores that wrote [0]/[1] (1 = clean record, >1 = race)
+ *   [5] number of exits observed (1 = the first-exit record is valid)
+ *
+ * Read-only. PASSIVE only.
+ */
+#define IOCTL_YGHV_GUEST_START \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x837, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define YGHV_GUEST_START_OUT_QWORDS 6
+
+/*
  * 9.456 (Tier 7.1): hide ONE named data section, by walking the PE report.
  *
  * WHY NAMED, AND WHY ONE AT A TIME
