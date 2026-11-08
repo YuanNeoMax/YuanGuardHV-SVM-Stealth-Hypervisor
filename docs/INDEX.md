@@ -1,79 +1,75 @@
-# docs 目录索引
+# YuanGuardHV 文档
 
-> 22 个文件，按用途分成四组。**新人从 `RESUME_PROMPT.md` 开始读。**
+> 2026-11-08（9.583 重新测量）。**根目录 8 份，就这些。** 其余全在 `archive/`。
+> 本页每一个数字都是量出来的，不是估的 —— 上一版有 5 处过期、且**没有检查器管文档**，见
+> [`archive/2026-11-08/DOCS_INDEX_AUDIT_20261108.md`](archive/2026-11-08/DOCS_INDEX_AUDIT_20261108.md)。
 
 ---
 
-## 一、入口（先读这三个）
+## 按问题找文档
 
-| 文件 | 用途 | 大小 |
+| 你想… | 读 | 说明 |
 |---|---|---|
-| **`QUICKSTART.md`** | **★★ 跨会话快速承接** —— 三分钟上手、当前状态、下一步、七个坑。**新会话先读这个** | 9 KB |
-| **`RESUME_PROMPT.md`** | 深一层的基线、雷区、方法论、加速查证 | 49 KB |
-| `YUANMOD_HANDOFF_CURRENT.md` | 交接主文档：当前状态、下一步、9.300–9.537 变更记录 | 690 KB |
-| `TIER_LEDGER.md` | Tier 清单最终台账：8 完成 / 8 不做(附理由) / 1 需重启 | 7.6 KB |
-
-## 二、写内核代码前必读
-
-| 文件 | 用途 |
-|---|---|
-| **`KERNEL_API_CHECKLIST.md`** | **★ 三次蓝屏换来的 API 契约核对清单** |
-
-## 三、历史归档（考古用）
-
-| 文件 | 内容 |
-|---|---|
-| `_ARCHIVE_HANDOFF_9.1-9.299.md` | 早期变更记录（2026-08 到 2026-10 中），523 KB，6319 行 |
-| `WINDOW_HANDOFF_20261031.md` | 上一轮窗口交接快照 |
-| `YUANMOD_NEXT_WINDOW_PROMPT.md` | 更早的窗口接手提示词（2026-10-11，已被 `RESUME_PROMPT.md` 取代） |
-| `YUANMOD_HANDOFF_NEXT_WINDOW.md` | 最早期的接手文档（2026-08-14） |
-| `TASKS.md` | 早期任务清单与 P0 复核结论（2026-08-14） |
-
-## 四、Tier 计划原始文档
-
-这些是**计划书**，不是状态报告。状态请查 `TIER_LEDGER.md`。
-
-| 文件 | 覆盖的轴 |
-|---|---|
-| `MEM_ENGINE_PLAN.md` | 总纲 |
-| `MEM_ENGINE_PLAN_TIER2.md` | Tier 2：访问通道 |
-| `MEM_ENGINE_PLAN_TIER4.md` | Tier 4：视图与时间 |
-| `MEM_ENGINE_PLAN_TIER5.md` | Tier 5：内存语义（TSC / CPUID） |
-| `MEM_ENGINE_PLAN_TIER6.md` | Tier 6：跨 VM |
-| `MEM_ENGINE_PLAN_TIER7.md` | Tier 7：自我隐藏 |
-| `MEM_ENGINE_PLAN_TIER8_9.md` | Tier 8 生命周期 + Tier 9 控制面 |
-| `TIER4_WATCH_DESIGN.md` | Tier 4 watch 的专项设计 |
-
-## 五、专题研究（按日期）
-
-| 文件 | 主题 |
-|---|---|
-| `YGHV_OS_AS_GUEST_RESEARCH_20260814.md` | OS-as-guest 可行性研究 |
-| `YGHV_OS_AS_GUEST_SUMMARY_20260815.md` | 同上，阶段性总结 |
-| `YGHV_SIMPLEVM_LEVERAGE_20260918.md` | SimpleSvm/HelloAmdHv 构型复审 + 本机 CPU 权威记录 |
-| `YGHV_FULL_REVIEW_20260814.md` | 全面代码审查（YGHV-REV-001..043） |
-| `YGHV_STEALTH_AUDIT_20260813.md` | 隐藏矩阵与反侦查审计 |
-| `YGHV_HOOK_LOCK_AND_0x5AA_REDESIGN_20260813.md` | hook lock 与 0x5AA 重设计 |
+| **接手项目 / 知道现在什么状态** | **[`QUICKSTART.md`](QUICKSTART.md)** | 3 分钟上手、当前状态、下一步、八个坑、方法论 |
+| **知道为什么这么设计、踩过哪些雷** | [`RESUME_PROMPT.md`](RESUME_PROMPT.md) | 深一层：用户铁律、架构约束、观测手段、坑表（691 行）|
+| **知道哪些做了、哪些不做** | [`TIER_LEDGER.md`](TIER_LEDGER.md) | 唯一权威的完成度表：8 完成 / 9 不做 / 1 需重启 |
+| **知道还欠什么、下一版做什么** | **[`ISSUES.md`](ISSUES.md)** | **★ 唯一的问题清单**：P0–P3 分级 + 版本规划 + 判据纪律 |
+| **了解 Windows-as-Guest** | **[`WINDOWS_AS_GUEST_FINDINGS.md`](WINDOWS_AS_GUEST_FINDINGS.md)** | 全部结论：能跑、快 38%、停不下来、根因、已排除解法 |
+| **写内核代码前** | [`KERNEL_API_CHECKLIST.md`](KERNEL_API_CHECKLIST.md) | 三次蓝屏换来的 API 契约 |
+| **改文档之后** | `YuanGuardHV/tests/README.md`（代码树内，用路径而非链接）| `docs_check.ps1` 会拦住过期数字（构建期自动跑）|
+| **查某条变更** | [`YUANMOD_HANDOFF_CURRENT.md`](YUANMOD_HANDOFF_CURRENT.md) | 9.500 起逐条记录，**开头有 69 条索引**（标题 + 真实行数）|
+| **查更早的变更** | [`archive/_ARCHIVE_HANDOFF_9.1-9.299.md`](archive/_ARCHIVE_HANDOFF_9.1-9.299.md) | 9.1–9.499 |
 
 ---
 
-## 编号体系
+## 当前状态（2026-11-08 14:45 实测）
 
-变更记录用 `9.x` 编号，**单调递增，不重复使用**。当前最新 **9.537**。
+```
+驱动          : STOPPED
+镜像          : bin == 部署 = F9A565628E9FE5D7
+默认配置      : 真 guest + 全核（9.577 起），12 线程 1.05-1.08×
+卸载          : 0.07 s，invmrun at unload = 0x0
+台账          : 8 完成 / 9 不做 / 1 需重启（Tier 6.1 启动期验收）
+HEAD          : 不写死 —— 写进文档的那一刻就开始过期，看 `git log -1`
+最新编号      : 9.583
+```
 
-- `9.1`–`9.299` → `_ARCHIVE_HANDOFF_9.1-9.299.md`
-- `9.300`–`9.513` → `YUANMOD_HANDOFF_CURRENT.md`
+> `镜像` 与 `最新编号` 两行由 `docs_check.ps1` 核对（前者比 `bin/yuanguard_hv.sys`
+> 的真实 SHA-256 前 16 位，后者比交接文档的最高记录号）。**写死 HEAD 是上一版的做法，
+> 它必然过期** —— 提交发生在写文档之后，这个数字在任何时刻都不可能是对的。
 
-归档不是删除。每一次决策、每一个蓝屏的原因、每一次被推翻的推断都在里面。
-写新记录时不需要回头改归档。
+---
+
+## archive/ 里有什么
+
+| 目录 | 份数 | 内容 |
+|---|---|---|
+| [`archive/2026-11-08/`](archive/2026-11-08/) | **26** | 本会话过程记录：RealGuestMode 实验全过程、`iretq` 失败、卸载修复、等待循环审计、docs 审计 |
+| [`archive/design/`](archive/design/) | **7** | Tier 2/4/5/6/7/8-9 设计计划书。**实施已结束，留作设计参考** |
+| [`archive/*.md`](archive/) | **14** | 13 份历史文档（历史交接、2026-08 的评审与研究、S8 旧工作清单）+ 1 份逐份索引。**先读 [`archive/README.md`](archive/README.md)** —— 每份文档是什么、该不该读，都在那里 |
+| [`superpowers/`](superpowers/) | **2** | 2026-08-11 Phase 3 进程保护的设计书 + 实现计划（**唯一入口**，此前未在本页登记）|
+
+**值得翻的几份**：
+
+| 想了解 | 读 |
+|---|---|
+| RealGuestMode 是怎么一步步排除的 | `archive/2026-11-08/REWRITE_STARTUP_MODEL.md` 起，按 STAGE_A → C → D 顺序 |
+| 参考项目 Type2-AMD-HV 怎么做停止 | `archive/2026-11-08/DEVIRTUALIZE_REFERENCE.md` |
+| 卸载 4 秒怎么修的 | `archive/2026-11-08/UNLOAD_4S_FIX_20261108.md` |
+| 两个计数器混用的问题 | `archive/2026-11-08/COUNTER_CONFUSION_20261108.md` |
+| 索引本身是怎么错的 | `archive/2026-11-08/DOCS_INDEX_AUDIT_20261108.md` |
+| 2026-08 的 114 个 OS-as-guest 实验 | `archive/YGHV_OS_AS_GUEST_SUMMARY_20260815.md` |
+| Phase 3 的原始设计意图 | `superpowers/specs/2026-08-11-phase3-protection-design.md` |
 
 ---
 
 ## 维护约定
 
-1. **新变更记进 `YUANMOD_HANDOFF_CURRENT.md`，编号接着上一个，不跳号。**
-2. 主文档超过约 800 KB 时，把 `9.x00` 之前的段切进归档文件，并在主文档顶部更新分界。
-3. `TIER_LEDGER.md` 的状态只在**实测之后**才改成「完成」——文档写「完成」而实际不可用，
-   比写「未做」更糟（9.495 就修正了三处这种）。
-
-| Windows 当真 guest（可行性规划）| docs/WINDOWS_AS_GUEST_PLAN.md | 7.6 KB |
+1. **根目录只放"现在还有用"的。** 结论进根目录，过程进 `archive/YYYY-MM-DD/`。
+2. **本索引是唯一入口** —— 根目录与 `superpowers/` 下新增文档必须在此登记。
+3. **编号单调递增**，`9.1–9.499` 在归档，`9.500+` 在主文档。
+4. **`TIER_LEDGER.md` 只在实测之后才写「完成」** —— 写「完成」而实际不可用，比写「未做」更糟。
+5. **`ISSUES.md` 是唯一的问题清单。** `TIER_LEDGER`（Tier 完成度）、`RESUME_PROMPT` §8、
+   `README` 的已知限制是**历史视角**，新增待办只进 `ISSUES.md`，避免三处冲突。
+6. **写数字前先量，写完再量一次。** 份数用 `ls | wc -l`，哈希用 `Get-FileHash`，
+   编号用 `grep -o '9\.[0-9]\{3\}' | sort -V | tail -1`。**整理动作本身会让旧数字失效。**
