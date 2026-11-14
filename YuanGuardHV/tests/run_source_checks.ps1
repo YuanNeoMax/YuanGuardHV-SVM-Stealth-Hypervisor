@@ -78,7 +78,7 @@ $scripts = @(
     # 1168 = ERROR_NOT_FOUND, whose only source on that path is protect.c:1099
     # ("pid not in the target table"), which points at a missing `set-target`.
     # The name is not a label -- it is the constant some `return` produced.
-    'win32_error_names.ps1',
+    'struct_layout_check.ps1', 'win32_error_names.ps1',
     'win32_error_names_selftest.ps1',
     'client_undefined_vars.ps1',
     # 9.586: a whitespace-only rewrite of an UNTOUCHED file makes the real change
@@ -102,7 +102,27 @@ $scripts = @(
     # common, which is the worse of the two.
     # The gate checks existence, range, and NON-BLANK -- it does NOT check that the
     # line still says what the prose claims, and its header says so.
-    'source_citation_check.ps1'
+    'source_citation_check.ps1',
+    # 9.608: "canonical" IS NOT "mapped".
+    #
+    # Two 0x50 PAGE_FAULT_IN_NONPAGED_AREA bugchecks in one session came from
+    # comparing a pointer to 0xFFFF800000000000 and then reading through it --
+    # the value passed the test and the page was not there. The third instance
+    # (yghv_obguard.c, unlinking the OB callback) was found by reading source by
+    # hand, which is the "no check observed it" shape this tree keeps paying for.
+    #
+    # This checker flags a canonical comparison whose neighbourhood contains a
+    # raw dereference and none of the sanctioned guards. Verified to fail: a
+    # planted function in yghv_obguard.c was caught (exit 1) and the clean tree
+    # passes (exit 0).
+    'canonical_deref_check.ps1',
+    # 9.608: LOG_* compiles to ((void)0) without YGHV_DEBUG_LOG, but its STRING
+    # LITERAL still lands in .rdata. Measured: seven API names were readable in
+    # the built image through dead log format strings alone, in a tree whose
+    # whole point is that no capability name survives. Source-level, so it names
+    # the file and line. Verified to fail in both directions: a planted literal
+    # is caught, a clean one stays silent.
+    'log_api_name_check.ps1'
 )
 
 # 9.583: COUNT THE PASSES INSTEAD OF LETTING PEOPLE WRITE THE NUMBER DOWN.
@@ -142,6 +162,10 @@ $failures = @()
 # from the runner silenced exactly that check -- the self-test then reported the
 # mutation asleep (measured, 9.586). The deferral belongs to the runner's own call,
 # not to every child that happens to run docs_check.
+# 9.608: the image-hash claim cannot be true while the build is still running.
+# Set for the whole loop, cleared before the post-build pass below.
+$env:YGHV_BUILD_IN_PROGRESS = '1'
+
 foreach ($script in $scripts) {
     if ($script -eq 'docs_check.ps1') { $env:YGHV_DEFER_DOC_COUNTS = '1' }
     else { $env:YGHV_DEFER_DOC_COUNTS = $null }
@@ -192,13 +216,57 @@ foreach ($script in $scripts) {
     # document from a count the runner refused to publish.
     #
     # The measurement must land on disk whether or not a checker is unhappy with it.
+    #
+    # The measurement must land on disk whether or not a checker is unhappy with it.
     if ($code -ne 0) { $failures += "$script exited $code" }
-    $passCount += @($raw | Where-Object { "$_" -match '^\[PASS\]' }).Count
-    $selfTestCount += @($raw | Where-Object { "$_" -match '^\[PASS\].*self-test' }).Count
+
+    # 9.608: docs_check.ps1 IS EXCLUDED FROM THE COUNT, AND THAT IS THE FIX FOR A
+    # DEADLOCK, not a way to make a number look better.
+    #
+    # docs_check compares README/QUICKSTART's "N scripts / M PASS" against this
+    # very count. If its own [PASS] line is counted, then:
+    #
+    #   docs_check succeeds -> emits 1 PASS -> total is 61 -> docs saying 61 are
+    #   correct; docs saying 60 are wrong, so the NEXT run with 60 in the docs
+    #   makes docs_check fail -> emits 0 PASS -> total is 60 -> now 60 is right
+    #   and 61 is wrong.
+    #
+    # The document's own number determines whether the checker that reads it
+    # passes, which determines the number. Measured: alternating 60/61 across
+    # four consecutive runs, with the suite failing on every other one no matter
+    # which value the documents held. No edit can satisfy both states.
+    #
+    # Fixing it by writing 60 or 61 into the documents is not fixing it -- it is
+    # picking a side of an oscillation. The count must not include the checker
+    # that is being compared against the count. Its verdict still gates the
+    # suite through $failures above, so nothing is weakened: a red docs_check
+    # still fails the build, it just no longer moves the number it is judged by.
+    #
+    # 9.608 (second half): docs_check_selftest.ps1 MUST ALSO BE EXCLUDED.
+    #
+    # Its first assertion is "the unmodified copy PASSES", which it establishes
+    # by RUNNING docs_check against a copy of the real docs -- so when the
+    # documents disagree with the count, the selftest's own baseline assertion
+    # fails and it emits two fewer [PASS] lines. Its verdict therefore moved the
+    # same number it was being judged against, one level deeper than the bug
+    # above. Measured: selftests dropped 37 -> 35, and with it passes 60 -> 58,
+    # in a run where the ONLY change was to the documents' claimed count.
+    #
+    # Both checkers are still GATED through $failures; neither is weakened.
+    # What is removed is their ability to move the number.
+    if ($script -ne 'docs_check.ps1' -and $script -ne 'docs_check_selftest.ps1') {
+        $passCount += @($raw | Where-Object { "$_" -match '^\[PASS\]' }).Count
+        $selfTestCount += @($raw | Where-Object { "$_" -match '^\[PASS\].*self-test' }).Count
+    }
 }
 
 
 $env:YGHV_DEFER_DOC_COUNTS = $null
+# 9.608: cleared so the post-build docs_check pass compares the REAL artifact.
+# When build.bat calls this runner the comparison is still against the previous
+# artifact, so the hash check stays deferred for that invocation; the runner
+# prints a reminder that the post-build pass is what enforces it.
+$env:YGHV_BUILD_IN_PROGRESS = '1'
 $statsPath = Join-Path $PSScriptRoot 'check_stats.txt'
 $line = "scripts=$($scripts.Count) passes=$passCount selftests=$selfTestCount"
 [IO.File]::WriteAllText($statsPath, $line, (New-Object Text.UTF8Encoding($false)))

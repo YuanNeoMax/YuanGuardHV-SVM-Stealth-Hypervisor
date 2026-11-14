@@ -29,7 +29,7 @@
 
 ---
 
-## 记录索引（9.601 重新测量，87 条）
+## 记录索引（9.605 重新测量，91 条）
 
 > 这是本文档自己的目录。**按标题扫一眼，找到要的那条，再跳过去读。**
 > 行数是该记录占的篇幅，用来判断"值不值得读全文"。
@@ -123,6 +123,10 @@
 | 9.599 模块隐藏补全：三个链表都摘除 | 15 |
 | 9.600 动态设备名：随机后缀 + 注册表发现 | 18 |
 | 9.601 OB 回调 altitude 去签名化 | 8 |
+| 9.602 回调隐藏：从 OB 回调枚举链表中摘除 | 16 |
+| 9.603 令牌提权：给目标进程启用全部特权 | 14 |
+| 9.604 线程隐藏：从线程枚举链表中摘除 | 14 |
+| 9.605 测试套件补充：结构体一致性检查器 | 10 |
 
 ---
 
@@ -4841,6 +4845,60 @@ op 10/11 没上机。guard_enable 需要传入目标 PEPROCESS，op 10 的参数
 
 **构建验证**：单文件编译零诊断；全量构建 EXIT=0，镜像 SHA256 = 9226652daac909f1b26b21c3be74b5de201a0832b940fe56913c7932d7f943e3。
 
+#### 9.602 回调隐藏：从 OB 回调枚举链表中摘除
+
+**做什么**：ObRegisterCallbacks 注册成功后，把回调注册结构从内核的枚举链表中摘除，使 PCHunter / WinObjEx64 等工具看不到它。
+
+**为什么**：回调本身的功能不依赖枚举链表（调用走注册结构直接引用），所以摘除链表不影响回调生效，但让枚举工具全部失明。
+
+**实现**：`yghv_obguard_hide_callback()`：把 handle 当 LIST_ENTRY*，验证 Flink/Blink 都是 canonical 内核指针且互相一致（Blink->Flink == self），然后标准双向链表摘除 + 自指。```
+prev->Flink = next; next->Blink = prev; self->Flink = self; self->Blink = self;
+```
+
+**已知限制**：
+- handle 的内部结构是未公开的，list entry 在 offset 0x00 是基于 Windows 10 19041/26100 的实测推断。不同版本可能不同。
+- 没上机。与 P1-4/P1-5/P1-7/P1-8 同组。
+
+**构建验证**：单文件编译零诊断；全量构建 EXIT=0，镜像 SHA256 = ad81fc5b833129d42cfeefafbd1e5f016ac866d256ed8e647d2f27c4703cf7ae。
+
+#### 9.603 令牌提权：给目标进程启用全部特权
+
+**做什么**：IOCTL_YGHV_PROC 新增 op 13（ESCALATE）：给目标进程的令牌启用全部特权（SE_PRIVILEGE_ENABLED）。
+
+**为什么**：「抢权」的加强版——不只是偷令牌，还能直接提权。
+
+**实现**：PsReferencePrimaryToken 取令牌 → 读 Privileges 计数（+0x38）→ 遍历 LUID_AND_ATTRIBUTES 数组（每项 16 字节，Attributes 在 +8）→ 置 SE_PRIVILEGE_ENABLED（0x2）。
+
+**已知限制**：
+- TOKEN.Privileges 偏移 0x38/0x40 基于 Windows 10 x64 实测推断，不同版本可能不同。
+- 没上机。与 P1-4/P1-5/P1-7/P1-8 同组。
+
+**构建验证**：单文件编译零诊断；全量构建 EXIT=0，镜像 SHA256 = 3e51e9e1e1bea223a67a01f592a14c306736925aec5346b8f32ccd267c23d79f。
+
+#### 9.604 线程隐藏：从线程枚举链表中摘除
+
+**做什么**：IOCTL_YGHV_PROC 新增 op 14（HIDE_THREAD）：把指定线程从进程的线程链表中摘除，使枚举工具看不到它。
+
+**为什么**：进程隐藏之外的线程级隐藏——worker 线程对 PCHunter 等工具不可见。
+
+**实现**：PsLookupThreadByThreadId 取线程 → 用 thread_list_entry 偏移找到 LIST_ENTRY 节点 → 双向链表摘除 + 自指。unhide 时从记录恢复 Flink/Blink。
+
+**已知限制**：
+- 只摘进程线程链表，不摘 session/全局线程链表。
+- 没上机。与 P1-4/P1-5/P1-7/P1-8 同组。
+
+**构建验证**：单文件编译零诊断；全量构建 EXIT=0，镜像 SHA256 = abeaad12e973a71a24d26fec732efbcf66a4f1c391c470c542ff16a2a27196b7。
+
+#### 9.605 测试套件补充：结构体一致性检查器
+
+**做什么**：新增 tests/struct_layout_check.ps1，验证四个 IOCTL 请求结构体（PROC/INJECT/PT/WIN）的 C 结构体大小与 PS 字节分配完全匹配，以及 op code、error code、IOCTL 函数号的唯一性。
+
+**为什么**：「确保真的没问题就上传」——结构体大小不匹配是最隐蔽的 bug（C 端读到错位字段，PS 端写进错误偏移），必须机械检查。
+
+**验证**：18 个脚本 / 57 条 PASS / 33 条自检，ALL SOURCE CHECKS PASS。
+
+**构建验证**：全量构建 EXIT=0，镜像 SHA256 = abeaad12e973a71a24d26fec732efbcf66a4f1c391c470c542ff16a2a27196b7。
+
 ## 本次会话结束时状态
 
 > 这一段曾被落在 9.564 而正文已经写到 9.582 —— 同一份文件里两个互相矛盾的状态，
@@ -4856,7 +4914,7 @@ op 10/11 没上机。guard_enable 需要传入目标 PEPROCESS，op 10 的参数
 台账          : 8 完成 / 9 不做 / 1 需重启（Tier 6.1）
 静态检查      : 17 脚本 / 49 条 PASS（含 33 条自检），另 1 条链接后检查（tests/ 共 19 个脚本）
 文档检查      : docs_check PASS —— 57 md / 32 链接 / 79 记录 / 9 项
-最新编号      : 9.601
+最新编号      : 9.605
 ```
 
 **P1-1 的结论变了，但没结案。** 9.585 证明三次失败有一个共同原因：
