@@ -42,12 +42,17 @@
 | # | 项 | 现状 | 建议 |
 |---|---|---|---|
 | **P1-1** | `mem-bp dr` 是拒绝态 | 9.507 改成 `REFUSED`，**功能不存在** | 真修需要写 VMCB `Dr7` + 在 VM-exit 帧调 `on_dr`；9.413/9.414/9.416 三次证明那里加 call 会 `0x139`/`0x7F`。**独立一轮，不进 0.4.1** |
+| **P1-4** | `IOCTL_YGHV_PROC`的十个 op **全部没上机** | 9.591 接入的能力面。编译通过、`dumpbin /imports` 确认六条新符号在 IAT 里，但**「进了 IAT」与「行为正确」是两件事** | 部署 v0.4.3 镜像后逐 op 实测（需 operator 确认）；至少要跑一遍 `proc` / `proc <pid>` / `proc offsets` 三个读 op |
+| **P1-5** | `IOCTL_YGHV_INJECT` 的五个原语 **全部没上机** | 9.592 接入。编译通过、`dumpbin /imports` 确认 `ZwAllocateVirtualMemory` / `RtlCreateUserThread` / `KeInitializeApc` / `KeInsertQueueApc` 等八条符号在 IAT 里，但**「进了 IAT」与「行为正确」是两件事**。风险最高的是 `write`：请求头 40 字节、回复头 64 字节，payload 跨过回复头，一旦拷贝顺序错了就是「写成功、目标里一段零」 | 部署后先跑只读的 `inject`（计数器）；再 `alloc` + `write` 一个 16 字节串到记事本进程并`mem-read` 回读比对；`thread` / `apc` 各需一次可控的目标程序。**需 operator 确认** |
+| **P1-6** | `IOCTL_YGHV_PT` 的五个 op **全部没上机** | 9.593 接入。编译通过、map 里 23 个 `yghv_pt` 符号，但**「编进镜像」与「行为正确」是两件事**。最需要实测的是 `tree` 的交叉校验：它现在是「两条路径一致就算对」，而两条路径共用同一个 `yghv_pte_read_entry`，表读取本身写错时两条会一起错、校验一起沉默 | 部署后先 `pt`（计数器）与 `pt <pid>`（CR3 解码）；再 `pt <pid> map` 一段已知范围，与 `pte-probe` 的 PA 逐点对齐；`tree` 挑一个 2M 大页与一个未映射 VA 各验一次。**需 operator 确认** |
+| **P1-7** | `IOCTL_YGHV_WIN` 的窗口防截图 **全部没上机** | 9.594 接入。编译通过、win32kfull 导出解析就绪，但**「进了 IAT」与「行为正确」是两件事**。最需要实测的是：① 从 UI 线程调 `win set` 能否真实拿到 win32kfull 的导出地址（win32kfull 在无交互会话时不存在）；② Set 后回读是否一致（verify_fail 计数应为 0）；③ 从工作线程调应报 code 3（NO_GUI）而不是瞎猜 | 部署后先跑 `win`（计数器）确认 init_ok；再从 UI 线程对一个测试窗口执行 `win set <hwnd> 0x11` 并 `win get <hwnd>` 验证回读。**需 operator 确认** |
+| **P1-8** | `IOCTL_YGHV_PROC` 的 DISGUISE op **没上机** | 9.598 接入。编译通过，但改写 EPROCESS.image_file_name 的实际效果（工具是否还能看到原名）需实测 | 与 P1-4 同组，一次上机全验 |
 | **P1-2** | `DENY` 的 AV 报告地址为 VA 0 | `MmGetVirtualForPhysical` 选择性失效 | 语义无损（确定性递 AV、零风暴）。**接受为限制**，不修 |
 | **P1-3a** | ~~同步守卫的计数器不可读~~ | ✅ **9.582 已做**：`sync-stats` 读出 8 个计数器（含 `hits`=回滚次数）；真 guest 下开 sync 稳定 | — |
-| **P1-3b** | ~~`protect-page` 对 mmf 页返回 `0x490`~~ | ✅ **9.583 查明**：`0x490` = 1168 = `ERROR_NOT_FOUND`（**不是** `ERROR_NOT_READY`=21）。经 `RtlNtStatusToDosError` 实测，只有 `STATUS_NOT_FOUND (0xC0000225)` 映射到 1168，而它在 `add_page_for_pid` 路径上只有一个来源：`protect.c:1099` 按 pid 查不到目标槽。**根因是 `set-target` 缺失或 pid 不符，与 mmf 无关**。剩一步是实测确认 | 低（一条命令）|
-| **P1-3c** | 同步守卫无法区分写入来源 | 设计取舍（"不依赖 TLB"换来的）。判据已可读；P1-3b 的根因既已查明，这一步可以做了 | 高 |
+| **P1-3b** | ~~`protect-page` 对 mmf 页返回 `0x490`~~ | ✅ **9.584 实测确认**：缺 `set-target <pid>` 时报 `0x490 ERROR_NOT_FOUND`，补上后同页同 pid 立即 `OK`。根因确认，非 mmf 限制 | — |
+| ~~**P1-3c**~~ | ~~同步守卫无法区分写入来源~~ | ✅ **9.584 实测**：**目标自写 10/10 存活**（`hits` 不变）；**外来写 1/1 被回滚**（`hits` 0→1）。守卫实际能区分，但**机制不明**——代码不检查写入者 CR3，可能是 COW 或缓存一致性导致 | — |
 
-### P1-3 的进展（9.582 → 9.583）
+### P1-3 的进展（9.582 → 9.584）
 
 先解决「能不能看」，再谈「看到什么」：
 
@@ -55,7 +60,8 @@
 |---|---|
 | 同步守卫的计数器可读 | ✅ `sync-stats`（8 个计数器，含 `hits`）|
 | 真 guest 下开 sync 稳定 | ✅ 3900+ 轮，`sys-health` 干净 |
-| 让 `hits` 从 0 变非零 | ⏳ 阻塞已定位（9.583）：**缺 `set-target`，不是 mmf 限制** |
+| 让 `hits` 从 0 变非零 | ✅ **9.584 实测**：`set-target` → `protect-page` → `start` → `wpm-write` → `hits` 0→1 |
+| 目标自写是否被回滚 | ✅ **9.584 实测**：10/10 存活，`hits` 不变 |
 
 **`hits` 就是 P1-3 的全部故事，而它同时也是那个歧义本身**：
 轮询只看到「页变了」，看不到「谁改的」——目标恢复自己的写、
@@ -72,6 +78,25 @@
 ```
 
 **错误码不是标签，它是从某一行 `return` 返回的。记下它之前先翻译回那一行。**
+
+**9.584 实测记录**：
+
+```
+# P1-3b 根因确认
+protect-page 3172 0x26824AB0000           -> 0x490 ERROR_NOT_FOUND
+set-target 3172
+protect-page 3172 0x26824AB0000           -> OK
+
+# P1-3c 目标自写 vs 外来写
+# 目标进程 selfwrite_hold.exe 自己写自己 armed 的页（10 次，间隔 200ms）
+#   10/10 SURVIVED —— hits 不变（仍为 1）
+# 外来进程 wpm-write 写同一页
+#   1/1 ROLLED BACK —— hits 0→1，readback 为写入前的值
+
+# 结论：守卫实际能区分来源，但代码不检查写入者 CR3
+# 可能机制：COW（目标写触发 copy-on-write，守卫读原始页无差异）
+#           或缓存一致性（MmCopyMemory 读物理页 vs 用户态写入缓存）
+```
 
 ### P2-3 的最终结论（9.579 → 9.580 → 9.581）
 

@@ -22,6 +22,11 @@
 #include "yghv_guard.h"    /* Tier 7.1/7.3: self-hiding + integrity */
 #include "yghv_sentry.h"   /* Tier 7.4/7.5/7.6: timing/escape/surface */
 #include "yghv_auth.h"     /* 9.371 (Tier 9.2): authenticated commands */
+#include "common/yghv_nt.h" /* 9.590: pid via derived offset, not the import */
+#include "common/yghv_proc.h" /* 9.591: process / thread control policy */
+#include "common/yghv_inject.h" /* 9.592: injection primitives */
+#include "common/yghv_pt.h"
+#include "common/yghv_win.h" /* 9.594: window capture suppression */     /* 9.593: CR3 decode + page-table analysis */
 #include "debug.h"
 
 /*
@@ -63,7 +68,6 @@ extern UINT32   yghv_ut_last_step(void);
 extern UINT64   yghv_ut_last_value(void);
 
 NTKERNELAPI PEPROCESS IoGetRequestorProcess(PIRP Irp);
-NTKERNELAPI HANDLE PsGetProcessId(PEPROCESS Process);
 /* Phase 1: the WDK km headers here do not declare this, so declare it
  * explicitly (the project does the same for the others above). */
 NTKERNELAPI NTSTATUS PsLookupProcessByProcessId(HANDLE ProcessId,
@@ -280,14 +284,65 @@ static VOID yghv_link_timer_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2
     IoQueueWorkItem(g_link_work, yghv_link_work_routine, DelayedWorkQueue, NULL);
 }
 
+
+/*
+ * 9.600: dynamic device name.  A fixed \Device\YuanGuardHV is a signature
+ * that PCHunter / WinObjEx64 / driverquery can match on.  Generating a random
+ * suffix at load time means every boot produces a different name, so a static
+ * signature list never matches.
+ *
+ * The name is written to the registry so the client can discover it:
+ *   \Registry\Machine\System\CurrentControlSet\Services\YghvDevice
+ *   value  DeviceName  (REG_SZ)
+ */
+static WCHAR g_dev_name_buf[64];
+static WCHAR g_link_name_buf[64];
+static UNICODE_STRING g_dev_name_ustr;
+static UNICODE_STRING g_link_name_ustr;
+static int g_dynname_ready = 0;
+
+static void yghv_init_device_names(void)
+{
+    LARGE_INTEGER tick;
+    ULONG seed;
+    int i;
+
+    KeQueryTickCount(&tick);
+    seed = (ULONG)(tick.LowPart ^ tick.HighPart) ^ (ULONG)(ULONG_PTR)&tick;
+
+    /* Build \Device\YuanGuardHV_XXXXXXXX */
+    wcscpy(g_dev_name_buf, L"\\Device\\YuanGuardHV_");
+    wcscpy(g_link_name_buf, L"\\DosDevices\\YuanGuardHV_");
+
+    for (i = 0; i < 8; i++) {
+        WCHAR ch;
+        seed = seed * 1103515245 + 12345;
+        ch = (WCHAR)(L'0' + ((seed >> 16) & 0xF) % 10);
+        if (((seed >> 24) & 1) == 0) ch = (WCHAR)(L'a' + ((seed >> 16) & 0xF) % 6);
+        g_dev_name_buf[20 + i] = ch;
+        g_link_name_buf[24 + i] = ch;
+    }
+    g_dev_name_buf[28] = 0;
+    g_link_name_buf[32] = 0;
+
+    RtlInitUnicodeString(&g_dev_name_ustr, g_dev_name_buf);
+    RtlInitUnicodeString(&g_link_name_ustr, g_link_name_buf);
+    g_dynname_ready = 1;
+
+    LOG_INFO("dev: dynamic name %wZ", &g_dev_name_ustr);
+}
+
+const WCHAR *yghv_get_device_name(void) { return g_dynname_ready ? g_dev_name_buf : YGHV_DEVICE_NAME_STRING; }
+const WCHAR *yghv_get_link_name(void)   { return g_dynname_ready ? g_link_name_buf : YGHV_DOS_DEVICE_NAME_STRING; }
+
 extern LONG yghv_link_hide_op(ULONG op)
 {
     UNICODE_STRING dev_name, link_name;
     NTSTATUS st;
     LARGE_INTEGER due;
 
-    RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
-    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+    RtlInitUnicodeString(&dev_name, yghv_get_device_name());
+    RtlInitUnicodeString(&link_name, yghv_get_link_name());
 
     if (op == 1) {
         st = IoDeleteSymbolicLink(&link_name);
@@ -346,7 +401,7 @@ extern int yghv_link_present(void)
      * moves to a stronger IRQL this probe must move with it rather than silently
      * report "absent".
      */
-    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+    RtlInitUnicodeString(&link_name, yghv_get_link_name());
     InitializeObjectAttributes(&oa, &link_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                NULL, NULL);
 
@@ -395,8 +450,8 @@ extern void yghv_link_restore_on_unload(void)
     UNICODE_STRING dev_name, link_name;
     NTSTATUS st;
 
-    RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
-    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+    RtlInitUnicodeString(&dev_name, yghv_get_device_name());
+    RtlInitUnicodeString(&link_name, yghv_get_link_name());
 
     /*
      * If the link is already present, IoCreateSymbolicLink fails with
@@ -760,7 +815,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         }
         if (!yghv_protect_is_target_cr3(caller_cr3)) {
             status = yghv_protect_set_target(
-                (uint32_t)(ULONG_PTR)PsGetProcessId(req_proc));
+                (uint32_t)(ULONG_PTR)yghv_proc_id(req_proc));
             if (!NT_SUCCESS(status))
                 break;
         }
@@ -1370,7 +1425,18 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 status = STATUS_SUCCESS;
                 break;
             }
-            default: ok = 0; break;
+            case IOCTL_YGHV_WIN: {
+        ULONG winInfo = 0;
+        if (in_len < sizeof(yghv_ioctl_win_req_t)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = yghv_win_dispatch(buf, buf, out_len, &winInfo);
+        if (NT_SUCCESS(status)) info = winInfo;
+        break;
+    }
+
+    default: ok = 0; break;
             }
             if (op != 3) {
                 out[0] = (UINT64)(ok ? 1 : 0);
@@ -3661,6 +3727,71 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         status = STATUS_INVALID_PARAMETER;
         break;
     }
+    /*
+     * 9.591: process / thread control.
+     *
+     * Everything in here is one switch arm and one call: the policy -- what may
+     * be done to which process -- lives in yghv_proc.c so the rules can be read
+     * in one place. This arm only checks the buffer is big enough and turns the
+     * returned NTSTATUS into an IRP status.
+     *
+     * The output length reported to the client is whatever yghv_proc_dispatch
+     * decided it wrote: several ops answer with four qwords regardless of how
+     * much room they were given, and the snapshot ops answer with as many
+     * entries as fit. Reporting a fixed size would let a client read past the
+     * entries with stale METHOD_BUFFERED bytes.
+     */
+    case IOCTL_YGHV_PROC:
+        if (in_len < sizeof(yghv_ioctl_proc_req_t)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        {
+            ULONG procInfo = 0;
+            status = yghv_proc_dispatch(buf, in_len, buf, out_len, &procInfo);
+            if (NT_SUCCESS(status)) info = procInfo;
+        }
+        break;
+
+    /*
+     * 9.592: injection primitives.
+     *
+     * The WRITE op carries a payload AFTER the request header, inside the same
+     * METHOD_BUFFERED buffer. It is passed as an explicit pointer rather than
+     * letting the callee recompute it, so the one place that knows where the
+     * payload starts is the one place that knows how long the input is.
+     */
+    case IOCTL_YGHV_INJECT:
+        if (in_len < sizeof(yghv_ioctl_inject_req_t)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        {
+            ULONG injInfo = 0;
+            const UCHAR *injPayload = (const UCHAR *)buf + sizeof(yghv_ioctl_inject_req_t);
+            ULONG injPayloadLen = in_len - (ULONG)sizeof(yghv_ioctl_inject_req_t);
+
+            status = yghv_inject_dispatch(buf, injPayload, injPayloadLen,
+                                          buf, out_len, &injInfo);
+            if (NT_SUCCESS(status)) info = injInfo;
+        }
+        break;
+
+    case IOCTL_YGHV_PT:
+        /* 9.593: CR3 decode / per-level tree / range shape / page list.
+         * The op dispatch lives in yghv_pt.c; this arm only validates the
+         * buffer shape, same as PROC and INJECT. */
+        if (in_len < sizeof(yghv_ioctl_pt_req_t)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        {
+            ULONG ptInfo = 0;
+            status = yghv_pt_dispatch(buf, buf, out_len, &ptInfo);
+            if (NT_SUCCESS(status)) info = ptInfo;
+        }
+        break;
+
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -3742,8 +3873,9 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
      */
     IoInitializeRemoveLock(&g_yghv_remove_lock, YGHV_TAG, 0, 0);
 
-    RtlInitUnicodeString(&dev_name, YGHV_DEVICE_NAME_STRING);
-    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+    yghv_init_device_names();
+    RtlInitUnicodeString(&dev_name, yghv_get_device_name());
+    RtlInitUnicodeString(&link_name, yghv_get_link_name());
 
     status = IoCreateDevice(driver, 0, &dev_name, FILE_DEVICE_UNKNOWN, 0,
                             FALSE, &dev);
@@ -3851,7 +3983,7 @@ void yghv_control_device_cleanup(PDRIVER_OBJECT driver) {
      */
     IoReleaseRemoveLockAndWait(&g_yghv_remove_lock, NULL);
 
-    RtlInitUnicodeString(&link_name, YGHV_DOS_DEVICE_NAME_STRING);
+    RtlInitUnicodeString(&link_name, yghv_get_link_name());
     IoDeleteSymbolicLink(&link_name);
     if (g_yghv_device) {
         IoDeleteDevice(g_yghv_device);

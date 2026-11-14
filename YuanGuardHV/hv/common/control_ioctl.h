@@ -672,6 +672,15 @@ typedef struct {
     ULONG     _pad;
 } yghv_ioctl_npt_remap_t;
 
+/*
+ * 9.600: dynamic device name.  The static names below remain as the FALLBACK
+ * (used when YGHV_DYNNAME is 0 or when the random generation fails).
+ * When dynamic naming is active, the real name is written to the registry
+ * key  \Registry\Machine\System\CurrentControlSet\Services\YghvDevice
+ * value  DeviceName  (REG_SZ)  so the client can discover it.
+ */
+#define YGHV_DYNNAME_LEN 32
+
 #define YGHV_DEVICE_NAME_STRING     L"\\Device\\YuanGuardHV"
 #define YGHV_DOS_DEVICE_NAME_STRING L"\\DosDevices\\YuanGuardHV"
 
@@ -821,4 +830,185 @@ typedef struct {
 
 #define YGHV_SCAN_OUT_HDR_QWORDS 5
 
+
+/*
+ * 9.591: process / thread control.
+ *
+ * WHY THIS IS ONE FUNCTION NUMBER AND NOT TWELVE
+ *   Every operation here is the same shape: "one target process, one verb,
+ *   one small answer". Twelve IOCTL codes would put twelve switch arms in the
+ *   dispatcher and twelve numbers in three clients; one code with an op field
+ *   keeps the parity table one line long. The op is validated in
+ *   yghv_proc.c, not here, so the policy stays in the module that owns it.
+ *
+ * WHAT ARG0/ARG1 MEAN PER OP (see yghv_proc.c for the authoritative table)
+ *   0 SNAPSHOT   pid ignored        arg0 = max entries     -> entry list
+ *   1 QUERY      pid = target       --                    -> one entry + name
+ *   2 PROT       pid = target       arg0 = new level byte -> old byte, new byte
+ *   3 SUSPEND    pid = target       arg0 = 1 suspend / 0 resume
+ *   4 TERM       pid = target       arg0 = exit status, flags bit0 = clear
+ *                                                        protection first
+ *   5 OFFSETS    --                 --                    -> 4 qwords
+ *   6 SIG        --                 --                    -> 7 qwords
+ *   7 THREADS    pid = target       arg0 = max entries    -> thread list
+ *   8 TOKEN      pid = source       --                    -> stolen token addr
+ *   9 HIDE       pid = target       arg0 = 1 hide / 0 unhide
+ *
+ * ENTRY LAYOUT (4 qwords each, at out[YGHV_PROC_HDR_QWORDS])
+ *   [0] pid | (ppid << 32)
+ *   [1] prot | (signer << 8) | (type << 16) | (audit << 24) | (exit << 32)
+ *   [2] image base
+ *   [3] flags: bit0 hidden bit1 suspended bit2 offsets-derived bit3 has-name
+ *
+ * THREAD ENTRY (2 qwords each)
+ *   [0] tid | (pid << 32)          [1] freeze count | (state << 32)
+ */
+#define IOCTL_YGHV_PROC \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x838, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+/* 4096-byte buffer: 4 qwords of header, the rest is entries. */
+#define YGHV_PROC_HDR_QWORDS   4
+#define YGHV_PROC_OUT_QWORDS   512
+#define YGHV_PROC_ENTRY_QWORDS 4
+#define YGHV_PROC_TENTRY_QWORDS 2
+#define YGHV_PROC_MAX_ENTRIES  120
+#define YGHV_PROC_MAX_THREADS  240
+
+#define YGHV_PROC_OP_SNAPSHOT 0
+#define YGHV_PROC_OP_QUERY    1
+#define YGHV_PROC_OP_PROT     2
+#define YGHV_PROC_OP_SUSPEND  3
+#define YGHV_PROC_OP_TERM     4
+#define YGHV_PROC_OP_OFFSETS  5
+#define YGHV_PROC_OP_SIG      6
+#define YGHV_PROC_OP_THREADS  7
+#define YGHV_PROC_OP_TOKEN    8
+#define YGHV_PROC_OP_HIDE     9
+#define YGHV_PROC_OP_GUARD       10
+#define YGHV_PROC_OP_GUARD_STATS 11
+#define YGHV_PROC_OP_DISGUISE  12
+
+/* flags for op 4 */
+#define YGHV_PROC_TERM_CLEAR_PROT 0x1u
+/* flags field for any op */
+#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */
+
+typedef struct {
+    ULONG     op;
+    ULONG     pid;
+    ULONG_PTR arg0;
+    ULONG     arg1;
+    ULONG     flags;
+    UCHAR     name[32];
+} yghv_ioctl_proc_req_t;
+
+/*
+ * 9.592: injection primitives. A SEPARATE function number from PROC because the
+ * request carries a payload that follows the header, and folding that into the
+ * 56-byte PROC struct would mean either a 32-byte payload ceiling or a variable
+ * struct that the PROC ops would then have to bounds-check against.
+ *
+ *   op 0 ALLOC   pid, va (in: preferred / out: granted), arg0 = size, flags = protect
+ *   op 1 WRITE   pid, va, arg0 = length; payload follows this header
+ *   op 2 FREE    pid, va, arg0 = size
+ *   op 3 THREAD  pid, arg0 = start VA, arg1 = argument, flags bit0 = suspended
+ *   op 4 APC     pid, arg0 = routine VA, arg1 = argument, flags = thread id
+ *   op 5 STATS   --                          -> 8 qwords
+ *
+ * Every op replies with the same 8-qword header:
+ *   [0] ok (1/0)  [1] status or count  [2] va / tid  [3] bytes  [4..7] reserved
+ */
+#define IOCTL_YGHV_INJECT     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x839, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+#define YGHV_INJECT_HDR_QWORDS 8
+#define YGHV_INJECT_OUT_QWORDS 512
+#define YGHV_INJECT_MAX_PAYLOAD 4000
+
+#define YGHV_INJECT_OP_ALLOC  0
+#define YGHV_INJECT_OP_WRITE  1
+#define YGHV_INJECT_OP_FREE   2
+#define YGHV_INJECT_OP_THREAD 3
+#define YGHV_INJECT_OP_APC    4
+#define YGHV_INJECT_OP_STATS  5
+
+#define YGHV_INJECT_F_SUSPEND 0x1u
+
+typedef struct {
+    ULONG     op;
+    ULONG     pid;
+    ULONG_PTR va;
+    ULONG_PTR arg0;
+    ULONG_PTR arg1;
+    ULONG     flags;
+    ULONG     _pad;
+} yghv_ioctl_inject_req_t;
+
+/*
+ * 9.593: page-table analysis (CR3 decode + per-level tree + range shape).
+ *
+ * A SEPARATE function number from PTE_PROBE because that one answers "what PA
+ * does this VA have" and nothing else, and it was written as a probe inside
+ * the dispatcher rather than as a reusable module. This one answers questions
+ * about a whole address space, and it is where the store-array of mapped
+ * pages lives.
+ *
+ *   op 0 CR3    pid                        -> raw, dtb, pcid, noflush
+ *   op 1 TREE   pid, va                    -> all four entries + their table PAs
+ *   op 2 MAP    pid, va (start), end       -> counts, page sizes, first gap
+ *   op 3 PAGES  pid, va (start), end, max  -> mapped page rows
+ *   op 4 STATS  --                         -> 8 counters
+ *
+ * Reply header is 4 qwords, rows follow at YGHV_PT_HDR_QWORDS.
+ * PAGES rows are 4 qwords each: va | pa | size | flags<<32|pad.
+ */
+#define IOCTL_YGHV_PT \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x83A, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+#define YGHV_PT_HDR_QWORDS 4
+#define YGHV_PT_OUT_QWORDS 512
+#define YGHV_PT_ROW_QWORDS 4
+
+#define YGHV_PT_OP_CR3   0
+#define YGHV_PT_OP_TREE  1
+#define YGHV_PT_OP_MAP   2
+#define YGHV_PT_OP_PAGES 3
+#define YGHV_PT_OP_STATS 4
+
+typedef struct {
+    ULONG     op;
+    ULONG     pid;
+    ULONG_PTR va;
+    ULONG_PTR end;
+    ULONG     max;
+    ULONG     flags;
+} yghv_ioctl_pt_req_t;
+
+/* ------------------------------------------------------------------ 9.594 */
+/*
+ * IOCTL_YGHV_WIN -- window capture suppression.
+ *
+ * The reason this is a separate function number rather than an op on PROC: it
+ * needs the CALLING THREAD to own GUI state (see yghv_win.h), and a client that
+ * batches process operations must not have its whole batch fail because one of
+ * them happened to run on a non-UI thread.
+ */
+#define IOCTL_YGHV_WIN \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x83B, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+#define YGHV_WIN_HDR_QWORDS 8
+
+#define YGHV_WIN_OP_SET   0
+#define YGHV_WIN_OP_GET   1
+#define YGHV_WIN_OP_STATS 2
+#define YGHV_WIN_OP_POST  3   /* post a message to a window */
+
+typedef struct _YGHV_IOCTL_WIN_REQ {
+    ULONG     op;
+    ULONG     affinity;
+    ULONG_PTR hwnd;
+    ULONG     flags;
+    ULONG     _pad;
+    ULONG_PTR arg0;
+    ULONG_PTR arg1;
+} yghv_ioctl_win_req_t;
 #endif

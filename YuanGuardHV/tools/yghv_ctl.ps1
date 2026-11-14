@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 YuanGuardHV control-device client (IOCTL validation tool).
 
@@ -1618,6 +1618,24 @@ try {
             # (set-target <pid>); the page VA is resolved in the TARGET's
             # address space by the driver (KeStackAttachProcess), so the
             # controller never needs the target's CR3 itself.
+            #
+            # 9.584: THAT PARAGRAPH WAS THE BUG REPORT AND NOBODY READ IT.
+            #
+            # 9.582 recorded this command failing with "0x490 ERROR_NOT_READY" and
+            # concluded the driver "has a special restriction on mmf pages". It does
+            # not. 0x490 is 1168 = ERROR_NOT_FOUND, the only NTSTATUS that maps to it
+            # is STATUS_NOT_FOUND, and its one source on this path is protect.c:1099
+            # -- "pid is not in the target table". The requirement was written in the
+            # comment above and enforced nowhere the caller could see: a missing
+            # `set-target` produced a bare hex code that named the wrong thing.
+            #
+            # Measured 9.584, same page / same pid:
+            #   without set-target -> 0x490
+            #   with    set-target -> OK
+            #
+            # So the failure is TRANSLATED here, in the layer that knows the
+            # precondition. A caller who has not registered the target is told
+            # exactly that, instead of being handed a number to look up.
             if ($null -eq $Arg1 -or $null -eq $Arg2) {
                 throw 'protect-page: usage: protect-page <pid> <hex_va>'
             }
@@ -1627,8 +1645,19 @@ try {
             $buf = New-Object byte[] 16
             [BitConverter]::GetBytes($pidVal).CopyTo($buf, 0)
             [BitConverter]::GetBytes([uint64]$va).CopyTo($buf, 8)
-            Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x810)) `
-                -InBytes $buf | Out-Null
+            try {
+                Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x810)) `
+                    -InBytes $buf | Out-Null
+            }
+            catch {
+                # ERROR_NOT_FOUND == the target slot does not exist. Say so, and say
+                # what fixes it; do not let the caller rediscover it from a hex code.
+                if ("$_" -match '0x00000490') {
+                    throw ("protect-page: pid {0} is not a registered target (Win32 0x490 = ERROR_NOT_FOUND). " -f $pidVal) +
+                          ("Run 'set-target {0}' first, then repeat this command." -f $pidVal)
+                }
+                throw
+            }
             Write-Host ("protect-page: pid={0} va=0x{1:X} OK" -f $pidVal, $va)
         }
         'unprotect-page' {
@@ -3842,9 +3871,18 @@ try {
             #         no per-access exit cost. The code byte REALLY changes (a target
             #         that checksums its own code sees it).
             #   dr    one of the four hardware debug registers. Exact per address,
-            #         free until it fires, but only four slots. The guest's DR access
-            #         is intercepted, so the target sees our shadow bank, not the real
-            #         breakpoint.
+            #         free until it fires, but only four slots.
+            #
+            #         9.588 (P1-1) corrected what this actually does. The old note
+            #         said the guest's DR access was intercepted so it saw a shadow
+            #         bank - never true: nothing writes InterceptDrRead/InterceptDrWrite
+            #         and no VMEXIT_DR* case exists. What happens now is real: the
+            #         address goes into a physical DRn and the Ln/RW/LEN bits go into
+            #         every core's VMCB Dr7, so a guest that writes DR7 itself sees
+            #         our bits, and clearing them disarms the breakpoint. Kind is
+            #         honoured (r/w/x) and LEN is always one byte - see the note at
+            #         yghv_bp_dr_snapshot. The guest still cannot read DR0-DR3 to
+            #         find the address, because those are only visible to the host.
             #
             # usage:
             #   mem-bp                                 diagnostics (mode breakdown)
@@ -3980,7 +4018,7 @@ try {
                 -7 { 'FAILED (stage -7: INT3 needs a VA)' }
             -11 { 'REFUSED (stage -11: the breakpoint registry page is hidden, so registration cannot complete; arming is refused rather than leaving an armed page with no handler)' }
                 -8 { 'FAILED (stage -8: no DR slot free)' }
-                -12 { 'REFUSED (stage -12: DR mode is not functional - arming writes no VMCB Dr7, and no #DB path calls on_dr; see 9.506/9.507)' }
+                -13 { 'FAILED (stage -13: could not program the hardware debug registers on every core)' }
                 -9 { 'FAILED (stage -9: could not patch the instruction byte)' }
                 -10 { 'FAILED (stage -10: kinds is 0)' }
                 0  { 'FAILED (stage 0: bad arguments)' }
@@ -5054,6 +5092,539 @@ try {
             } finally {
                 [YghvMem]::CloseHandle($h) | Out-Null
             }
+        }
+        'proc' {
+            # 9.591: process and thread control (IOCTL 0x838).
+            #
+            # One request struct carries every op, so the driver side is a single
+            # switch:
+            #   ULONG op; ULONG pid; ULONG_PTR arg0; ULONG arg1; ULONG flags;
+            #   UCHAR name[32];
+            #
+            # Every call below asks for the FULL 4096-byte reply even when it only
+            # reads the header. The handler gates its write on out_len, and
+            # ioctl_buffer_size.ps1 refuses a call that reads past offset 0 while
+            # asking for less than YGHV_PROC_OUT_QWORDS - for good reason: a short
+            # ask that happens to work today is the defect that ships tomorrow.
+            #
+            # usage:
+            #   proc                            process list (snapshot)
+            #   proc <pid>                      one process by pid
+            #   proc offsets                    where the offset table landed
+            #   proc sig                        signature-scan counters
+            #   proc threads <pid> [max]        thread list of one process
+            #   proc prot <pid> <hex>           rewrite the protection byte
+            #   proc suspend <pid>              freeze every thread
+            #   proc resume <pid>               thaw
+            #   proc term <pid> [clearp] [code] terminate; clearp drops protection first
+            #   proc token <src_pid> <dst_pid>  read/copy the primary token
+            #   proc hide <pid> | proc unhide <pid>
+#   proc disguise <pid> <name>  rename the process image (15 bytes max)
+
+            function New-ProcReq([uint32]$op, [uint32]$pidVal, [uint64]$a0, [uint32]$a1, [uint32]$fl) {
+                $req = New-Object byte[] 56
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint32]$a1).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 20)
+                return ,$req
+            }
+
+            function Show-ProcEntry([byte[]]$buf, [int]$at) {
+                $e0 = [BitConverter]::ToUInt64($buf, $at)
+                $e1 = [BitConverter]::ToUInt64($buf, $at + 8)
+                $e2 = [BitConverter]::ToUInt64($buf, $at + 16)
+                $e3 = [BitConverter]::ToUInt64($buf, $at + 24)
+                Write-Host ("  pid={0,-6} ppid={1,-6} prot=0x{2:X2} type={3} signer={4} exit=0x{5:X8} base=0x{6:X} flags=0x{7:X}" -f ([uint32]($e0 -band 0xFFFFFFFF)),  ([uint32](($e0 -shr 32) -band 0xFFFFFFFF)),  ([uint32]($e1 -band 0xFF)),  ([uint32](($e1 -shr 16) -band 0x7)),  ([uint32](($e1 -shr 8) -band 0xF)),  ([uint32](($e1 -shr 32) -band 0xFFFFFFFF)),  $e2, $e3)
+            }
+
+            if ($null -eq $Arg1) {
+                $req = New-ProcReq 0 0 120 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                $count = [BitConverter]::ToUInt64($out, 8)
+                Write-Host ("proc: {0} process(es), offset mask 0x{1:X}" -f  $count, [BitConverter]::ToUInt64($out, 16))
+                for ($i = 0; $i -lt [int]$count; $i++) { Show-ProcEntry $out (32 + $i * 32) }
+                return
+            }
+
+            $v = "$Arg1".ToLower()
+
+            if ($v -eq 'offsets') {
+                $req = New-ProcReq 5 0 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc offsets: derived=0x{0:X} validated=0x{1:X} failures={2} build={3}" -f  [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32))
+                Write-Host ("proc offsets: thread_list_head=0x{0:X} token=0x{1:X} thread_list_entry=0x{2:X}" -f  [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48),  [BitConverter]::ToUInt64($out, 56))
+                return
+            }
+
+            if ($v -eq 'sig') {
+                $req = New-ProcReq 6 0 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc sig: scans={0} bytes={1} hits={2} faults={3} bad_module={4} selftest_ok={5} selftest_fail={6}" -f  [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32),  [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48),  [BitConverter]::ToUInt64($out, 56))
+                return
+            }
+
+            if ($v -eq 'threads') {
+                if ($null -eq $Arg2) { throw 'proc threads: usage: proc threads <pid> [max]' }
+                $tp = [uint32]::Parse($Arg2)
+                $mx = [uint32]240
+                if ($null -ne $Arg3) { $mx = [uint32]::Parse($Arg3) }
+                $req = New-ProcReq 7 $tp $mx 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                $count = [BitConverter]::ToUInt64($out, 8)
+                Write-Host ("proc threads: pid={0} {1} thread(s)" -f $tp, $count)
+                for ($i = 0; $i -lt [int]$count; $i++) {
+                    $t0 = [BitConverter]::ToUInt64($out, 32 + $i * 16)
+                    $t1 = [BitConverter]::ToUInt64($out, 32 + $i * 16 + 8)
+                    Write-Host ("  tid={0,-6} pid={1,-6} freeze={2} state={3}" -f  ([uint32]($t0 -band 0xFFFFFFFF)),  ([uint32](($t0 -shr 32) -band 0xFFFFFFFF)),  ([uint32]($t1 -band 0xFFFFFFFF)),  ([uint32](($t1 -shr 32) -band 0xFFFFFFFF)))
+                }
+                return
+            }
+
+            if ($v -eq 'prot') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'proc prot: usage: proc prot <pid> <hex_level>' }
+                $pp = [uint32]::Parse($Arg2)
+                $lv = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $req = New-ProcReq 2 $pp $lv 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                $okp = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("proc prot: pid={0} old=0x{1:X2} verify=0x{2:X2} want=0x{3:X2} {4}" -f  $pp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ($okp -ne 0) { 'OK' } else { 'MISMATCH' }))
+                return
+            }
+
+            if ($v -eq 'suspend' -or $v -eq 'resume') {
+                if ($null -eq $Arg2) { throw ('proc {0}: usage: proc {0} <pid>' -f $v) }
+                $sp = [uint32]::Parse($Arg2)
+                $want = [uint32]1
+                if ($v -eq 'resume') { $want = [uint32]0 }
+                $req = New-ProcReq 3 $sp $want 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc {0}: pid={1} status=0x{2:X8} {3}" -f  $v, $sp, [BitConverter]::ToUInt64($out, 8), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'OK' } else { 'FAILED' }))
+                return
+            }
+
+            if ($v -eq 'term') {
+                if ($null -eq $Arg2) { throw 'proc term: usage: proc term <pid> [clearp] [exit_code]' }
+                $tp = [uint32]::Parse($Arg2)
+                $fl = [uint32]0
+                $ex = [uint32]0
+                if ($null -ne $Arg3) {
+                    if ("$Arg3".ToLower() -eq 'clearp') { $fl = [uint32]1 }
+                    else { $ex = [uint32]::Parse($Arg3) }
+                }
+                if ($null -ne $Arg4) { $ex = [uint32]::Parse($Arg4) }
+                $req = New-ProcReq 4 $tp 0 $ex $fl
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc term: pid={0} status=0x{1:X8} cleared={2} old_prot=0x{3:X2} {4}" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }))
+                return
+            }
+
+            if ($v -eq 'token') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'proc token: usage: proc token <src_pid> <dst_pid>' }
+                $src = [uint32]::Parse($Arg2)
+                $dst = [uint32]::Parse($Arg3)
+                $req = New-ProcReq 8 $src $dst 1 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc token: src={0} dst={1} raw=0x{2:X} copied={3}" -f  $src, $dst, [BitConverter]::ToUInt64($out, 8),  $(if ([BitConverter]::ToUInt64($out, 16) -ne 0) { 'yes' } else { 'no' }))
+                return
+            }
+
+            if ($v -eq 'hide' -or $v -eq 'unhide') {
+                if ($null -eq $Arg2) { throw ('proc {0}: usage: proc {0} <pid>' -f $v) }
+                $hp = [uint32]::Parse($Arg2)
+                $want = [uint64]1
+                if ($v -eq 'unhide') { $want = [uint64]0 }
+                $req = New-ProcReq 9 $hp $want 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc {0}: pid={1} state={2}" -f $v, $hp, $(if ([BitConverter]::ToUInt64($out, 8) -ne 0) { 'hidden' } else { 'visible' }))
+                return
+            }
+
+            if ($v -eq 'guard') {
+                if ($null -eq $Arg2) { throw 'proc guard: usage: proc guard <pid>' }
+                $gp = [uint32]::Parse($Arg2)
+                $req = New-ProcReq 10 $gp 1 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc guard: pid={0} enabled={1}" -f $gp, $(if ([BitConverter]::ToUInt64($out, 8) -ne 0) { 'yes' } else { 'no' }))
+                return
+            }
+            if ($v -eq 'guard-stats') {
+                $req = New-ProcReq 11 0 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                Write-Host ("proc guard-stats: strips={0} active={1} target=0x{2:X} resolved={3}" -f [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32))
+                return
+            }
+            if ($v -eq 'disguise') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'proc disguise: usage: proc disguise <pid> <name>' }
+                $dp = [uint32]::Parse($Arg2)
+                $dn = "$Arg3"
+                $req = New-ProcReq 12 $dp 0 0 0
+                # Write the name into the name[32] field at offset 24
+                $nb = [Text.Encoding]::ASCII.GetBytes($dn)
+                $nl = [Math]::Min($nb.Length, 15)
+                [Array]::Copy($nb, 0, $req, 24, $nl)
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                $err = [BitConverter]::ToUInt64($out, 8)
+                if ($ok -ne 0) {
+                    Write-Host ("proc disguise: pid={0} name='{1}' ok" -f $dp, $dn)
+                } else {
+                    Write-Host ("proc disguise: pid={0} name='{1}' FAILED error={2}" -f $dp, $dn, $err)
+                }
+                return
+            }
+            # Anything left is a bare pid: single-process query.
+            $qp = [uint32]::Parse($v)
+            $req = New-ProcReq 1 $qp 0 0 0
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+            Show-ProcEntry $out 32
+            $nm = [Text.Encoding]::ASCII.GetString($out, 64, 16).TrimEnd([char]0)
+            Write-Host ("proc: pid={0} image='{1}'" -f $qp, $nm)
+        }
+        'inject' {
+            # 9.592: the five injection primitives (IOCTL 0x839).
+            #
+            # There is deliberately no "inject-dll" command here. A DLL
+            # injection is three calls to this command in a row, and hiding that
+            # composition behind one verb would mean the kernel has to resolve
+            # kernel32!LoadLibraryW itself - which needs three more structure
+            # offsets, each of which fails silently when it is wrong. The client
+            # already has GetProcAddress, so it passes the address.
+            #
+            #   inject                          driver counters
+            #   inject alloc <pid> <size> [hex_protect]
+            #   inject write <pid> <hex_va> <hex_bytes>
+            #   inject free  <pid> <hex_va>
+            #   inject thread <pid> <hex_start> [hex_arg] [suspended]
+            #   inject apc   <pid> <tid> <hex_routine> [hex_arg]
+            #
+            # Request header is 40 bytes; for WRITE the payload follows it, which
+            # is why the driver takes a separate payload pointer instead of
+            # recomputing the offset on its side.
+            function New-InjReq([uint32]$op, [uint32]$pidVal, [uint64]$va, [uint64]$a0, [uint64]$a1, [uint32]$fl) {
+                $req = New-Object byte[] 40
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint64]$va).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]$a1).CopyTo($req, 24)
+                [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 32)
+                return ,$req
+            }
+            function Get-InjErr([uint64]$c) {
+                switch ($c) {
+                    0  { 'OK' }
+                    1  { 'no such process' }
+                    2  { 'open refused (protected?)' }
+                    3  { 'bad size' }
+                    4  { 'allocate failed' }
+                    5  { 'write failed' }
+                    6  { 'create thread failed' }
+                    7  { 'thread not in that process' }
+                    8  { 'APC refused' }
+                    9  { 'free failed' }
+                    default { ('code {0}' -f $c) }
+                }
+            }
+
+            if ($null -eq $Arg1) {
+                $req = New-InjReq 5 0 0 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                Write-Host ("inject: allocs={0} writes={1} threads={2} apcs={3}" -f  [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8),  [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24))
+                Write-Host ("inject: frees={0} fails={1} bytes={2} apc_live={3}" -f  [BitConverter]::ToUInt64($out, 32), [BitConverter]::ToUInt64($out, 40),  [BitConverter]::ToUInt64($out, 48), [BitConverter]::ToUInt64($out, 56))
+                return
+            }
+
+            $v = "$Arg1".ToLower()
+
+            if ($v -eq 'alloc') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject alloc: usage: inject alloc <pid> <size> [hex_protect]' }
+                $p = [uint32]::Parse($Arg2)
+                $sz = [uint64]::Parse($Arg3)
+                $pr = [uint32]0
+                if ($null -ne $Arg4) { $pr = [uint32]::Parse($Arg4) }
+                $req = New-InjReq 0 $p 0 $sz 0 $pr
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                $rc = [BitConverter]::ToUInt64($out, 8)
+                $va = [BitConverter]::ToUInt64($out, 16)
+                if ($ok -ne 0) {
+                    Write-Host ("inject alloc: pid={0} va=0x{1:X} size=0x{2:X}" -f $p, $va, $sz)
+                } else {
+                    Write-Host ("inject alloc: pid={0} FAILED: {1}" -f $p, (Get-InjErr $rc))
+                }
+                return
+            }
+
+            if ($v -eq 'write') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3 -or $null -eq $Arg4) {
+                    throw 'inject write: usage: inject write <pid> <hex_va> <hex_bytes>'
+                }
+                $p = [uint32]::Parse($Arg2)
+                $va = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $hex = ($Arg4 -replace '^0[xX]', '')
+                if ($hex.Length % 2 -ne 0) { throw 'inject write: hex payload needs an even number of digits' }
+                $n = $hex.Length / 2
+                if ($n -gt 4000) { throw 'inject write: payload above 4000 bytes; chunk it' }
+                $payload = New-Object byte[] $n
+                for ($i = 0; $i -lt $n; $i++) { $payload[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16) }
+
+                $req = New-Object byte[] (40 + $n)
+                [BitConverter]::GetBytes([uint32]1).CopyTo($req, 0)
+                [BitConverter]::GetBytes($p).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint64]$va).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64]$n).CopyTo($req, 16)
+                $payload.CopyTo($req, 40)
+
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                $rc = [BitConverter]::ToUInt64($out, 8)
+                $done = [BitConverter]::ToUInt64($out, 16)
+                if ($ok -ne 0) {
+                    Write-Host ("inject write: pid={0} va=0x{1:X} {2} byte(s)" -f $p, $va, $done)
+                } else {
+                    Write-Host ("inject write: pid={0} va=0x{1:X} FAILED after {2} byte(s): {3}" -f  $p, $va, $done, (Get-InjErr $rc))
+                }
+                return
+            }
+
+            if ($v -eq 'free') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject free: usage: inject free <pid> <hex_va>' }
+                $p = [uint32]::Parse($Arg2)
+                $va = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $req = New-InjReq 2 $p $va 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("inject free: pid={0} va=0x{1:X} {2}" -f $p, $va, $(if ($ok -ne 0) { 'OK' } else { (Get-InjErr ([BitConverter]::ToUInt64($out, 8))) }))
+                return
+            }
+
+            if ($v -eq 'thread') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject thread: usage: inject thread <pid> <hex_start> [hex_arg] [suspended]' }
+                $p = [uint32]::Parse($Arg2)
+                $start = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $arg = [uint64]0
+                if ($null -ne $Arg4) { $arg = [Convert]::ToUInt64(($Arg4 -replace '^0[xX]', ''), 16) }
+                $fl = [uint32]0
+                if ($null -ne $Arg5 -and "$Arg5".ToLower() -eq 'suspended') { $fl = [uint32]1 }
+                $req = New-InjReq 3 $p 0 $start $arg $fl
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                $tid = [BitConverter]::ToUInt64($out, 16)
+                if ($ok -ne 0) {
+                    Write-Host ("inject thread: pid={0} tid={1} start=0x{2:X} {3}" -f $p, $tid, $start, $(if ($fl -ne 0) { '(created suspended)' } else { '(running)' }))
+                } else {
+                    Write-Host ("inject thread: pid={0} FAILED: {1}" -f $p, (Get-InjErr ([BitConverter]::ToUInt64($out, 8))))
+                }
+                return
+            }
+
+            if ($v -eq 'apc') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3 -or $null -eq $Arg4) {
+                    throw 'inject apc: usage: inject apc <pid> <tid> <hex_routine> [hex_arg]'
+                }
+                $p = [uint32]::Parse($Arg2)
+                $tid = [uint32]::Parse($Arg3)
+                $rt = [Convert]::ToUInt64(($Arg4 -replace '^0[xX]', ''), 16)
+                $arg = [uint64]0
+                if ($null -ne $Arg5) { $arg = [Convert]::ToUInt64(($Arg5 -replace '^0[xX]', ''), 16) }
+                $req = New-InjReq 4 $p 0 $rt $arg $tid
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                $ok = [BitConverter]::ToUInt64($out, 0)
+                Write-Host ("inject apc: pid={0} tid={1} routine=0x{2:X} {3}" -f $p, $tid, $rt, $(if ($ok -ne 0) { 'QUEUED (fires at the next alertable wait)' } else { (Get-InjErr ([BitConverter]::ToUInt64($out, 8))) }))
+                return
+            }
+
+            throw 'inject: usage: inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]]'
+        }
+        'pt' {
+            # 9.593: page-table analysis. Where 'proc' answers "who is this
+            # process", this answers "how is its address space built".
+            #
+            #   pt                          driver counters
+            #   pt <pid>                    decoded CR3 (raw / dtb / pcid)
+            #   pt <pid> tree <hex_va>      every level's entry + its table PA
+            #   pt <pid> map <hex_start> <hex_end>
+            #   pt <pid> pages <hex_start> <hex_end> [max]
+            #
+            # The CR3 decode is not cosmetic: a raw CR3 on a PCID machine
+            # carries the PCID in its low 12 bits, so comparing two processes'
+            # raw CR3s for equality is wrong whenever their PCIDs differ, and
+            # printing the raw value as "the page table base" is off by up to
+            # 4095. The walk masks it, so nothing breaks — it just answers the
+            # wrong question.
+            function New-PtReq([uint32]$op, [uint32]$pidVal, [uint64]$va, [uint64]$end, [uint32]$max) {
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint64]$va).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64]$end).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint32]$max).CopyTo($req, 24)
+                return ,$req
+            }
+            function ConvertTo-HexVa([string]$s) {
+                return [Convert]::ToUInt64(($s -replace '^0[xX]', ''), 16)
+            }
+
+            if ($null -eq $Arg1) {
+                $req = New-PtReq 4 0 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                Write-Host ("pt: dispatches={0} walks={1} scans={2}" -f  [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8),  [BitConverter]::ToUInt64($out, 16))
+                Write-Host ("pt: bytes={0} failures={1} cr3_lookups={2} truncated={3}" -f  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32),  [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48))
+                return
+            }
+
+            $p = [uint32]::Parse($Arg1)
+            $sub = if ($null -ne $Arg2) { "$Arg2".ToLower() } else { 'cr3' }
+
+            if ($sub -eq 'cr3') {
+                $req = New-PtReq 0 $p 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ([BitConverter]::ToUInt64($out, 0) -eq 0) {
+                    Write-Host ("pt: pid={0} CR3 lookup FAILED (offset wrong for this build, or no such process)" -f $p)
+                    return
+                }
+                $raw = [BitConverter]::ToUInt64($out, 8)
+                $dtb = [BitConverter]::ToUInt64($out, 16)
+                $pc = [BitConverter]::ToUInt64($out, 24)
+                Write-Host ("pt: pid={0} raw=0x{1:X16} dtb=0x{2:X12} pcid={3} noflush={4}" -f $p, $raw, $dtb, ($pc -band 0xFFFFFFFF), (($pc -shr 32) -band 0xFFFFFFFF))
+                return
+            }
+
+            if ($sub -eq 'tree') {
+                if ($null -eq $Arg3) { throw 'pt: usage: pt <pid> tree <hex_va>' }
+                $va = ConvertTo-HexVa $Arg3
+                $req = New-PtReq 1 $p $va 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ([BitConverter]::ToUInt64($out, 0) -eq 0) {
+                    Write-Host ("pt: pid={0} tree FAILED (no CR3)" -f $p)
+                    return
+                }
+                Write-Host ("pt: va=0x{0:X} dtb=0x{1:X12} pa=0x{2:X}" -f $va, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 24))
+                Write-Host ("  PML4E  0x{0:X16} @ pa 0x{1:X}" -f [BitConverter]::ToUInt64($out, 32), [BitConverter]::ToUInt64($out, 40))
+                Write-Host ("  PDPTE  0x{0:X16} @ pa 0x{1:X}" -f [BitConverter]::ToUInt64($out, 48), [BitConverter]::ToUInt64($out, 56))
+                Write-Host ("  PDE    0x{0:X16} @ pa 0x{1:X}" -f [BitConverter]::ToUInt64($out, 64), [BitConverter]::ToUInt64($out, 72))
+                Write-Host ("  PTE    0x{0:X16} @ pa 0x{1:X}" -f [BitConverter]::ToUInt64($out, 80), [BitConverter]::ToUInt64($out, 88))
+                $lv = [BitConverter]::ToUInt64($out, 96)
+                $leaf = [BitConverter]::ToUInt64($out, 104)
+                $leafName = switch ($leaf) { 0 { 'none (absent)' } 1 { '4 KB' } 2 { '2 MB' } 3 { '1 GB' } default { "?$leaf" } }
+                Write-Host ("  levels read={0} leaf={1}" -f $lv, $leafName)
+                return
+            }
+
+            if ($sub -eq 'map' -or $sub -eq 'pages') {
+                if ($null -eq $Arg3 -or $null -eq $Arg4) {
+                    throw ("pt: usage: pt <pid> {0} <hex_start> <hex_end> [max]" -f $sub)
+                }
+                $start = ConvertTo-HexVa $Arg3
+                $end = ConvertTo-HexVa $Arg4
+                if ($end -le $start) { throw 'pt: end must be above start' }
+                $maxv = 0
+                if ($null -ne $Arg5) { $maxv = [uint32]::Parse($Arg5) }
+
+                if ($sub -eq 'map') {
+                    $req = New-PtReq 2 $p $start $end 0
+                    $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                    if ([BitConverter]::ToUInt64($out, 0) -eq 0) {
+                        Write-Host 'pt map: FAILED (no CR3, or range above the 1 GB scan ceiling)'
+                        return
+                    }
+                    $pages = [BitConverter]::ToUInt64($out, 8)
+                    $bytes = [BitConverter]::ToUInt64($out, 16)
+                    Write-Host ("pt map: 0x{0:X}-0x{1:X}  mapped {2} page(s) / {3} byte(s)" -f $start, $end, $pages, $bytes)
+                    Write-Host ("  4K={0} 2M={1} 1G={2}" -f  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32), [BitConverter]::ToUInt64($out, 40))
+                    Write-Host ("  writable={0} executable={1} user={2}" -f  [BitConverter]::ToUInt64($out, 48), [BitConverter]::ToUInt64($out, 56), [BitConverter]::ToUInt64($out, 64))
+                    $gap = [BitConverter]::ToUInt64($out, 72)
+                    if ($gap -ne 0) { Write-Host ("  first gap at 0x{0:X}" -f $gap) }
+                    $runVa = [BitConverter]::ToUInt64($out, 80)
+                    $runSz = [BitConverter]::ToUInt64($out, 88)
+                    if ($runSz -ne 0) { Write-Host ("  largest run 0x{0:X} ({1} byte(s))" -f $runVa, $runSz) }
+                    if ([BitConverter]::ToUInt64($out, 96) -ne 0) { Write-Host '  TRUNCATED at the visit ceiling (65536 pages)' }
+                    return
+                }
+
+                $req = New-PtReq 3 $p $start $end $maxv
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ([BitConverter]::ToUInt64($out, 0) -eq 0) {
+                    Write-Host 'pt pages: FAILED (no CR3, or range above the 1 GB scan ceiling)'
+                    return
+                }
+                $n = [BitConverter]::ToUInt64($out, 8)
+                $trunc = [BitConverter]::ToUInt64($out, 16)
+                Write-Host ("pt pages: {0} row(s){1}" -f $n, $(if ($trunc -ne 0) { ' (TRUNCATED)' } else { '' }))
+                for ($i = 0; $i -lt $n; $i++) {
+                    $at = (4 + $i * 4) * 8
+                    $va = [BitConverter]::ToUInt64($out, $at)
+                    $pa = [BitConverter]::ToUInt64($out, $at + 8)
+                    $sz = [BitConverter]::ToUInt64($out, $at + 16)
+                    $fl = [BitConverter]::ToUInt64($out, $at + 24)
+                    $szName = switch ($sz) { 0x1000 { '4K' } 0x200000 { '2M' } 0x40000000 { '1G' } default { "0x$($sz.ToString('X'))" } }
+                    Write-Host ("  0x{0:X16} -> 0x{1:X12} {2} {3}{4}{5}" -f  $va, $pa, $szName, $(if (($fl -band 1) -ne 0) { 'W' } else { '-' }), $(if (($fl -band 2) -ne 0) { 'U' } else { '-' }), $(if (($fl -band 4) -ne 0) { 'N' } else { 'X' }))
+                }
+                return
+            }
+
+            throw 'pt: usage: pt [<pid> [cr3|tree <va>|map <start> <end>|pages <start> <end> [max]]]'
+        }
+        'win' {
+            # 9.594: window capture suppression (IOCTL 0x83B).
+            #
+            # The driver calls NtUserSetWindowDisplayAffinity in win32kfull.sys.
+            # That call reads the GUI state of the CALLING THREAD, so this
+            # command has to be issued from the UI thread of the process that
+            # owns the window -- a worker thread has no Win32Thread and the
+            # driver reports code 3 instead of guessing.
+            function New-WinReq([uint32]$op, [uint64]$hwnd, [uint32]$affinity, [uint32]$flags) {
+                # 24 bytes: op | affinity | hwnd (8) | flags | pad
+                $req = New-Object byte[] 24
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$affinity).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint64]$hwnd).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint32]$flags).CopyTo($req, 16)
+                return ,$req
+            }
+            function Get-WinErr([uint64]$c) {
+                if ($c -eq 1) { return 'win32kfull.sys not loaded (no interactive session?)' }
+                if ($c -eq 2) { return 'display-affinity export not found in win32kfull' }
+                if ($c -eq 3) { return 'calling thread has no GUI state - issue this from the UI thread' }
+                if ($c -eq 4) { return 'bad argument (hwnd out of range)' }
+                if ($c -eq 5) { return 'the win32k call refused this window' }
+                if ($c -eq 6) { return 'written value did not read back' }
+                return ('unknown code ' + $c)
+            }
+            if ($null -eq $Arg1) {
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 2 0 0 0) -OutputLength 4096
+                Write-Host ('win: sets={0} gets={1} refused={2} verify_fail={3} no_gui={4} init_ok={5}' -f `
+                    [BitConverter]::ToUInt64($r,8), [BitConverter]::ToUInt64($r,16), [BitConverter]::ToUInt64($r,24), `
+                    [BitConverter]::ToUInt64($r,32), [BitConverter]::ToUInt64($r,40), [BitConverter]::ToUInt64($r,48))
+                Write-Host ('win: last affinity=0x{0:X} hwnd=0x{1:X}' -f [BitConverter]::ToUInt64($r,56), [BitConverter]::ToUInt64($r,64))
+                return
+            }
+            $v = "$Arg1".ToLower()
+            if ($v -eq 'set') {
+                if ($null -eq $Arg2) { throw 'win set: usage: win set <hwnd-hex> [affinity-hex]' }
+                $h = ConvertTo-U64 "$Arg2"
+                $a = 0x11
+                if ($null -ne $Arg3) { $a = ConvertTo-U64 "$Arg3" }
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 0 $h $a 0) -OutputLength 4096
+                if ([BitConverter]::ToUInt64($r,8) -ne 0) {
+                    throw ('win set failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,16))))
+                }
+                Write-Host ('win: hwnd=0x{0:X} affinity=0x{1:X} applied and verified' -f $h, [BitConverter]::ToUInt64($r,24))
+                return
+            }
+            if ($v -eq 'get') {
+                if ($null -eq $Arg2) { throw 'win get: usage: win get <hwnd-hex>' }
+                $h = ConvertTo-U64 "$Arg2"
+                $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 1 $h 0 0) -OutputLength 4096
+                if ([BitConverter]::ToUInt64($r,8) -ne 0) {
+                    throw ('win get failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,16))))
+                }
+                Write-Host ('win: hwnd=0x{0:X} affinity=0x{1:X}' -f $h, [BitConverter]::ToUInt64($r,24))
+                return
+            }
+            throw 'win: usage: win | win set <hwnd> [affinity] | win get <hwnd>'
         }
         default {
             throw ("unknown command: {0}" -f $Command)
