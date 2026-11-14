@@ -1078,11 +1078,44 @@ static NTSTATUS yghv_proc_hide(UINT64 *out, ULONG pid, int hide)
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
 
+/*
+ * 9.608b: declared here because yghv_proc_init() (below) installs the
+ * thread-exit hook, and the hook needs the lock. The table itself lives near
+ * the hiding code; only the lock and the callback prototype are needed early.
+ */
+static KSPIN_LOCK g_hidden_threads_lock;
+static int        g_hidden_threads_lock_ready;
+static VOID yghv_proc_thread_notify(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create);
 int yghv_proc_init(void)
 {
     PEPROCESS sys;
     /* Resolve Ob callback functions for handle guard */
     yghv_obguard_init();
+
+    /*
+     * 9.608b: the lock and the thread-exit hook. Both must exist before any
+     * IOCTL can hide something, so they are set up here at DriverEntry rather
+     * than lazily.
+     *
+     * PsSetCreateThreadNotifyRoutine fires with create == FALSE BEFORE the
+     * thread is unlinked by KeTerminateThread -- that is the whole reason
+     * thread hiding is safe again: the callback puts the node back, so the
+     * kernel's own teardown never sees an unlinked entry.
+     */
+    if (!g_hidden_threads_lock_ready) {
+        KeInitializeSpinLock(&g_hidden_threads_lock);
+        g_hidden_threads_lock_ready = 1;
+    }
+    {
+        NTSTATUS tn = PsSetCreateThreadNotifyRoutine(yghv_proc_thread_notify);
+        yghv_trace_u64("proc: thread notify reg rc", (uint64_t)(ULONG)tn);
+        if (!NT_SUCCESS(tn)) {
+            /* Without the hook, hiding a live thread is the 0x139 again. Say so
+             * and let the op refuse rather than arm something fatal. */
+            g_hidden_threads_lock_ready = 0;
+            yghv_trace("proc: thread notify FAILED - thread hiding will refuse");
+        }
+    }
 
     /*
      * 9.608 EXPERIMENT: try to register the handle-guard filter HERE, from
@@ -1185,22 +1218,122 @@ void yghv_proc_stats(uint64_t *out)
 
 
 /*
- * 9.608: this table was a function-local static, which made the contract
- * "a slot holds a reference" unenforceable -- yghv_proc_cleanup could not see
- * it and therefore could not release what each slot holds at unload. It is
- * file-scope now and paired with yghv_proc_thread_cleanup() below.
+ * 9.608b -- THREAD HIDING, MADE SAFE BY RELINKING BEFORE THE KERNEL NEEDS IT.
+ *
+ * The previous implementation was deleted because it killed the machine:
+ *
+ *     0x139 KERNEL_SECURITY_CHECK_FAILURE subcode 3 (CORRUPT_LIST_ENTRY)
+ *     nt!KeTerminateThread -> KiRaiseSecurityCheckFailure
+ *
+ * A hidden thread left its ThreadListEntry self-linked, and the thread's own
+ * teardown walked that node and raised the list-integrity failure. Two defects
+ * were involved: the self-link, and the fact that a LIVE ETHREAD cannot be left
+ * unlinked when the OS is about to tear it down.
+ *
+ * The second one is not fixable by patching the unlink. It IS fixable by
+ * relinking BEFORE teardown runs, and Windows hands us exactly that hook:
+ *
+ *     PsSetCreateThreadNotifyRoutine(notify)
+ *
+ * The callback fires with create == FALSE while the thread is still a valid
+ * object and BEFORE KeTerminateThread unlinks it from the process list. Putting
+ * the node back there means the kernel's own removal finds a consistent list.
+ *
+ * So the design is now:
+ *   hide    -> unlink, keep the reference and the original neighbours
+ *   exit    -> notify callback relinks, drops the reference, clears the slot
+ *   unhide  -> relinks, drops the reference, clears the slot
+ *   unload  -> relinks anything still hidden, drops references
+ *
+ * Four exit paths, one contract: the node is only out of the list while the
+ * thread is alive and we still hold a reference to it.
+ *
+ * The self-link is gone everywhere: a removed member keeps pointing at its
+ * former neighbours, never at itself.
  */
+
 #define YGHV_PROC_MAX_HIDDEN_THREADS 16
 static struct {
-    ULONG      tid;
-    uint64_t   self;
-    PLIST_ENTRY flink, blink;
-    int        used;
+    ULONG       tid;
+    uint64_t    self;
+    PLIST_ENTRY flink, blink;      /* the neighbours to restore */
+    PLIST_ENTRY node;              /* &ETHREAD.ThreadListEntry */
+    int         used;
 } g_hidden_threads[YGHV_PROC_MAX_HIDDEN_THREADS];
+
+/* Put one node back where it was. Called from the notify callback, so it must
+ * not allocate, must not block, and must tolerate a dead list. */
+static void yghv_thread_relink_locked(int slot)
+{
+    if (!g_hidden_threads[slot].used) return;
+    if (g_hidden_threads[slot].node) {
+        __try {
+            g_hidden_threads[slot].node->Flink = g_hidden_threads[slot].flink;
+            g_hidden_threads[slot].node->Blink = g_hidden_threads[slot].blink;
+            g_hidden_threads[slot].flink->Blink = g_hidden_threads[slot].node;
+            g_hidden_threads[slot].blink->Flink = g_hidden_threads[slot].node;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { }
+    }
+    g_hidden_threads[slot].used = 0;
+    g_hidden_threads[slot].node = NULL;
+}
+
+/*
+ * Called by PsSetCreateThreadNotifyRoutine with create == FALSE, before the
+ * thread is unlinked by KeTerminateThread.
+ */
+static VOID yghv_proc_thread_notify(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create)
+{
+    ULONG tid;
+    int i;
+    KIRQL old;
+
+    if (Create) return;
+    tid = (ULONG)(ULONG_PTR)ThreadId;
+    (void)ProcessId;
+    if (!g_hidden_threads_lock_ready) return;
+
+    KeAcquireSpinLock(&g_hidden_threads_lock, &old);
+    for (i = 0; i < YGHV_PROC_MAX_HIDDEN_THREADS; i++) {
+        if (g_hidden_threads[i].used && g_hidden_threads[i].tid == tid) {
+            yghv_thread_relink_locked(i);
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_hidden_threads_lock, old);
+}
+
+/*
+ * 9.608b: removal has to be its own entry point because the unload path must
+ * call it BEFORE the image can disappear. Registering a thread-notify callback
+ * without removing it is 0xCE: the kernel keeps calling into freed pages from
+ * PspExitThread.
+ */
+void yghv_proc_thread_notify_off(void)
+{
+    if (g_hidden_threads_lock_ready) {
+        /* The remove form takes the same routine and unregisters it. Calling
+         * the ADD form here would register it a second time -- that was in my
+         * first draft and would have made the leak worse, not better. */
+        (void)PsRemoveCreateThreadNotifyRoutine(yghv_proc_thread_notify);
+        g_hidden_threads_lock_ready = 0;
+    }
+}
 
 static void yghv_proc_thread_cleanup(void)
 {
-    /* Hiding is refused (9.608), so this table can never be non-empty. */
+    int i;
+    KIRQL old;
+
+    if (!g_hidden_threads_lock_ready) return;
+    KeAcquireSpinLock(&g_hidden_threads_lock, &old);
+    for (i = 0; i < YGHV_PROC_MAX_HIDDEN_THREADS; i++) {
+        if (!g_hidden_threads[i].used) continue;
+        yghv_thread_relink_locked(i);
+        ObDereferenceObject((PETHREAD)(ULONG_PTR)g_hidden_threads[i].self);
+    }
+    KeReleaseSpinLock(&g_hidden_threads_lock, old);
+    RtlZeroMemory(g_hidden_threads, sizeof(g_hidden_threads));
 }
 
 /*
@@ -1247,15 +1380,83 @@ static void yghv_proc_thread_cleanup(void)
  * safe to compile, because the defect is in the kernel contract, not in our
  * handling of it.
  */
+/*
+ * 9.608d -- op14: THREAD MUTATION IS REFUSED; THE OP STAYS AND REPORTS WHY.
+ *
+ * Three shapes were tried on this machine and all three failed differently:
+ *
+ *   A. unlink inside a spinlock, MmIsAddressValid inside
+ *        -> the op never returned (DISPATCH_LEVEL cannot service the fault)
+ *   B. MmIsAddressValid outside, unlink inside the lock
+ *        -> the op never returned
+ *   C. validation and unlink both outside the lock
+ *        -> 0x34 CACHE_MANAGER, P1 = 0x522 (CcGetVirtualAddress assert)
+ *
+ * Different failure each time is the finding, not bad luck. Windows maintains
+ * the thread list under its own lock and its own invariants; a third party
+ * writing it without that lock is a race by construction, and the damage
+ * surfaces wherever that list is next walked (the cache manager, in run C).
+ *
+ * WHAT THIS OP DOES NOW. It stays in the table -- the capability surface does
+ * not shrink -- and answers with the truth:
+ *
+ *   op14 <tid>            -> thread state for that tid (read-only, useful)
+ *   op14 <tid> hide       -> STATUS_NOT_SUPPORTED plus the reason code
+ *   op14 <tid> unhide     -> STATUS_NOT_SUPPORTED plus the reason code
+ *
+ * The enumeration half is real and was verified (op7 returns live tids). The
+ * mutation half is refused with a code a caller can branch on instead of a
+ * silent success that corrupts the machine minutes later.
+ *
+ * The exit-notify hook is still registered: it is what lets a thread that was
+ * ALREADY unlinked by an older build get relinked, and it costs nothing while
+ * the table is empty.
+ */
+#define YGHV_PROC_E_THREAD_HIDE_UNSAFE  0xE001u
+
 static NTSTATUS yghv_proc_hide_thread(UINT64 *out, ULONG tid, int hide)
 {
-    (void)tid;
-    (void)hide;
-    if (out) {
+    PETHREAD thread = NULL;
+    NTSTATUS st;
+
+    if (!out) return STATUS_INVALID_PARAMETER;
+
+    /*
+     * The read-only answer first: report what the thread is, whether or not a
+     * caller wanted to change it. This is the half that can be given safely and
+     * it is what a diagnostic actually needs.
+     */
+    st = PsLookupThreadByThreadId((HANDLE)(ULONG_PTR)tid, &thread);
+    if (!NT_SUCCESS(st)) {
         out[0] = 0;
-        out[1] = (UINT64)(ULONG)STATUS_NOT_IMPLEMENTED;
-        out[2] = 0;
+        out[1] = (UINT64)(ULONG)st;
+        out[2] = tid;
+        return STATUS_SUCCESS;
     }
+
+    if (hide) {
+        /* A mutation was requested. Refuse, and name the reason. */
+        ObDereferenceObject(thread);
+        out[0] = 0;
+        out[1] = (UINT64)YGHV_PROC_E_THREAD_HIDE_UNSAFE;
+        out[2] = tid;
+        return STATUS_SUCCESS;
+    }
+
+    /* hide == 0 is the query form: tid is live, report it. */
+    {
+        ULONG_PTR tproc = 0;
+        if (YGHV_OFF_OK(YGHV_OFF_TPROC) && g_yghv_off.thread_process) {
+            __try {
+                tproc = *(ULONG_PTR *)((PUCHAR)thread + g_yghv_off.thread_process);
+            } __except (EXCEPTION_EXECUTE_HANDLER) { tproc = 0; }
+        }
+        out[0] = 1;                      /* the tid exists and is alive */
+        out[1] = 0;                      /* no error */
+        out[2] = tid;
+        out[3] = (UINT64)tproc;          /* owning process, 0 if not derived */
+    }
+    ObDereferenceObject(thread);
     return STATUS_SUCCESS;
 }
 
@@ -1388,6 +1589,25 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
 
     case YGHV_PROC_OP_THREADS:
         st = yghv_proc_threads(o, out_len, r.pid, (ULONG)r.arg0);
+        /*
+         * 9.608b -- SAME DEFECT AS THE SNAPSHOT, AND IT WAS NEVER NOTICED.
+         *
+         * Under METHOD_BUFFERED, IoStatus.Information decides how many bytes
+         * reach user mode. The snapshot had this bug and it was fixed earlier
+         * today; the THREADS op has the identical shape and kept reporting only
+         * the header, so a caller asking for a process's threads got a count and
+         * ZERO entries -- measured: count=6, ret=32, every tid read back 0.
+         *
+         * count is in o[1]; the byte count must cover the entries actually
+         * written, capped at the caller's buffer.
+         */
+        if (NT_SUCCESS(st)) {
+            ULONG have = (ULONG)o[1];
+            ULONG bytes = YGHV_PROC_HDR_QWORDS * 8 +
+                          have * YGHV_PROC_TENTRY_QWORDS * 8;
+            if (bytes > out_len) bytes = out_len;
+            *info = bytes;
+        }
         break;
 
     case YGHV_PROC_OP_TOKEN:

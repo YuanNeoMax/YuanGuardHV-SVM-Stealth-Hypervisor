@@ -55,6 +55,11 @@ int yghv_proc_init(void);
  * frozen thread is never left waiting on an event inside a dead image. */
 void yghv_proc_cleanup(void);
 
+/* 9.608b: unregister the thread-notify callback. MUST be called during unload,
+ * before the image can go away -- the kernel calls that callback from
+ * PspExitThread, and a registered callback outliving its driver is 0xCE. */
+void yghv_proc_thread_notify_off(void);
+
 /* Diagnostics: [0] ops [1] fails [2] freezes [3] thaws [4] injects
  *               [5] hides  [6] steals [7] terminates */
 void yghv_proc_stats(uint64_t *out);
