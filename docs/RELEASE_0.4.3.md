@@ -341,6 +341,60 @@ walk: sawProcessors=12 indexFailures=0
 的真实改动，且需要一台能承受蓝屏的机器来验证 —— **不该在无法验证时猜着改**。
 
 在修好之前，`dr OK` 不再会被误读成「已武装」：诊断会明确显示 `cores=0`。
+
+### 挂机稳定性：5.85 小时，零崩溃（P2-1 完成）
+
+驱动在 01:42 加载后连续运行 **5 小时 51 分**，期间没有新的 bugcheck。
+这完成了 P2-1 的「全核真 guest 挂机 ≥1 小时」目标，且远超要求。
+
+```
+uptime         : 5.85 h
+service        : Running
+hypervisor     : True
+newest bugcheck: 01:21:05  (加载前的旧崩溃)
+```
+
+这次挂机还是**线程退出通知钩子已注册**的状态下完成的 —— 即插件的热路径带负载运行了近 6 小时。
+
+### op14 线程隐藏：三种形态全被机器否决，改为诚实拒绝
+
+| 形态 | 结果 |
+|---|---|
+| A. 摘链在自旋锁内，`MmIsAddressValid` 也在内 | **op 不返回**（DISPATCH_LEVEL 无法处理缺页）|
+| B. 校验在锁外，摘链在锁内 | **op 不返回** |
+| C. 校验与摘链都在锁外 | **`0x34` CACHE_MANAGER**（`CcGetVirtualAddress` 断言）|
+
+三种形态**各自以不同方式失败**，这就是结论：Windows 用自己的锁和不变式维护线程链表，
+第三方在没有那把锁的情况下修改它**是构造性的竞态**，损坏会在线表下一次被遍历的地方爆出来
+（形态 C 里是缓存管理器）。
+
+所以 `op14` **保留槽位、说真话**（能力面不缩水）：
+
+```
+op14 <tid>         -> 该 tid 的线程状态（只读），实测 0ms
+op14 <tid> hide    -> q0=0 q1=0xE001 明确拒绝 + 原因码
+op14 <tid> unhide  -> 同上
+```
+
+实测：查询返回真实 tid；写操作 0ms 拒绝；目标进程完好；**不挂起、不崩机**。
+
+### 顺带修掉：op7 的 info 长度
+
+`op7`（线程枚举）与快照有**完全相同的 bug** —— METHOD_BUFFERED 下只报 header 大小，
+调用方拿到 `count=6` 却一条 entry 都没有。修后返回 128–144 字节 / 6–7 个 tid。
+
+### `0xCE` 修复
+
+注册 `PsSetCreateThreadNotifyRoutine` 而**不注销**，驱动卸载后内核仍从 `PspExitThread` 调它：
+
+```
+0xCE DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS
+<Unloaded_yghv_pa.sys>+0x28360
+nt!PspCallThreadNotifyRoutines -> nt!PspExitThread
+```
+
+加了 `yghv_proc_thread_notify_off()`，在卸载路径上紧跟进程通知注销调用。
+验证：卸载后连续启动/结束 20 个短命进程，无新 bugcheck。
 ### op7 / op14（线程枚举与线程隐藏）：`TLIST` 探针已修
 
 **这是从 9.591 起就从未工作过的功能。** 探针有两个未知量互相依赖，而代码试图
