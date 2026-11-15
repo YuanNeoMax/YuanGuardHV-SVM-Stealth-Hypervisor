@@ -1168,6 +1168,41 @@ function Invoke-YghvIoctl {
     return $out
 }
 
+# 9.611 -- New-ProcReq IS DEFINED HERE, NOT INSIDE THE 'proc' BRANCH.
+#
+# It used to live at the top of the 'proc' case body. A PowerShell function
+# declared inside a switch branch only EXISTS once that branch has run, so
+# 'escalate' and 'hide-thread' -- which are siblings of 'proc', not children --
+# called an undefined function and died with:
+#
+#     The term 'New-ProcReq' is not recognized as the name of a cmdlet...
+#
+# Measured: a hide-thread invocation against a live driver never reached the
+# IOCTL at all, and the experiment that followed looked like a driver failure.
+# That is the same shape as the 9.608 missing brace: the feature parses, the
+# command is documented, and it cannot run.
+function New-ProcReq {
+    # 9.612: an explicit param() block, not a parenthesised parameter list.
+    #
+    # Two reasons, and the second is the one that bit. First, this file's own
+    # client_undefined_vars.ps1 only understands param() when it enumerates
+    # declared names -- a function signature only yields its FIRST parameter,
+    # so $a0/$a1 looked like reads that nothing ever assigns. Lifting the
+    # function out of the 'proc' case (9.611) changed how the checker's
+    # string-stripping paired quotes, and the same 4 occurrences that had been
+    # invisible for a year became two hard failures. The checker was right
+    # about the shape and wrong about the file; param() makes it right about
+    # both.
+    param([uint32]$op, [uint32]$pidVal, [uint64]$a0, [uint32]$a1, [uint32]$fl)
+    $req = New-Object byte[] 56
+    [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+    [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+    [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 8)
+    [BitConverter]::GetBytes([uint32]$a1).CopyTo($req, 16)
+    [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 20)
+    return ,$req
+}
+
 function Read-YghvState {
     $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x805)) -OutputLength 12
     return @{
@@ -5129,16 +5164,6 @@ try {
             #   proc hide <pid> | proc unhide <pid>
 #   proc disguise <pid> <name>  rename the process image (15 bytes max)
 
-            function New-ProcReq([uint32]$op, [uint32]$pidVal, [uint64]$a0, [uint32]$a1, [uint32]$fl) {
-                $req = New-Object byte[] 56
-                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
-                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
-                [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 8)
-                [BitConverter]::GetBytes([uint32]$a1).CopyTo($req, 16)
-                [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 20)
-                return ,$req
-            }
-
             # 9.608: 64-bit fields must be split with MODULO, not -band.
             #
             # The old formatter did  $e0 -band 0xFFFFFFFF , which promotes to a
@@ -5327,15 +5352,61 @@ try {
             }
         }
         'hide-thread' {
+            # 9.612: print what the driver actually said.
+            #
+            # 9.610 shipped this as "code=<q1>" on failure and a flat
+            # "restored" on success, and the boundary run showed both halves
+            # lying. 0xE002 means "the node is not in the ring" -- which is
+            # correct for a second hide, and ALSO what an unhide of a thread
+            # that was never hidden answers, yet the old text printed
+            # "restored" for that too. The reason code was sitting in q3 the
+            # whole time and nobody read it.
+            #
+            # q3 means a different thing per direction, so it is decoded per
+            # direction:
+            #   hide   q3 = refusal reason (1..7) on failure, else the count of
+            #               slots the exit path has returned so far
+            #   unhide q3 = 1 restored / 2 owner gone, lease released without a
+            #               ring write / 0 this tid was never hidden by us
             if ($null -eq $Arg1) { throw 'hide-thread: usage: hide-thread <tid> [unhide]' }
             $hide = 1
             if ($Arg2 -eq 'unhide') { $hide = 0 }
             $req = New-ProcReq 14 ([uint32]::Parse($Arg1)) $hide 0 0
             $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-            if ([BitConverter]::ToUInt64($out, 0) -eq 1) {
-                Write-Output ('hide-thread: tid={0} {1}' -f $Arg1, $(if ($hide) {'hidden'} else {'restored'}))
+            $ok = [BitConverter]::ToUInt64($out, 0)
+            $code = [BitConverter]::ToUInt64($out, 8)
+            $tidOut = [BitConverter]::ToUInt64($out, 16)
+            $q3 = [BitConverter]::ToUInt64($out, 24)
+            if ($ok -eq 1) {
+                if ($hide) {
+                    Write-Output ('hide-thread: tid={0} hidden (released so far by the exit path: {1})' -f $tidOut, $q3)
+                } elseif ($q3 -eq 1) {
+                    Write-Output ('hide-thread: tid={0} restored' -f $tidOut)
+                } elseif ($q3 -eq 2) {
+                    # 9.613b: the owner is gone. The slot and the object
+                    # reference are released, but the ring was deliberately not
+                    # written -- there is no live process left to put the node
+                    # back into. Saying "restored" here was the 9.612 lie in a
+                    # second place.
+                    Write-Output ('hide-thread: tid={0} owner is gone (lease released, ring not written)' -f $tidOut)
+                } else {
+                    # q3 was 0: the tid was not in the table, so nothing was
+                    # put back -- the driver only reported what it knows.
+                    Write-Output ('hide-thread: tid={0} was not hidden by us (nothing to restore)' -f $tidOut)
+                }
             } else {
-                throw ('hide-thread failed: code={0}' -f [BitConverter]::ToUInt64($out, 8))
+                $why = switch ($q3) {
+                    1 { 'no exit hook registered' }
+                    2 { 'process/thread offsets not derived' }
+                    3 { 'thread is terminating' }
+                    4 { 'owning process not readable' }
+                    5 { 'hidden-thread table is full (16)' }
+                    6 { 'node is not in the thread list ring' }
+                    7 { 'system process (pid 4) is refused on purpose' }
+                    default { 'no reason reported' }
+                }
+                $ecode = if ($code -eq 0xE002) { 'E_THREAD_GONE' } elseif ($code -eq 0xE001) { 'E_THREAD_HIDE_UNSAFE' } else { ('0x{0:X8}' -f $code) }
+                throw ('hide-thread failed: {0} -- {1} (q3={2})' -f $ecode, $why, $q3)
             }
         }
         'inject' {

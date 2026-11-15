@@ -424,7 +424,7 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 | **[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)** | **★★ 主文档** —— 0.4.3 交接：能力面 / 架构约束 / 构建 / 限制 / 下一步 |
 | **`docs/INDEX.md`** | **★ 唯一入口** —— 按「你想知道什么」索引全部文档 |
 | **`docs/QUICKSTART.md`** | **跨会话快速承接** —— 三分钟上手 / 当前状态 / 八个坑 |
-| `docs/archive/v0.4.2/` | v0.4.2 的 5 份根文档（逐条记录 9.1–9.609 / 承接 / Tier 台账 / API 清单 / Guest 结论）|
+| `docs/archive/v0.4.2/` | v0.4.2 的 5 份根文档（逐条记录 9.1–9.616 / 承接 / Tier 台账 / API 清单 / Guest 结论）|
 | `docs/archive/` | 更早的历史交接、评审、研究、Tier 设计计划书 |
 | **[`CHANGELOG.md`](CHANGELOG.md)** | **版本级变更摘要** —— 两个版本之间发生了什么（含 Breaking 标注）|
 | **[`docs/ISSUES.md`](docs/ISSUES.md)** | **★ 唯一的问题清单** —— P0–P3 分级 + 版本规划 + 判据纪律 |
@@ -482,7 +482,7 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 | v0.1.0 | 首个可用版本 | SVM + 多核 + 三种保护 |
 
 **完整摘要见 [`CHANGELOG.md`](CHANGELOG.md)**；当前状态见
-[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)，逐条工程记录（9.1–9.609）在
+[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)，逐条工程记录（9.1–9.616）在
 [`docs/archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`](docs/archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md)。
 
 > ⚠️ **v0.4.0 含破坏性变更**：`RealGuestMode` 的语义从"启用"反转为"禁用"。

@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.609**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.616**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -52,17 +52,17 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 
 ---
 
-## 3. 当前状态（2026-11-14）
+## 3. 当前状态（2026-11-15 实测）
 
 | 项 | 值 |
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
-| 驱动 | `yghvpa` · **STOPPED** · 设备 `\\.\YuanGuardHV` |
-| 最新编号 | **9.609** |
-| 工作树 | 干净 |
+| 驱动 | `yghvpa` · **RUNNING** · `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}` |
+| 最新编号 | **9.616** |
+| 工作树 | 有未提交改动（9.610–9.616） |
 | 静态检查 | **20 个源级脚本 / 46 条 PASS**（含 **21** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
-| 构建产物 | `bin/yuanguard_hv.sys` = `ABEAAD12E973A71A`（**当前 HEAD** 构建 = v0.4.16 代码）|
-| 部署镜像 | `C:\yghv_pa.sys` = `BCC4FECDEA8DCEE5` —— **与当前 `bin` 不同**：v0.4.3 的构建尚未部署，验收要的那一步（`mem-bp dr` 真正命中）还没做 |
+| 构建产物 | `bin/yuanguard_hv.sys` = `1C525FDBF93B6A2F`（9.616 构建，253,824 字节）|
+| 部署镜像 | `C:\yghv_pa.sys` = `1C525FDBF93B6A2F` —— 与 `bin` **逐字节相同**（9.616 构建已部署并上机）|
 | **最近一次卸载** | `invmrun at unload = 0x0`，无蓝屏（9.513）|
 | **性能（9.575-9.577 实测）** | 默认 **真 guest + 全部 12 个逻辑核**：12 线程 **1.05-1.08×**。旧默认（6 核桩模式）是 1.13-1.34× 且 G25 只有 15/17；现在 G25 **17/17**。可用 `CoreCount` / `RealGuestMode` 覆盖 |
 | **G25** | **17/17 ALL PASS** —— 12 核真 guest 默认配置（9.577 实测）；15/17 是 9.533 的旧 6 核桩模式数字 |

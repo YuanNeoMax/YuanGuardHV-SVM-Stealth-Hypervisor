@@ -38,7 +38,7 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 | 11 | 句柄降权诊断 | ✅ |
 | 12 | 伪装进程映像名 | ✅ |
 | 13 | 令牌提权 | ✅ |
-| 14 | 线程隐藏 | ⛔ 默认拒绝（`0xE001`，见五·五）|
+| 14 | 线程隐藏 | ✅ 真摘链（9.610 上机，见附录 B）|
 
 ### 注入原语（IOCTL 0x839，6 op）
 
@@ -224,18 +224,20 @@ YuanGuardHV/tools/yghv_client/run.bat mem-read <pid> <va>
 | 持续运行 | 3 小时以上，零蓝屏 |
 | 卸载 | 6.94 s，**`invmrun at unload=0x0`**，卸载后 `HypervisorPresent=False` |
 
-**实测中被降级为「明确拒绝」的两个 op**
+**两个摘链 op 的现状（9.610 起分裂成两种情况）**
 
-`op9`（进程摘链隐藏）与 `op14`（线程摘链隐藏）**都是无条件拒绝，没有编译开关**：
-
-| op | 返回 | 位置 |
+| op | 现状 | 位置 |
 |---|---|---|
-| `op9` | `out[1] = STATUS_NOT_IMPLEMENTED`（`0xC0000002`）| `hv/yghv_proc.c:1066` `yghv_proc_hide()` |
-| `op14` hide/unhide | `out[1] = 0xE001`（`YGHV_PROC_E_THREAD_HIDE_UNSAFE`，:1415 定义）| `hv/yghv_proc.c:1437` |
+| `op9` 进程隐藏 | ⛔ **无条件拒绝** `STATUS_NOT_IMPLEMENTED`（`0xC0000002`）| `hv/yghv_proc.c:1066` `yghv_proc_hide()` |
+| `op14` 线程隐藏 | ✅ **真摘链**（第六形态），失败时带原因码 | `hv/yghv_proc.c:1505` `yghv_proc_hide_thread()` |
 
-实现是**被删除**的，不是被 `#ifdef` 关掉的 —— 一个编译开关等于把 bug 留在树里：
-换个 flag 机器就开始在每次进程退出时蓝屏。`op14` 的只读形态（查 tid）是真实可用的，
-写形态给的是调用方能 branch 的错误码，而不是几分钟后毁掉机器的"成功"。
+两者原本都是"删除实现、只留拒绝"。9.610 把线程那一半用 `InsertHeadList` 重做并上机
+（实测表见附录 B），进程那一半**保持不变**：它要处理 `ActiveProcessLinks`，而
+`PspExitProcess` 与 PatchGuard 对那条链的遍历比线程链表更严格 —— 线程那半边成立
+不构成进程那半边成立的证据，这类推断正是本文件反复吃亏的地方。
+
+被删除的实现不要用 `#ifdef` 关回来：一个编译开关等于把 bug 留在树里，
+换个 flag 机器就开始在每次进程退出时蓝屏。
 
 依据是 5 次蓝屏，每次都能定位到一个具体判据：
 
@@ -269,7 +271,7 @@ YuanGuardHV/tools/yghv_client/run.bat mem-read <pid> <va>
 | | 11 句柄降权诊断 | ✅ |
 | | 12 伪装映像名 | ✅ |
 | | 13 令牌提权 | ✅ 返回启用特权数 `0x39E846` |
-| | 14 线程隐藏 | ⛔ **默认拒绝**（见上节）|
+| | 14 线程隐藏 | ✅ **真摘链**（9.610；成功 q0=1，失败带原因码 1..7）|
 | **inject 0x839** | 0 分配 / 1 写 / 2 释放 / 5 统计 | ✅ 全链路：va=0x1BCC31E0000 → write → free |
 | **pt 0x83A** | 0 CR3 / 2 范围映射 / 3 页清单 / 4 统计 | ✅ 统计返回 6 次查询 |
 | **win 0x83B** | 0–3 全部 | ✅ 派发正确；`win32kfull` 无交互会话时按设计拒绝 |
@@ -479,23 +481,41 @@ head->Flink        = node
 `head` 是 `EPROCESS.ThreadListHead`，本机派生 `0x5E0`，与公开调试器布局**精确一致**
 （这是"探针读的是同一个 build"的交叉验证）。
 
-完整实现（`yghv_thread_reattach_locked` / notify / notify_off / cleanup 四个入口，
-槽位结构 `{tid, self, node, head, used}`）在 `.probe/core_h.txt`，**未合入源码** ——
-上一轮在应用前耗尽了上下文。它是本文件目前唯一一条"设计完成但没上机"的线程隐藏形态。
+完整实现已经**合入源码并上机**（9.610，见附录 A 上方的"合入记录"），
+入口 `yghv_thread_reattach_locked` / `yghv_thread_detach_locked` / notify / notify_off / cleanup，
+**槽位结构 `{tid, pid, owner, self, node, head, used}`**（9.613 起的形状；`owner` 是 hide 时
+看到的 PEPROCESS 身份，**不持引用**，用途只有"这个租约的主人还在不在"），
+全部在 `YuanGuardHV/hv/yghv_proc.c:1274-1600`。它不再是"设计完成但没上机"的形态。
+
+> **槽位是租约，不是所有权**（9.613–9.616）：一条被摘链的 ETHREAD 在 owner 被强杀时
+> 永远等不到 terminating，所以回收器改用"owner 进程还在不在"判死 ——
+> `verdict` 在锁外答、`reap` 在锁内按快照复核身份。没有这层，十六次误用就把 op14 打死。
 
 > **为什么它也可能修掉"杀不掉"**：形态 E 里节点在 `PspExitThread` 走链时**根本不在链上**，
 > 而那个例程没有"我不在自己的链表里"这个分支 —— 它不崩，只是永远走不完。
 > `InsertHeadList` 在内核走链**之前**把节点放回一个必然被走到的位置，且只读当前数据。
 
-### `op14` 的出厂形态
+### `op14` 的出厂形态（9.610 起是真摘链）
 
 ```
-op14 <tid>         -> 该 tid 的线程状态（只读），实测 0ms
-op14 <tid> hide    -> q0=0 q1=0xE001 明确拒绝 + 原因码
-op14 <tid> unhide  -> 同上
+op14 <tid>         -> 该 tid 的线程状态（只读）：q2=tid, q3=所属进程
+op14 <tid> hide    -> 摘链；成功 q0=1 q2=tid q3=退出回调已放回数
+                      失败 q0=0 q1=0xE001/0xE002, q3=原因码 1..7
+op14 <tid> unhide  -> 若该 tid 在我们表里，真放回（q3=1）；
+                      否则退回只读查询（q3=0，表示"我们没藏过它"）
 ```
 
-实测：查询返回真实 tid；写操作 0ms 拒绝；目标进程完好；**不挂起、不崩机**。
+原因码：1 无退出钩子 / 2 偏移未派生 / 3 线程正在终止 / 4 所属进程不可读 /
+5 表满（16）/ 6 节点不在环 / 7 系统进程（pid ≤ 4，故意拒绝）。
+
+**客户端说人话**（9.612）：`yghv_ctl.ps1` 现在把 q3 翻成上面这些字面短语，
+不再抛一个裸数字。老版本对"没藏过的 tid 执行 unhide"也打印 `restored`——
+那是错的，q3=0 就说明没放回任何东西。
+
+实测（9.610–9.616，见附录 B 的实验表）：摘链 19→18 线程、
+`InsertHeadList` 放回 18→19、卸载 cleanup 把节点交还、
+隐藏线程自退出时退出回调放回且进程 6 秒干净退出、
+**十八轮 hide→强杀之后仍然能藏**（9.616 回收器）、**全程零蓝屏**。
 
 ### 顺带修掉：op7 的 info 长度
 
@@ -578,14 +598,15 @@ Windows 对签名链不通过的驱动拒绝对象管理器注册路径。
 
 | 项目 | 状态 | 说明 |
 |---|---|---|
-| P1-1 mem-bp dr | 未上机 | 9.588 已接通硬件（DR0–3 + 每核 VMCB Dr7 + #DB 回调），代码完成，需实测 |
-| P1-4 进程控制 15 op | 未上机 | 全部编译通过，需实测 |
-| P1-5 注入原语 6 op | 未上机 | 全部编译通过，需实测 |
-| P1-7 窗口防截图 | 未上机 | win32kfull 导出解析就绪，需实测 |
-| P1-8 伪装/线程隐藏/令牌提权 | 未上机 | 全部编译通过，需实测 |
-| TOKEN 偏移 | 推断 | 0x38/0x40 基于 Win10 x64 实测推断 |
-| 线程隐藏 | 部分 | 只摘进程线程链表，不摘 session/全局 |
-| 1h 挂机 | 未测 | P2-1，需重启 |
+| P1-1 mem-bp dr | **判死** | `dr7 cores=0 unresolved=12` 而 `walk sawProcessors=12 indexFailures=0`：回调跑了 12 次，每次都在"CPUID 握手无应答"退出。根因是 `SvDrApplyOnCore` 走 `CPUID_FAKE_VPD`，该叶只在 guest 上下文应答，而 `SvExecuteOnEachProcessor` 跑在 host 上下文。修法需每核 VPD 表，不是重试 |
+| P1-4 进程控制 15 op | **已上机** | 14 可用 + 1 拒绝；逐 op 结果见五·五与附录 B |
+| P1-5 注入原语 6 op | **部分** | alloc/write/free/stats 全链路实测；op3（create thread）/ op4（APC）未证明字节真的执行过 |
+| P1-7 窗口防截图 | **派发可用** | 0–3 派发正确；`win32kfull` 在无交互会话时按设计拒绝，需交互会话复验三项 |
+| P1-8 伪装/线程隐藏/令牌提权 | **已上机** | 12 伪装、13 提权 ✅，14 线程隐藏 9.610 起真摘链；伪装的实际效果未单独对照 |
+| TOKEN 偏移 | 实测 | 0x4B8，与公开布局精确一致 |
+| **线程隐藏的语义边界** | **设计如此** | 隐藏的线程对枚举不可见，代价是**它所属进程不能被正常拆除**：`PspExitThread` 要遍历线程链表 join 兄弟线程，没有"我不在自己的链表里"这一分支。hide → unhide → kill 正常；hide → kill 会留下退出不掉的进程对象 |
+| 线程隐藏的覆盖面 | 部分 | 只摘进程线程链表（`EPROCESS.ThreadListHead`），不摘 session/全局链表 |
+| 1h 挂机 | **达标** | 9.608 实测 5h51m 零蓝屏（热路径加载状态），目标 ≥1h |
 
 ---
 
@@ -623,39 +644,45 @@ Windows 对签名链不通过的驱动拒绝对象管理器注册路径。
 
 ---
 
-## 附录 A、线程隐藏第六形态的完整实现（**未合入源码**）
+## 附录 A、线程隐藏第六形态的合入记录（**9.610 已上机**）
 
-这份代码是本轮线程隐藏调查的**唯一产出**，也是本文件里唯一"设计完成、实现写好、
-没上机"的东西。上一轮在把它应用进 `yghv_proc.c` 之前耗尽了上下文，所以它现在以
-附录形式留在这里，而不是躺在 `.probe/` 这种临时目录里 —— 临时目录会被清理，
-结论不该跟着消失。
+这一节在 9.609 时标题是"完整实现（未合入源码）"，正文的第一句是"下面这段只有放回，
+没有摘出"。9.610 把它合入并上机了，因此本节保留**历史代码**（作为对照），
+并在下面记录合入时补上的另一半与实际结果。原始设计稿曾存放于 `.probe/core_h.txt`，
+临时目录不保证保留 —— 代码在此存档。
 
-### ⚠ 这份代码只完成了「放回」，没有「摘出」
+### 9.609 时的状态（历史）
 
-必须先说清楚，否则读者会以为拿到的是完整实现：下面这段只有**放回**那一半
-（`yghv_thread_reattach_locked` 与三个调用点）。`yghv_thread_detach` —— 也就是真正把
-`ThreadListEntry` 从环里摘出来的那个函数 —— 在这个文件里**不存在**。
+```
+只有 yghv_thread_reattach_locked 与三个调用点；
+yghv_thread_detach 不存在；
+op14 的 hide 分支是"只读 + 拒绝"。
+```
 
-原因不是遗漏，是顺序：上一轮先想清楚"怎么安全地放回"（这是五次失败指向的核心问题），
-写完了放回的一半，然后在写摘出的一半之前耗尽上下文。
+### 9.610 补上的「摘出」
 
-**摘出那一半的形态是明确的**（9.604 的旧实现即为此形，见 `git show 39da6e2:YuanGuardHV/hv/yghv_proc.c`）：
+摘出的形态沿用 9.604 的判断，但加了三道保护（见 `yghv_proc.c:1298` 的
+`yghv_thread_detach_locked`）：
 
 ```c
 /* 摘出：只动邻居，绝不自链接自己 */
-node->Blink->Flink = node->Flink;
-node->Flink->Blink = node->Blink;
-/* 注意：这里【不能】写 node->Flink = node; node->Blink = node;
+flink = node->Flink; blink = node->Blink;      /* 当前值，不是保存值 */
+if (flink == node || blink == node) return 0;  /* 已经摘出，绝不二次写 */
+if (*(flink + 1) != node) return 0;            /* 环不同意，就不动它 */
+blink->Flink = flink;
+flink->Blink = blink;
+/* 【不能】写 node->Flink = node; node->Blink = node;
    那正是三次 0x139 CORRUPT_LIST_ENTRY 的来源。 */
 ```
 
-**合入方法**：替换 `YuanGuardHV/hv/yghv_proc.c` 中从 `#define YGHV_PROC_MAX_HIDDEN_THREADS 16`
-到 `yghv_proc_thread_cleanup` 结束的整段（当前 1255–1337 行），补上上面的摘出函数，
-然后 `op14` 的 hide 分支从"拒绝"改成真实摘链。
+三道保护各自对应一次实测失败：`flink==node` 对应 9.604 的自链接事故、
+`*(flink+1) != node` 对应形态 C 的"两个写者抢同一节点"、
+"只读当前值"对应形态 D/E 的过期邻居。
 
-**验收判据**（这是唯一重要的一句）：改完必须重新构建、重新部署、重跑对照实验 ——
+### 验收判据
+
 **判据是那个进程能不能被杀掉，不是 op 返回什么。** 形态 D/E 都是"op 返回成功、
-进程却杀不掉"，只读返回值会把这两次失败重新判成成功。
+进程却杀不掉"，只读返回值会把这两次失败重新判成成功。9.610 的实测结果见附录 B。
 
 ```c
 /*
@@ -799,4 +826,83 @@ static void yghv_proc_thread_cleanup(void)
 
     for (i = 0; i < n; i++) ObDereferenceObject((PETHREAD)(ULONG_PTR)refs[i]);
 }
+```
+
+
+---
+
+## 附录 B、9.610–9.616 上机实验全表
+
+前七项跑在 9.610 构建的镜像上（当时 SHA256 前 16 位 `a0a7398bbe465d59`），回收器那五项跑在
+9.616 构建的镜像上（`1C525FDBF93B6A2F`），均部署为 `C:\yghv_pa.sys`，
+驱动 `yghvpa` RUNNING，`HypervisorPresent=True`。设备名每次启动随机变化，
+每个脚本从 `C:\Windows\yghv_progress.log` 重读（`YuanGuardHV_[0-9a-f]{8}`）。
+
+| 实验 | 做什么 | 观测 | 结论 |
+|---|---|---|---|
+| A | notepad pid=6060 tid=16380：hide → unhide → kill | 线程 19→18→19，`alive after kill=False` | 摘链与 `InsertHeadList` 放回**都正确** |
+| B | hide 后立刻 `Stop-Process -Force` | `hasExited=True` 但 `threads=0`；unhide 后 threads=1 且正是被藏的 tid | 进程对象残留；**放回挂在已死进程上**，所以 kill 之后再 unhide 没有意义 |
+| D3 | WinForms 宿主（`Application::Run`）pid=14696，hide tid=10592 后 `CloseMainWindow()` | 6 秒内干净退出，`NO-Object`，无蓝屏 | **退出回调的 reattach 路径生效**（旧形态拿不到） |
+| E | mspaint pid=14584 tid=18476 hide 后 `sc stop yghvpa` | 线程 14→13→14；boot time 未变 | **卸载 cleanup 把节点交还**，无蓝屏 |
+| B1 | 同一 tid hide 两次，unhide 两次 | 第二次 hide `code=57346`(0xE002, q3=6 节点不在环)；两次 unhide 都打印 `restored` | 驱动行为正确；**客户端措辞错误**（9.612 已修：q3=0 时改说"我们没藏过它"） |
+| B2 | 不存在的 tid 2147483632 | `code=3221225483`(0xC000000B STATUS_INVALID_CID) | `PsLookupThreadByThreadId` 失败，符合预期 |
+| B2 | tid 4:12（System worker） | **被成功摘链**，System 线程数显示 275 | **安全边界漏洞**：9.612 加 `pid<=4` 守卫（q3=7 拒绝） |
+
+### 9.613–9.616：槽位是租约，不是所有权
+
+前七项之后发现的下一层问题：**隐藏一条线程，就等于拿走一份没人会还的租约。**
+
+十八轮 `hide → Stop-Process -Force` 的实测：前十六轮正常，**从第十七轮起永久返回
+`hidden-thread table is full (16)`**。原因是强杀路径上那条被摘掉的 ETHREAD 永远不会被
+标记 terminating —— 终止正是要遍历我们摘掉的链表 —— 所以"线程快死了"这个判据对它恒为假，
+槽位永远回收不了。**十六次误用就把 op14 打死到下次重启。**
+
+| 实验 | 做什么 | 判据 | 结果 |
+|---|---|---|---|
+| 十八轮强杀 | 每轮 hide 一条新线程再强杀进程 | 第 17 轮之后仍能 hide | **18/18 全部成功**，循环后新探针也成功 |
+| 探针 unhide（活 owner） | hide 后 unhide | 线程数回到原值 | 26 → 25 → 26，`restored` |
+| 二次 unhide | 对同一 tid 再 unhide | 不撒谎 | `was not hidden by us (nothing to restore)` |
+| hide → 强杀 → unhide | owner 已经没了 | 不写环、放引用 | `owner is gone (lease released, ring not written)` |
+| System tid 12 | 摘 System 的线程 | 拒绝 | `system process (pid 4) is refused on purpose (q3=7)`，线程数未变 |
+| 活 owner 状态下卸载 | `sc stop yghvpa` | 节点被放回 | 25 → 26，服务 `Stopped`，重启正常 |
+| 死 owner 状态下卸载 | 同上 | 能卸掉、不写环 | `Stopped` 干净，重启后新设备名，`boot` 未变 |
+
+**全程 `boot = 11/15/2026 07:21:32` 未变** —— 七项都没有蓝屏。
+
+修复的形状是**把"判"和"做"分开**：`yghv_thread_verdict(self, pid, owner)` 在锁外、
+PASSIVE_LEVEL 上回答一个三元组是否已死；`yghv_thread_probe()` 在锁外给十六个槽拍快照；
+`yghv_thread_reap_locked()` 在锁内只判 `v[i].dead && g_hidden_threads[i].self == v[i].self`。
+**锁内的身份复核是支点**：没有它，一个在探针与加锁之间被回收的槽会被当成刚死的那一个。
+
+一版回收器曾经写成在 `KeAcquireSpinLock` 之后调 `PsLookupProcessByProcessId` ——
+那条要 PASSIVE_LEVEL，这个组合是 bugcheck 而不是"可能有问题"。**它不靠实测发现，靠读代码**：
+IRQL 违规在触发前没有任何可观测症状，第一个调用者会被记成"驱动偶发蓝屏"。
+
+一条操作细节：驱动重启后偏移是**懒派生**的，直接 `hide-thread` 会得到
+`q3=2 process/thread offsets not derived`。先跑一次 `proc` 快照把它派生出来。
+这不是缺陷，是设计（偏移要从活进程里量），但不知道的人会以为是回归。
+
+### 为什么 "kill 无效" 是这个功能的正常边界，而不是缺陷
+
+形态 D/E 的"杀不掉"来自**放回写坏了节点**。9.610 的"杀不掉"来自另一件事：
+`PspExitThread` 要遍历进程线程链表来终止并 join 兄弟线程，它没有
+"我不在自己的链表里"这个分支 —— 不崩，只是永远走不完。
+
+因此隐藏一个**正在被外力终止的进程**的线程，会让那次终止走不完。这不是 bug，
+是这个原语的语义：**隐藏 = 让它对枚举不可见，代价是它不能被正常拆除。**
+实验 A/B 一起说明了分界：hide 之后**先 unhide 再 kill** 一切正常；
+hide 之后**直接 kill** 会留下一个退出不掉的进程对象。
+
+诚实的客户端措辞（9.612 起）：unhide 只在进程仍然存活时有意义；
+对已经 exit 的进程执行 unhide 会成功返回，但节点只能挂回一个死进程的链表。
+
+### 复核方法（任何人可重跑）
+
+```powershell
+$dev = '\\.\' + [regex]::Match(
+  (Select-String -Path 'C:\Windows\yghv_progress.log' -Pattern 'YuanGuardHV_[0-9a-f]{8}' |
+   Select-Object -Last 1).Line, 'YuanGuardHV_[0-9a-f]{8}').Value
+$env:YGHV_DEVICE_PATH = $dev
+powershell -NoProfile -File YuanGuardHV\tools\yghv_ctl.ps1 hide-thread <tid>
+powershell -NoProfile -File YuanGuardHV\tools\yghv_ctl.ps1 hide-thread <tid> unhide
 ```
