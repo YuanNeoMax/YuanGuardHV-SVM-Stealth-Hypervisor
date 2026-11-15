@@ -26,10 +26,10 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 |---|---|---|
 | 0 | 进程快照 | ✅ |
 | 1 | 进程查询 | ✅ |
-| 2 | PP/PPL 保护级别修改 | ✅ |
+| 2 | PP/PPL 保护级别修改 | ✅ **实测是真闸门**：在 services.exe（真实 PPL，`Level=0x61`）上清成 `0x00` 后，用户态 `OpenProcess(PROCESS_TERMINATE)` 从 `DENIED 0x5` 变成 `GRANTED`；写回 `0x61` 立刻复原。反过来给普通进程写 `0x62` 读回变化但访问检查不变 —— **这个字节不是权限，签发者身份才是**（见 9.626）|
 | 3 | 暂停/恢复进程 | ✅ |
 | 4 | 强制结束进程 | ✅ `flags.bit0` 先清保护字节；`bit1`（9.620）自动重试一次并把「清了 / 重试了 / 重试成功」分别报在 q2 的三个位 |
-| 5 | 偏移表诊断 | ✅ |
+| 5 | 偏移表诊断 | ✅ 两段：推导出的**数值**（9.608e 起是 `o[8]`–`o[13]`，9.630 起客户端才真的打印）+ 联合搜索探针诊断（`best_good / best_closed / reason / best_off`）。实测本机 `thread_list_head=0x5E0` `unique_process_id=0x440` `thread_process=0x220` `token=0x4B8` 与公开调试器精确一致，`active_process_links=0x350`、`thread_list_entry=0x4E8` 为已知差异 |
 | 6 | 特征码诊断 | ✅ |
 | 7 | 线程枚举 | ✅ 实测 29 线程（TLIST 修复后）|
 | 8 | 令牌读取 | ✅ 只读；**`do_steal` 转交分支 9.618 已删除**（见附录 B / P1-10）|
@@ -39,7 +39,7 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 | 12 | 伪装进程映像名 | ✅ |
 | 13 | 令牌提权 | ✅ |
 | 14 | 线程隐藏 | ✅ 真摘链（9.610 上机，见附录 B）|
-| 15 | 进程事件环 | ✅ 最后 32 条 create/exit（9.620 新增；注册形态见五·五）|
+| 15 | 进程事件环 | ✅ 最后 32 条 create/exit（9.620 新增，9.626 上机：Ex 变体被 0xC0000022 拒、basic 变体注册 rc=0；q3 报「还能再取几条」且永不大于环容量）|
 
 ### 注入原语（IOCTL 0x839，6 op）
 
@@ -601,7 +601,7 @@ Windows 对签名链不通过的驱动拒绝对象管理器注册路径。
 | 项目 | 状态 | 说明 |
 |---|---|---|
 | P1-1 mem-bp dr | **判死** | `dr7 cores=0 unresolved=12` 而 `walk sawProcessors=12 indexFailures=0`：回调跑了 12 次，每次都在"CPUID 握手无应答"退出。根因是 `SvDrApplyOnCore` 走 `CPUID_FAKE_VPD`，该叶只在 guest 上下文应答，而 `SvExecuteOnEachProcessor` 跑在 host 上下文。修法需每核 VPD 表，不是重试 |
-| P1-4 进程控制 16 op | **已上机** | 15 可用 + 1 拒绝；op15 为 9.620 新增、只有静态证据；逐 op 结果见五·五与附录 B |
+| P1-4 进程控制 16 op | **已上机** | 15 可用 + 1 拒绝；op15 于 9.626 上机（事件内容父子关系与真实 cmd.exe 一致）；逐 op 结果见五·五与附录 B |
 | P1-5 注入原语 6 op | **部分** | alloc/write/free/stats 全链路实测；op3（create thread）/ op4（APC）未证明字节真的执行过 |
 | P1-7 窗口防截图 | **派发可用** | 0–3 派发正确；`win32kfull` 在无交互会话时按设计拒绝，需交互会话复验三项 |
 | P1-8 伪装/线程隐藏/令牌提权 | **已上机** | 12 伪装、13 提权 ✅，14 线程隐藏 9.610 起真摘链；伪装的实际效果未单独对照 |

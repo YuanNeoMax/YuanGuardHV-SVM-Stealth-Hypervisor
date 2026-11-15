@@ -1365,10 +1365,11 @@ static NTSTATUS yghv_proc_hide(UINT64 *out, ULONG pid, int hide)
  * op 15: drain the create/exit ring.
  *
  * out[0] = 1 / out[1] = records written / out[2] = 1 if the Ex variant is live
- *          (0 = basic variant) / out[3] = how many OLDER events exist beyond the
- *          ones returned (0 means the answer is the whole ring, counted down
- *          from the newest; a non-zero value is the caller's cue that it is
- *          behind and should ask again)
+ *          (0 = basic variant) / out[3] = how many MORE records can still be
+ *          asked for, bounded by the ring: 0 means either the caller has seen
+ *          everything that survives or it has been lapped and the rest is gone
+ *          (the two are not distinguishable, and reporting a number the ring
+ *          cannot back would be worse than reporting none)
  *
  * Records start at out[YGHV_PROC_HDR_QWORDS] and are YGHV_PROC_NOTIFY_QWORDS
  * qwords each:  [0] seq [1] pid | (ppid << 32) [2] create [3] reserved
@@ -1386,6 +1387,7 @@ static NTSTATUS yghv_proc_notify_drain(UINT64 *out, size_t out_len, ULONG want)
     UINT64 *e = out + base;
     uint64_t seq;
     ULONG have = 0;
+    int lapped = 0;
     KIRQL old;
 
     if (!out) return STATUS_INVALID_PARAMETER;
@@ -1408,6 +1410,7 @@ static NTSTATUS yghv_proc_notify_drain(UINT64 *out, size_t out_len, ULONG want)
     while (have < maxrecs && seq > 0) {
         yghv_proc_ring_t *slot = &g_proc_ring[(ULONG)(seq % YGHV_PROC_RING_SLOTS)];
         if (slot->seq != seq) {       /* lapped: refuse to invent an order */
+            lapped = 1;
             break;
         }
         e[0] = seq;
@@ -1424,13 +1427,34 @@ static NTSTATUS yghv_proc_notify_drain(UINT64 *out, size_t out_len, ULONG want)
     out[1] = have;
     out[2] = g_proc_notify_ex ? 1 : 0;
     /*
-     * seq is what is LEFT of the countdown: 0 means every event in the ring was
-     * returned, anything else means the caller is behind by that many. Reporting
-     * it is what lets a client decide whether to drain again instead of assuming
-     * one call saw everything -- the ring is 32 slots and processes start while
-     * the answer is being copied out.
+     * 9.626 -- out[3] IS "HOW MANY MORE YOU CAN STILL ASK FOR", and the first
+     * version of this field got that wrong in a way only running it showed.
+     *
+     * What it used to say: seq, the raw countdown -- 313 on this machine after
+     * eight records came back. Read literally that says "313 older events await
+     * you", while the ring holds thirty-two. Every one of those 305 events had
+     * already been overwritten by the time the caller read the number, so the
+     * field promised data that did not exist. The honest number is bounded by
+     * the ring, not by history.
+     *
+     *   lapped         we hit a slot whose stamp was overwritten: everything
+     *                  older than what we just returned is gone. Answer 0, and
+     *                  say why in the comment rather than in the value -- the
+     *                  caller's only decision is "drain again or not", and for
+     *                  this one the answer is a clean no.
+     *   have == SLOTS  the ring was returned whole.
+     *   otherwise      at most SLOTS - have records are still stamped, and at
+     *                  most seq of them were ever written.
      */
-    out[3] = seq;
+    if (lapped || have >= YGHV_PROC_RING_SLOTS) {
+        out[3] = 0;
+    } else {
+        uint64_t left = seq;
+        if (left > (uint64_t)(YGHV_PROC_RING_SLOTS - have)) {
+            left = (uint64_t)(YGHV_PROC_RING_SLOTS - have);
+        }
+        out[3] = left;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2381,6 +2405,14 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
      * So GUARD_STATS joins the exempt list, and TOKEN is checked inside the
      * handler where both pids are visible -- refusing only when the DESTINATION
      * is 0 or 4 and a steal was requested.
+     *
+     * 9.626 -- NOTIFY JOINS THEM, and this was found the way the guard defect was
+     * found: by running the op. op 15 has no target process at all (it reports
+     * events for the whole system), so the client sends pid 0 -- and the gate
+     * answered 0x5 for every single call. A rule written against "the target is
+     * the system process" cannot be applied to an op that has no target; the
+     * gate has to name the ops that DO take one, or it will keep swallowing the
+     * ones that do not. Three ops have now been fixed in this one line.
      */
     if ((r.pid == 4 || r.pid == 0) &&
         !(r.flags & YGHV_PROC_F_ALLOW_SYSTEM) &&
@@ -2388,7 +2420,8 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
         r.op != YGHV_PROC_OP_OFFSETS &&
         r.op != YGHV_PROC_OP_SIG &&
         r.op != YGHV_PROC_OP_GUARD_STATS &&
-        r.op != YGHV_PROC_OP_TOKEN) {
+        r.op != YGHV_PROC_OP_TOKEN &&
+        r.op != YGHV_PROC_OP_NOTIFY) {
         InterlockedIncrement64(&g_proc_fails);
         return STATUS_ACCESS_DENIED;
     }

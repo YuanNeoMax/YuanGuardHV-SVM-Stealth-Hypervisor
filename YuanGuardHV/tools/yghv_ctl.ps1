@@ -1194,6 +1194,18 @@ function New-ProcReq {
     # about the shape and wrong about the file; param() makes it right about
     # both.
     param([uint32]$op, [uint32]$pidVal, [uint64]$a0, [uint32]$a1, [uint32]$fl)
+    # 9.629 -- one door for YGHV_PROC_F_ALLOW_SYSTEM (0x100), instead of a
+    # per-command keyword.
+    #
+    # 9.627 gave 'proc threads' a literal "system" argument, which fixed the op
+    # that happened to be under test and left the other thirteen the same way:
+    # 'proc guard 4' still answers Win32 0x5 with no syntax that could change it.
+    # The flag is not op-specific -- it says "I mean pid 0 or 4 on purpose" -- so
+    # it belongs where every request is built.
+    #
+    # The default stays refusal. Setting the variable is the operator stating an
+    # intent; nothing here sets it for them.
+    if ($env:YGHV_ALLOW_SYSTEM -eq '1') { $fl = [uint32]($fl -bor 0x100) }
     $req = New-Object byte[] 56
     [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
     [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
@@ -1202,6 +1214,24 @@ function New-ProcReq {
     [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 20)
     return ,$req
 }
+
+# 9.628 -- splitting a qword, correctly this time.
+#
+# Two wrong ways were in this file. The first was "-band 0xFFFFFFFF" (9.608,
+# 9.627): 0xFFFFFFFF is Int32 -1, so the expression promotes the qword to
+# SIGNED int64 and a legitimate packed value comes back negative.
+#
+# The second is worse because it looks like the fix. "$v / 4294967296" looks
+# exact, but PowerShell performs integer division by promoting to DOUBLE, and
+# a double holds 53 bits of mantissa. 0xFFFFFFFFFFFFFFFF / 2^32 loses its low
+# bits and the high half comes out 0 instead of 0xFFFFFFFF. Measured on this
+# machine: for v = 0x00000002FFFFFFFF the "modulo" form returns hi = 3.
+#
+# Shifting is the only form with no promotion anywhere: mask with a [uint64]
+# literal, then -shr. Verified against all-ones, zero and the 0xFFFFFFFF-low
+# case; the two forms disagree exactly where the double runs out of bits.
+function Get-QwordLo32([uint64]$v) { return [uint32]($v -band ([uint64]4294967295)) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v -shr 32) -band ([uint64]4294967295)) }
 
 function Read-YghvState {
     $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x805)) -OutputLength 12
@@ -3956,8 +3986,8 @@ try {
                 Write-Host ("  last add raw: gpa=0x{0:X} va=0x{1:X} rip=0x{2:X} kinds={3} mode={4}" -f `
                     [BitConverter]::ToUInt64($out,80), [BitConverter]::ToUInt64($out,88),
                     [BitConverter]::ToUInt64($out,96),
-                    ([BitConverter]::ToUInt64($out,104) -band 0xFFFFFFFF),
-                    ([BitConverter]::ToUInt64($out,104) -shr 32))
+                    (Get-QwordLo32 ([BitConverter]::ToUInt64($out,104))),
+                    (Get-QwordHi32 ([BitConverter]::ToUInt64($out,104))))
                 # 9.373: leaf flips to/from the shadow frame. For INT3 mode this
                 # replaces "the byte changed" as the proof the chain ran: with a
                 # shadow the guest page keeps 0xCC and the original byte only
@@ -5155,7 +5185,10 @@ try {
             #   proc <pid>                      one process by pid
             #   proc offsets                    where the offset table landed
             #   proc sig                        signature-scan counters
-            #   proc threads <pid> [max]        thread list of one process
+            #   proc threads <pid> [max] [system]  thread list of one process;
+            #                                   'system' unlocks pid 0/4 (refused by
+            #                                   default). YGHV_ALLOW_SYSTEM=1 does
+            #                                   the same for EVERY proc command.
             #   proc prot <pid> <hex>           rewrite the protection byte
             #   proc suspend <pid>              freeze every thread
             #   proc resume <pid>               thaw
@@ -5182,9 +5215,11 @@ try {
             #
             # Arithmetic modulo 2^32 stays unsigned at every step.
             function Split-ProcQword([uint64]$v) {
-                $lo = [uint32]($v % 4294967296)
-                $hi = [uint32](($v / 4294967296) % 4294967296)
-                return @($lo, $hi)
+                # 9.628 -- delegates to the file-level splitter. The modulo form
+                # that used to live here is exact only while the value fits in a
+                # double's 53 bits, which is "usually" for a pid and "never" for
+                # a number somebody deliberately made large.
+                return @((Get-QwordLo32 $v), (Get-QwordHi32 $v))
             }
             function Show-ProcEntry([byte[]]$buf, [int]$at) {
                 $e0 = [BitConverter]::ToUInt64($buf, $at)
@@ -5211,7 +5246,28 @@ try {
                 $req = New-ProcReq 5 0 0 0 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
                 Write-Host ("proc offsets: derived=0x{0:X} validated=0x{1:X} failures={2} build={3}" -f  [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32))
-                Write-Host ("proc offsets: thread_list_head=0x{0:X} token=0x{1:X} thread_list_entry=0x{2:X}" -f  [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48),  [BitConverter]::ToUInt64($out, 56))
+                # 9.630 -- THIS LINE WAS MISLABELLED, and had been since 9.608e
+                # added the real values to the driver.
+                #
+                # o[5], o[6] and o[7] are the LINKS-PROBE DIAGNOSTICS:
+                #   o[5] = best good nodes walked
+                #   o[6] = best closed (1 if the circle closed)
+                #   o[7] = (reason << 16) | best_off
+                # and the three labels printed over them were thread_list_head,
+                # token and thread_list_entry. Measured on this machine before the
+                # fix: "thread_list_head=0x89 token=0x0 thread_list_entry=0xA0350"
+                # -- 0x89 is a node count, 0x0 is "the circle never closed", and
+                # 0xA0350 is (10 << 16) | 0x350, i.e. reason 10 at offset 0x350.
+                # A reader who trusted the labels would conclude the thread list
+                # head sat at 0x89.
+                #
+                # The derived offsets are o[8]..o[13], and nothing printed them.
+                # This is 9.626's shape again: the driver grew a field, the client
+                # never learned to read it, and the old line kept producing
+                # numbers that looked like answers.
+                Write-Host ("proc offsets: unique_process_id=0x{0:X} active_process_links=0x{1:X} thread_list_head=0x{2:X}" -f [BitConverter]::ToUInt64($out, 64), [BitConverter]::ToUInt64($out, 72), [BitConverter]::ToUInt64($out, 80))
+                Write-Host ("proc offsets: thread_list_entry=0x{0:X} thread_process=0x{1:X} token=0x{2:X}" -f [BitConverter]::ToUInt64($out, 88), [BitConverter]::ToUInt64($out, 96), [BitConverter]::ToUInt64($out, 104))
+                Write-Host ("proc offsets probe: best_good={0} best_closed={1} reason={2} best_off=0x{3:X}" -f [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48), (([BitConverter]::ToUInt64($out, 56) -shr 16) -band 0xFFFF), ([BitConverter]::ToUInt64($out, 56) -band 0xFFFF))
                 return
             }
 
@@ -5223,18 +5279,38 @@ try {
             }
 
             if ($v -eq 'threads') {
-                if ($null -eq $Arg2) { throw 'proc threads: usage: proc threads <pid> [max]' }
+                if ($null -eq $Arg2) { throw 'proc threads: usage: proc threads <pid> [max] [system]' }
                 $tp = [uint32]::Parse($Arg2)
                 $mx = [uint32]240
-                if ($null -ne $Arg3) { $mx = [uint32]::Parse($Arg3) }
-                $req = New-ProcReq 7 $tp $mx 0 0
+                # 9.627 -- 'system' is the client's first door to a flag the
+                # driver has always had. YGHV_PROC_F_ALLOW_SYSTEM is the only
+                # way to ask about pid 0/4, and until now the shipped
+                # client had no syntax for it at all: op7 on the System process
+                # always came back as Win32 0x5, which reads like a broken op
+                # rather than a deliberate refusal. The refusal stays the
+                # default -- typing 'system' is the operator saying which pid
+                # they mean. The bit is 0x100, not 0x1 -- op 4 owns the low bits
+                # (9.629).
+                $fl = [uint32]0
+                foreach ($a in @($Arg3, $Arg4)) {
+                    if ($null -eq $a) { continue }
+                    if ("$a".ToLower() -eq 'system') { $fl = $fl -bor 0x100 } else { $mx = [uint32]::Parse($a) }
+                }
+                $req = New-ProcReq 7 $tp $mx 0 $fl
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
                 $count = [BitConverter]::ToUInt64($out, 8)
                 Write-Host ("proc threads: pid={0} {1} thread(s)" -f $tp, $count)
+                # 9.627 -- the same 0xFFFFFFFF trap as 9.608, in the one place it
+                # survived. 0xFFFFFFFF is Int32 -1 here, so "-band" promotes the
+                # qword to SIGNED int64: a tid|pid pair came back as 41832981474520
+                # and the [uint32] cast threw "value too large or too small for
+                # UInt32". The header line had already printed, so the command
+                # looked like it worked and only the entries were missing -- and
+                # the driver was answering correctly the whole time.
                 for ($i = 0; $i -lt [int]$count; $i++) {
                     $t0 = [BitConverter]::ToUInt64($out, 32 + $i * 16)
                     $t1 = [BitConverter]::ToUInt64($out, 32 + $i * 16 + 8)
-                    Write-Host ("  tid={0,-6} pid={1,-6} freeze={2} state={3}" -f  ([uint32]($t0 -band 0xFFFFFFFF)),  ([uint32](($t0 -shr 32) -band 0xFFFFFFFF)),  ([uint32]($t1 -band 0xFFFFFFFF)),  ([uint32](($t1 -shr 32) -band 0xFFFFFFFF)))
+                    Write-Host ("  tid={0,-6} pid={1,-6} freeze={2} state={3}" -f (Get-QwordLo32 $t0), (Get-QwordHi32 $t0), (Get-QwordLo32 $t1), (Get-QwordHi32 $t1))
                 }
                 return
             }
@@ -5388,6 +5464,18 @@ try {
                     [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), `
                     [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32), `
                     [BitConverter]::ToUInt64($out, 40))
+                # 9.620 -- the counters that do not fit in stats without moving
+                # the eight qwords an older client already reads by index. Same
+                # op, arg0 = 1. Printed second so the older fields stay first.
+                $req2 = New-ProcReq 11 0 1 0 0
+                $out2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req2 -OutputLength 4096
+                # o[3] is which registration flavour is live, not a counter: the Ex
+                # variant can veto a create and the basic one can only observe,
+                # and the two mean different things about what this ring is worth.
+                $gsMode = $(if ([BitConverter]::ToUInt64($out2, 24) -eq 1) { 'ex (can veto creates)' } else { 'basic (observe only)' })
+                Write-Host ("proc guard-stats: events={0} forced_wins={1} registration={2} disguised={3}" -f `
+                    [BitConverter]::ToUInt64($out2, 8), [BitConverter]::ToUInt64($out2, 16), $gsMode, `
+                    [BitConverter]::ToUInt64($out2, 40))
                 return
             }
             if ($v -eq 'notify') {
@@ -5401,10 +5489,11 @@ try {
                 $nvOk = [BitConverter]::ToUInt64($out, 0)
                 $nvN = [BitConverter]::ToUInt64($out, 8)
                 $nvEx = [BitConverter]::ToUInt64($out, 16)
-                # 9.620 -- q3 is what the countdown had left. Zero means the ring
-                # was returned whole; anything else means we are behind by that
-                # many, and the honest thing is to say so rather than let a
-                # caller believe one drain saw every start.
+                # 9.626 -- q3 is how many MORE the ring can still answer, not the
+                # raw sequence countdown. The first version printed "#{left} older
+                # event(s)" and said 313 on a 32-slot ring: every one of those was
+                # already overwritten. Bounded by the ring, so a non-zero value is
+                # always backed by records that still carry a stamp.
                 $nvLeft = [BitConverter]::ToUInt64($out, 24)
                 # q2 says WHICH registration flavour is live: the Ex variant can
                 # veto a create, the basic one can only observe. A ring with 0
@@ -5421,14 +5510,24 @@ try {
                     $seq = [BitConverter]::ToUInt64($out, $off)
                     $pp = [BitConverter]::ToUInt64($out, $off + 8)
                     $kind = [BitConverter]::ToUInt64($out, $off + 16)
-                    # 9.608: MODULO, not -band -- -band sign-extends to 64 bits.
-                    $np = [uint32]($pp % 4294967296)
-                    $npp = [uint32](($pp - $np) / 4294967296)
+                    # 9.628: the same splitter as everywhere else. The subtract-
+                    # then-divide form here happened to be exact (the low half is
+                    # zeroed before dividing, so the dividend needs at most 32
+                    # significant bits), but "happens to be exact" is how both
+                    # previous versions of this split got shipped.
+                    $np = Get-QwordLo32 $pp
+                    $npp = Get-QwordHi32 $pp
                     $kn = $(if ($kind -ne 0) { 'create' } else { 'exit' })
                     Write-Host ('  #{0} {1} pid={2} ppid={3}' -f $seq, $kn, $np, $npp)
                 }
                 if ($nvLeft -ne 0) {
-                    Write-Host ('proc notify: {0} older event(s) were not returned - ask again' -f $nvLeft)
+                    Write-Host ('proc notify: {0} more event(s) can still be asked for' -f $nvLeft)
+                } else {
+                    # 0 means "no more to ask for", which covers both "you have
+                    # seen everything still stamped" and "the rest was overwritten
+                    # while you were reading". The driver cannot tell them apart
+                    # and does not pretend to.
+                    Write-Host 'proc notify: ring exhausted - nothing more to ask for'
                 }
                 return
             }
@@ -5740,7 +5839,7 @@ try {
                 $raw = [BitConverter]::ToUInt64($out, 8)
                 $dtb = [BitConverter]::ToUInt64($out, 16)
                 $pc = [BitConverter]::ToUInt64($out, 24)
-                Write-Host ("pt: pid={0} raw=0x{1:X16} dtb=0x{2:X12} pcid={3} noflush={4}" -f $p, $raw, $dtb, ($pc -band 0xFFFFFFFF), (($pc -shr 32) -band 0xFFFFFFFF))
+                Write-Host ("pt: pid={0} raw=0x{1:X16} dtb=0x{2:X12} pcid={3} noflush={4}" -f $p, $raw, $dtb, (Get-QwordLo32 $pc), (Get-QwordHi32 $pc))
                 return
             }
 

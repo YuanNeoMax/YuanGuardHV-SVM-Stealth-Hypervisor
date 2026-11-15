@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.625 重新测量，9 条）
+## 记录索引（9.630 重新测量，14 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -81,6 +81,11 @@
 | 9.623 对外口径落到 README：标题、定位、文档索引 | 31 |
 | 9.624 自检的尾巴定位器：文件末尾没有换行时它会以「植入失败」的样子失败 | 34 |
 | 9.625 op15 的 q3 原来恒为 0：注释承诺了一个从来没有的计数 | 44 |
+| 9.626 上机：守卫又拦了一个不读 pid 的 op，q3 报了一个环里不存在的数，stats2 没人读 | 91 |
+| 9.627 客户端三处：0xFFFFFFFF 陷阱活了第二次、stats2 参数填错位置、ALLOW_SYSTEM 没有语法入口 | 95 |
+| 9.628 上一次的修法本身也是错的：模 2^32 看着精确，除法把它推给了 double | 63 |
+| 9.629 一个「全局」标志位不能坐在任何 op 的私有位上：ALLOW_SYSTEM 与 CLEAR_PROT 撞了同一位 | 75 |
+| 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打 | 48 |
 
 ---
 
@@ -455,22 +460,398 @@ out[3] = seq;    /* what is left of the countdown, not what was dropped */
 与 9.624 的 `5967EC6A…` **不同** —— 这一轮的改动进了镜像，而 9.623/9.624 只有文档，
 所以那两次逐位相同。两次对比正好互为对照：`/Brepro` 只对"字节相同"说"相同"。
 
+#### 9.626 上机：op15 的第一个调用被守卫拒了，q3 报了一个环里不存在的数
+
+**这一条是 9.625 之后真正上机的第一轮。** 镜像 `020224DD4F28C1B4…` 部署到
+`C:\yghv_pa.sys`，`sc start yghvpa` → STATE=4 RUNNING，boot 仍是 12:06:56，没有新 bugcheck。
+
+**第一个发现：守卫又把一个不读 pid 的 op 拦了。** 客户端 `proc notify` 首跑报
+`DeviceIoControl 0x594720E0 failed, Win32 error 0x00000005`。原因是客户端送 `pid=0`，
+而 `yghv_proc.c:2385` 那段前置守卫是"pid 4 或 pid 0 一律拒，除非带 ALLOW_SYSTEM"，
+**op15 从头到尾没读过 `r.pid`**。这是同一行里被修过的第三个 op（前两个是 GUARD_STATS 和
+TOKEN）。**模式已经很清楚：守卫拿 pid 判断"这是不是系统进程"，而越来越多的 op 根本不把
+pid 当主体** —— 每加一个这样的 op，就多一次"功能写好了但根本叫不到"。
+
+改法：豁免表加 `r.op != YGHV_PROC_OP_NOTIFY`，并在注释里点名这是第三次。
+
+**第二个发现：q3 的数字比环还大。** 9.625 把 `out[3]` 从"恒 0"改成"seq 倒计时还剩多少"，
+代码是对的、语义是错的：环只有 **32 槽**，实测在只有 3 条新事件时 q3 报 **313**、6 条时报
+**319**。那些"更老的事件"早被覆盖了，驱动却在承诺可以去取。
+
+```c
+if (lapped || have >= YGHV_PROC_RING_SLOTS) { out[3] = 0; }
+else { uint64_t left = seq;
+       if (left > (uint64_t)(YGHV_PROC_RING_SLOTS - have)) left = (uint64_t)(YGHV_PROC_RING_SLOTS - have);
+       out[3] = left; }
+```
+
+修后实测：`want=2` → q3=**0x1E(30)**；`want=40` → **records=0x20(32)**、q3=**0**、
+`info=1056`（=32+32×32，把整个环倒出来）。
+
+**第三个发现（这一轮最值钱的一条）：op2 改的那个保护字节，是真的闸门。**
+在 **services.exe（真实 PPL，Level=0x61）** 上实测：
+
+```
+baseline : Level=0x61  OpenProcess(PROCESS_TERMINATE)=DENIED 0x5
+op2 clear: old=0x61 verify=0x0
+cleared  : Level=0x00  OpenProcess(PROCESS_TERMINATE)=GRANTED
+op2 back : verify=0x61
+restored : Level=0x61  OpenProcess(PROCESS_TERMINATE)=DENIED 0x5
+```
+
+这是一条**干净、可逆、双向都有证据**的结论：它的证明不是"op 返回了 1"，而是
+**用户态 OpenProcess 从 DENIED 变成 GRANTED 再变回 DENIED**。读回走
+`NtQueryInformationProcess(class 61)`，与驱动写的是同一个字节、走的是不同的路。
+
+**这条实验推翻了一个很自然的直觉**：给普通进程（不是 PPL 出身的）写 `0x62`，
+class 61 确实读回 `Level=0x62`，但**用户态照样 OpenProcess(PROCESS_TERMINATE) 成功**。
+也就是说 **这个字节本身不是权限，签发者身份才是** —— PPL 的访问检查认的是"谁把它标成
+受保护的"，不是"这个字节等于几"。所以 op2 能做的准确描述是
+**"把一个已经是 PPL 的进程降级"**，而不是"把一个普通进程提升成 PPL"。
+能力表按这个写，不按参数名写。
+
+**op4 FORCE 的实测边界**（同一轮）：对不存在的 pid 会走重试（q2=0x2，最终 0xC000000B）；
+对活着的普通目标第一次就成功（q2=0x0，没重试）；给目标先写 prot=0xFF 再 force，只亮 bit0
+（"byte cleared"）—— 因为**保护字节不是它自己进程的终止闸门**（见上一条）。
+q2 的三位如实反映了发生过的事，**没有把"我以为会发生"写进去**。
+
+**op15 落到的真实数据**（basic 变体；Ex 变体在本机被 0xC0000022 拒，回落路径实测成立）：
+
+```
+#56 exit   pid=13780 ppid=9564      #53 create pid=13780 ppid=9564
+#55 exit   pid=3268  ppid=13780     #52 exit   pid=10120 ppid=10352
+#54 create pid=3268  ppid=13780     #51 exit   pid=6488  ppid=10352
+```
+
+父子关系与真实 cmd.exe 一致，create/exit 成对且顺序正确。
+
+**第四个发现：9.620 加的五个计数器，客户端一个都没读。**
+`yghv_proc_stats2`（events / forced_wins / notify_ex / notify_ready / disguises）
+挂在 op11 的 `arg0 == 1` 后面，是为了不挪动 `yghv_proc_stats` 已发布的八个 qword。
+它编译进去了、也上机了，但 `proc guard-stats` 从头到尾只发过一次 `arg0 = 0` ——
+**用户能看到的"驱动活着"和"驱动干了什么"是两件事，而第二件没有任何入口**。
+补上第二次调用后实测：
+
+```
+proc guard-stats: strips=0 active=0 target=0x0 resolved=1 last_status=0x00000000
+proc guard-stats: events=1577 forced_wins=0 registration=basic (observe only) disguised=0
+```
+
+`events=1577` 与 `proc notify` 的 `#1577` 是同一个序列号，两条命令互相印证。
+`registration=basic` 不是个计数器 —— 它说的是"这个环只能看，不能拦"，
+写成数字（0/1）会让人以为是个可累加的统计量。
+
+**这一条的形状值得记下来**：`arg0` 分支、`out[5]`、`stats2` 这类"为了不破坏兼容性
+而另开一个入口"的设计，**本身是对的**，但它有一个副作用 ——
+**新入口没人调的时候，它等于不存在**，而编译器和检查器都不会说什么。
+静态检查全绿、驱动日志正常、op 返回成功，三者同时成立，功能依然可以是"看不见的"。
+
+
+**构建**：Build SUCCESS + ALL SOURCE CHECKS PASS + ALL MAP CHECKS PASS，签名成功。
+镜像 **020224DD4F28C1B42DA37C2BDFB5264B55A06EA87494B6CD7C464490225D37E7**，256,384 字节。
+
+
+#### 9.627 客户端里同一个 0xFFFFFFFF 陷阱活了第二次：tid 打印不出来，而头行已经先打了
+
+**发现方式**：9.626 的 op7 复验里，`proc threads <pid> 6` 输出
+
+```
+proc threads: pid=11388 6 thread(s)
+D:\yuanguard\YuanGuardHV\tools\yghv_ctl.ps1 : Cannot convert value "41832981474520"
+to type "System.UInt32". Error: "Value was either too large or too small for a UInt32."
+```
+
+头行说"6 个线程"，六条明细一条没出。**驱动侧是对的**，op7 返回 count=6、
+每个 16 字节的 tid|pid 与 freeze|state 都对；错在客户端怎么把 qword 劈成两半。
+
+**根因**：`0xFFFFFFFF` 在 PowerShell 里是 **Int32 类型的 -1**。对它做
+`$t0 -band 0xFFFFFFFF`，整个表达式会被提升成**有符号 int64**，
+于是 tid|pid 打包值 `0x4000000948C` 变成 `41832981474520`，
+紧跟的 `[uint32]` 转型立刻抛错。因为异常发生在组装 `-f` 参数的时候，
+**整条 for 循环在第一条就死了**，而头行早已 Write-Host 出去 ——
+看上去像"命令成功但没数据"。
+
+**这不是新 bug，是同一个 bug 的第二次出现。** 9.608 已经在
+`Split-ProcQword`（`tools/yghv_ctl.ps1:5184`）里用"模 2^32"修过一次，
+注释写得很清楚；但那个函数是**函数内的嵌套作用域**，
+`proc threads` 和 `pt cr3` 两个分支根本拿不到它，于是各自复制了旧写法。
+
+**修法**：把劈 qword 提成文件级两个纯函数，三处调用点全部换掉。
+
+```powershell
+function Get-QwordLo32([uint64]$v) { return [uint32]($v % 4294967296) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v / 4294967296) % 4294967296) }
+```
+
+替换点（都不再出现 `-band 0xFFFFFFFF`）：
+
+| 位置 | 原来的写法 | 现在 |
+| --- | --- | --- |
+| `tools/yghv_ctl.ps1:5237` proc threads 明细行 | 四个 `-band` / `-shr 32` | `Get-QwordLo32/Get-QwordHi32` |
+| `tools/yghv_ctl.ps1:5762` pt cr3 的 pcid/noflush | 同上 | 同上 |
+| `tools/yghv_ctl.ps1:3959` mem 引擎 last-add kinds/mode | 同上 | 同上 |
+
+**修后实测**（设备 `\\.\YuanGuardHV_914a3eda`，驱动 RUNNING）：
+
+```
+proc threads: pid=11388 6 thread(s)
+  tid=14160  pid=11388  freeze=0 state=0
+  tid=12748  pid=11388  freeze=0 state=0
+  tid=2352   pid=11388  freeze=0 state=0
+  tid=7504   pid=11388  freeze=0 state=0
+  tid=1636   pid=11388  freeze=0 state=0
+  tid=5200   pid=11388  freeze=0 state=0
+pt: pid=11388 raw=0x00000003143D4000 dtb=0x0003143D4000 pcid=0 noflush=0
+```
+
+六条明细与 notepad 的真实线程数一致，`pt cr3` 也不再抛错。
+
+**同一个编号里第二件小事：stats2 的参数位置。**
+`New-ProcReq` 的签名是 `(op, pidVal, a0, a1, fl)` ——
+`arg0` 是**第三个**参数，不是第五个。9.626 我第一次写成
+`New-ProcReq 11 0 0 0 1`（把 `1` 填进了 `flags`），拿到的还是老 stats，
+而且**它照样返回成功**，看不出任何异常。正确的是 `New-ProcReq 11 0 1 0 0`。
+
+**两条教训合起来说**：
+- **默认参数位置是隐式的，而隐式的东西不会报错，只会给出另一个答案。**
+- **函数内的修补只覆盖那个函数。** 9.608 的修法当年是绿的，检查器也是绿的，
+  因为检查器查的是"有没有出现 `-band 0xFFFFFFFF`"，而不是"劈 qword 的地方是否都用同一个函数"。
+
+**镜像未变**：这批是客户端与文档改动，`bin` 与 `C:\yghv_pa.sys` 仍同为
+`020224DD4F28C1B4...`（256,384 字节，14:58）—— 客户端不在驱动里。
+
+**同一编号里第三件事：`ALLOW_SYSTEM` 这个开关，客户端从来没有语法能打开它。**
+`YuanGuardHV/hv/common/control_ioctl.h:923` 定义了
+`#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */`，
+驱动里三处守卫（`yghv_proc.c:1006` 的 term、`:2418` 的前置表、`:2576` 的 token）
+都认它，**但从来到这里的所有客户端命令都没有一个参数能把它置位** ——
+于是 `proc threads 4` 永远回 Win32 `0x5`，
+看起来像"op7 坏了"，实际是"这条命令没有说清它问的是哪个 pid"。
+
+修法：`proc threads <pid> [max] [system]`，第三个/第四个位置的 `"system"` 置 bit0。
+实测（设备 `\\.\YuanGuardHV_914a3eda`）：
+
+```
+=== pid 4 WITH the system flag ===
+proc threads: pid=4 6 thread(s)
+  tid=12     pid=4      freeze=0 state=0
+  tid=16     pid=4      freeze=0 state=0
+  ...
+=== pid 4 WITHOUT it (must still refuse) ===
+refused: DeviceIoControl 0x594720E0 failed, Win32 error 0x00000005
+```
+
+**默认仍然是拒绝**：`"system"` 是操作者明确说出"我指的是 System"，
+不是一个能随手打开的开关。这一条与 9.626 的守卫豁免不冲突 ——
+豁免的是"这个 op 根本不读 pid"，这里是"这个 op 读 pid 而且读的就是 4"。
+
+
+#### 9.628 上一次的修法本身也是错的：模 2^32 看着精确，除法把它推给了 double
+
+写 9.627 时我把"劈 qword"统一成两个文件级函数，用的是 9.608 留下的写法：
+
+```powershell
+function Get-QwordLo32([uint64]$v) { return [uint32]($v % 4294967296) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v / 4294967296) % 4294967296) }
+```
+
+上机跑通了：`proc threads 4 4 system` 打出 tid=12/16/20/24，`pt 4` 打出
+`raw=0x00000000001AD000`，`proc notify` 打出成对的 create/exit。
+**然后我拿边界值测了一下，它错了。**
+
+```
+v=0xFFFFFFFFFFFFFFFF  lo=0xFFFFFFFF hi=0x00000000   <- 应为 0xFFFFFFFF
+v=0x00000002FFFFFFFF  lo=0xFFFFFFFF hi=0x00000003   <- 应为 0x00000002
+v=0x000004000000948C  lo=0x0000948C hi=0x00000400   <- 对
+```
+
+**根因**：`$v / 4294967296` 看起来是整数除法，实际上 PowerShell
+把操作数**提升成 DOUBLE** 再除。double 只有 53 位尾数，
+`0xFFFFFFFFFFFFFFFF` 需要 64 位，低位的有效数字在除法那一步就被丢掉了，
+再取模得到的"高 32 位"自然不对。**低位取模是对的（模运算不经过除法），高位是错的。**
+
+**这就是这个 bug 之所以能活下来的原因**：pid 从来不会大到需要第 53 位以上，
+所以日常使用的每一个值都落在精确区内；错的只有"有人故意喂一个大数"，
+而没人会故意喂大数，直到有人写边界测试。
+
+**修法**：移位，全程 `"[uint64] 字面量 + -shr"`，不出现除号也不出现无类型字面量。
+
+```powershell
+function Get-QwordLo32([uint64]$v) { return [uint32]($v -band ([uint64]4294967295)) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v -shr 32) -band ([uint64]4294967295)) }
+```
+
+边界重测（5 例，含全 1、零、以及 0xFFFFFFFF 在低位的那例）：
+
+```
+pid 5 / state 7           lo=0x00000005 hi=0x00000007  OK
+tid 0x948C / pid 0x400    lo=0x0000948C hi=0x00000400  OK
+all ones                  lo=0xFFFFFFFF hi=0xFFFFFFFF  OK
+zero                      lo=0x00000000 hi=0x00000000  OK
+0xFFFFFFFF low            lo=0xFFFFFFFF hi=0x00000002  OK
+bad=0
+```
+
+同时把两处遗留的统一到这个函数：`Split-ProcQword`（`tools/yghv_ctl.ps1:5197` 附近，
+原来自己算一遍）与 `proc notify` 的 pid/ppid 拆分（`tools/yghv_ctl.ps1:5477`，
+原来用"先取模再相减再除"——那个写法碰巧是精确的，因为被除数低位已清零，
+但"碰巧精确"正是前两版劈 qword 被发布的同一个理由）。
+
+**三条教训按时间排在一起看，是同一句话：**
+1. 9.608：`-band 0xFFFFFFFF` 提升成有符号 int64 → 负数 → 转型抛错。
+2. 9.627：同一个写法在两个分支里各复制了一份，改一处不算改。
+3. 9.628：换成模运算看着像修好了，除法把它悄悄降级成 double。
+
+**正确性不能靠"我跑过的那些值都对"来证明。** 这三版在发布时都是绿的，
+静态检查全过，上机也都有输出；差别只在于**有没有拿一个会被截断的值去试**。
+
+**镜像未变**：仍是 `020224DD4F28C1B4...`（256,384 字节，14:58），
+这三条全在客户端与文档里。
+
+
+#### 9.629 一个"全局"标志位不能坐在任何 op 的私有位上
+
+9.627 给 `proc threads` 加了 `"system"` 关键字，9.629 想把它提到一个统一入口，
+于是准备在 `New-ProcReq` 里判环境变量、统一置位。写下去之前查了一眼这个字段还有谁在用：
+
+```c
+/* flags for op 4 */
+#define YGHV_PROC_TERM_CLEAR_PROT 0x1u
+#define YGHV_PROC_TERM_FORCE      0x2u
+/* flags field for any op */
+#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */
+```
+
+**`ALLOW_SYSTEM` 是 `0x1u`，`CLEAR_PROT` 也是 `0x1u`。** 同一个 32 位字里的同一位。
+驱动侧 `yghv_proc.c:1006` 读的是
+`if (!(flags & YGHV_PROC_F_ALLOW_SYSTEM))`，`:1013` 读的是
+`if ((flags & (YGHV_PROC_TERM_CLEAR_PROT | YGHV_PROC_TERM_FORCE)))` —— **两条判断看的是同一批位。**
+
+后果不是"偶尔出错"，是**语义串联**：
+
+- `YGHV_ALLOW_SYSTEM=1` 之后，每一条 `proc term` 都自动带了 `clearp` ——
+  哪怕操作者根本没说要清保护字节。**这是会在别人机器上悄悄改状态的那种错。**
+- 反过来，`proc term 1234 clearp` 在 pid 4 上也会自动通过系统进程守卫。
+
+之所以一直到今天才被发现，是因为守卫本身先拒了 pid 4（所以串联的两个方向都需要
+"先打开 ALLOW_SYSTEM"才看得见），而 `proc threads` 那条关键字是 op7 专用的 ——
+op7 根本不读 flags 的其它位，所以它"能用"纯属运气。
+
+**修法**：全局位挪到所有 op 私有位之上。
+
+```c
+#define YGHV_PROC_F_ALLOW_SYSTEM  0x100u  /* pid 4 / pid 0 refused without it */
+```
+
+客户端两处同步：`tools/yghv_ctl.ps1:1197` 的 `New-ProcReq` 统一入口
+（`if ($env:YGHV_ALLOW_SYSTEM -eq '1') { $fl = $fl -bor 0x100 }`），
+与 `tools/yghv_ctl.ps1:5190` 附近 `proc threads` 的 `"system"` 关键字。
+**默认仍是拒绝** —— 环境变量与关键字都要求操作者主动说出"我指的是 pid 0 或 4"。
+
+**这一条的形状**：注释写着 "flags field for any op" 的那一行，
+坐在一段标题为 "flags for op 4" 的定义正下方，**隔了两条 op 4 的宏**。
+读代码时它是"另一个命名空间"，编进二进制时它是**同一位**。
+`0x1u` 这种字面量不会告诉你它已经被别人占了 ——
+只有把同一字段的所有宏排在一起看才会。
+
+未按位分开的后果不会在编译期出现，也不会在"打开 ALLOW_SYSTEM 后 `proc guard 4` 能用"这种观察里出现 ——
+**它只在"打开了 ALLOW_SYSTEM，然后终止了另一个进程"时出现。**
+
+### 上机实测（9.629 镜像 `4BF7EA99756232F5`，设备 `\\.\YuanGuardHV_aa4e1e05`）
+
+驱动重建后部署、STATE=4 RUNNING、boot 时间未变（2026-11-15 12:06:56）。
+
+| 调用 | 环境 | 结果 |
+|---|---|---|
+| `proc guard 4` | 未开 | **Win32 0x5** —— 默认拒绝保持 |
+| `proc threads 4 2` | 未开 | **Win32 0x5** —— 同上 |
+| `proc guard 4` | `YGHV_ALLOW_SYSTEM=1` | `enabled=yes` |
+| `proc token 4` | 同上 | `src=4 ok=1 raw=0xFFFF9B0187A06066 masked=...6060 (read only)` |
+| `proc threads 4 3` | 同上 | tid=12/16/20 |
+| `proc 4` | 同上 | `image='System' prot=0x72 signer=7 flags=0xC` |
+| `proc threads 4 3 system` | **未开** | tid=12/16/20 —— 关键字这条路仍独立可用 |
+
+**关键的一条（就是撞位会造成的那个错）**：`YGHV_ALLOW_SYSTEM=1` 的状态下终止一个普通进程：
+
+```
+proc term: pid=5960 status=0x00000000 cleared=0 old_prot=0x00 TERMINATED [no retry]
+alive after term = False
+```
+
+**`cleared=0`** —— 保护字节一个都没动。若 `ALLOW_SYSTEM` 仍旧坐在 `0x1` 上，
+这一行会是 `cleared=1`，也就是"我只是想看一眼 System 进程的线程，顺手清掉了别人的保护字节"。
+
+---
+
+
+#### 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打
+
+上机跑全量客户端时 `proc offsets` 打出两行：
+
+```
+proc offsets: derived=0x3FBF validated=0x28 failures=0 build=19045
+proc offsets: thread_list_head=0x89 token=0x0 thread_list_entry=0xA0350
+```
+
+**第二行三个数一个都不是它说的那个东西。** 驱动 `yghv_proc.c:2480` 起的
+`YGHV_PROC_OP_OFFSETS` 分支里，`o[5]`/`o[6]`/`o[7]` 是
+**联合搜索探针的诊断量**：
+
+```c
+o[5] = stats[4];                    /* probe best good   */
+o[6] = stats[5];                    /* probe best closed */
+o[7] = ((stats[7] & 0xFFFFULL) << 16) | (stats[6] & 0xFFFFULL);  /* reason | best_off */
+```
+
+而客户端（`tools/yghv_ctl.ps1:5249`）把这三个标成了
+`thread_list_head` / `token` / `thread_list_entry`。所以：
+
+- `0x89` 不是 `thread_list_head`，是 **"一共走过 137 个节点"**（探针 best_good）；
+- `0x0` 不是 `token`，是 **"这个圈没闭合"**（best_closed）；
+- `0xA0350` 不是 `thread_list_entry`，是 **reason 10 配上被接受偏移 0x350**。
+
+**真正的推导结果在 `o[8]`..`o[13]`，客户端从来没读过。** 修后实测：
+
+```
+proc offsets: unique_process_id=0x440 active_process_links=0x350 thread_list_head=0x5E0
+proc offsets: thread_list_entry=0x4E8 thread_process=0x220 token=0x4B8
+proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
+```
+
+与公开调试器数值的对照：`thread_list_head=0x5E0` 精确、`unique_process_id=0x440` 精确、
+`thread_process=0x220` 精确、`token=0x4B8` 精确；
+`active_process_links=0x350`（公开值 0x448）、`thread_list_entry=0x4E8`（公开值 0x4F0）有偏移，
+这两个是 9.608 已登记在案的已知差异，不是本次引入。
+
+**这一条的形状和 9.626 是同一条**：驱动长了一个字段，客户端没学会读，
+**旧的那一行继续产出看起来像答案的数字。** 区别在于 9.626 是"少打一行"，
+这次是**把三个诊断量贴在三个不相关的名字下面** —— 后者更坏，因为读的人不会觉得缺了什么。
+
+**顺手确认的边界**：`escalate 4` 在 `YGHV_ALLOW_SYSTEM=1` 下返回
+`pid=4 privileges enabled=0 total=1004`（pid 4 的令牌没有可启用的特权，如实报零），
+不设时仍 `Win32 0x5` —— 默认拒绝在 `escalate` 这条路上也成立。
+
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : STOPPED（yghvpa，WIN32_EXIT_CODE=1077；用户叫停后未再启动）
-虚拟化        : HypervisorPresent = False（驱动未加载）
-镜像          : 见 INDEX.md 的 bin == 行（本次构建，已签名）
-部署          : C:\yghv_pa.sys 仍是旧的 1E062F8B75DFE513 —— 未部署，等用户许可
-蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18）
-                0x18 的写路径已删（9.618），修复未上机验证
+驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
+虚拟化        : HypervisorPresent = True（12 逻辑核）
+镜像          : 见 INDEX.md 的 bin == 行（9.629 驱动 / 9.630 客户端，已签名，256,384 字节）
+部署          : C:\yghv_pa.sys == bin 逐字节相同（2026-11-15 15:33 部署并实测）
+                 旧镜像 020224DD 已备份到 .probe/yghv_pa_backup_020224DD.sys
+设备名        : \\.\YuanGuardHV_aa4e1e05（每次加载随机，从 yghv_progress.log 读）
+boot          : 2026-11-15 12:06:56 —— 部署前后未变，无新 bugcheck
+蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
+                 0x18 的写路径已删，之后两次加载均无异常
 控制面        : op0–op15 全部可达；op9 摘链为明确拒绝（带理由码），
-                op14 线程隐藏可用但 system 进程被拦
+                op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
+                pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS
-最新编号      : 9.625
+文档检查      : docs_check PASS（14 条记录）
+最新编号      : 9.630
 ```
 

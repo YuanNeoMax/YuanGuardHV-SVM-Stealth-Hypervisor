@@ -919,8 +919,19 @@ typedef struct {
  * out buffer -- well inside the 4096 the client already asks for.
  */
 #define YGHV_PROC_NOTIFY_QWORDS 4
-/* flags field for any op */
-#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */
+/*
+ * 9.629: flags field for ANY op -- and that is why it cannot be 0x1.
+ *
+ * The low bits of this field already belong to individual ops:
+ * YGHV_PROC_TERM_CLEAR_PROT is 0x1 and YGHV_PROC_TERM_FORCE is 0x2, and op 4
+ * reads them straight out of the same word. A global flag sharing bit 0 would
+ * mean that "I mean the System process" silently also means "clear this
+ * process's protection byte" -- the kind of alias that is invisible until it
+ * clears something.
+ *
+ * So the global bit sits above every op-specific bit.
+ */
+#define YGHV_PROC_F_ALLOW_SYSTEM  0x100u  /* pid 4 / pid 0 refused without it */
 
 typedef struct {
     ULONG     op;
