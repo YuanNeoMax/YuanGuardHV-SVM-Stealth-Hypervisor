@@ -61,6 +61,8 @@ static volatile LONG64 g_proc_hides;
 static volatile LONG64 g_proc_disguises;
 static volatile LONG64 g_proc_steals;
 static volatile LONG64 g_proc_terms;
+static volatile LONG64 g_proc_forced;
+static volatile LONG64 g_proc_events;
 
 /*
  * PsGetProcessProtection resolved at init.
@@ -75,6 +77,137 @@ static volatile LONG64 g_proc_terms;
  */
 typedef UCHAR (NTAPI *yghv_get_prot_fn)(PEPROCESS);
 static yghv_get_prot_fn g_proc_get_prot;
+
+/* ------------------------------------------------------------------ */
+/* 9.620 -- process create/exit ring (op 15)                           */
+/* ------------------------------------------------------------------ */
+/*
+ * WHY A RING AND NOT "ASK THE KERNEL"
+ *
+ * Windows reports process creation and destruction; it does not offer "give me
+ * the last N". A caller that wants to see starts therefore has to either poll
+ * the process list faster than processes start (it cannot) or have a routine
+ * installed. This file installs one and keeps the last handful of events so a
+ * user-mode caller can drain them at its own pace.
+ *
+ * TWO REGISTRATION PATHS, AND WHY BOTH ARE HERE
+ *
+ * The Ex variant is the one worth having: it fires with CreateInfo != NULL
+ * BEFORE the process exists, so a caller can still veto the creation, and it
+ * hands over ParentProcessId and the image name. MEASURED on this machine,
+ * however, the Ex registration is refused with 0xC0000022 STATUS_ACCESS_DENIED
+ * for a driver that is not Microsoft-signed -- the same status, for the same
+ * class of reason, that op 10 hits on the Ob callbacks. So the basic variant is
+ * registered instead and the answer says which one is live (out[2]).
+ *
+ * ORDER: an event is stamped with a sequence number while the lock is held, and
+ * readers validate the stamp. A reader that falls behind a full lap sees a
+ * mismatch and stops rather than reporting an older event as a newer one.
+ */
+#define YGHV_PROC_RING_SLOTS 32
+
+typedef struct {
+    uint64_t seq;       /* 0 = the slot was never written */
+    ULONG    pid;
+    ULONG    ppid;
+    ULONG    create;    /* 1 create, 0 exit */
+    ULONG    pad;
+} yghv_proc_ring_t;
+
+static KSPIN_LOCK      g_proc_notify_lock;
+static int             g_proc_notify_ready;
+static int             g_proc_notify_ex;     /* 1 = the Ex variant landed */
+static uint64_t        g_proc_notify_seq;    /* guarded by the lock */
+static yghv_proc_ring_t g_proc_ring[YGHV_PROC_RING_SLOTS];
+
+static void yghv_proc_ring_push(ULONG pid, ULONG ppid, ULONG create)
+{
+    KIRQL old;
+    uint64_t seq;
+    yghv_proc_ring_t *slot;
+
+    if (!g_proc_notify_ready) return;
+
+    KeAcquireSpinLock(&g_proc_notify_lock, &old);
+    seq = ++g_proc_notify_seq;
+    slot = &g_proc_ring[(ULONG)(seq % YGHV_PROC_RING_SLOTS)];
+    slot->pid    = pid;
+    slot->ppid   = ppid;
+    slot->create = create;
+    slot->pad    = 0;
+    slot->seq    = seq;              /* last: the stamp is what makes it valid */
+    KeReleaseSpinLock(&g_proc_notify_lock, old);
+
+    InterlockedIncrement64(&g_proc_events);
+}
+
+static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
+                                PPS_CREATE_NOTIFY_INFO CreateInfo)
+{
+    ULONG pid = (ULONG)(ULONG_PTR)ProcessId;
+    ULONG ppid = 0;
+    ULONG create;
+
+    create = CreateInfo ? 1u : 0u;
+    if (CreateInfo) {
+        ppid = (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId;
+    } else if (Process && YGHV_OFF_OK(YGHV_OFF_PPID)) {
+        ppid = (ULONG)yghv_proc_inherited_pid(Process);
+    }
+    yghv_proc_ring_push(pid, ppid, create);
+}
+
+static VOID yghv_proc_notify_basic(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
+{
+    yghv_proc_ring_push((ULONG)(ULONG_PTR)ProcessId,
+                        (ULONG)(ULONG_PTR)ParentId,
+                        Create ? 1u : 0u);
+}
+
+static int yghv_proc_notify_on(void)
+{
+    NTSTATUS st;
+
+    if (g_proc_notify_ready) return 1;
+
+    KeInitializeSpinLock(&g_proc_notify_lock);
+    RtlZeroMemory(g_proc_ring, sizeof(g_proc_ring));
+    g_proc_notify_seq = 0;
+
+    st = PsSetCreateProcessNotifyRoutineEx(yghv_proc_notify_ex, FALSE);
+    yghv_trace_u64("proc: notify ex reg rc", (uint64_t)(ULONG)st);
+    if (NT_SUCCESS(st)) {
+        g_proc_notify_ex = 1;
+    } else {
+        st = PsSetCreateProcessNotifyRoutine(yghv_proc_notify_basic, FALSE);
+        yghv_trace_u64("proc: notify basic reg rc", (uint64_t)(ULONG)st);
+        if (!NT_SUCCESS(st)) {
+            yghv_trace("proc: notify not installed - op 15 will answer 0");
+            return 0;
+        }
+        g_proc_notify_ex = 0;
+    }
+
+    g_proc_notify_ready = 1;
+    return 1;
+}
+
+/*
+ * MUST run before the image unloads. A notify routine is called by address; a
+ * routine still registered when the image goes away is the 0xCE this tree
+ * already paid for once (see main.c and yghv_proc_thread_notify_off).
+ */
+static void yghv_proc_notify_off(void)
+{
+    if (!g_proc_notify_ready) return;
+    g_proc_notify_ready = 0;
+    if (g_proc_notify_ex) {
+        (void)PsSetCreateProcessNotifyRoutineEx(yghv_proc_notify_ex, TRUE);
+    } else {
+        (void)PsSetCreateProcessNotifyRoutine(yghv_proc_notify_basic, TRUE);
+    }
+    g_proc_notify_ex = 0;
+}
 
 /*
  * Processes we unlinked from ActiveProcessLinks, so op 9 can put them back.
@@ -833,6 +966,31 @@ static NTSTATUS yghv_proc_suspend(UINT64 *out, ULONG pid, int suspend)
  * if the terminate still does not happen -- leaving a PPL process unprotected
  * would be a side effect nobody asked for.
  */
+/*
+ * 9.620 -- THE FORCE FLAG, AND WHAT IT IS NOT.
+ *
+ * What a caller means by "force" is usually "attach to the process and kill it
+ * from the inside". MEASURED on this machine (3070 exports of
+ * C:\Windows\System32\ntoskrnl.exe, dumped and searched):
+ *
+ *   ZwTerminateProcess        exported
+ *   ZwOpenProcess             exported
+ *   ZwOpenThread              exported
+ *   ZwTerminateThread         NOT exported
+ *   NtTerminateThread         NOT exported
+ *   PspTerminateThreadByPointer  NOT exported
+ *   PsTerminateProcess        NOT exported
+ *
+ * So there is no kernel call to stand on: attaching gives a thread a different
+ * address space, not a different right to terminate. What the attach-and-kill
+ * recipe actually relies on is clearing EPROCESS.Protection, which is a plain
+ * memory write and needs no context at all.
+ *
+ * FORCE is therefore exactly that, done automatically and reported honestly:
+ * when the first attempt fails and the byte was not already cleared, clear it
+ * and try once more. Both attempts are reported (out[1] is the final status,
+ * out[2] bit1 says a second attempt happened).
+ */
 static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG flags)
 {
     HANDLE h = NULL;
@@ -841,6 +999,7 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
     PEPROCESS proc = NULL;
     UCHAR old_byte = 0;
     int cleared = 0;
+    int retried = 0;
     NTSTATUS st, tst;
 
     if (pid == 4 || pid == 0) {
@@ -851,7 +1010,8 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
         }
     }
 
-    if ((flags & YGHV_PROC_TERM_CLEAR_PROT) && YGHV_OFF_OK(YGHV_OFF_PROTECT)) {
+    if ((flags & (YGHV_PROC_TERM_CLEAR_PROT | YGHV_PROC_TERM_FORCE)) &&
+        YGHV_OFF_OK(YGHV_OFF_PROTECT)) {
         if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc))) {
             UCHAR *slot = yghv_proc_protection(proc);
             if (slot && *slot != 0) {
@@ -875,6 +1035,28 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
         tst = st;
     }
 
+    /*
+     * FORCE: one automatic retry. The first attempt above already cleared the
+     * byte when CLEAR_PROT was passed; if the caller only asked for FORCE the
+     * byte was cleared before it too, because FORCE is a superset. The retry
+     * still matters: the open can fail for a reason that clearing fixed a moment
+     * AFTER the open was attempted (another thread re-setting the byte, a
+     * protected-process transition in flight), and one extra attempt is cheap
+     * next to making the caller re-issue the IOCTL.
+     */
+    if (!NT_SUCCESS(tst) && (flags & YGHV_PROC_TERM_FORCE)) {
+        retried = 1;
+        h = NULL;
+        st = ZwOpenProcess(&h, PROCESS_TERMINATE, &oa, &cid);
+        if (NT_SUCCESS(st)) {
+            tst = ZwTerminateProcess(h, (NTSTATUS)exit_status);
+            ZwClose(h);
+        } else {
+            tst = st;
+        }
+        if (NT_SUCCESS(tst)) InterlockedIncrement64(&g_proc_forced);
+    }
+
     if (!NT_SUCCESS(tst) && cleared) {
         /* Put the byte back through a fresh reference: the one we held is gone. */
         if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc))) {
@@ -888,7 +1070,10 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
 
     out[0] = NT_SUCCESS(tst) ? 1 : 0;
     out[1] = (UINT64)(ULONG)tst;
-    out[2] = cleared ? 1 : 0;
+    /* bit0 cleared / bit1 a forced retry was made / bit2 the retry won */
+    out[2] = (UINT64)((cleared ? 1u : 0u) |
+                      (retried ? 2u : 0u) |
+                      ((retried && NT_SUCCESS(tst)) ? 4u : 0u));
     out[3] = old_byte;
     return STATUS_SUCCESS;
 }
@@ -948,18 +1133,78 @@ static NTSTATUS yghv_proc_threads(UINT64 *out, ULONG out_len, ULONG pid, ULONG m
 }
 
 /*
- * op 8: read the primary token's address, and optionally hand it to another
- * process.
+ * op 8: read a process's primary token address.
  *
- * The field is an EX_FAST_REF: the token pointer with a reference count in
- * the low nibble. Reading it back is exact. TRANSFERRING it is delicate in one
- * specific way: incrementing the count at 15 would carry into the pointer and
- * produce a value that is not a token at all, so that case is refused rather
- * than risked.
+ * ==========================================================================
+ * 9.618 -- THE TRANSFER HALF OF THIS OP IS GONE. HERE IS WHY, IN EVIDENCE.
+ * ==========================================================================
+ *
+ * It used to "steal": read the source token pointer, add one to the low
+ * nibble of the destination's EPROCESS.Token, and write the whole 64-bit word
+ * back with a bare kernel store. Two host bugchecks 0x18 came out of that, and
+ * the dump says exactly what happened.
+ *
+ *   REFERENCE_BY_POINTER (18)
+ *   Arg2 ffff800329ec47d0   Arg3 5   Arg4 fffffffffffffff7
+ *   STACK_TEXT:
+ *     nt!KeBugCheckEx
+ *     nt!ObFastReplaceObject
+ *     nt!SeDeassignPrimaryToken
+ *     nt!PspProcessDelete
+ *     nt!ObpRemoveObjectRoutine
+ *     nt!ObfDereferenceObjectWithTag
+ *     nt!PspThreadDelete
+ *     nt!PspReaper
+ *
+ *   !object ffff800329ec47d0  ->  Type: Token
+ *   HandleCount: 0   PointerCount: 18446744073709551607   (that is -9)
+ *   !token  ffff800329ec47d0  ->  TokenFlags: 0x2000 (Token NOT in use)
+ *
+ * Three things in that dump matter more than the numbers themselves.
+ *
+ * 1. NOT ONE FRAME IS OURS. The crash is PspReaper disposing a process whose
+ *    token we had already touched. The damage was done minutes earlier and
+ *    only surfaced when the process died -- which is why it looked like a
+ *    load-time fault and why "the driver crashed on start" was the wrong
+ *    reading both times.
+ *
+ * 2. THE OBJECT IS A TOKEN AND ITS COUNT IS NEGATIVE NINE. A token object is
+ *    shared by every process of the same logon, so the nine extra decrements
+ *    did not come from nine processes: they came from nine writes that each
+ *    claimed a reference the object manager was never told about.
+ *
+ * 3. THE FIELD IS AN EX_FAST_REF, AND ITS NIBBLE IS NOT A REFERENCE COUNT.
+ *    ObFastReferenceObject only bumps the nibble; the object's PointerCount
+ *    is untouched for the first 0xE borrowers, because the field itself owns
+ *    exactly ONE PointerCount reference no matter what the nibble says. So
+ *    adding to the nibble by hand creates borrowers that the object never
+ *    accounted for, and every one of them unwinds through ObDereferenceObject
+ *    when the nibble next falls to zero. That is the over-decrement.
+ *
+ *    Measured nibbles on this build: 0xC and 0xF on ordinary processes. They
+ *    are almost never zero, so "only write when the nibble is 0" is a guard
+ *    that never fires, and forcing the nibble to 0 to take the slot makes
+ *    every live borrower underflow -- the same bugcheck by a shorter route.
+ *
+ * CONCLUSION -- this is not a coding mistake that a more careful store fixes.
+ * There is no version of "write another process's token field" that is safe:
+ * any correct write needs a reference the object manager knows about, and the
+ * only place to put that reference is the very nibble that a fast-ref
+ * borrower will later decrement. Handing a token across processes with a raw
+ * kernel write cannot be made sound on this OS, so the read is kept and the
+ * write is refused with a reason code instead of a bugcheck.
+ *
+ * out[0] = 1, out[1] = raw field, out[2] = pointer with the nibble masked off,
+ * out[3] = 0 for a plain read.
+ *
+ * With do_steal set: out[0] = 0, out[1] = YGHV_PROC_E_TOKEN_UNSAFE and
+ * out[3] = the reason, so a caller learns why instead of watching a blue
+ * screen ten minutes later. The IOCTL itself still succeeds -- a refusal is
+ * an answer, not a transport failure.
  */
 static NTSTATUS yghv_proc_token(UINT64 *out, ULONG src_pid, ULONG dst_pid, ULONG do_steal)
 {
-    PEPROCESS src = NULL, dst = NULL;
+    PEPROCESS src = NULL;
     UINT64 raw = 0, masked;
     NTSTATUS st;
 
@@ -973,6 +1218,8 @@ static NTSTATUS yghv_proc_token(UINT64 *out, ULONG src_pid, ULONG dst_pid, ULONG
         ObDereferenceObject(src);
         return STATUS_INVALID_ADDRESS;
     }
+    ObDereferenceObject(src);
+
     masked = raw & ~(UINT64)0xF;
 
     out[0] = 1;
@@ -980,44 +1227,40 @@ static NTSTATUS yghv_proc_token(UINT64 *out, ULONG src_pid, ULONG dst_pid, ULONG
     out[2] = masked;
     out[3] = 0;
 
-    if (!do_steal || dst_pid == 0) {
-        ObDereferenceObject(src);
+    if (!do_steal || dst_pid == 0)
         return STATUS_SUCCESS;
-    }
 
-    st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)dst_pid, &dst);
-    if (!NT_SUCCESS(st)) {
-        ObDereferenceObject(src);
-        out[0] = 0;
-        out[1] = (UINT64)(ULONG)st;
-        return STATUS_SUCCESS;
-    }
-
-    if ((raw & 0xF) >= 0xF) {
-        ObDereferenceObject(dst);
-        ObDereferenceObject(src);
-        out[0] = 0;
-        out[1] = (UINT64)(ULONG)STATUS_INTEGER_OVERFLOW;
-        return STATUS_SUCCESS;
-    }
+    /*
+     * Refuse. q3 carries the specific reason so the caller can tell the three
+     * cases apart: 1 = live fast-ref borrowers on the destination slot (the
+     * normal case, and the one that produced both 0x18s), 2 = destination pid
+     * cannot be resolved, 3 = destination slot is not canonical.
+     */
+    out[0] = 0;
+    out[1] = (UINT64)YGHV_PROC_E_TOKEN_UNSAFE;
+    out[3] = 1;
 
     {
-        UINT64 newraw = masked | ((raw + 1) & 0xF);
-        if (yghv_p_write64((uint64_t)(ULONG_PTR)dst + g_yghv_off.token, newraw)) {
-            InterlockedIncrement64(&g_proc_steals);
-            out[0] = 1;
-            out[1] = newraw;
-            out[2] = masked;
-            out[3] = 1;
-            st = STATUS_SUCCESS;
-        } else {
-            st = STATUS_INVALID_ADDRESS;
+        PEPROCESS dst = NULL;
+        NTSTATUS dst_st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)dst_pid, &dst);
+        if (!NT_SUCCESS(dst_st)) {
+            out[3] = 2;
+            out[1] = (UINT64)(ULONG)dst_st;
+            return STATUS_SUCCESS;
         }
+        {
+            UINT64 draw = 0;
+            if (!yghv_p_read64((uint64_t)(ULONG_PTR)dst + g_yghv_off.token, &draw)) {
+                out[3] = 3;
+                out[1] = (UINT64)(ULONG)STATUS_INVALID_ADDRESS;
+            } else {
+                out[2] = draw & ~(UINT64)0xF;   /* what we refused to overwrite */
+            }
+        }
+        ObDereferenceObject(dst);
     }
 
-    ObDereferenceObject(dst);
-    ObDereferenceObject(src);
-    return st;
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -1035,6 +1278,27 @@ static NTSTATUS yghv_proc_token(UINT64 *out, ULONG src_pid, ULONG dst_pid, ULONG
  * CURRENT process instead of an arbitrary one is a caller-side decision.
  */
 /*
+ * 9.620 -- WHY THIS IS STILL A REFUSAL AND NOT A FLAG.
+ *
+ * The obvious next step is "make it real, behind a flag". That step is closed
+ * for a reason that has nothing to do with effort: a hidden EPROCESS has to be
+ * put back before the kernel tears it down, and the kernel offers no process
+ * equivalent of the thread-exit hook this file uses for op 14.
+ *
+ * MEASURED (registry of what was tried, kept so nobody repeats it):
+ *   - PsSetCreateProcessNotifyRoutine fires AFTER the unlink, not before, so
+ *     the callback cannot put the node back in time.
+ *   - There is no PspExitProcess hook, no process "terminating" predicate, and
+ *     no exported PsIsProcessTerminating to poll from.
+ *   - An unlinked EPROCESS is invisible to PspCidTable scans but still walked by
+ *     PspExitProcess, and that walk is where the three 0x139s came from.
+ *
+ * op 15 below is the piece that would make this safe: an Ex notify routine sees
+ * a process BEFORE it is created (CreateInfo != NULL, CreationStatus can be
+ * vetoed) and again at teardown. It is installed. The unlink is still NOT
+ * implemented, because "installed the hook" and "proved the hook wins the race"
+ * are two different statements and only the first one is measured.
+ *
  * 9.608 -- PROCESS UNLINKING IS REFUSED BY DEFAULT, FOR THE SAME REASON AS
  * THREAD UNLINKING (see yghv_proc_hide_thread).
  *
@@ -1065,15 +1329,111 @@ static NTSTATUS yghv_proc_token(UINT64 *out, ULONG src_pid, ULONG dst_pid, ULONG
  */
 static NTSTATUS yghv_proc_hide(UINT64 *out, ULONG pid, int hide)
 {
+    /*
+     * 9.620 -- ANSWER, DO NOT JUST REFUSE.
+     *
+     * The old body returned out[1] and left q2/q3 zero, which the client could
+     * not distinguish from "the pid was wrong". Both halves now report:
+     *
+     *   hide == 0   nothing was ever hidden, so the honest answer is that the
+     *               process is visible -- out[0]=1, out[1]=0, out[3]=0.
+     *   hide != 0   out[1] = STATUS_NOT_IMPLEMENTED, out[2] = reason,
+     *               out[3] = whether the prerequisite hook is live.
+     *
+     * Reason codes: 1 = no process-exit notification that runs before teardown
+     *                   (the thing that made the thread version safe).
+     */
+    if (!out) return STATUS_SUCCESS;
     (void)pid;
-    (void)hide;
-    if (out) {
-        out[0] = 0;
-        out[1] = (UINT64)(ULONG)STATUS_NOT_IMPLEMENTED;
+
+    if (!hide) {
+        out[0] = 1;
+        out[1] = 0;
         out[2] = 0;
+        out[3] = 0;
+        return STATUS_SUCCESS;
     }
+
+    out[0] = 0;
+    out[1] = (UINT64)(ULONG)STATUS_NOT_IMPLEMENTED;
+    out[2] = 1;                                   /* reason: no pre-teardown hook */
+    out[3] = g_proc_notify_ready ? 1 : 0;         /* prerequisite present? */
+    InterlockedIncrement64(&g_proc_fails);
     return STATUS_SUCCESS;
 }
+/*
+ * op 15: drain the create/exit ring.
+ *
+ * out[0] = 1 / out[1] = records written / out[2] = 1 if the Ex variant is live
+ *          (0 = basic variant) / out[3] = how many OLDER events exist beyond the
+ *          ones returned (0 means the answer is the whole ring, counted down
+ *          from the newest; a non-zero value is the caller's cue that it is
+ *          behind and should ask again)
+ *
+ * Records start at out[YGHV_PROC_HDR_QWORDS] and are YGHV_PROC_NOTIFY_QWORDS
+ * qwords each:  [0] seq [1] pid | (ppid << 32) [2] create [3] reserved
+ *
+ * Newest first. The read is not a snapshot of "everything since last time" --
+ * there is no per-caller cursor, because a driver cannot keep one per handle
+ * without tracking handles. The caller passes how many it is willing to take and
+ * gets the most recent ones; seq lets it notice it missed any.
+ */
+static NTSTATUS yghv_proc_notify_drain(UINT64 *out, size_t out_len, ULONG want)
+{
+    uint64_t base = YGHV_PROC_HDR_QWORDS;
+    uint64_t cap  = ((uint64_t)out_len / 8u) - base;
+    ULONG maxrecs = (ULONG)(cap / YGHV_PROC_NOTIFY_QWORDS);
+    UINT64 *e = out + base;
+    uint64_t seq;
+    ULONG have = 0;
+    KIRQL old;
+
+    if (!out) return STATUS_INVALID_PARAMETER;
+    if (maxrecs == 0) return STATUS_BUFFER_TOO_SMALL;
+    if (want && want < maxrecs) maxrecs = want;
+
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+
+    if (!g_proc_notify_ready) {
+        out[1] = 0;
+        out[2] = 0;
+        return STATUS_SUCCESS;
+    }
+
+    KeAcquireSpinLock(&g_proc_notify_lock, &old);
+    seq = g_proc_notify_seq;
+    while (have < maxrecs && seq > 0) {
+        yghv_proc_ring_t *slot = &g_proc_ring[(ULONG)(seq % YGHV_PROC_RING_SLOTS)];
+        if (slot->seq != seq) {       /* lapped: refuse to invent an order */
+            break;
+        }
+        e[0] = seq;
+        e[1] = (UINT64)slot->pid | ((UINT64)slot->ppid << 32);
+        e[2] = slot->create;
+        e[3] = 0;
+        e += YGHV_PROC_NOTIFY_QWORDS;
+        have++;
+        seq--;
+    }
+    KeReleaseSpinLock(&g_proc_notify_lock, old);
+
+    out[0] = 1;
+    out[1] = have;
+    out[2] = g_proc_notify_ex ? 1 : 0;
+    /*
+     * seq is what is LEFT of the countdown: 0 means every event in the ring was
+     * returned, anything else means the caller is behind by that many. Reporting
+     * it is what lets a client decide whether to drain again instead of assuming
+     * one call saw everything -- the ring is 32 slots and processes start while
+     * the answer is being copied out.
+     */
+    out[3] = seq;
+    return STATUS_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ */
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
@@ -1091,6 +1451,9 @@ int yghv_proc_init(void)
     PEPROCESS sys;
     /* Resolve Ob callback functions for handle guard */
     yghv_obguard_init();
+
+    /* 9.620: op 15's ring. Failure is survivable: the op answers out[2]. */
+    (void)yghv_proc_notify_on();
 
     /*
      * 9.608b: the lock and the thread-exit hook. Both must exist before any
@@ -1193,8 +1556,11 @@ static void yghv_proc_thread_cleanup(void);
 
 void yghv_proc_cleanup(void)
 {
-    int i;
     yghv_obguard_disable();
+
+    /* 9.620: unregister BEFORE anything else is torn down -- the routine is in
+     * this image and its address dies with it. */
+    yghv_proc_notify_off();
 
     /* Same contract for the thread table. */
     yghv_proc_thread_cleanup();
@@ -1214,6 +1580,21 @@ void yghv_proc_stats(uint64_t *out)
     out[5] = (uint64_t)g_proc_hides;
     out[6] = (uint64_t)g_proc_steals;
     out[7] = (uint64_t)g_proc_terms;
+}
+
+/*
+ * 9.620: the counters the client cannot reach through op 15's header.
+ * Kept separate from yghv_proc_stats so the existing offsets in that header do
+ * not move -- the client reads them by index, not by name.
+ */
+void yghv_proc_stats2(uint64_t *out)
+{
+    if (!out) return;
+    out[0] = (uint64_t)g_proc_events;
+    out[1] = (uint64_t)g_proc_forced;
+    out[2] = (uint64_t)(g_proc_notify_ex ? 1 : 0);
+    out[3] = (uint64_t)(g_proc_notify_ready ? 1 : 0);
+    out[4] = (uint64_t)g_proc_disguises;
 }
 
 
@@ -1452,22 +1833,32 @@ static int yghv_thread_reap_locked(const YGHV_SLOT_VERDICT *v,
 static int yghv_thread_detach_locked(int slot)
 {
     PLIST_ENTRY node = g_hidden_threads[slot].node;
+    /*
+     * 9.620: read into uint64_t, not into PLIST_ENTRY.
+     *
+     * yghv_p_read64 takes uint64_t *; passing a PLIST_ENTRY * punned the type
+     * and clang-cl warned on both reads. The warning is right even though the
+     * sizes agree: a pointer read through the wrong type is exactly the kind of
+     * thing that stays correct until someone changes the field.
+     */
+    uint64_t f_v = 0, b_v = 0, back = 0;
     PLIST_ENTRY flink, blink;
-    uint64_t back;
 
     if (!g_hidden_threads[slot].used || !node) return 0;
 
-    if (!yghv_p_read64((uint64_t)(ULONG_PTR)node, &flink))  return 0;
-    if (!yghv_p_read64((uint64_t)(ULONG_PTR)node + 8, &blink)) return 0;
+    if (!yghv_p_read64((uint64_t)(ULONG_PTR)node, &f_v))      return 0;
+    if (!yghv_p_read64((uint64_t)(ULONG_PTR)node + 8, &b_v))  return 0;
+
+    flink = (PLIST_ENTRY)(ULONG_PTR)f_v;
+    blink = (PLIST_ENTRY)(ULONG_PTR)b_v;
 
     /* Already out? Then this call must not write anything. */
     if (!flink || !blink) return 0;
-    if ((PLIST_ENTRY)(ULONG_PTR)flink == node || (PLIST_ENTRY)(ULONG_PTR)blink == node)
-        return 0;
+    if (flink == node || blink == node) return 0;
 
     /* The ring has to agree that we are in it, or the removal corrupts it. */
     if (!yghv_p_read64((uint64_t)(ULONG_PTR)flink + 8, &back)) return 0;
-    if ((uint64_t)(ULONG_PTR)back != (uint64_t)(ULONG_PTR)node) return 0;
+    if (back != (uint64_t)(ULONG_PTR)node) return 0;
 
     if (!yghv_p_write64((uint64_t)(ULONG_PTR)blink, (uint64_t)(ULONG_PTR)flink)) return 0;
     if (!yghv_p_write64((uint64_t)(ULONG_PTR)flink + 8, (uint64_t)(ULONG_PTR)blink)) return 0;
@@ -1967,19 +2358,37 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
      * afterwards is zero and every call silently becomes a snapshot.
      */
     RtlCopyMemory(&r, in, sizeof(r));
-    if (r.op > YGHV_PROC_OP_HIDE_THREAD) return STATUS_INVALID_PARAMETER;
+    if (r.op > YGHV_PROC_OP_NOTIFY) return STATUS_INVALID_PARAMETER;
 
     InterlockedIncrement64(&g_proc_ops);
 
     /*
      * pid 4 and pid 0 need an explicit opt-in: they are the two objects whose
      * corruption takes the machine down instead of one process.
+     *
+     * 9.617 -- THE GUARD WAS TESTING A FIELD THAT SOME OPS DO NOT USE.
+     *
+     * This check runs before dispatch, so it can only see r.pid. Two ops were
+     * therefore refused for a reason that has nothing to do with them:
+     *
+     *   GUARD_STATS  never reads r.pid at all. The client sends 0 because the
+     *                field is unused, and the guard read that 0 as "the caller
+     *                is aiming at the system process" and answered 0x5.
+     *   TOKEN        r.pid is the SOURCE. Reading a token out of pid 4 is a
+     *                read; the write goes to r.arg1. Refusing the read while
+     *                permitting the write is exactly backwards.
+     *
+     * So GUARD_STATS joins the exempt list, and TOKEN is checked inside the
+     * handler where both pids are visible -- refusing only when the DESTINATION
+     * is 0 or 4 and a steal was requested.
      */
     if ((r.pid == 4 || r.pid == 0) &&
         !(r.flags & YGHV_PROC_F_ALLOW_SYSTEM) &&
         r.op != YGHV_PROC_OP_SNAPSHOT &&
         r.op != YGHV_PROC_OP_OFFSETS &&
-        r.op != YGHV_PROC_OP_SIG) {
+        r.op != YGHV_PROC_OP_SIG &&
+        r.op != YGHV_PROC_OP_GUARD_STATS &&
+        r.op != YGHV_PROC_OP_TOKEN) {
         InterlockedIncrement64(&g_proc_fails);
         return STATUS_ACCESS_DENIED;
     }
@@ -2121,12 +2530,42 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
         break;
 
     case YGHV_PROC_OP_TOKEN:
+        /*
+         * 9.617 put the system-process guard here, because this op has TWO pids
+         * and r.pid is only the SOURCE; the write target is r.arg1.
+         *
+         * 9.618 removed the write itself -- see yghv_proc_token. The pid 4/0
+         * check below is kept because the READ of pid 4 still goes through and
+         * that is the one pid whose token must not be reported to a caller that
+         * did not opt in.
+         */
+        if (r.pid == 4 || r.pid == 0) {
+            if (!(r.flags & YGHV_PROC_F_ALLOW_SYSTEM)) {
+                o[0] = 0;
+                o[1] = (UINT64)(ULONG)STATUS_ACCESS_DENIED;
+                o[3] = 2;                 /* 2 = refused: source is pid 0/4 */
+                st = STATUS_SUCCESS;      /* report, do not fail the IOCTL */
+                break;
+            }
+        }
         st = yghv_proc_token(o, r.pid, (ULONG)r.arg1, (ULONG)r.arg0);
         break;
 
     case YGHV_PROC_OP_HIDE:
         st = yghv_proc_hide(o, r.pid, r.arg0 != 0);
+        if (NT_SUCCESS(st)) *info = YGHV_PROC_HDR_QWORDS * 8;
         break;
+
+    case YGHV_PROC_OP_NOTIFY: {
+        ULONG want = (ULONG)r.arg0;
+        st = yghv_proc_notify_drain(o, out_len, want);
+        if (NT_SUCCESS(st)) {
+            ULONG have = (ULONG)o[1];
+            *info = YGHV_PROC_HDR_QWORDS * 8 +
+                    have * YGHV_PROC_NOTIFY_QWORDS * 8;
+        }
+        break;
+    }
 
     case YGHV_PROC_OP_GUARD:
         /*
@@ -2182,13 +2621,34 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
      * Measured: op 10 and op 11 answered Win32 error 1, op 14 was never reached.
      */
     case YGHV_PROC_OP_GUARD_STATS: {
-        uint64_t gs[4];
-        yghv_obguard_stats(gs);
-        o[0] = 1;
-        o[1] = gs[0];
-        o[2] = gs[1];
-        o[3] = gs[2];
-        o[4] = gs[3];
+        /*
+         * 9.620 -- SAME OP, TWO COUNTER SETS.
+         *
+         * yghv_proc_stats already publishes eight qwords and clients read
+         * them by index, so growing it in place would silently move what an
+         * older client believes it is reading. The new counters (events,
+         * forced retries, which notify flavour is live, disguises) therefore
+         * live behind arg0 == 1 on the same op: an old client sends arg0 = 0
+         * and gets exactly what it always got.
+         */
+        if (r.arg0 == 1) {
+            uint64_t ps[8];
+            yghv_proc_stats2(ps);
+            o[0] = 1;
+            o[1] = ps[0];
+            o[2] = ps[1];
+            o[3] = ps[2];
+            o[4] = ps[3];
+            o[5] = ps[4];
+        } else {
+            uint64_t gs[4];
+            yghv_obguard_stats(gs);
+            o[0] = 1;
+            o[1] = gs[0];
+            o[2] = gs[1];
+            o[3] = gs[2];
+            o[4] = gs[3];
+        }
         st = STATUS_SUCCESS;
         *info = 8 * 8;
         break;

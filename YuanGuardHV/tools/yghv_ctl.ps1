@@ -5159,10 +5159,15 @@ try {
             #   proc prot <pid> <hex>           rewrite the protection byte
             #   proc suspend <pid>              freeze every thread
             #   proc resume <pid>               thaw
-            #   proc term <pid> [clearp] [code] terminate; clearp drops protection first
-            #   proc token <src_pid> <dst_pid>  read/copy the primary token
+            #   proc term <pid> [clearp|force] [code]
+            #                                   terminate; clearp drops protection
+            #                                   first, force clears AND retries once
+            #   proc token <src_pid> [dst_pid]  read the primary token (hand-off
+            #                                   refused since 9.618: it bugcheck 0x18)
             #   proc hide <pid> | proc unhide <pid>
-#   proc disguise <pid> <name>  rename the process image (15 bytes max)
+            #                                   refused since 9.608, now with a reason
+            #   proc notify [max]               recent process create/exit events
+            #   proc disguise <pid> <name>      rename the process image (15 bytes max)
 
             # 9.608: 64-bit fields must be split with MODULO, not -band.
             #
@@ -5261,24 +5266,84 @@ try {
                 $tp = [uint32]::Parse($Arg2)
                 $fl = [uint32]0
                 $ex = [uint32]0
-                if ($null -ne $Arg3) {
-                    if ("$Arg3".ToLower() -eq 'clearp') { $fl = [uint32]1 }
-                    else { $ex = [uint32]::Parse($Arg3) }
+                # 9.620 -- the flags were a single bit and the third word was
+                # read as an exit code or ignored. Both switches are now
+                # accepted in any order, and "force" implies the clear.
+                $sawForce = $false
+                foreach ($a in @($Arg3, $Arg4)) {
+                    if ($null -eq $a) { continue }
+                    switch ("$a".ToLower()) {
+                        'clearp' { $fl = $fl -bor 1 }
+                        'force'  { $fl = $fl -bor 2; $sawForce = $true }
+                        default  { $ex = [uint32]::Parse($a) }
+                    }
                 }
-                if ($null -ne $Arg4) { $ex = [uint32]::Parse($Arg4) }
+                if ($sawForce) { $fl = $fl -bor 1 }
                 $req = New-ProcReq 4 $tp 0 $ex $fl
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc term: pid={0} status=0x{1:X8} cleared={2} old_prot=0x{3:X2} {4}" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }))
+                # 9.620 -- q2 is a bit field now, not a boolean: bit0 cleared,
+                # bit1 a forced retry happened, bit2 the retry won.
+                $tmFlags = [BitConverter]::ToUInt64($out, 16)
+                $tmNote = @()
+                if ($tmFlags -band 1) { $tmNote += 'prot cleared' }
+                if ($tmFlags -band 2) { $tmNote += $(if ($tmFlags -band 4) { 'forced retry won' } else { 'forced retry failed' }) }
+                if ($tmNote.Count -eq 0) { $tmNote += 'no retry' }
+                Write-Host ("proc term: pid={0} status=0x{1:X8} cleared={2} old_prot=0x{3:X2} {4} [{5}]" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }), ($tmNote -join ', '))
                 return
             }
 
             if ($v -eq 'token') {
-                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'proc token: usage: proc token <src_pid> <dst_pid>' }
+                if ($null -eq $Arg2) { throw 'proc token: usage: proc token <src_pid> [dst_pid]' }
                 $src = [uint32]::Parse($Arg2)
-                $dst = [uint32]::Parse($Arg3)
-                $req = New-ProcReq 8 $src $dst 1 0
+                $dst = [uint32]0
+                if ($null -ne $Arg3) {
+                    $dst = [uint32]::Parse($Arg3)
+                    Write-Host 'note: the token hand-off is refused on purpose since 9.618 (see docs); reading only'
+                }
+                # 9.617 -- the two arguments were swapped.
+                #
+                # The driver reads op 8 as: r.pid = SOURCE, r.arg1 = DESTINATION,
+                # r.arg0 = do_steal. This line sent New-ProcReq 8 $src $dst 1 0,
+                # i.e. arg0 = $dst and arg1 = 1 -- so every call asked to look up
+                # pid 1 as the destination and used the real destination as the
+                # steal flag. Measured through a raw IOCTL: correct order copies
+                # (q3=1), the old order answered 0xC000000B STATUS_INVALID_ADDRESS.
+                #
+                # 9.618 -- THE HAND-OFF IS REFUSED BY DESIGN, SO SAY SO.
+                #
+                # Two host bugchecks 0x18 came out of this op: the dump shows
+                # PspReaper -> SeDeassignPrimaryToken -> ObFastReplaceObject on a
+                # Token object whose PointerCount was -9. EPROCESS.Token is an
+                # EX_FAST_REF, and its nibble is a borrower count that the object
+                # manager never accounted for -- adding to it by hand creates
+                # references that are later released without ever being taken.
+                # yghv_proc_token now reads and refuses; q3 explains which refusal.
+                #
+                # Reading is still worth having, so ask for the read only, and
+                # tell the operator what a second pid means now.
+                $steal = 0
+                if ($dst -ne 0 -and $dst -ne $src) { $steal = 1 }
+                $req = New-ProcReq 8 $src $steal $dst 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc token: src={0} dst={1} raw=0x{2:X} copied={3}" -f  $src, $dst, [BitConverter]::ToUInt64($out, 8),  $(if ([BitConverter]::ToUInt64($out, 16) -ne 0) { 'yes' } else { 'no' }))
+                # 9.617 -- "copied" was read from the wrong qword. o[3] is the
+                # result code, and this line tested o[2] (the masked pointer), so
+                # it printed copied=yes whenever the SOURCE read succeeded.
+                $tokOk = [BitConverter]::ToUInt64($out, 0)
+                $tokRaw = [BitConverter]::ToUInt64($out, 8)
+                $tokCode = [BitConverter]::ToUInt64($out, 24)
+                if ($tokOk -ne 0) {
+                    Write-Host ("proc token: src={0} ok=1 raw=0x{1:X} masked=0x{2:X} (read only)" -f `
+                        $src, $tokRaw, [BitConverter]::ToUInt64($out, 16))
+                    return
+                }
+                $why = switch ($tokCode) {
+                    1 { 'refused: destination slot has live fast-ref borrowers; writing it over-decrements the token and bugchecks 0x18 later' }
+                    2 { 'refused: destination pid cannot be resolved' }
+                    3 { 'refused: destination token slot is not canonical' }
+                    default { ('refused, code ' + $tokCode) }
+                }
+                Write-Host ("proc token: src={0} dst={1} ok=0 status=0x{2:X8} {3}" -f `
+                    $src, $dst, $tokRaw, $why)
                 return
             }
 
@@ -5289,7 +5354,18 @@ try {
                 if ($v -eq 'unhide') { $want = [uint64]0 }
                 $req = New-ProcReq 9 $hp $want 0 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc {0}: pid={1} state={2}" -f $v, $hp, $(if ([BitConverter]::ToUInt64($out, 8) -ne 0) { 'hidden' } else { 'visible' }))
+                # 9.620 -- the refusal used to be one word with no reason. q2 is
+                # the reason, q3 says whether the prerequisite hook is live.
+                $hdOk = [BitConverter]::ToUInt64($out, 0)
+                if ($hdOk -ne 0) {
+                    Write-Host ("proc {0}: pid={1} state={2}" -f $v, $hp, $(if ([BitConverter]::ToUInt64($out, 8) -ne 0) { 'hidden' } else { 'visible' }))
+                    return
+                }
+                $hdWhy = switch ([BitConverter]::ToUInt64($out, 16)) {
+                    1 { 'refused: the kernel offers no process-exit hook that runs before teardown, so an unlinked object cannot be restored in time (reason codes live in yghv_proc.c)' }
+                    default { ('refused, reason ' + [BitConverter]::ToUInt64($out, 16)) }
+                }
+                Write-Host ("proc {0}: pid={1} state=visible status=0x{2:X8} {3}" -f $v, $hp, [BitConverter]::ToUInt64($out, 8), $hdWhy)
                 return
             }
 
@@ -5304,7 +5380,56 @@ try {
             if ($v -eq 'guard-stats') {
                 $req = New-ProcReq 11 0 0 0 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc guard-stats: strips={0} active={1} target=0x{2:X} resolved={3}" -f [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32))
+                # 9.617 -- last_status (o[5]) was dropped, and it is the one field
+                # that explains a failure: active=0 alone reads as "the feature is off"
+                # when the truth is usually "the object manager refused to register"
+                # (0xC0000022). Printed in hex so 0 and 0xC0000022 look different.
+                Write-Host ("proc guard-stats: strips={0} active={1} target=0x{2:X} resolved={3} last_status=0x{4:X8}" -f `
+                    [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), `
+                    [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32), `
+                    [BitConverter]::ToUInt64($out, 40))
+                return
+            }
+            if ($v -eq 'notify') {
+                # 9.620 -- op 15. The driver keeps a ring of the last 32
+                # create/exit events; the kernel offers no 'last N' query, so
+                # the ring is ours and its capacity is the answer's limit.
+                $want = [uint64]0
+                if ($null -ne $Arg2) { $want = [uint64]::Parse($Arg2) }
+                $req = New-ProcReq 15 0 $want 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                $nvOk = [BitConverter]::ToUInt64($out, 0)
+                $nvN = [BitConverter]::ToUInt64($out, 8)
+                $nvEx = [BitConverter]::ToUInt64($out, 16)
+                # 9.620 -- q3 is what the countdown had left. Zero means the ring
+                # was returned whole; anything else means we are behind by that
+                # many, and the honest thing is to say so rather than let a
+                # caller believe one drain saw every start.
+                $nvLeft = [BitConverter]::ToUInt64($out, 24)
+                # q2 says WHICH registration flavour is live: the Ex variant can
+                # veto a create, the basic one can only observe. A ring with 0
+                # events and the basic flavour is normal on this machine.
+                $nvMode = $(if ($nvEx -eq 1) { 'ex (can veto creates)' } else { 'basic (observe only)' })
+                if ($nvOk -eq 0) { Write-Host 'proc notify: the driver reports no ring'; return }
+                if ($nvN -eq 0) {
+                    Write-Host ('proc notify: 0 events, registration={0}' -f $nvMode)
+                    return
+                }
+                Write-Host ('proc notify: {0} event(s), newest first, registration={1}' -f $nvN, $nvMode)
+                for ($i = 0; $i -lt $nvN; $i++) {
+                    $off = 32 + $i * 32
+                    $seq = [BitConverter]::ToUInt64($out, $off)
+                    $pp = [BitConverter]::ToUInt64($out, $off + 8)
+                    $kind = [BitConverter]::ToUInt64($out, $off + 16)
+                    # 9.608: MODULO, not -band -- -band sign-extends to 64 bits.
+                    $np = [uint32]($pp % 4294967296)
+                    $npp = [uint32](($pp - $np) / 4294967296)
+                    $kn = $(if ($kind -ne 0) { 'create' } else { 'exit' })
+                    Write-Host ('  #{0} {1} pid={2} ppid={3}' -f $seq, $kn, $np, $npp)
+                }
+                if ($nvLeft -ne 0) {
+                    Write-Host ('proc notify: {0} older event(s) were not returned - ask again' -f $nvLeft)
+                }
                 return
             }
             if ($v -eq 'disguise') {
@@ -5703,12 +5828,23 @@ try {
             # owns the window -- a worker thread has no Win32Thread and the
             # driver reports code 3 instead of guessing.
             function New-WinReq([uint32]$op, [uint64]$hwnd, [uint32]$affinity, [uint32]$flags) {
-                # 24 bytes: op | affinity | hwnd (8) | flags | pad
-                $req = New-Object byte[] 24
+                # 9.617 -- 40 bytes, not 24. The driver's win handler rejects
+                # anything shorter with STATUS_BUFFER_TOO_SMALL, which surfaces
+                # in user mode as Win32 error 0x7A (ERROR_INSUFFICIENT_BUFFER),
+                # and every window command was dead: even the stats read with
+                # no arguments takes this same path.
+                #
+                # The struct is yghv_ioctl_win_req_t (control_ioctl.h:1005):
+                #   op(4) affinity(4) hwnd(8) flags(4) _pad(4) arg0(8) arg1(8)
+                # The old builder stopped after flags, so the two ULONG_PTR
+                # arguments had nowhere to go -- op POST could never have worked.
+                $req = New-Object byte[] 40
                 [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
                 [BitConverter]::GetBytes([uint32]$affinity).CopyTo($req, 4)
                 [BitConverter]::GetBytes([uint64]$hwnd).CopyTo($req, 8)
                 [BitConverter]::GetBytes([uint32]$flags).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]0).CopyTo($req, 24)
+                [BitConverter]::GetBytes([uint64]0).CopyTo($req, 32)
                 return ,$req
             }
             function Get-WinErr([uint64]$c) {

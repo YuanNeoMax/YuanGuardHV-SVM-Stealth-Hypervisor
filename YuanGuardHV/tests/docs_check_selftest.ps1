@@ -148,19 +148,30 @@ try {
     # silently stop mutating anything the moment a new record was added -- exactly
     # the "test that can no longer fail" shape this file exists to prevent.
     $t = ReadText $handoffPath
-    $m = [regex]::Match($t, '\|\s*(9\.[56][0-9]{2}[^|]*)\|\s*([0-9]+)\s*\|')
-    if (-not $m.Success) { throw 'selftest: cannot locate any 9.5xx index row to mutate' }
+    # 9.622: the pattern was pinned to 9.5xx/9.6xx while the log sat in the archive.
+    # When the active log moved to docs\ root and restarted at 9.620, a pinned digit
+    # would have silently stopped mutating the day the log crossed 9.7xx -- the same
+    # "test that can no longer fail" shape the comment above describes, one level up.
+    $m = [regex]::Match($t, '\|\s*(9\.[0-9]{3}[^|]*)\|\s*([0-9]+)\s*\|')
+    if (-not $m.Success) { throw 'selftest: cannot locate any 9.xxx index row to mutate' }
     $t2 = $t.Substring(0, $m.Index) + ($m.Value -replace '\|\s*[0-9]+\s*\|', '| 999 |') + $t.Substring($m.Index + $m.Length)
     WriteText $handoffPath $t2
     Assert-Caught 'index row number' 'claims' (Invoke-Check)
     Reset-Copy
 
     # 2. emptied record
+    #
+    # 9.622: this used to hard-code 9.554/9.555, which exist only in the ARCHIVE log.
+    # Once the active log moved to docs\ root and restarted at 9.620, the mutation
+    # threw "cannot locate record 9.554" -- and a self-test that throws before it
+    # mutates anything reports exactly the same thing as a checker that is asleep.
+    # So the two records are now DERIVED: the first record heading, and the one after
+    # it, whatever their numbers are.
     $t = ReadText $handoffPath
-    $start = $t.IndexOf("#### 9.554")
-    if ($start -lt 0) { throw 'selftest: cannot locate record 9.554 to empty' }
-    $next = $t.IndexOf("#### 9.555", $start)
-    if ($next -lt 0) { throw 'selftest: cannot locate the next record after 9.554' }
+    $recHeads = [regex]::Matches($t, '(?m)^####\s+(9\.[0-9]{3})')
+    if ($recHeads.Count -lt 2) { throw 'selftest: need at least two record headings to empty the first one' }
+    $start = $recHeads[0].Index
+    $next = $recHeads[1].Index
     $heading = $t.Substring($start, $t.IndexOf("`n", $start) - $start)
     $t2 = $t.Substring(0, $start) + $heading + "`n`n---`n`n" + $t.Substring($next)
     WriteText $handoffPath $t2
@@ -271,7 +282,12 @@ try {
     # measured: it started at '## wen dang dao hang', 100 KB before the end, and the
     # mutation landed in a navigation table instead of the status block. The
     # negative lookahead is what makes it the last section rather than the first.
-    $block = [regex]::Match($t, '(?s)\n## [^\n]*\n(?:(?!\n## )[^\n]*\n)*\z')
+    # 9.624: the tail used to require every line -- including the last -- to end with
+    # a newline. A handoff whose final byte is not \n therefore made this throw, and the
+    # throw reads as "the mutation could not be planted", which is indistinguishable from
+    # a checker that is asleep. A file with no trailing newline is still a valid file;
+    # the reader below does not care, so neither should the locator.
+    $block = [regex]::Match($t, '(?s)\n## [^\n]*(?:\n(?!## )[^\n]*)*\z')
     if (-not $block.Success) { throw 'selftest: cannot locate the final section of the handoff' }
     $blockText = $block.Value
     # The MAXIMUM in the block, not its first number: the block opens with prose

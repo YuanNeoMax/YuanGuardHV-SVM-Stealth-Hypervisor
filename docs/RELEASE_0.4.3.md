@@ -20,7 +20,7 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 
 ## 二、能力面（v0.4.3 全部实现）
 
-### 进程控制（IOCTL 0x838，15 op）
+### 进程控制（IOCTL 0x838，16 op）
 
 | op | 功能 | 状态 |
 |---|---|---|
@@ -28,17 +28,18 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 | 1 | 进程查询 | ✅ |
 | 2 | PP/PPL 保护级别修改 | ✅ |
 | 3 | 暂停/恢复进程 | ✅ |
-| 4 | 强制结束进程 | ✅ |
+| 4 | 强制结束进程 | ✅ `flags.bit0` 先清保护字节；`bit1`（9.620）自动重试一次并把「清了 / 重试了 / 重试成功」分别报在 q2 的三个位 |
 | 5 | 偏移表诊断 | ✅ |
 | 6 | 特征码诊断 | ✅ |
 | 7 | 线程枚举 | ✅ 实测 29 线程（TLIST 修复后）|
-| 8 | 令牌偷取 | ✅ |
+| 8 | 令牌读取 | ✅ 只读；**`do_steal` 转交分支 9.618 已删除**（见附录 B / P1-10）|
 | 9 | 进程隐藏 | ⛔ 默认拒绝（`STATUS_NOT_IMPLEMENTED`，见五·五）|
 | 10 | 句柄降权 | ✅ |
 | 11 | 句柄降权诊断 | ✅ |
 | 12 | 伪装进程映像名 | ✅ |
 | 13 | 令牌提权 | ✅ |
 | 14 | 线程隐藏 | ✅ 真摘链（9.610 上机，见附录 B）|
+| 15 | 进程事件环 | ✅ 最后 32 条 create/exit（9.620 新增；注册形态见五·五）|
 
 ### 注入原语（IOCTL 0x839，6 op）
 
@@ -91,7 +92,7 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 - **驱动级读写**：按 PID 读写字节/整数/浮点/双浮点/字节集/文本
 - **强制结束进程**：含受保护进程（先清 Protection 字节）
 - **挂起进程**：PsSuspendProcess/PsResumeProcess
-- **抢权**：令牌偷取 + 令牌提权
+- **抢权**：令牌读取（转交分支已删，见 P1-10）+ 令牌提权
 - **CR3 解密/页表分析**：yghv_pt.c
 - **进程保护**：ObRegisterCallbacks 句柄降权
 - **进程管控**：伪装/隐藏/提权/句柄降权/线程隐藏
@@ -117,7 +118,7 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 | 偏移表 | yghv_offsets.c | 自动派生 EPROCESS/ETHREAD 偏移 |
 | 字符串 | yghv_str.h + yghv_strtab.h | 编译期加密 |
 | 特征码 | yghv_sig.c | 未导出函数定位 + 导出解析 |
-| 进程控制 | yghv_proc.c | 15 op 分发 |
+| 进程控制 | yghv_proc.c | 16 op 分发 |
 | 注入 | yghv_inject.c | 6 op 分发 |
 | 页表 | yghv_pt.c | CR3/树/范围/页清单 |
 | 窗口 | yghv_win.c | DisplayAffinity + 消息注入 |
@@ -265,13 +266,14 @@ YuanGuardHV/tools/yghv_client/run.bat mem-read <pid> <va>
 | | 5 偏移诊断 | ✅ `derived_mask=0x2FBF`（14/14 派生）|
 | | 6 特征码诊断 | ✅ |
 | | 7 线程枚举 | ✅ **29 个线程**（`TLIST` 修复后，见下）|
-| | 8 令牌偷取 | ✅ 返回两个内核指针 |
+| | 8 令牌读取 | ✅ 返回两个内核指针；`do_steal` 现在返回 `E_TOKEN_UNSAFE(5)` 并带理由码 |
 | | 9 进程隐藏 | ⛔ **默认拒绝**（见上节）|
 | | 10 句柄降权 | XX 派发正确，但注册被系统拒绝 0xC0000022（见下）|
 | | 11 句柄降权诊断 | ✅ |
 | | 12 伪装映像名 | ✅ |
 | | 13 令牌提权 | ✅ 返回启用特权数 `0x39E846` |
 | | 14 线程隐藏 | ✅ **真摘链**（9.610；成功 q0=1，失败带原因码 1..7）|
+| | 15 进程事件环 | ✅ 32 槽环形缓冲；`q2` 说明是 `Ex`（可否决创建）还是 `basic`（仅观察）注册成活 |
 | **inject 0x839** | 0 分配 / 1 写 / 2 释放 / 5 统计 | ✅ 全链路：va=0x1BCC31E0000 → write → free |
 | **pt 0x83A** | 0 CR3 / 2 范围映射 / 3 页清单 / 4 统计 | ✅ 统计返回 6 次查询 |
 | **win 0x83B** | 0–3 全部 | ✅ 派发正确；`win32kfull` 无交互会话时按设计拒绝 |
@@ -599,10 +601,11 @@ Windows 对签名链不通过的驱动拒绝对象管理器注册路径。
 | 项目 | 状态 | 说明 |
 |---|---|---|
 | P1-1 mem-bp dr | **判死** | `dr7 cores=0 unresolved=12` 而 `walk sawProcessors=12 indexFailures=0`：回调跑了 12 次，每次都在"CPUID 握手无应答"退出。根因是 `SvDrApplyOnCore` 走 `CPUID_FAKE_VPD`，该叶只在 guest 上下文应答，而 `SvExecuteOnEachProcessor` 跑在 host 上下文。修法需每核 VPD 表，不是重试 |
-| P1-4 进程控制 15 op | **已上机** | 14 可用 + 1 拒绝；逐 op 结果见五·五与附录 B |
+| P1-4 进程控制 16 op | **已上机** | 15 可用 + 1 拒绝；op15 为 9.620 新增、只有静态证据；逐 op 结果见五·五与附录 B |
 | P1-5 注入原语 6 op | **部分** | alloc/write/free/stats 全链路实测；op3（create thread）/ op4（APC）未证明字节真的执行过 |
 | P1-7 窗口防截图 | **派发可用** | 0–3 派发正确；`win32kfull` 在无交互会话时按设计拒绝，需交互会话复验三项 |
 | P1-8 伪装/线程隐藏/令牌提权 | **已上机** | 12 伪装、13 提权 ✅，14 线程隐藏 9.610 起真摘链；伪装的实际效果未单独对照 |
+| **P1-10 令牌转交** | **判死（9.618 删除写路径）** | 两次 `0x18` 的栈里没有驱动一帧：崩在 `PspReaper → SeDeassignPrimaryToken → ObFastReplaceObject`，Token 的 `PointerCount` 是 **-9**。`EPROCESS.Token` 的 `EX_FAST_REF` nibble **不是引用计数**，`ObFastReferenceObject` 只加 nibble，对象自身计数不动；手工加 nibble 等于凭空造借用者，nibble 回落时被逐个归还。本机 nibble 实测 `0xC`/`0xF`，从不为 0。**保留读，删掉写** |
 | TOKEN 偏移 | 实测 | 0x4B8，与公开布局精确一致 |
 | **线程隐藏的语义边界** | **设计如此** | 隐藏的线程对枚举不可见，代价是**它所属进程不能被正常拆除**：`PspExitThread` 要遍历线程链表 join 兄弟线程，没有"我不在自己的链表里"这一分支。hide → unhide → kill 正常；hide → kill 会留下退出不掉的进程对象 |
 | 线程隐藏的覆盖面 | 部分 | 只摘进程线程链表（`EPROCESS.ThreadListHead`），不摘 session/全局链表 |
@@ -640,7 +643,9 @@ Windows 对签名链不通过的驱动拒绝对象管理器注册路径。
 | **本文档** | 0.4.3 交接文档（主文档） |
 | ISSUES.md | 问题清单 |
 | QUICKSTART.md | 快速开始 |
-| archive/ | 历史文档归档 |
+| YUANMOD_HANDOFF_CURRENT.md | 逐条工程记录（9.617 起）|
+| REFERENCE_CRACKERDRV.md | 外部样本解剖（与我们不重叠的能力面） |
+| archive/ | 历史文档归档（逐条记录 9.1–9.616 只读）|
 
 ---
 

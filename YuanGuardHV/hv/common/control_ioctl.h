@@ -846,13 +846,19 @@ typedef struct {
  *   1 QUERY      pid = target       --                    -> one entry + name
  *   2 PROT       pid = target       arg0 = new level byte -> old byte, new byte
  *   3 SUSPEND    pid = target       arg0 = 1 suspend / 0 resume
- *   4 TERM       pid = target       arg0 = exit status, flags bit0 = clear
+ *   4 TERM       pid = target       arg1 = exit status    flags bit0 = clear
  *                                                        protection first
+ *                                                        bit1 = force (retry)
  *   5 OFFSETS    --                 --                    -> 4 qwords
  *   6 SIG        --                 --                    -> 7 qwords
  *   7 THREADS    pid = target       arg0 = max entries    -> thread list
- *   8 TOKEN      pid = source       --                    -> stolen token addr
- *   9 HIDE       pid = target       arg0 = 1 hide / 0 unhide
+ *   8 TOKEN      pid = source       arg1 = destination    -> token address
+ *   9 HIDE       pid = target       arg0 = 1 hide / 0 unhide  (REFUSED, see .c)
+ *  15 NOTIFY     pid ignored        arg0 = max entries    -> create/exit ring
+ *
+ * The TERM row above used to say "arg0 = exit status". The implementation has
+ * always taken the exit status from arg1 and never read arg0; the comment was
+ * wrong and is corrected here rather than in the code (9.620).
  *
  * ENTRY LAYOUT (4 qwords each, at out[YGHV_PROC_HDR_QWORDS])
  *   [0] pid | (ppid << 32)
@@ -889,9 +895,30 @@ typedef struct {
 #define YGHV_PROC_OP_DISGUISE  12
 #define YGHV_PROC_OP_ESCALATE  13
 #define YGHV_PROC_OP_HIDE_THREAD 14
+#define YGHV_PROC_OP_NOTIFY      15
 
 /* flags for op 4 */
 #define YGHV_PROC_TERM_CLEAR_PROT 0x1u
+/*
+ * 9.620: give the terminate one second chance.
+ *
+ * MEASURED: clearing EPROCESS.Protection is what makes a protected process
+ * openable at all, and a caller that forgot "clearp" got 0xC0000022 with no
+ * hint that the flag existed. With FORCE the handler clears the byte on its own
+ * after the first attempt fails and retries exactly once, then reports both
+ * outcomes instead of one.
+ */
+#define YGHV_PROC_TERM_FORCE      0x2u
+
+/*
+ * 9.620: process create/exit ring for op 15.
+ *
+ * The kernel hands these events to a notify routine and never lets a driver ask
+ * for "the last N"; without a ring the only way to see a start is to poll the
+ * process list faster than processes start. 32 records of 4 qwords is 1 KiB of
+ * out buffer -- well inside the 4096 the client already asks for.
+ */
+#define YGHV_PROC_NOTIFY_QWORDS 4
 /* flags field for any op */
 #define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */
 
