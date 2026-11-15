@@ -28,7 +28,7 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 | 1 | 进程查询 | ✅ |
 | 2 | PP/PPL 保护级别修改 | ✅ **实测是真闸门**：在 services.exe（真实 PPL，`Level=0x61`）上清成 `0x00` 后，用户态 `OpenProcess(PROCESS_TERMINATE)` 从 `DENIED 0x5` 变成 `GRANTED`；写回 `0x61` 立刻复原。反过来给普通进程写 `0x62` 读回变化但访问检查不变 —— **这个字节不是权限，签发者身份才是**（见 9.626）|
 | 3 | 暂停/恢复进程 | ✅ |
-| 4 | 强制结束进程 | ✅ `flags.bit0` 先清保护字节；`bit1`（9.620）自动重试一次并把「清了 / 重试了 / 重试成功」分别报在 q2 的三个位 |
+| 4 | 强制结束进程 | ✅ `flags.bit0` 先清保护字节；`bit1`（9.620）自动重试一次并把「清了 / 重试了 / 重试成功」分别报在 q2 的三个位；9.631 加 `first-fail` 测试钩子（`bit3`）证明重试能赢，并让重试自己重清一次保护字节 |
 | 5 | 偏移表诊断 | ✅ 两段：推导出的**数值**（9.608e 起是 `o[8]`–`o[13]`，9.630 起客户端才真的打印）+ 联合搜索探针诊断（`best_good / best_closed / reason / best_off`）。实测本机 `thread_list_head=0x5E0` `unique_process_id=0x440` `thread_process=0x220` `token=0x4B8` 与公开调试器精确一致，`active_process_links=0x350`、`thread_list_entry=0x4E8` 为已知差异 |
 | 6 | 特征码诊断 | ✅ |
 | 7 | 线程枚举 | ✅ 实测 29 线程（TLIST 修复后）|

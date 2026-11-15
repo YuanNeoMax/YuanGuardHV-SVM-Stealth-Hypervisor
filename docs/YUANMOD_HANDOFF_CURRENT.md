@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.630 重新测量，14 条）
+## 记录索引（9.631 重新测量，15 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -86,6 +86,7 @@
 | 9.628 上一次的修法本身也是错的：模 2^32 看着精确，除法把它推给了 double | 63 |
 | 9.629 一个「全局」标志位不能坐在任何 op 的私有位上：ALLOW_SYSTEM 与 CLEAR_PROT 撞了同一位 | 75 |
 | 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打 | 48 |
+| 9.631 FORCE 重试缺一个「第一次真失败」的可控目标 —— 给它一个钩子，并让重试真的能翻盘 | 27 |
 
 ---
 
@@ -96,7 +97,7 @@
 
 | # | 现象 | 位置 | 真因 |
 |---|---|---|---|
-| 1 | `proc guard-stats` 恒报 Win32 0x5 | `hv/yghv_proc.c:1984` | 前置守卫只看 `r.pid`。GUARD_STATS 根本不读这个字段，客户端送 0，守卫把 0 读成"要动系统进程" |
+| 1 | `proc guard-stats` 恒报 Win32 0x5 | `hv/yghv_proc.c:2452` | 前置守卫只看 `r.pid`。GUARD_STATS 根本不读这个字段，客户端送 0，守卫把 0 读成"要动系统进程" |
 | 2 | `proc token` 打印 `copied=yes` 但没拷贝 | `tools/yghv_ctl.ps1` | 驱动布局 o[0]=ok o[1]=raw o[2]=masked o[3]=copied，客户端用 `ToUInt64($out,16)` 判 copied，读的是 o[2]（指针） |
 | 3 | `proc token <src> <dst>` 恒 0xC000000B | `tools/yghv_ctl.ps1` | `New-ProcReq 8 $src $dst 1 0` → arg0=$dst、arg1=1；驱动要 arg0=do_steal、arg1=destination |
 | 4 | **所有 `win` 命令（含无参 stats）全死** | `tools/yghv_ctl.ps1` | `New-WinReq` 只造 24 字节，`yghv_ioctl_win_req_t` 是 40 字节（op4 affinity4 hwnd8 flags4 pad4 arg0 8 arg1 8）。驱动 `in_len < sizeof` 直接 STATUS_BUFFER_TOO_SMALL |
@@ -467,7 +468,7 @@ out[3] = seq;    /* what is left of the countdown, not what was dropped */
 
 **第一个发现：守卫又把一个不读 pid 的 op 拦了。** 客户端 `proc notify` 首跑报
 `DeviceIoControl 0x594720E0 failed, Win32 error 0x00000005`。原因是客户端送 `pid=0`，
-而 `yghv_proc.c:2385` 那段前置守卫是"pid 4 或 pid 0 一律拒，除非带 ALLOW_SYSTEM"，
+而 `yghv_proc.c:2452` 那段前置守卫是"pid 4 或 pid 0 一律拒，除非带 ALLOW_SYSTEM"，
 **op15 从头到尾没读过 `r.pid`**。这是同一行里被修过的第三个 op（前两个是 GUARD_STATS 和
 TOKEN）。**模式已经很清楚：守卫拿 pid 判断"这是不是系统进程"，而越来越多的 op 根本不把
 pid 当主体** —— 每加一个这样的 op，就多一次"功能写好了但根本叫不到"。
@@ -623,7 +624,7 @@ pt: pid=11388 raw=0x00000003143D4000 dtb=0x0003143D4000 pcid=0 noflush=0
 **同一编号里第三件事：`ALLOW_SYSTEM` 这个开关，客户端从来没有语法能打开它。**
 `YuanGuardHV/hv/common/control_ioctl.h:923` 定义了
 `#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */`，
-驱动里三处守卫（`yghv_proc.c:1006` 的 term、`:2418` 的前置表、`:2576` 的 token）
+驱动里三处守卫（`yghv_proc.c:1006` 的 term、`:2457` 的前置表、`:2610` 的 token）
 都认它，**但从来到这里的所有客户端命令都没有一个参数能把它置位** ——
 于是 `proc threads 4` 永远回 Win32 `0x5`，
 看起来像"op7 坏了"，实际是"这条命令没有说清它问的是哪个 pid"。
@@ -793,7 +794,7 @@ proc offsets: derived=0x3FBF validated=0x28 failures=0 build=19045
 proc offsets: thread_list_head=0x89 token=0x0 thread_list_entry=0xA0350
 ```
 
-**第二行三个数一个都不是它说的那个东西。** 驱动 `yghv_proc.c:2480` 起的
+**第二行三个数一个都不是它说的那个东西。** 驱动 `yghv_proc.c:2515` 起的
 `YGHV_PROC_OP_OFFSETS` 分支里，`o[5]`/`o[6]`/`o[7]` 是
 **联合搜索探针的诊断量**：
 
@@ -832,6 +833,33 @@ proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
 不设时仍 `Win32 0x5` —— 默认拒绝在 `escalate` 这条路上也成立。
 
 
+#### 9.631 FORCE 重试缺一个「第一次真失败」的可控目标 —— 给它一个钩子，并让重试真的能翻盘
+
+**做什么**：9.620 加的 `proc term force` 是「第一次失败就清保护字节再试一次」。但它一直没法被证明 —— 普通进程第一次就成功，写假保护字节也触发不了（保护字节不是闸门、签发者才是，见 9.629）。于是「重试赢了」这条路径没有可达输入，永远是死代码。
+
+**两处修复**：
+
+1. **给重试一个可控的「第一次真失败」目标**。新增 `YGHV_PROC_TERM_FORCE_FIRST_FAIL`（0x200，测试钩子）：故意让第一次尝试失败且不碰任何东西，然后走真正的重试。任何安全进程因此都能成为「证明重试能赢」的目标。钩子对 pid 0/4 一律拒绝（重试是真终止，那是这台机器唯一丢不起的进程），不带 FORCE 时忽略（没有重试可喂）。q2 位域的 bit3 报告「失败是模拟的」，绝不冒充真实竞态。
+
+2. **让重试真的能翻盘**。9.620 的重试只重新打开、不清保护字节 —— 而重试存在的全部理由恰恰是「别的线程在第一次清除后又把字节武装回来」。那种竞态下重试撞的是同一堵墙。现在重试先重清一次（和预清同一个写入），`old_byte` 保留原值，失败回写路径不受影响。
+
+**上机实测**（镜像 4FFAB43A，设备 YuanGuardHV_b58e2c20，4 例全通过）：
+
+| # | 目标 | 命令 | 结果 |
+|---|---|---|---|
+| 1 | 安全进程 | `proc term <pid> first-fail` | `flags=0xE`（retried+won+sim）`TERMINATED [forced retry won, attempt 1 simulated to fail]`，`alive after term = False` |
+| 2 | 安全进程 | `proc term <pid> force` | `flags=0x0` `TERMINATED [no retry]`（第一次就赢，不动重试） |
+| 3 | 不存在 pid | `proc term 999999 force` | `flags=0x2`（只 retried）`status=0xC000000B FAILED [forced retry failed]` |
+| 4 | pid 4 | `proc term 4 first-fail` | `Win32 0x5` 拒绝（前置守卫拦住，不碰 System） |
+
+第 1 行是这块缺口的正面证据：**重试真的赢了并杀掉了进程**，且 `flags=0xE` 如实带上「模拟失败」位。第 2 行证明第一次就赢时不动重试。第 3 行证明重试触发但没赢时如实报 FAILED。第 4 行证明钩子在系统进程上被拦。
+
+**顺手修的标签**：客户端 `proc term` 原来把整个 q2 位域印成 `cleared=14`（14 是 2+4+8，不是「cleared」布尔），改成 `flags=0x{2:X}` 并保留括号解码。
+
+**客户端**：`proc term <pid> [clearp|force|first-fail] [code]`，`first-fail` 置 `0x203`（FIRST_FAIL+FORCE+CLEAR_PROT）。
+
+**位置**：`hv/common/control_ioctl.h`（0x200 标志）、`hv/yghv_proc.c` 的 `yghv_proc_term`（sim_fail 分支 + 重试重清 + q2 bit3）、`tools/yghv_ctl.ps1` 的 term 分支。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -840,10 +868,10 @@ proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
 ```
 驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.629 驱动 / 9.630 客户端，已签名，256,384 字节）
-部署          : C:\yghv_pa.sys == bin 逐字节相同（2026-11-15 15:33 部署并实测）
-                 旧镜像 020224DD 已备份到 .probe/yghv_pa_backup_020224DD.sys
-设备名        : \\.\YuanGuardHV_aa4e1e05（每次加载随机，从 yghv_progress.log 读）
+镜像          : 见 INDEX.md 的 bin == 行（9.631 驱动 / 9.631 客户端，已签名，256,384 字节）
+部署          : C:\yghv_pa.sys == bin 逐字节相同（2026-11-15 16:14 部署并实测）
+                 旧镜像 4BF7EA99 已备份到 .probe/yghv_pa_backup_4BF7EA99.sys
+设备名        : \\.\YuanGuardHV_b58e2c20（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-15 12:06:56 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
                  0x18 的写路径已删，之后两次加载均无异常
@@ -851,7 +879,7 @@ boot          : 2026-11-15 12:06:56 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（14 条记录）
-最新编号      : 9.630
+文档检查      : docs_check PASS（15 条记录）
+最新编号      : 9.631
 ```
 

@@ -5192,7 +5192,7 @@ try {
             #   proc prot <pid> <hex>           rewrite the protection byte
             #   proc suspend <pid>              freeze every thread
             #   proc resume <pid>               thaw
-            #   proc term <pid> [clearp|force] [code]
+            #   proc term <pid> [clearp|force|first-fail] [code]   first-fail = test hook: fail attempt 1 on purpose so the FORCE retry can be proven on any safe process (refused on pid 0/4)
             #                                   terminate; clearp drops protection
             #                                   first, force clears AND retries once
             #   proc token <src_pid> [dst_pid]  read the primary token (hand-off
@@ -5338,7 +5338,7 @@ try {
             }
 
             if ($v -eq 'term') {
-                if ($null -eq $Arg2) { throw 'proc term: usage: proc term <pid> [clearp] [exit_code]' }
+                if ($null -eq $Arg2) { throw 'proc term: usage: proc term <pid> [clearp|force|first-fail] [exit_code]' }
                 $tp = [uint32]::Parse($Arg2)
                 $fl = [uint32]0
                 $ex = [uint32]0
@@ -5349,9 +5349,10 @@ try {
                 foreach ($a in @($Arg3, $Arg4)) {
                     if ($null -eq $a) { continue }
                     switch ("$a".ToLower()) {
-                        'clearp' { $fl = $fl -bor 1 }
-                        'force'  { $fl = $fl -bor 2; $sawForce = $true }
-                        default  { $ex = [uint32]::Parse($a) }
+                        'clearp'     { $fl = $fl -bor 1 }
+                        'force'      { $fl = $fl -bor 2; $sawForce = $true }
+                        'first-fail' { $fl = $fl -bor 0x203; $sawForce = $true }
+                        default      { $ex = [uint32]::Parse($a) }
                     }
                 }
                 if ($sawForce) { $fl = $fl -bor 1 }
@@ -5363,8 +5364,9 @@ try {
                 $tmNote = @()
                 if ($tmFlags -band 1) { $tmNote += 'prot cleared' }
                 if ($tmFlags -band 2) { $tmNote += $(if ($tmFlags -band 4) { 'forced retry won' } else { 'forced retry failed' }) }
+                if ($tmFlags -band 8) { $tmNote += 'attempt 1 simulated to fail' }
                 if ($tmNote.Count -eq 0) { $tmNote += 'no retry' }
-                Write-Host ("proc term: pid={0} status=0x{1:X8} cleared={2} old_prot=0x{3:X2} {4} [{5}]" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }), ($tmNote -join ', '))
+                Write-Host ("proc term: pid={0} status=0x{1:X8} flags=0x{2:X} old_prot=0x{3:X2} {4} [{5}]" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }), ($tmNote -join ', '))
                 return
             }
 

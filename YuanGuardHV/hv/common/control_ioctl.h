@@ -909,6 +909,22 @@ typedef struct {
  * outcomes instead of one.
  */
 #define YGHV_PROC_TERM_FORCE      0x2u
+/*
+ * 9.631: a controllable "first attempt genuinely failed" target.
+ *
+ * The FORCE retry could never be proven: a normal process dies on attempt 1,
+ * and writing a fake protection byte onto one does nothing (the byte is not the
+ * gate -- the signer is, which is why 9.629's 0x62 write left OpenProcess
+ * succeeding). So "retry won" had no reachable input.
+ *
+ * This hook fails attempt 1 on purpose and touches nothing, then lets the real
+ * retry run -- so any safe process becomes the target that proves the retry can
+ * win. It is refused outright for pid 0/4 (the retry really terminates, and that
+ * is the one process this machine cannot lose), and it is ignored without FORCE
+ * because there is no retry to feed. Bit 3 of the q2 field reports that the
+ * failure was simulated, so it is never mistaken for a real race.
+ */
+#define YGHV_PROC_TERM_FORCE_FIRST_FAIL 0x200u
 
 /*
  * 9.620: process create/exit ring for op 15.

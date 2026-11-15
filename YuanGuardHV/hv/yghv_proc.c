@@ -1000,10 +1000,19 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
     UCHAR old_byte = 0;
     int cleared = 0;
     int retried = 0;
+    int sim_fail = 0;
     NTSTATUS st, tst;
 
     if (pid == 4 || pid == 0) {
         if (!(flags & YGHV_PROC_F_ALLOW_SYSTEM)) {
+            out[0] = 0;
+            out[1] = (UINT64)(ULONG)STATUS_ACCESS_DENIED;
+            return STATUS_SUCCESS;
+        }
+        /* 9.631: the first-fail hook must never fire against pid 0/4 -- its
+         * retry does a REAL terminate, and that is the one process this machine
+         * cannot lose. Refuse here, before anything else runs. */
+        if (flags & YGHV_PROC_TERM_FORCE_FIRST_FAIL) {
             out[0] = 0;
             out[1] = (UINT64)(ULONG)STATUS_ACCESS_DENIED;
             return STATUS_SUCCESS;
@@ -1027,12 +1036,21 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
     cid.UniqueThread  = NULL;
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    st = ZwOpenProcess(&h, PROCESS_TERMINATE, &oa, &cid);
-    if (NT_SUCCESS(st)) {
-        tst = ZwTerminateProcess(h, (NTSTATUS)exit_status);
-        ZwClose(h);
+    if ((flags & YGHV_PROC_TERM_FORCE_FIRST_FAIL) && (flags & YGHV_PROC_TERM_FORCE)) {
+        /* 9.631 test hook: fail attempt 1 on purpose and touch nothing, so the
+         * retry path below can be exercised on any safe process. Only meaningful
+         * with FORCE (there is no retry to feed otherwise), and refused above for
+         * pid 0/4. */
+        sim_fail = 1;
+        tst = (NTSTATUS)STATUS_ACCESS_DENIED;
     } else {
-        tst = st;
+        st = ZwOpenProcess(&h, PROCESS_TERMINATE, &oa, &cid);
+        if (NT_SUCCESS(st)) {
+            tst = ZwTerminateProcess(h, (NTSTATUS)exit_status);
+            ZwClose(h);
+        } else {
+            tst = st;
+        }
     }
 
     /*
@@ -1046,6 +1064,21 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
      */
     if (!NT_SUCCESS(tst) && (flags & YGHV_PROC_TERM_FORCE)) {
         retried = 1;
+        /* 9.631: the retry now re-clears the protection byte. The whole reason
+         * the retry exists is the race where something re-armed the byte after
+         * our first clear; without clearing again here the retry just re-opened
+         * into the same wall. Same write the pre-clear above does; old_byte keeps
+         * its ORIGINAL value so the restore-on-failure path stays honest. */
+        if (YGHV_OFF_OK(YGHV_OFF_PROTECT)) {
+            if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc))) {
+                UCHAR *slot = yghv_proc_protection(proc);
+                if (slot && *slot != 0) {
+                    if (!cleared) { old_byte = *slot; cleared = 1; }
+                    *slot = 0;
+                }
+                ObDereferenceObject(proc);
+            }
+        }
         h = NULL;
         st = ZwOpenProcess(&h, PROCESS_TERMINATE, &oa, &cid);
         if (NT_SUCCESS(st)) {
@@ -1070,10 +1103,12 @@ static NTSTATUS yghv_proc_term(UINT64 *out, ULONG pid, ULONG exit_status, ULONG 
 
     out[0] = NT_SUCCESS(tst) ? 1 : 0;
     out[1] = (UINT64)(ULONG)tst;
-    /* bit0 cleared / bit1 a forced retry was made / bit2 the retry won */
+    /* bit0 cleared / bit1 a forced retry was made / bit2 the retry won /
+     * bit3 attempt 1 was simulated to fail (9.631 test hook) */
     out[2] = (UINT64)((cleared ? 1u : 0u) |
                       (retried ? 2u : 0u) |
-                      ((retried && NT_SUCCESS(tst)) ? 4u : 0u));
+                      ((retried && NT_SUCCESS(tst)) ? 4u : 0u) |
+                      (sim_fail ? 8u : 0u));
     out[3] = old_byte;
     return STATUS_SUCCESS;
 }
