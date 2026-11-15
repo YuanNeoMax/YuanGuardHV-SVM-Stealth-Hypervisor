@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.605**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.609**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -58,7 +58,7 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
 | 驱动 | `yghvpa` · **STOPPED** · 设备 `\\.\YuanGuardHV` |
-| 最新编号 | **9.605** |
+| 最新编号 | **9.609** |
 | 工作树 | 干净 |
 | 静态检查 | **20 个源级脚本 / 46 条 PASS**（含 **21** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
 | 构建产物 | `bin/yuanguard_hv.sys` = `ABEAAD12E973A71A`（**当前 HEAD** 构建 = v0.4.16 代码）|

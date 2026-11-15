@@ -31,14 +31,14 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 | 4 | 强制结束进程 | ✅ |
 | 5 | 偏移表诊断 | ✅ |
 | 6 | 特征码诊断 | ✅ |
-| 7 | 线程枚举 | ✅ |
+| 7 | 线程枚举 | ✅ 实测 29 线程（TLIST 修复后）|
 | 8 | 令牌偷取 | ✅ |
-| 9 | 进程隐藏 | ✅ |
+| 9 | 进程隐藏 | ⛔ 默认拒绝（`STATUS_NOT_IMPLEMENTED`，见五·五）|
 | 10 | 句柄降权 | ✅ |
 | 11 | 句柄降权诊断 | ✅ |
 | 12 | 伪装进程映像名 | ✅ |
 | 13 | 令牌提权 | ✅ |
-| 14 | 线程隐藏 | ✅ |
+| 14 | 线程隐藏 | ⛔ 默认拒绝（`0xE001`，见五·五）|
 
 ### 注入原语（IOCTL 0x839，6 op）
 
@@ -226,8 +226,16 @@ YuanGuardHV/tools/yghv_client/run.bat mem-read <pid> <va>
 
 **实测中被降级为「明确拒绝」的两个 op**
 
-`op9`（进程摘链隐藏）与 `op14`（线程摘链隐藏）**默认返回 `STATUS_NOT_IMPLEMENTED`**，
-实现保留在 `YGHV_ALLOW_PROC_HIDE` / `YGHV_ALLOW_THREAD_HIDE` 之后供实验使用。
+`op9`（进程摘链隐藏）与 `op14`（线程摘链隐藏）**都是无条件拒绝，没有编译开关**：
+
+| op | 返回 | 位置 |
+|---|---|---|
+| `op9` | `out[1] = STATUS_NOT_IMPLEMENTED`（`0xC0000002`）| `hv/yghv_proc.c:1066` `yghv_proc_hide()` |
+| `op14` hide/unhide | `out[1] = 0xE001`（`YGHV_PROC_E_THREAD_HIDE_UNSAFE`，:1415 定义）| `hv/yghv_proc.c:1437` |
+
+实现是**被删除**的，不是被 `#ifdef` 关掉的 —— 一个编译开关等于把 bug 留在树里：
+换个 flag 机器就开始在每次进程退出时蓝屏。`op14` 的只读形态（查 tid）是真实可用的，
+写形态给的是调用方能 branch 的错误码，而不是几分钟后毁掉机器的"成功"。
 
 依据是 5 次蓝屏，每次都能定位到一个具体判据：
 
@@ -411,19 +419,75 @@ unhide: 同样的重检
 
 > **代价判断**：这个文件已经花了 9 次蓝屏。顺序修复很小，值得再一次；
 > 若再失败，op 保持当前的诚实拒绝形态，结论归档。
-### op14 线程隐藏：三种形态全被机器否决，改为诚实拒绝
 
-| 形态 | 结果 |
-|---|---|
-| A. 摘链在自旋锁内，`MmIsAddressValid` 也在内 | **op 不返回**（DISPATCH_LEVEL 无法处理缺页）|
-| B. 校验在锁外，摘链在锁内 | **op 不返回** |
-| C. 校验与摘链都在锁外 | **`0x34` CACHE_MANAGER**（`CcGetVirtualAddress` 断言）|
+### 线程隐藏：五种形态，五种不同的失败（本轮闭环）
 
-三种形态**各自以不同方式失败**，这就是结论：Windows 用自己的锁和不变式维护线程链表，
-第三方在没有那把锁的情况下修改它**是构造性的竞态**，损坏会在线表下一次被遍历的地方爆出来
-（形态 C 里是缓存管理器）。
+| 形态 | 做法 | 结果 |
+|---|---|---|
+| A | 摘链在自旋锁内，`MmIsAddressValid` 也在内 | **op 不返回** |
+| B | 校验在锁外，摘链在锁内 | **op 不返回** |
+| C | 校验与摘链都在锁外 | **`0x34` CACHE_MANAGER**（`CcGetVirtualAddress` 断言）|
+| D | 顺序修复 + 通知回调重链 | **被隐藏的线程杀不掉** |
+| E | 通知回调只释放引用、不写链表 | **仍然杀不掉** |
 
-所以 `op14` **保留槽位、说真话**（能力面不缩水）：
+**对照实验证明 E 是真的**（不是测试脚本的问题）：
+
+```
+同一个 wb2.exe，全程不调用 hide：
+    alive after kill (no hide): False      ← 正常终止
+
+同一个 wb2.exe，hide 之后再杀：
+    进程残留，Stop-Process 返回但无效      ← 杀不掉
+```
+
+**为什么 E 也失败**：即使回调不写链表，线程节点在它运行期间**不在链表里**。
+`PspExitThread` 要遍历进程线程链表来终止并 join 兄弟线程，而链表里缺了当前线程
+自己的节点，是那个例程没有分支处理的状态 —— 它不崩，只是**永远走不完**。
+
+> 这与早先的 `0x139` 是**同一个事实的另一面**：内核在拆除时**要求**自己的线程节点在场。
+> 拿走它，拆除要么被判定为结构损坏（`0x139`），要么根本完不成（挂起）。
+
+### 结论（两个方向都测过了）
+
+**一个活着的 ETHREAD 不能从它的进程线程链表里消失。** 不是退出时不行，是任何时候都不行。
+没有任何顺序、锁形状或回调位置能绕开这一点 —— 这个要求是内核的，不是我们的。
+
+### 出厂形态
+
+- `op14` **保留**：只读查询（实测 0ms 返回真实 tid）+ 写操作明确返回 `0xE001` 带原因
+- `op7` **保留且修好**：线程枚举与 `Get-Process` 对照，8/10 精确相等，2 个 +2（活体进程新建线程）
+- 能力面**不缩水**，只是不再声称一件它做不到的事
+### 第六形态（设计已完成，未应用）：用 `InsertHeadList` 而不是保存的邻居
+
+形态 C / D / E 的共同错误不是锁形状，而是**写入了一个"邻居被提前捕获"的节点**。
+保存的 `Flink`/`Blink` 在"摘链 → 恢复"这段窗口里，只要该进程有任何一个别的线程退出，
+就是**过期值**；恢复时写进已释放或已复用的 ETHREAD —— 形态 C 的 `0x34` 正是这份破坏
+在缓存管理器里爆出来的样子。
+
+内核自己怎么把节点放回环里（`InsertHeadList`），就怎么放：
+
+```
+node->Flink        = head->Flink
+node->Blink        = head
+head->Flink->Blink = node
+head->Flink        = node
+```
+
+它读的每一个值 —— `head`、`head->Flink` —— 都是**当前值**，没有保存的邻居参与，
+因此不可能过期。节点回到环的**头部**而不是原位；线程链表没有任何消费者依赖顺序，语义等价。
+
+`head` 是 `EPROCESS.ThreadListHead`，本机派生 `0x5E0`，与公开调试器布局**精确一致**
+（这是"探针读的是同一个 build"的交叉验证）。
+
+完整实现（`yghv_thread_reattach_locked` / notify / notify_off / cleanup 四个入口，
+槽位结构 `{tid, self, node, head, used}`）在 `.probe/core_h.txt`，**未合入源码** ——
+上一轮在应用前耗尽了上下文。它是本文件目前唯一一条"设计完成但没上机"的线程隐藏形态。
+
+> **为什么它也可能修掉"杀不掉"**：形态 E 里节点在 `PspExitThread` 走链时**根本不在链上**，
+> 而那个例程没有"我不在自己的链表里"这个分支 —— 它不崩，只是永远走不完。
+> `InsertHeadList` 在内核走链**之前**把节点放回一个必然被走到的位置，且只读当前数据。
+
+### `op14` 的出厂形态
 
 ```
 op14 <tid>         -> 该 tid 的线程状态（只读），实测 0ms
@@ -556,3 +620,183 @@ Windows 对签名链不通过的驱动拒绝对象管理器注册路径。
 | ISSUES.md | 问题清单 |
 | QUICKSTART.md | 快速开始 |
 | archive/ | 历史文档归档 |
+
+---
+
+## 附录 A、线程隐藏第六形态的完整实现（**未合入源码**）
+
+这份代码是本轮线程隐藏调查的**唯一产出**，也是本文件里唯一"设计完成、实现写好、
+没上机"的东西。上一轮在把它应用进 `yghv_proc.c` 之前耗尽了上下文，所以它现在以
+附录形式留在这里，而不是躺在 `.probe/` 这种临时目录里 —— 临时目录会被清理，
+结论不该跟着消失。
+
+### ⚠ 这份代码只完成了「放回」，没有「摘出」
+
+必须先说清楚，否则读者会以为拿到的是完整实现：下面这段只有**放回**那一半
+（`yghv_thread_reattach_locked` 与三个调用点）。`yghv_thread_detach` —— 也就是真正把
+`ThreadListEntry` 从环里摘出来的那个函数 —— 在这个文件里**不存在**。
+
+原因不是遗漏，是顺序：上一轮先想清楚"怎么安全地放回"（这是五次失败指向的核心问题），
+写完了放回的一半，然后在写摘出的一半之前耗尽上下文。
+
+**摘出那一半的形态是明确的**（9.604 的旧实现即为此形，见 `git show 39da6e2:YuanGuardHV/hv/yghv_proc.c`）：
+
+```c
+/* 摘出：只动邻居，绝不自链接自己 */
+node->Blink->Flink = node->Flink;
+node->Flink->Blink = node->Blink;
+/* 注意：这里【不能】写 node->Flink = node; node->Blink = node;
+   那正是三次 0x139 CORRUPT_LIST_ENTRY 的来源。 */
+```
+
+**合入方法**：替换 `YuanGuardHV/hv/yghv_proc.c` 中从 `#define YGHV_PROC_MAX_HIDDEN_THREADS 16`
+到 `yghv_proc_thread_cleanup` 结束的整段（当前 1255–1337 行），补上上面的摘出函数，
+然后 `op14` 的 hide 分支从"拒绝"改成真实摘链。
+
+**验收判据**（这是唯一重要的一句）：改完必须重新构建、重新部署、重跑对照实验 ——
+**判据是那个进程能不能被杀掉，不是 op 返回什么。** 形态 D/E 都是"op 返回成功、
+进程却杀不掉"，只读返回值会把这两次失败重新判成成功。
+
+```c
+/*
+ * 9.608h -- THREAD HIDING: DETACH, AND PUT IT BACK WITH InsertHeadList.
+ *
+ * FIVE SHAPES FAILED BEFORE THIS ONE, each differently, and the pattern in
+ * the failures is what finally pointed at the cause:
+ *
+ *   A/B  unlink under/around a spinlock          -> hang
+ *   C    unlink with no lock                     -> 0x34 CACHE_MANAGER
+ *   D    restore with SAVED neighbours           -> thread unkillable
+ *   E    no restore at all                       -> thread unkillable
+ *
+ * C, D and E all share one mistake: they either wrote, or failed to write, a
+ * node whose NEIGHBOURS were captured earlier. A saved Flink/Blink is stale the
+ * moment any other thread in the process exits in between -- and then the
+ * restore writes into a freed or repurposed ETHREAD. That is the damage 0x34
+ * surfaced in the cache manager.
+ *
+ * WHAT THE KERNEL ITSELF DOES, and what this now does:
+ *
+ *     InsertHeadList(head, node):
+ *         node->Flink        = head->Flink
+ *         node->Blink        = head
+ *         head->Flink->Blink = node
+ *         head->Flink        = node
+ *
+ * Every value it reads is CURRENT -- head, and head->Flink right now. No saved
+ * neighbour is involved anywhere, so nothing can be stale. The node returns at
+ * the HEAD of the ring instead of its original position, which for a thread
+ * list is semantically identical: no consumer of ThreadListHead depends on
+ * order.
+ *
+ * The head is EPROCESS.ThreadListHead, derived at 0x5E0 on this build and
+ * cross-checked against the published debugger layout for the same one.
+ *
+ * WHY THIS ALSO FIXES THE UNKILLABLE THREAD. In shape E the node was simply
+ * absent while PspExitThread walked the list, and that routine has no branch
+ * for "I am not in my own list" -- it does not crash, it just never finishes.
+ * InsertHeadList puts the node back at a position the walk will reach, before
+ * the walk happens.
+ */
+
+#define YGHV_PROC_MAX_HIDDEN_THREADS 16
+static struct {
+    ULONG       tid;
+    uint64_t    self;              /* the object reference we hold */
+    PLIST_ENTRY node;              /* &ETHREAD.ThreadListEntry */
+    PLIST_ENTRY head;              /* &EPROCESS.ThreadListHead of the owner */
+    int         used;
+} g_hidden_threads[YGHV_PROC_MAX_HIDDEN_THREADS];
+
+/*
+ * Put one node back at the head of its ring. MUST be called with the lock held
+ * and ref_out receives the reference for the caller to drop OUTSIDE the lock.
+ *
+ * Deliberately does NOT use any saved neighbour -- see the header.
+ */
+static void yghv_thread_reattach_locked(int slot, uint64_t *ref_out)
+{
+    if (ref_out) *ref_out = 0;
+    if (!g_hidden_threads[slot].used) return;
+
+    __try {
+        if (g_hidden_threads[slot].node && g_hidden_threads[slot].head &&
+            MmIsAddressValid(g_hidden_threads[slot].head)) {
+            PLIST_ENTRY head = g_hidden_threads[slot].head;
+            PLIST_ENTRY node = g_hidden_threads[slot].node;
+            /* InsertHeadList, inlined: every source is read NOW. */
+            node->Flink = head->Flink;
+            node->Blink = head;
+            head->Flink->Blink = node;
+            head->Flink = node;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+    if (ref_out) *ref_out = g_hidden_threads[slot].self;
+    g_hidden_threads[slot].used = 0;
+    g_hidden_threads[slot].node = NULL;
+    g_hidden_threads[slot].head = NULL;
+    g_hidden_threads[slot].self = 0;
+    g_hidden_threads[slot].tid  = 0;
+}
+
+/*
+ * PsSetCreateThreadNotifyRoutine, create == FALSE. Fires inside PspExitThread
+ * before the kernel unlinks the thread, which is the only point where putting
+ * the node back is both possible and useful.
+ */
+static VOID yghv_proc_thread_notify(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create)
+{
+    ULONG tid;
+    int i;
+    KIRQL old;
+    uint64_t ref = 0;
+
+    if (Create) return;
+    tid = (ULONG)(ULONG_PTR)ThreadId;
+    (void)ProcessId;
+    if (!g_hidden_threads_lock_ready) return;
+
+    KeAcquireSpinLock(&g_hidden_threads_lock, &old);
+    for (i = 0; i < YGHV_PROC_MAX_HIDDEN_THREADS; i++) {
+        if (g_hidden_threads[i].used && g_hidden_threads[i].tid == tid) {
+            yghv_thread_reattach_locked(i, &ref);
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_hidden_threads_lock, old);
+
+    if (ref) ObDereferenceObject((PETHREAD)(ULONG_PTR)ref);
+}
+
+/* Unregister before the image can disappear -- a callback outliving its driver
+ * is 0xCE, measured. */
+void yghv_proc_thread_notify_off(void)
+{
+    if (g_hidden_threads_lock_ready) {
+        (void)PsRemoveCreateThreadNotifyRoutine(yghv_proc_thread_notify);
+        g_hidden_threads_lock_ready = 0;
+    }
+}
+
+static void yghv_proc_thread_cleanup(void)
+{
+    int i;
+    KIRQL old;
+    uint64_t refs[YGHV_PROC_MAX_HIDDEN_THREADS];
+    int n = 0;
+
+    if (!g_hidden_threads_lock_ready) return;
+
+    KeAcquireSpinLock(&g_hidden_threads_lock, &old);
+    for (i = 0; i < YGHV_PROC_MAX_HIDDEN_THREADS; i++) {
+        if (!g_hidden_threads[i].used) continue;
+        yghv_thread_reattach_locked(i, &refs[n]);
+        if (refs[n]) n++;
+    }
+    RtlZeroMemory(g_hidden_threads, sizeof(g_hidden_threads));
+    KeReleaseSpinLock(&g_hidden_threads_lock, old);
+
+    for (i = 0; i < n; i++) ObDereferenceObject((PETHREAD)(ULONG_PTR)refs[i]);
+}
+```
