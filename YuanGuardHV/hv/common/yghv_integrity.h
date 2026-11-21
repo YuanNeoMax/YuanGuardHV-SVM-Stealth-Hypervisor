@@ -55,6 +55,7 @@
 #define YGHV_INTEG_ACT_SELFTEXT  3
 #define YGHV_INTEG_ACT_BASELINE  4
 #define YGHV_INTEG_ACT_CI        5   /* 9.655: signing/debug state of the box */
+#define YGHV_INTEG_ACT_SYSCALL   6   /* 9.656: the entry the CPU itself jumps to */
 
 /* Which image SELFTEXT / BASELINE / STATUS hash (9.654). */
 #define YGHV_INTEG_WHICH_SELF    0   /* our own driver image */
@@ -79,6 +80,15 @@
 #define YGHV_INTEG_F_CI_UMCI      (1ULL << 14) /* options bit 2: user-mode CI on */
 #define YGHV_INTEG_F_CI_HVCI      (1ULL << 15) /* options bit 8: HVCI (memory integrity) */
 #define YGHV_INTEG_F_CI_DEBUGGER  (1ULL << 16) /* a kernel debugger is enabled */
+/* 9.656: the syscall entry, read from the MSR the CPU actually uses. */
+#define YGHV_INTEG_F_SC_INIMAGE    (1ULL << 17) /* LSTAR points into a loaded image */
+#define YGHV_INTEG_F_SC_HOOKJMP    (1ULL << 18) /* it starts with E9 or FF25 */
+#define YGHV_INTEG_F_SC_BASE       (1ULL << 19) /* a baseline prologue was captured */
+#define YGHV_INTEG_F_SC_SAME       (1ULL << 20) /* the prologue still hashes the same */
+#define YGHV_INTEG_F_SC_DIFF       (1ULL << 21) /* it does NOT -- the finding */
+#define YGHV_INTEG_F_SC_LSTARMOVED (1ULL << 22) /* LSTAR is not the captured one */
+#define YGHV_INTEG_F_SC_GATE2E_OK  (1ULL << 23) /* the 0x2E gate points into an image */
+#define YGHV_INTEG_F_SC_GATE2E_BAD (1ULL << 24) /* ...or it does not */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -105,6 +115,13 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             [4] first bad page index   [5] its address
  *             [6] hash now   [7] hash in the baseline
  *   BASELINE  [0] 1 captured / 0 failed   [2] pages   [3] partial
+ *   SYSCALL   [0] 1 measured / 0 not     [1] LSTAR (the address of
+ *             KiSystemCall64, straight from the MSR)   [2] 1 = it is inside a
+ *             loaded image / 0 = it is not   [3] the first eight prologue bytes
+ *             as a qword (little endian, eyeball material)   [4] flags
+ *             [5] the IDT 0x2E handler   [6] FNV-1a of the first 32 bytes
+ *             (0 = unreadable)   [7] the same hash from the baseline, 0 if none
+ *             b: 0 report, 1 capture baseline, 2 compare
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled

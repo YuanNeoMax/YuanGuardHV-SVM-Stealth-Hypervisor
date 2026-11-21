@@ -4292,6 +4292,7 @@ try {
             #   mem-view chan [drain]                      9.651 channel queue counters
             #   mem-view chan-selftest                     9.652 end-to-end queue run
             #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
+            #   mem-view integrity syscall [capture|check]
             #                                              9.653 kernel tables; 'sys'
             #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
@@ -4434,7 +4435,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4446,6 +4447,13 @@ try {
                 $integWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
                 if ($a -eq 2) {
                     $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                }
+                elseif ($a -eq 6) {
+                    # 9.656: 'syscall [capture|check]' -- a word again, never an
+                    # address, so it must not reach ConvertFrom-ViewNum.
+                    $b = $(if ($integWord -eq 'capture' -or $integWord -eq 'save' -or $integWord -eq 'base') { [uint64]1 }
+                            elseif ($integWord -eq 'check' -or $integWord -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
                 }
                 elseif ($integWord -eq 'sys' -or $integWord -eq 'kernel' -or $integWord -eq 'nt') {
                     $b = [uint64]1
@@ -4812,7 +4820,15 @@ try {
                         @{ bit = 13; name = 'CI_TESTSIGN    test signing is ON' },
                         @{ bit = 14; name = 'CI_UMCI        user-mode code integrity is on' },
                         @{ bit = 15; name = 'CI_HVCI        memory integrity (HVCI) is on' },
-                        @{ bit = 16; name = 'CI_DEBUGGER    a kernel debugger is enabled' }
+                        @{ bit = 16; name = 'CI_DEBUGGER    a kernel debugger is enabled' },
+                        @{ bit = 17; name = 'SC_INIMAGE     LSTAR points into a loaded image (9.656)' },
+                        @{ bit = 18; name = 'SC_HOOKJMP     the syscall entry starts with E9 / FF25' },
+                        @{ bit = 19; name = 'SC_BASE        a syscall prologue baseline was captured' },
+                        @{ bit = 20; name = 'SC_SAME        the prologue still hashes the same' },
+                        @{ bit = 21; name = 'SC_DIFF        it does NOT -- this is the finding' },
+                        @{ bit = 22; name = 'SC_LSTARMOVED  LSTAR is not the address the baseline was taken at' },
+                        @{ bit = 23; name = 'SC_GATE2E_OK   the int 2E gate points into an image' },
+                        @{ bit = 24; name = 'SC_GATE2E_BAD  ...or it does not' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -4899,6 +4915,43 @@ try {
                         Write-Host ("  first difference: page #{0} at 0x{1:X}" -f $x4, $x5)
                         Write-Host ("    now  0x{0:X16}" -f $x6)
                         Write-Host ("    then 0x{0:X16}" -f $x7)
+                    }
+                    return
+                }
+                if ($a -eq 6) {
+                    #
+                    # 9.656: the address the CPU itself jumps to on a syscall.
+                    # LSTAR is read from the MSR inside the driver, so this is
+                    # not "the symbol the linker knew about" -- it is the entry
+                    # in use right now. Everything printed here is a fact; the
+                    # two verdict lines say what a fact of this shape may mean.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (syscall): nothing was measured.'
+                        return
+                    }
+                    $fl = [uint64]$x4
+                    $lst = [uint64]$x1
+                    $gate = [uint64]$x5
+                    Write-Host ("mem-view integrity (syscall): LSTAR = 0x{0:X16}   in an image: {1}" -f $lst, $(if (($fl -band [uint64](1 -shl 17)) -ne 0) { 'yes' } else { 'NO' }))
+                    Write-Host ("  first 8 prologue bytes as a qword: 0x{0:X16}" -f [uint64]$x3)
+                    Write-Host ("  prologue FNV-1a (32 bytes): now 0x{0:X16}  baseline 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
+                    Write-Host ("  IDT 0x2E (legacy int 2E path): 0x{0:X16}   {1}" -f $gate, $(if (($fl -band [uint64](1 -shl 23)) -ne 0) { 'in an image' } elseif (($fl -band [uint64](1 -shl 24)) -ne 0) { 'NOT in an image' } else { 'gate absent or unreadable' }))
+                    if (($fl -band [uint64](1 -shl 18)) -ne 0) {
+                        Write-Host '  the prologue starts with a jump (E9 / FF25) -- that is a shape test, not a verdict'
+                    }
+                    if (($fl -band [uint64](1 -shl 19)) -eq 0) {
+                        Write-Host '  VERDICT: no baseline yet -- run "integrity syscall capture", then come back with "check".'
+                    } elseif (($fl -band [uint64](1 -shl 22)) -ne 0) {
+                        Write-Host '  VERDICT: LSTAR is not the address the baseline was taken at. The hash comparison below'
+                        Write-Host '           is meaningless until you capture again -- and LSTAR moving is itself a finding.'
+                    } elseif (($fl -band [uint64](1 -shl 21)) -ne 0) {
+                        Write-Host '  VERDICT: the syscall prologue changed since the baseline. Somebody patched the entry'
+                        Write-Host '           the CPU jumps to; 32-byte scope means a patch past byte 32 is invisible here.'
+                    } elseif (($fl -band [uint64](1 -shl 20)) -ne 0) {
+                        Write-Host '  VERDICT: the prologue hashes exactly as captured, and LSTAR still points into an image.'
+                    } else {
+                        Write-Host '  VERDICT: the prologue could not be read -- not the same as unchanged.'
                     }
                     return
                 }

@@ -167,6 +167,147 @@ static int integ_in_image(uint64_t pc, uint64_t *base)
     return 1;
 }
 
+/* ------------------------------------------------- the syscall entry (9.656) */
+
+/*
+ * Roadmap 127 ("KiSystemCall64 byte check") and 126/128 ("KiFastCallEntry",
+ * "INT 2E path") sound like three symbol hunts. Two of them are not: the CPU
+ * itself keeps the entry address in IA32_LSTAR (MSR 0xC0000082) and the legacy
+ * path in IDT vector 0x2E. Reading those needs no symbol at all -- which is why
+ * this check can be honest about the ONE address the kernel will really jump
+ * to on a syscall, while every symbol-based approach would be checking the
+ * address the linker put in a table somewhere.
+ *
+ * What it does NOT claim: a hook that patches bytes INSIDE the prologue but
+ * leaves the first 32 bytes alone passes the hash (the baseline is ours, so it
+ * sees change relative to capture time, not "unmodified since Microsoft signed
+ * it"); and a trampoline that is placed in a loaded image (patched into another
+ * module's padding) passes the image test. The E9/FF25 test is a shape test,
+ * and it is labelled as such.
+ */
+#define YGHV_MSR_LSTAR 0xC0000082UL
+#define YGHV_SC_PROLOGUE 32
+
+/* integ_read_idtr lives with the IDT scan below; the gate helper needs it. */
+static int integ_read_idtr(uint64_t *base, uint16_t *limit);
+
+typedef struct {
+    int      ready;
+    uint64_t lstar;
+    uint64_t crc;
+    UCHAR    bytes[YGHV_SC_PROLOGUE];
+} yghv_integ_sc_t;
+
+typedef struct __declspec(align(4096)) {
+    yghv_integ_sc_t sc;
+    UCHAR pad[4096 - sizeof(yghv_integ_sc_t)];
+} yghv_integ_sc_page_t;
+
+static yghv_integ_sc_page_t g_integ_sc_page;
+
+static uint64_t integ_rdmsr(uint32_t msr)
+{
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+/* The gate for one vector, or 0 if the gate is absent / unreadable. */
+static uint64_t integ_idt_gate(uint64_t vector)
+{
+    yghv_integ_idt_gate_t gate;
+    uint64_t base = 0;
+    uint16_t limit = 0;
+
+    RtlZeroMemory(&gate, sizeof(gate));
+    integ_read_idtr(&base, &limit);
+    if (base == 0 || limit < 16)
+        return 0;
+    if (vector * sizeof(gate) + sizeof(gate) > (uint64_t)limit + 1)
+        return 0;
+    if (!yghv_safe_read((const void *)(ULONG_PTR)(base + vector * sizeof(gate)),
+                        &gate, sizeof(gate)))
+        return 0;
+    if ((gate.ist_type & 0x8000u) == 0)
+        return 0;
+
+    return (uint64_t)gate.off_low |
+           ((uint64_t)gate.off_mid << 16) |
+           ((uint64_t)gate.off_high << 32);
+}
+
+static int integ_scan_syscall(uint64_t mode, uint64_t *out)
+{
+    yghv_integ_sc_t *sc = &g_integ_sc_page.sc;
+    UCHAR pro[YGHV_SC_PROLOGUE];
+    uint64_t lstar;
+    uint64_t crc = 0;
+    uint64_t gate = 0;
+    uint64_t flags = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(pro, sizeof(pro));
+
+    lstar = integ_rdmsr(YGHV_MSR_LSTAR);
+    out[1] = lstar;
+
+    if (lstar != 0 && integ_in_image(lstar, NULL)) {
+        flags |= YGHV_INTEG_F_SC_INIMAGE;
+        out[2] = 1;
+    }
+
+    if (lstar != 0 &&
+        yghv_safe_read((const void *)(ULONG_PTR)lstar, pro, sizeof(pro))) {
+        uint64_t first8 = 0;
+        uint32_t i;
+
+        for (i = 0; i < 8; i++)
+            first8 |= (uint64_t)pro[i] << (8 * i);
+        out[3] = first8;
+        crc = integ_hash(pro, sizeof(pro));
+        out[6] = crc;
+
+        if (pro[0] == 0xE9 || (pro[0] == 0xFF && pro[1] == 0x25))
+            flags |= YGHV_INTEG_F_SC_HOOKJMP;
+    }
+
+    gate = integ_idt_gate(0x2E);
+    out[5] = gate;
+    if (gate != 0) {
+        if (integ_in_image(gate, NULL))
+            flags |= YGHV_INTEG_F_SC_GATE2E_OK;
+        else
+            flags |= YGHV_INTEG_F_SC_GATE2E_BAD;
+    }
+
+    if (mode == 1) {
+        RtlZeroMemory(sc, sizeof(*sc));
+        sc->ready = 1;
+        sc->lstar = lstar;
+        sc->crc = crc;
+        RtlCopyMemory(sc->bytes, pro, sizeof(sc->bytes));
+        flags |= YGHV_INTEG_F_SC_BASE;
+        LOG_INFO("integrity: syscall baseline lstar=0x%llx crc=0x%llx",
+                 (unsigned long long)lstar, (unsigned long long)crc);
+    } else if (mode == 2 && sc->ready) {
+        out[7] = sc->crc;
+        if (sc->lstar != lstar)
+            flags |= YGHV_INTEG_F_SC_LSTARMOVED;
+        if (crc != 0 && crc == sc->crc)
+            flags |= YGHV_INTEG_F_SC_SAME;
+        else
+            flags |= YGHV_INTEG_F_SC_DIFF;
+    } else if (sc->ready) {
+        out[7] = sc->crc;
+    }
+
+    out[0] = 1;
+    out[4] = flags;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- the IDT */
 
 static int integ_read_idtr(uint64_t *base, uint16_t *limit)
@@ -878,9 +1019,11 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
             if (g_integ_ci_page.ci.debugger == 1)
                 flags |= YGHV_INTEG_F_CI_DEBUGGER;
         }
+        if (g_integ_sc_page.sc.ready)
+            flags |= YGHV_INTEG_F_SC_BASE;
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
                      YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE |
-                     YGHV_INTEG_F_CI_RAN))
+                     YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE))
             flags |= YGHV_INTEG_F_READY;
 
         /*
@@ -945,6 +1088,8 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_capture_baseline(b, out);
     case YGHV_INTEG_ACT_CI:
         return integ_scan_ci(out);
+    case YGHV_INTEG_ACT_SYSCALL:
+        return integ_scan_syscall(b, out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;
