@@ -182,6 +182,8 @@ UINT64 yghv_protect_fake_main_pa(void);
 int yghv_protect_npt_split_4k(uint64_t gpa);
 /* 9.329: read one NPT leaf entry back (verifies a change landed). */
 int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry);
+/* 9.633: the same read against either table (use_alt != 0 -> ALT). */
+int yghv_protect_npt_get_entry_ex(uint64_t gpa, int use_alt, uint64_t *entry);
 /* 9.330: remap with caller-supplied NPT flags (cache attributes). */
 int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt, uint64_t flags);
 /* 9.336 (Tier 7.1): remove one page from the guest identity map. */

@@ -2637,9 +2637,31 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             case 4: ok = yghv_view_add_observer((uint64_t)a); break;
             case 5: ok = yghv_view_remove_observer((uint64_t)a); break;
             case 6: out[0] = yghv_view_pick_ncr3((uint64_t)a); ok = 1; break;
+            /*
+             * 9.633 op 7: DIFF ONE GPA BETWEEN THE TWO TABLES.
+             *
+             * Every question about the split view -- is a page really split, do
+             * the two tables disagree, does the observer therefore see the decoy
+             * -- was previously answerable only by reading two structures by hand
+             * and reasoning about what a VMRUN would have chosen. This returns the
+             * disagreement itself:
+             *
+             *   out[0] ok    out[1] gpa    out[2] main frame
+             *   out[3] alt frame    out[4] main present  out[5] alt present
+             *   out[6] 1 when the two frames differ    out[7] owning slot or -1
+             *
+             * A frame of 0 with present 0 means "this table does not map it at
+             * all", which is a different answer from "maps it elsewhere" and must
+             * not be conflated with one.
+             */
+            case 7: {
+                extern int yghv_view_diff(uint64_t gpa, uint64_t *out8);
+                ok = yghv_view_diff((uint64_t)a, out);
+                break;
+            }
             default: ok = 0; break;
             }
-            if (op != 6)
+            if (op != 6 && op != 7)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;

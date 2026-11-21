@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.632 重新测量，16 条）
+## 记录索引（9.633 重新测量，17 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -82,12 +82,13 @@
 | 9.624 自检的尾巴定位器：文件末尾没有换行时它会以「植入失败」的样子失败 | 34 |
 | 9.625 op15 的 q3 原来恒为 0：注释承诺了一个从来没有的计数 | 44 |
 | 9.626 上机：守卫又拦了一个不读 pid 的 op，q3 报了一个环里不存在的数，stats2 没人读 | 91 |
-| 9.627 客户端三处：0xFFFFFFFF 陷阱活了第二次、stats2 参数填错位置、ALLOW_SYSTEM 没有语法入口 | 95 |
+| 9.627 客户端三处：0xFFFFFFFF 陷阱活了第二次、stats2 参数填错位置、ALLOW_SYSTEM 没有语法入口 | 99 |
 | 9.628 上一次的修法本身也是错的：模 2^32 看着精确，除法把它推给了 double | 63 |
 | 9.629 一个「全局」标志位不能坐在任何 op 的私有位上：ALLOW_SYSTEM 与 CLEAR_PROT 撞了同一位 | 75 |
 | 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打 | 48 |
 | 9.631 FORCE 重试缺一个「第一次真失败」的可控目标 —— 给它一个钩子，并让重试真的能翻盘 | 27 |
 | 9.632 注入深度六条一次落地：Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain（含上机实测与六个真缺陷） | 137 |
+| 9.633 视图过滤先要有判据：一个能读 ALT 表的探针，和它立刻抓住的三个陷阱 | 110 |
 
 ---
 
@@ -587,11 +588,15 @@ function Get-QwordHi32([uint64]$v) { return [uint32](($v / 4294967296) % 4294967
 
 替换点（都不再出现 `-band 0xFFFFFFFF`）：
 
+> 下面三行的行号是 **9.627 当时的**，此后客户端又增删过内容，它们已不再指向同一行。
+> 用 `[HIST]` 标出来而不是把它们改成今天的数字：这条记录说的是「那一次改了哪三处」，
+> 改成今天的行号会让它描述一个没有发生过的历史。要读现在的实现，按函数名找 `Get-QwordLo32`。
+
 | 位置 | 原来的写法 | 现在 |
 | --- | --- | --- |
-| `tools/yghv_ctl.ps1:5237` proc threads 明细行 | 四个 `-band` / `-shr 32` | `Get-QwordLo32/Get-QwordHi32` |
-| `tools/yghv_ctl.ps1:5762` pt cr3 的 pcid/noflush | 同上 | 同上 |
-| `tools/yghv_ctl.ps1:3959` mem 引擎 last-add kinds/mode | 同上 | 同上 |
+| `tools/yghv_ctl.ps1:5237` proc threads 明细行 [HIST] | 四个 `-band` / `-shr 32` | `Get-QwordLo32/Get-QwordHi32` |
+| `tools/yghv_ctl.ps1:5762` pt cr3 的 pcid/noflush [HIST] | 同上 | 同上 |
+| `tools/yghv_ctl.ps1:3959` mem 引擎 last-add kinds/mode [HIST] | 同上 | 同上 |
 
 **修后实测**（设备 `\\.\YuanGuardHV_914a3eda`，驱动 RUNNING）：
 
@@ -998,6 +1003,116 @@ op10 枚举 TLS 回调，op11 调 DllMain 并读回返回值。六条里 op23/24
 
 **方法论**：六次构建、六次部署，每一次都只改一处、只验证一个症状。**没有一次是靠读代码断言「应该好了」** —— 每次都重新部署、重新调用、重新读 progress.log。
 
+#### 9.633 视图过滤先要有判据：一个能读 ALT 表的探针，和它立刻抓住的三个陷阱
+
+**为什么先做这个而不是直接写 271–274**：PLAN 把 271–274 标成 op9/op11 摘链判死后的「正解」，
+但那四条全部依赖同一个前提 —— **按「谁在读」切换视图**。这个前提从来没被证明过，
+而项目已经为「没证明就动手」付过五次摘链的代价。所以这一轮只做三件事：证明前提、留下能重复证明的工具、
+把边界写成判据。**271–274 的代码一行没写**，这是有意的。
+
+**一、缺的那件观测**
+
+`yghv_view_add` 一直返回 1，`pages` 一直会涨。但**没有任何东西能读出 ALT 表里到底写了什么** ——
+`yghv_protect_npt_get_entry` 只读 MAIN。于是「split 成功」这句话的实际含义是
+「那个函数返回了 1」，而不是「两张表对同一页给出了不同答案」。这两件事差得很远。
+
+补了三处：
+
+| 位置 | 新增 | 它回答什么 |
+|---|---|---|
+| `hv/protect.c` | `yghv_protect_npt_get_entry_ex(gpa, use_alt, &entry)` | 同一页在**指定表**里的条目 |
+| `hv/mem_view.c` | `yghv_view_diff(gpa, out8)` | 两张表的 frame / present / **是否分歧** / 占用槽位 |
+| `hv/control_device.c` + `tools/yghv_ctl.ps1` | `IOCTL_YGHV_VIEW` op 7 → `mem-view diff` | 打印两边并对分歧下判词 |
+
+`use_alt` 那条读 ALT 时**会先检查 `g_npt_alt_ready`**，表没建就返回 0 而不是返回一个零条目 ——
+「表不存在」和「表说这页是 0」是两个答案，混在一起就会让人以为读到了一个真实的空映射。
+
+**二、判据跑出来的结果**
+
+```
+=== 基线（没 split）===
+mem-view diff: gpa=0xC2EE4000 slot=-1
+  MAIN : present=1 frame=0xC2E00000
+  ALT  : present=1 frame=0xC2E00000
+  VERDICT: IDENTICAL
+
+=== split 之后 ===
+mem-view diff: gpa=0xC2EE4000 slot=0
+  MAIN : present=1 frame=0xC2EE4000
+  ALT  : present=1 frame=0xC3191000
+  VERDICT: SPLIT
+```
+
+**基线那一行抓到两个没人写到过的事实：**
+
+1. **`0xC2EE4000` 原本解析成 `0xC2E00000`** —— 它当时是 2MB 大页里的一个 4K 偏移。所以 `split`
+   不只是「改指向」，它**顺带做了一次 2MB→4KB 拆分**。之前所有关于 split 的描述都把它当成纯重定向，
+   这会让人在判断「拆页有没有副作用」时漏掉一半。
+2. **split 之后 MAIN 也变了**（`0xC2E00000` → `0xC2EE4000`）。MAIN 本该只是「保持真实」，
+   但同一个物理页在**两种表粒度下是两个不同的数**：大页语境下是大页基址，拆页后是精确 4K 帧。
+   拿这两个数比较会得出「MAIN 被改了」的错误结论。
+
+**三、选择机制的三条交叉证据**
+
+只证明「两表不同」还不够 —— 那只说明表被改了，不说明**运行时真的在用**。三条独立证据：
+
+| 证据 | 观测 |
+|---|---|
+| 表真的分歧 | `diff` 报 `SPLIT`，MAIN/ALT frame 不同 |
+| 选择真按 CR3 发生 | observer `0x8EBC4000` → `0xC2F8C000`（= alt 基址）；普通 `0x12340000` → `0xC2CAE000`（= main 基址） |
+| 运行时真的在用 | `to_alt` 从 0 涨到 17→37，`to_main` 百万级，`failures=0` |
+
+第二条是决定性的：**同一个 `pick` 调用，两个 CR3 拿到两个不同的表基址**。这是「按谁在读切换」的
+直接证据，不是「函数返回成功」那种间接推断。
+
+**四、顺手修掉的客户端缺陷：十六进制字面量家族的第四次**
+
+`mem-view observer 0x8EBC4000` 报 `A parameter cannot be found that matches parameter name 1900265472`。
+真因是 `0x8EBC4000` = 2394701824 超过 `Int32.MaxValue`，PowerShell 把十六进制字面量存成 **`Int32 -1900265472`**；
+传进子进程时它以 `-` 开头，于是被当成**参数名**。
+
+这和 9.627/9.628 是同一族，**但位置不同**：
+
+| 编号 | 出问题的位置 |
+|---|---|
+| 9.608 | `-band 0xFFFFFFFF` 提升成有符号 int64 |
+| 9.627 | 同一写法在两个分支各复制一份 |
+| 9.628 | 换成模运算，除法把它降级成 double |
+| **9.633** | **字面量本身**在赋值时就已经变成负数，还没到任何运算 |
+
+客户端的处理是**拒绝并说明**，不是静默加回 2^32：
+
+```
+mem-view: a got a NEGATIVE number (-1900265472). A PowerShell hex literal
+above 0x7FFFFFFF is stored as Int32 and loses its sign; pass it as a
+quoted string instead.
+```
+
+**为什么不能静默修正**：`-1900265472 + 2^32` 看起来「修好了」，但下一个调用者送来 `-1` 时它会被解释成
+`0xFFFFFFFF` —— 一个合法的、有意义的、完全错误的 CR3。**把非法输入翻译成一个像样的值，比报错更危险。**
+
+修的时候**又踩了一次同一族的变体**：`ConvertFrom-ViewHex` 第一个版本判 `$null`，但缺席参数 stringify 之后是**空串**，
+`.Substring(2)` 直接越界。注释里留了一句：**量出来的空串，不要从 null case 推断**。
+
+**五、这一轮确立的边界（写进判据，不是写进注释）**
+
+现有视图选择是 **per-CORE，不是 per-access**。`mem_view.h` 第 34–38 行自己写了：目标和观察者若在同一核
+同一时间片，**最后一次 VMRUN 决定谁看到什么**。
+
+对 271–274 的直接后果：
+
+- **能做**：「观察者进程整体看不到目标」—— 检测器在自己的进程里枚举，全程走 ALT。
+- **做不到**：「同一进程里，这次枚举被过滤、下次读内存看到真值」。
+
+第二件事不是实现难度问题，是机制问题：`NtQuerySystemInformation` 的输出缓冲区由内核**当场分配**，
+物理页每次不同，无法预先 decoy；要过滤就别无选择地要在枚举发生的那一刻介入 —— 那是 hook，
+不是视图过滤，也正是本项目判死过的那条路。**所以 271 的正确形态是「按进程过滤」，不是「按调用过滤」。**
+
+**位置**：`hv/protect.c`（`yghv_protect_npt_get_entry_ex`）、`hv/common/protect.h`（声明）、
+`hv/mem_view.c`（`yghv_view_diff`）、`hv/control_device.c`（op 7）、`tools/yghv_ctl.ps1`（`mem-view diff` + 负数拒绝）。
+
+**上机**：镜像 `9C441375`，设备 `YuanGuardHV_32cc7db1`，`sys-health degraded=0`，实验后 `pages=0 observers=0` 已复原。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1013,11 +1128,12 @@ op10 枚举 TLS 回调，op11 调 DllMain 并读回返回值。六条里 op23/24
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
                  0x18 的写路径已删，之后两次加载均无异常
-控制面        : op0–op15 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；op9 摘链为明确拒绝（带理由码），
+控制面        : op0–op15 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
+                视图面 9.633 新增 `mem-view diff` 判据探针；op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（16 条记录）
-最新编号      : 9.632
+文档检查      : docs_check PASS（17 条记录）
+最新编号      : 9.633
 ```
 

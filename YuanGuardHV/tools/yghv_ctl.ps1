@@ -4301,11 +4301,49 @@ try {
                 'observer'    { $op = 4 }
                 'unobserver'  { $op = 5 }
                 'pick'        { $op = 6 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick' }
+                'diff'        { $op = 7 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff' }
             }
-            if ($null -ne $Arg2) { $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16) }
-            if ($null -ne $Arg3) { $b = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16) }
-            if ($null -ne $Arg4) { $c2 = [Convert]::ToUInt64(("$Arg4" -replace '^0[xX]',''),16) }
+            #
+            # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
+            # NOT THE CALLER BEING CARELESS.
+            #
+            # Measured: `mem-view observer 0x8EBC4000` answered "A parameter cannot
+            # be found that matches parameter name '1900265472'". The value had
+            # been through a PowerShell HEX LITERAL first, and 0x8EBC4000 exceeds
+            # Int32.MaxValue -- so it was stored as Int32 -1900265472, handed to
+            # the child powershell as "-1900265472", and read there as a PARAMETER
+            # NAME because it begins with a minus sign.
+            #
+            # This is the same family as 9.627/9.628 (0xFFFFFFFF is Int32 -1, and
+            # -band 0xFFFFFFFF promotes to signed int64). Four occurrences now,
+            # each in a different position: mask, shift, literal, and argument
+            # transport.
+            #
+            # The fix is not in this file -- a client cannot repair a value that
+            # was already destroyed before it was called. What it CAN do is refuse
+            # a negative address loudly instead of folding it back to a huge
+            # positive one: silently adding 2^32 would make -1900265472 look like
+            # a legitimate CR3.
+            #
+            function ConvertFrom-ViewHex($Value, [string]$What) {
+                if ($null -eq $Value) { return [uint64]0 }
+                $t = ("$Value").Trim()
+                # An ABSENT argument reaches here as "" once it has been
+                # stringified, not as $null -- the first version checked $null
+                # then called .Substring(2) on an empty string and threw out of
+                # range. Measure the empty case, do not infer it from the null one.
+                if ($t.Length -eq 0) { return [uint64]0 }
+                if ($t.StartsWith('-')) {
+                    throw ("mem-view: $What got a NEGATIVE number ($t). A PowerShell hex literal above 0x7FFFFFFF is stored as Int32 and loses its sign; pass it as a quoted string '0x...' instead.")
+                }
+                if ($t.StartsWith('0x') -or $t.StartsWith('0X')) { $t = $t.Substring(2) }
+                if ($t.Length -eq 0) { return [uint64]0 }
+                return [Convert]::ToUInt64($t, 16)
+            }
+            $a  = ConvertFrom-ViewHex $Arg2 'a'
+            $b  = ConvertFrom-ViewHex $Arg3 'b'
+            $c2 = ConvertFrom-ViewHex $Arg4 'c'
 
             $req = New-Object byte[] 32
             [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
@@ -4314,6 +4352,33 @@ try {
             [BitConverter]::GetBytes([uint64]$c2).CopyTo($req, 24)
 
             $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -InBytes $req -OutputLength 64
+            #
+            # 9.633: op 7 answers with the DISAGREEMENT between the two tables.
+            # Reported here rather than as a bare ok/0 because "the tables agree"
+            # and "the read failed" are different answers and the caller has to be
+            # able to tell them apart.
+            if ($op -eq 7) {
+                if ([BitConverter]::ToUInt64($out,0) -eq 0) {
+                    Write-Host ("mem-view diff: could not read both tables for gpa=0x{0:X}" -f $a)
+                    Write-Host '  (the view is not initialised, or the page is not mapped in both)'
+                    return
+                }
+                $mf = [BitConverter]::ToUInt64($out,16)
+                $af = [BitConverter]::ToUInt64($out,24)
+                $mp = [BitConverter]::ToUInt64($out,32)
+                $ap = [BitConverter]::ToUInt64($out,40)
+                $df = [BitConverter]::ToUInt64($out,48)
+                $sl = [BitConverter]::ToInt64($out,56)
+                Write-Host ("mem-view diff: gpa=0x{0:X} slot={1}" -f $a, $sl)
+                Write-Host ("  MAIN : present={0} frame=0x{1:X}" -f $mp, $mf)
+                Write-Host ("  ALT  : present={0} frame=0x{1:X}" -f $ap, $af)
+                if ($df -eq 1) {
+                    Write-Host '  VERDICT: SPLIT - an observer running on ALT sees a different frame'
+                } else {
+                    Write-Host '  VERDICT: IDENTICAL - both tables resolve this page the same way'
+                }
+                return
+            }
             if ($op -eq 6) {
                 Write-Host ("mem-view: cr3=0x{0:X} -> ncr3=0x{1:X}" -f $a, [BitConverter]::ToUInt64($out,0))
             } else {

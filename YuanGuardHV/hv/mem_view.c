@@ -346,6 +346,56 @@ void yghv_view_stats_reset(void) {
 
 
 /*
+ * 9.633: DIFF ONE GPA BETWEEN MAIN AND ALT.
+ *
+ * The split view is only meaningful if the two tables actually disagree for a
+ * given page, and until this existed there was no way to ask. Everything about
+ * 271-274 depends on the answer: "the observer sees a filtered list" is a claim
+ * about ALT, and a claim about ALT that nothing can read is a claim nobody can
+ * check.
+ *
+ * Returns 1 when the read succeeded (whether or not the tables differ), 0 when
+ * the view is not up or the GPA is unusable. The DIFFERENCE is reported in
+ * out[6], because "the tables are identical" is a legitimate answer that must
+ * not look like a failure.
+ *
+ * PASSIVE_LEVEL: it reads the manager through the protect layer, which walks
+ * tables the caller has to be able to page in.
+ */
+int yghv_view_diff(uint64_t gpa, uint64_t *out) {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    uint64_t main_e = 0, alt_e = 0;
+    uint64_t main_fr, alt_fr;
+    int slot;
+
+    if (!out) return 0;
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = page;
+    out[7] = (uint64_t)(INT64)-1;
+
+    if (!yghv_view_ready() || !page)
+        return 0;
+
+    slot = yghv_view_find(page);
+    out[7] = (uint64_t)(INT64)slot;
+
+    if (!yghv_protect_npt_get_entry_ex(page, 0, &main_e) ||
+        !yghv_protect_npt_get_entry_ex(page, 1, &alt_e))
+        return 0;
+
+    main_fr = (main_e & YGHV_PTE_ADDR_MASK);
+    alt_fr  = (alt_e  & YGHV_PTE_ADDR_MASK);
+
+    out[0] = 1;
+    out[2] = main_fr;
+    out[3] = alt_fr;
+    out[4] = (main_e & 1) ? 1 : 0;
+    out[5] = (alt_e  & 1) ? 1 : 0;
+    out[6] = (main_fr != alt_fr) ? 1 : 0;
+    return 1;
+}
+
+/*
  * 9.336 (Tier 7.1): expose the table's address and size so the guard can hide
  * and hash it. This table is ordinary pool memory, guest-reachable, and every
  * newer feature depends on it — main.c's exclude pass predates its existence.

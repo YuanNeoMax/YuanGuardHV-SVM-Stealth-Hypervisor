@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.632**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.633**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -58,7 +58,7 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
 | 驱动 | `yghvpa` · **RUNNING** · `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（本次为 `YuanGuardHV_394fd5bc`）|
-| 最新编号 | **9.632** |
+| 最新编号 | **9.633** |
 | 工作树 | 有未提交改动（9.617–9.632：四个 op 缺陷、令牌转交收回、三条新能力、文档重建、自检脚本去硬编码、README 对外口径、自检尾巴定位器、op15 的 q3 上界、op15 的 pid=0 守卫豁免；**9.632 注入深度六级**：`hv/yghv_pe.c` + `hv/yghv_map.c` 两份新源码） |
 | 静态检查 | **20 个源级脚本 / 46 条 PASS**（含 **21** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
 | 构建产物 | `bin/yuanguard_hv.sys` = `984FD5E3904B8305`（9.632 构建，284,032 字节，已签名）|
