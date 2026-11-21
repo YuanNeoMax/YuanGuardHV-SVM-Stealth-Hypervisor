@@ -4281,6 +4281,13 @@ try {
             #   mem-view observer <hex_cr3>
             #   mem-view unobserver <hex_cr3>
             #   mem-view pick <hex_cr3>                    which NPT that CR3 gets
+            #   mem-view vprobe [status|setup|abtest|obs-on|obs-off|teardown]
+            #                                              9.636 selection probe
+            #   mem-view own <hex_spa>                    9.637 register a decoy frame
+            #   mem-view disown <hex_spa>                 9.637 release that claim
+            #   mem-view allow <0|1>                       9.637 permit foreign decoys
+            #   mem-view observers [0..7]                  9.637 slot: cr3, pid, dead
+            #   mem-view storm                             9.637 exit-storm watchdog
             if ($null -eq $Arg1) {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
@@ -4303,7 +4310,13 @@ try {
                 'pick'        { $op = 6 }
                 'diff'        { $op = 7 }
                 'cid'         { $op = 8 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid' }
+                'vprobe'      { $op = 9 }
+                'own'         { $op = 10 }
+                'disown'      { $op = 10 }
+                'allow'       { $op = 10 }
+                'observers'   { $op = 11 }
+                'storm'       { $op = 12 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4354,9 +4367,44 @@ try {
                 }
                 return [Convert]::ToUInt64($t, 10)
             }
-            $a  = ConvertFrom-ViewNum $Arg2 'a'
-            $b  = ConvertFrom-ViewNum $Arg3 'b'
-            $c2 = ConvertFrom-ViewNum $Arg4 'c'
+            #
+            # 9.636: op 9's first argument is an ACTION NAME, not an address.
+            # Mapped here, after ConvertFrom-ViewNum exists but before it is
+            # used, so 'vprobe setup' cannot be mistaken for a hex number. A
+            # numeric action still works for scripting.
+            #
+            if ($op -eq 10) {
+                # 9.637: a = sub-action, b = the frame (or the on/off). The name is
+                # the argument, so 'own 0xC7946000' and 'allow 1' both work without
+                # the caller having to know the numbering.
+                switch ($v) {
+                    'own'    { $a = [uint64]0; $b = ConvertFrom-ViewNum $Arg2 'frame' }
+                    'disown' { $a = [uint64]1; $b = ConvertFrom-ViewNum $Arg2 'frame' }
+                    'allow'  { $a = [uint64]2; $b = ConvertFrom-ViewNum $Arg2 'on/off' }
+                }
+                $c2 = [uint64]0
+            } elseif ($op -eq 9) {
+                $actNames = @{ 'setup'=0; 'abtest'=1; 'obs-on'=2; 'obs-off'=3; 'teardown'=4; 'status'=5 }
+                # A missing argument arrives as an EMPTY STRING in this client, not as
+                # $null, so both have to mean "status" -- otherwise a bare
+                # "mem-view vprobe" would silently run setup and allocate frames.
+                $actName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
+                if ($actNames.ContainsKey($actName)) { $a = [uint64]$actNames[$actName] }
+                else { $a = ConvertFrom-ViewNum $Arg2 'action' }
+            } elseif ($op -eq 11) {
+                # No argument means "walk all slots" -- 9.637: a dead observer is
+                # invisible in the stats (obs_count already went down), so the
+                # only way to see one is to read the slots themselves.
+                $a = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { [uint64]255 } else { ConvertFrom-ViewNum $Arg2 'slot' })
+            } else {
+                $a  = ConvertFrom-ViewNum $Arg2 'a'
+            }
+            # op 10 derived b from the NAME ('own'/'disown'/'allow' is the second
+            # word, Arg2), so re-parsing Arg3 here would overwrite it with 0.
+            if ($op -ne 10) {
+                $b  = ConvertFrom-ViewNum $Arg3 'b'
+                $c2 = ConvertFrom-ViewNum $Arg4 'c'
+            }
 
             $req = New-Object byte[] 32
             [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
@@ -4380,6 +4428,195 @@ try {
             # the exported function whose ONLY input is that table. A pid that does
             # not resolve has two causes that mean opposite things, so the raw status
             # is reported: absent (a hide) versus refused (still present).
+            #
+            # 9.636: op 9 -- THE SELECTION PROBE.
+            #
+            # Settles the one link 271-274 has never measured: does a per-CR3
+            # NPT choice change what a KERNEL-MODE read sees? 9.635 answered no
+            # and 271 was parked; that answer assumed the read's CR3 decided the
+            # table, but with KVA shadow off the kernel half is ONE shared frame,
+            # so the GPA a kernel read produces is identical in every process --
+            # the table the VCPU was started on is what differs, and that is
+            # chosen per-CR3 at VMRUN.
+            #
+            # abtest stages, and what each one proves:
+            #   s0  observer off + CPUID -> REAL     baseline
+            #   s1  observer on,  no exit-> REAL     the choice is made at VMRUN
+            #   s2  observer on + CPUID  -> DECOY    <<< the answer
+            #   s3  write through the VA, read back  the decoy frame is writable,
+            #                                        which is what makes 271 usable
+            #   s4  observer off, no exit-> DECOY    still the run that started
+            #   s5  observer off + CPUID -> REAL     reversible
+            #
+            if ($op -eq 9) {
+                $act = $a
+                $r0 = [BitConverter]::ToUInt64($out,0)
+                $r1 = [BitConverter]::ToUInt64($out,8)
+                $r2 = [BitConverter]::ToUInt64($out,16)
+                $r3 = [BitConverter]::ToUInt64($out,24)
+                $r4 = [BitConverter]::ToUInt64($out,32)
+                $r5 = [BitConverter]::ToUInt64($out,40)
+                $r6 = [BitConverter]::ToUInt64($out,48)
+                $r7 = [BitConverter]::ToUInt64($out,56)
+
+                if ($act -eq 0) {
+                    if ($r0 -eq 1) {
+                        Write-Host ("mem-view vprobe setup: OK  gpa=0x{0:X} decoy=0x{1:X}" -f $r2, $r3)
+                        Write-Host ("  real_va=0x{0:X} decoy_va=0x{1:X} alt=0x{2:X}" -f $r4, $r5, $r6)
+                        Write-Host ("  observer cr3=0x{0:X}  view_ready={1}" -f $r1, $r7)
+                    } else {
+                        Write-Host 'mem-view vprobe setup: FAILED (no contiguous frame pair, or the view is not up)'
+                    }
+                    return
+                }
+
+                if ($act -eq 1) {
+                    if ($r0 -eq 0) {
+                        Write-Host 'mem-view vprobe abtest: not set up -- run "mem-view vprobe setup" first'
+                        return
+                    }
+                    $flagBits = @(
+                        @( 0, 'probe set up (frames allocated)'),
+                        @( 1, 'pinned to one core'),
+                        @( 2, 's0 real (baseline)'),
+                        @( 3, 's1 real (chosen at VMRUN)'),
+                        @( 4, 's2 DECOY (kernel read reached ALT)'),
+                        @( 5, 's3 write visible through the VA'),
+                        @( 6, 's4 still decoy (no exit yet)'),
+                        @( 7, 's5 back to real'),
+                        @( 8, 'decoy frame received the write'),
+                        @( 9, 'real frame untouched'),
+                        @(10, 'the two NPT leaves disagree'),
+                        @(11, 'observer slot accepted (fresh registration)'),
+                        @(12, 'observer slot carries this pid')
+                    )
+                    Write-Host 'mem-view vprobe abtest:'
+                    foreach ($fb in $flagBits) {
+                        $bit = [int]$fb[0]
+                        $on  = (($r1 -band ([uint64]1 -shl $bit)) -ne 0)
+                        $tag = $(if ($on) { 'ok  ' } else { 'NO  ' })
+                        Write-Host ("  [{0}] {1}" -f $tag, $fb[1])
+                    }
+                    Write-Host ("  s0=0x{0:X}  s1=0x{1:X}  s2=0x{2:X}" -f $r2, $r3, $r4)
+                    Write-Host ("  s3=0x{0:X}  s4=0x{1:X}  s5=0x{2:X}" -f $r5, $r6, $r7)
+                    if (($r1 -band 16) -ne 0) {
+                        Write-Host '  VERDICT: the per-CR3 view DOES reach a kernel-mode read;'
+                        Write-Host '           271-274 premise stands (decoy content, writable, reversible)'
+                    } else {
+                        Write-Host '  VERDICT: s2 did not see the decoy -- the selection did not take effect.'
+                        Write-Host '           Check "mem-view vprobe status": to_alt delta 0 means the pick'
+                        Write-Host '           never matched this CR3 (pick input), non-zero means the table'
+                        Write-Host '           did switch and the frame did not follow.'
+                    }
+                    return
+                }
+
+                if ($act -eq 5) {
+                    Write-Host ("mem-view vprobe status: up={0} cr3=0x{1:X}" -f $r0, $r1)
+                    Write-Host ("  gpa=0x{0:X} decoy=0x{1:X}" -f $r2, $r3)
+                    Write-Host ("  abtest runs={0}  to_alt+{1}  to_main+{2}  last_flags=0x{3:X}" -f $r6, $r4, $r5, $r7)
+                    return
+                }
+
+                Write-Host ("mem-view vprobe: action {0} -> {1}" -f $act, $(if ($r0 -ne 0) { 'OK' } else { 'FAILED' }))
+                return
+            }
+            #
+            # 9.637: op 10 -- THE DECOY WHITELIST.
+            #
+            # yghv_view_add now refuses a decoy frame this driver did not
+            # allocate itself, because a remapped leaf pointing at someone
+            # else's page is one of the mechanisms behind the 0x1C7 store
+            # corruption (a page the store owns, aliased into an unrelated GPA
+            # and written through). 'foreign_allowed' exists only so a
+            # deliberate experiment can be run with the gate open; it is off
+            # unless someone turns it on, and 'refusals' counts what the gate
+            # stopped.
+            #
+            if ($op -eq 10) {
+                $r0 = [BitConverter]::ToUInt64($out,0)
+                $r1 = [BitConverter]::ToUInt64($out,8)
+                $r2 = [BitConverter]::ToUInt64($out,16)
+                $r3 = [BitConverter]::ToUInt64($out,24)
+                $what = $(if ($a -eq 0) { 'own' } elseif ($a -eq 1) { 'disown' } else { 'allow' })
+                Write-Host ("mem-view {0}: {1}  owned={2}  foreign_allowed={3}  refusals={4}" -f $what, $(if ($r0 -ne 0) { 'OK' } else { 'REFUSED' }), $r1, $r2, $r3)
+                if ($a -eq 0 -and $r0 -eq 0) {
+                    Write-Host '  the frame was not claimed: either the 24-entry table is full'
+                    Write-Host '  or it was already owned by something else'
+                }
+                return
+            }
+            #
+            # 9.637: op 11 -- THE OBSERVER SLOTS, INCLUDING THE DEAD ONES.
+            #
+            # An observer is a CR3 plus the process that owned it. When that
+            # process exits, yghv_view_pid_exit marks the slot dead instead of
+            # clearing it, so a still-running VCPU that matches the stale CR3
+            # can be told apart from a live one. 'dead=1' on a slot whose pid
+            # is gone is the exact state that produced 2400 to_alt hits for a
+            # process that had already exited.
+            #
+            if ($op -eq 11) {
+                $r3 = [BitConverter]::ToUInt64($out,24)
+                if ($a -eq 255) {
+                    Write-Host ("mem-view observers: owned frames={0}" -f $r3)
+                    for ($i = 0; $i -lt 8; $i++) {
+                        $req2 = New-Object byte[] 32
+                        [BitConverter]::GetBytes([uint32]11).CopyTo($req2, 0)
+                        [BitConverter]::GetBytes([uint64]$i).CopyTo($req2, 8)
+                        $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -InBytes $req2 -OutputLength 64
+                        $c0 = [BitConverter]::ToUInt64($o2,0)
+                        $c1 = [BitConverter]::ToUInt64($o2,8)
+                        $c2d = [BitConverter]::ToUInt64($o2,16)
+                        if ($c0 -ne 0 -or $c1 -ne 0) {
+                            Write-Host ("  [{0}] cr3=0x{1:X}  pid={2}  dead={3}" -f $i, $c0, $c1, $c2d)
+                        } else {
+                            Write-Host ("  [{0}] empty" -f $i)
+                        }
+                    }
+                    return
+                }
+                $r0 = [BitConverter]::ToUInt64($out,0)
+                $r1 = [BitConverter]::ToUInt64($out,8)
+                $r2 = [BitConverter]::ToUInt64($out,16)
+                if ($r0 -eq 0 -and $r1 -eq 0) {
+                    Write-Host ("mem-view observers [{0}]: empty   owned frames={1}" -f $a, $r3)
+                } else {
+                    Write-Host ("mem-view observers [{0}]: cr3=0x{1:X}  pid={2}  dead={3}  owned={4}" -f $a, $r0, $r1, $r2, $r3)
+                }
+                return
+            }
+            #
+            # 9.637: op 12 -- THE EXIT-STORM WATCHDOG.
+            #
+            # The 0x101 clock-watchdog dump was a core spinning in the exit
+            # handler with interrupts off. A single intercept bit that keeps
+            # firing on the same instruction (an exit that does not make
+            # progress) is the shape that does it, so SvHandleVmExit now counts
+            # repeats of the same (code, RIP) per core and disarms that bit
+            # after 200000 in a row. 'disarms' is the number of times it had to:
+            # non-zero means some intercept was fighting the guest, and the
+            # recorded code/RIP says which one.
+            #
+            if ($op -eq 12) {
+                $n = @('fires','disarms','last_code','last_rip','last_streak','last_core','last_disarmed','limit')
+                Write-Host 'mem-view storm:'
+                for ($i = 0; $i -lt 8; $i++) {
+                    $val = [BitConverter]::ToUInt64($out, 8*$i)
+                    if ($i -eq 3 -or $i -eq 1 -or $i -eq 2 -or $i -eq 6) {
+                        Write-Host ("  {0,-14} 0x{1:X}" -f $n[$i], $val)
+                    } else {
+                        Write-Host ("  {0,-14} {1}" -f $n[$i], $val)
+                    }
+                }
+                if ([BitConverter]::ToUInt64($out,8) -eq 0) {
+                    Write-Host '  VERDICT: no exit storm seen -- no intercept had to be disarmed'
+                } else {
+                    Write-Host '  VERDICT: an intercept kept re-firing on one instruction and was'
+                    Write-Host '           disarmed automatically; last_code/last_rip name it'
+                }
+                return
+            }
             if ($op -eq 8) {
                 $v   = [BitConverter]::ToUInt64($out,0)
                 $prb = [BitConverter]::ToUInt64($out,8)

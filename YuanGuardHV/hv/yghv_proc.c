@@ -141,6 +141,21 @@ static void yghv_proc_ring_push(ULONG pid, ULONG ppid, ULONG create)
     InterlockedIncrement64(&g_proc_events);
 }
 
+/*
+ * 9.637 (P0-b): AN OBSERVER SLOT DIES WITH ITS PROCESS.
+ *
+ * mem_view keeps a CR3 per observer, and a CR3 is only meaningful while the
+ * process that owns it is alive: after exit the number is handed to the next
+ * process. The 9.636 probe measured exactly that failure -- to_alt kept climbing
+ * (2400 hits) for an observer that had already exited. This notify is the one
+ * place that knows a process is gone while its address space is still intact, so
+ * the slot is released from here rather than from a poll.
+ *
+ * Local extern on purpose: yghv_proc.c is deliberately independent of the
+ * view module's headers, and this is the only symbol it needs from it.
+ */
+extern int yghv_view_pid_exit(uint64_t pid);
+
 static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
                                 PPS_CREATE_NOTIFY_INFO CreateInfo)
 {
@@ -155,6 +170,8 @@ static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
         ppid = (ULONG)yghv_proc_inherited_pid(Process);
     }
     yghv_proc_ring_push(pid, ppid, create);
+    if (!create)
+        (void)yghv_view_pid_exit((uint64_t)pid);
 }
 
 static VOID yghv_proc_notify_basic(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
@@ -162,6 +179,8 @@ static VOID yghv_proc_notify_basic(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     yghv_proc_ring_push((ULONG)(ULONG_PTR)ProcessId,
                         (ULONG)(ULONG_PTR)ParentId,
                         Create ? 1u : 0u);
+    if (!Create)
+        (void)yghv_view_pid_exit((uint64_t)(ULONG_PTR)ProcessId);
 }
 
 static int yghv_proc_notify_on(void)

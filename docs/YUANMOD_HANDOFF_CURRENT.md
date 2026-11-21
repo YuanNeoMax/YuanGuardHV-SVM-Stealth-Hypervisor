@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.635 重新测量，19 条）
+## 记录索引（9.637 重新测量，20 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -91,6 +91,7 @@
 | 9.633 视图过滤先要有判据：一个能读 ALT 表的探针，和它立刻抓住的三个陷阱 | 110 |
 | 9.634 CID 表：六轮布局猜测全部报废，最后换了一个不读内存的问题 | 108 |
 | 9.635 271 可行性判定：QSI 缓冲是调用方分配的，按进程过滤才是唯一形态 | 31 |
+| 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗 | 54 |
 
 ---
 
@@ -1254,6 +1255,60 @@ QSI 的输出缓冲是**调用方在用户态分配的**，物理页每次调用
 
 **这一条的价值**是把一个「看起来马上能做」的 P0 项，收敛成一个明确的前提问题：per-CR3 视图只能改**用户态按 CR3 取到的页**，改不了**内核遍历枚举数据源的结果**。承认这一点比硬写六条过滤代码更省时间。
 
+#### 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗
+
+**做什么**：9.636 的探针在机器上跑了三轮，读数全部指向「pick 选不到 ALT」，但同时留下了三次非预期关机（两次 `0x1C7 STORE_DATA_STRUCTURE_CORRUPTION`、一次 `0x101 CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED`）。这一条不追功能，只把三条能把内核页改坏的路径堵上，并给 #VMEXIT 加一个会自己收手的看门狗。
+
+**一、adump 里读到的事实**
+
+| 事件 | bugcheck | 关键参数 | 栈顶 |
+|---|---|---|---|
+| 11-21 19:56 | `0x1C7` | Arg1=0（chunk heap 缓冲 hash 不符），Arg4=PFN 0x59097 | `SmHpBufferProtectEx` → `StDmPageAdd` → `SmStWorker` |
+| 11-21 20:59 | `0x101` | P3=PRCB `fffff8077eec7180`，P4=0 ⇒ CPU0 | `nt!KiSystemCall64+3` |
+| 11-22 00:05 | `0x1C7` | Arg1=0，Arg4=PFN 0x1fa7e3（PA 8.49 GB）| 同第一条，PROCESS_NAME: MemCompression |
+
+`0x1C7` 的判读是确定的：内存压缩的 chunk 缓冲**事后**校验发现内容被别人改过，校验是后台异步的，所以崩溃时刻不等于肇事时刻。能改到别的组件私有的页，只有两种手法 —— 直接按物理地址写，或让某张页表叶指向别人的帧。本驱动两样都做过。
+
+**二、三条能改到别人页的路径**
+
+1. `mem_view` 的 `yghv_view_add(gpa, real_spa, decoy_spa)` 对 `decoy_spa` **没有任何归属检查**：调用方给任意物理地址，驱动就把它映射进一张 NPT 视图。9.633/9.634 的判据探针正是拿内核页当 gpa 用的。
+2. `mem_bp` 的影子帧来自 `ExAllocatePoolWithTag(NonPagedPool, 0x1000, 'BPSH')`：非页对齐、非物理连续，而且**释放时不还原 NPT 叶** —— 叶还指着那块池页，页已经被还回分配器、可能被 store 拿去用，于是「活跃的视图写」直接落到别人的缓冲上。这条与 `0x1C7` 的形态完全吻合。
+3. 观察者只记 CR3、不记进程，进程退出后槽位还在。9.636 实测到 `to_alt` 对一个**已经退出的进程**继续涨到 2400 —— 这个 CR3 会被下一个进程重用，视图就换到了不该换的对象上。
+
+**三、四处改动**
+
+| 改动 | 位置 | 机制 |
+|---|---|---|
+| P0-a 帧归属白名单 | `hv/mem_view.c` `yghv_view_own_frame` / `disown_frame` / `is_owned`（24 槽，页精确 4 KB）| `yghv_view_add` 在 IRQL 守卫之后加闸：decoy 不是本驱动自己登记的帧就 `g_view_fail++` 并返回 0；`yghv_view_allow_foreign(1)` 才放行（默认关）|
+| P0-b 观察者绑 pid | `yghv_view_add_observer_pid` / `yghv_view_pid_exit` / `yghv_view_observer_at` + `hv/yghv_proc.c` 进程退出通知 | 槽位结构从 `uint64_t cr3` 改成 `{cr3, pid, dead}`；**先置 dead 再清 cr3**，pick 的匹配循环跳过 dead 槽；进程退出时由 notify 摘除该 pid 的全部槽 |
+| P0-c decoy 帧改连续内存 | `hv/mem_bp.c` 影子帧、`hv/yghv_vprobe.c` 两帧 | `MmAllocateContiguousMemory(0x1000, {0xFFFFFFFF})` 取页对齐单页并登记归属；释放路径改为**先把 NPT 叶还原 identity**、再 disown、再 `MmFreeContiguousMemory`（原来的顺序是反的）|
+| P1 exit 风暴看门狗 | `hv/svm_simplevm206.cpp` `S206StormWatch` / `S206StormDisarmCore` | 同一核上同一 `(ExitCode, RIP)` 连击到 200000 次就清掉该核对应的拦截位，机制退化为原生行为而不是把机器挂死；CPUID/MSR/RDTSC/RDPMC/IOIO/HLT/PAUSE/INVD/INVLPG/INVLPGA/IRET/VMMCALL 与 CR 写、非 #DB 异常在表内，VMRUN/VMLOAD/VMSAVE/SHUTDOWN/中断注入位/#DB 一律不碰 |
+
+判据从三个新子 op 读，不再需要重新构建探针：
+
+```
+mem-view own <hex_spa>      登记一帧（a=0），回 ok/owned/foreign_allowed/refusals
+mem-view disown <hex_spa>   解除登记（a=1）
+mem-view allow <0|1>        打开/关闭外来 decoy 闸门（a=2）
+mem-view observers [slot]   逐槽读 cr3/pid/dead（无参=走完 8 槽）
+mem-view storm              exit 风暴看门狗的 8 个计数
+```
+
+**四、这一条没有证明的东西**
+
+- 探针读数**没有变好**：9.636 已经测出 pick 的输入是过期 CR3（`Padding1` 不随上下文更新），这一条只修了「改坏别人的页」，没有修「选不到 ALT」。机制前提仍是 P0 ① 的未答问题。
+- 看门狗**没有在现场触发过一次**：`disarms=0` 只能说明「这一段运行里没有出现同一指令的无限重入」，不能说明 `0x101` 的成因就是它。
+- 白名单把 `mem-view split` 的用户态用法**收紧了**：以前可以映射任意 decoy，现在必须先 `own`（或 `allow 1`）。这是有意的，属于能力面变更，写进 ISSUES。
+
+**五、构建与检查（机械测量）**
+
+- `tests/run_source_checks.ps1`：`scripts=20 passes=46 selftests=21`；`docs_check` 通过（19 条记录，最高 9.635 —— 这一条写进去后变 20）。
+- `build.bat`（`YGHV_BAREMETAL_STEP=206` / `YGHV_206B_COEXIST=1` / `YGHV_206B_GNPT=1`）：Build SUCCESS，签名成功，`ALL MAP CHECKS PASS`，page-layout PASS。
+- 新镜像 `bin/yuanguard_hv.sys` = **293,760 字节**，SHA256 **3cabfea7a6276078765119c401bf4f213030ef3c37e10831afbe4454a1aabe1e**。
+- 部署副本 `C:\yghv_pa.sys` 仍是 9.636 的 `e0ba143b…0ce4`；宿主 00:07 重启后驱动 `yghvpa` 处于 `STOPPED`（`WIN32_EXIT_CODE=1077`），即当前没有 hypervisor 在跑。**换镜像需要显式确认后再做。**
+
+**位置**：`hv/mem_view.c`、`hv/common/mem_view.h`、`hv/mem_bp.c`、`hv/yghv_proc.c`、`hv/yghv_vprobe.c`、`hv/common/yghv_vprobe.h`、`hv/svm_simplevm206.cpp`、`hv/control_device.c`（`IOCTL_YGHV_VIEW` op 10/11/12 + `out[0]` 豁免）、`hv/main.c`（卸载顺序）、`build.bat`、`tools/yghv_ctl.ps1`。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1262,8 +1317,8 @@ QSI 的输出缓冲是**调用方在用户态分配的**，物理页每次调用
 ```
 驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.634 驱动 / 9.634 客户端，已签名，F0E0714F）
-部署          : C:\yghv_pa.sys == bin 逐字节相同（F0E0714F，2026-11-21 部署并实测）
+镜像          : 见 INDEX.md 的 bin == 行（9.637 构建，已签名，3CABFEA7；未部署）
+部署          : C:\yghv_pa.sys == 9.636 的 e0ba143b…0ce4；宿主 00:07 重启后 yghvpa STOPPED（1077）
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1275,6 +1330,6 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
 文档检查      : docs_check PASS（19 条记录）
-最新编号      : 9.635
+最新编号      : 9.637
 ```
 

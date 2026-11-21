@@ -4953,6 +4953,18 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
 
     yghv_proc_cleanup();
 
+    /*
+     * 9.636: the view-selection probe owns two contiguous frames and one split
+     * NPT leaf. It must go BEFORE yghv_protect_cleanup() below, which tears the
+     * ALT table out from under it: yghv_view_remove() would then fail, the
+     * teardown would refuse to free (see vp_teardown's note), and the leak
+     * would outlive the driver. Unregister the observer, unsplit, free.
+     */
+    {
+        extern void yghv_vprobe_unload(void);
+        yghv_vprobe_unload();
+    }
+
     yghv_ut_snapshot_pre_unload(
             (UINT64)resident_threads_at_entry,
             (UINT64)yghv_s206_power_cb_for_trace(),

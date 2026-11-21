@@ -2715,6 +2715,89 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 status = STATUS_SUCCESS;
                 break;
             }
+            /*
+             * 9.636 op 9: THE VIEW-SELECTION PROBE.
+             *
+             * Answers, in one IOCTL, whether a per-CR3 NPT choice actually
+             * changes what a KERNEL-MODE read sees -- the premise every 271-274
+             * claim rests on. a = action (see common/yghv_vprobe.h), b/c spare.
+             * The probe fills all eight qwords itself, so 9 joins the exemption
+             * list below for the same reason 6, 7 and 8 are on it.
+             */
+            case 9: {
+                extern int yghv_vprobe_op(uint32_t action, uint64_t a,
+                                          uint64_t b, uint64_t *out);
+                ok = yghv_vprobe_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);
+                break;
+            }
+            /*
+             * 9.637 op 10: FRAME OWNERSHIP, FROM THE OUTSIDE.
+             *
+             *   a = 0: own   the frame in b (register it as ours)
+             *   a = 1: disown the frame in b
+             *   a = 2: foreign decoys allowed when b != 0
+             *
+             * Why this is an op at all: the view layer now refuses a decoy frame
+             * it did not allocate, and the manual "split this page onto that
+             * frame" path is a documented capability. The exception has to be
+             * something a caller SAYS, not something the driver assumes -- and it
+             * has to be countable, which is why the refusal counter exists.
+             *
+             * out[0] ok, out[1] owned frames now, out[2] foreign allowed,
+             * out[3] refusals so far. 10 is on the exemption list because it
+             * reports out[1..3] itself.
+             */
+            case 10: {
+                uint32_t sub = (uint32_t)a;
+                if (sub == 0)
+                    ok = yghv_view_own_frame((uint64_t)b, 'USRM');
+                else if (sub == 1)
+                    ok = yghv_view_disown_frame((uint64_t)b);
+                else if (sub == 2) {
+                    yghv_view_allow_foreign((uint64_t)b ? 1 : 0);
+                    ok = 1;
+                } else
+                    ok = 0;
+                out[0] = (UINT64)(ok ? 1 : 0);
+                out[1] = yghv_view_owned_count();
+                out[2] = (UINT64)yghv_view_foreign_allowed();
+                out[3] = yghv_view_refusals();
+                break;
+            }
+            /*
+             * 9.637 op 11: WHO IS AN OBSERVER, AND IS IT ALIVE.
+             *
+             * a = slot index (0..7). out[0] cr3, out[1] owning pid, out[2] dead
+             * flag, out[3] owned-frame count. A slot whose process exited must
+             * read dead=1 (or cr3=0) -- that is the P0-b verdict, readable
+             * without a probe run.
+             */
+            case 11: {
+                uint64_t cr3 = 0, pid = 0, dead = 0;
+                ok = yghv_view_observer_at((int)(int32_t)a, &cr3, &pid, &dead);
+                out[0] = cr3;
+                out[1] = pid;
+                out[2] = dead;
+                out[3] = yghv_view_owned_count();
+                break;
+            }
+            /*
+             * 9.637 op 12: THE EXIT-STORM WATCHDOG, AS NUMBERS.
+             *
+             * The watchdog lives in the #VMEXIT path (svm_simplevm206.cpp) and
+             * cannot log from there: yghv_trace performs blocking I/O and is
+             * PASSIVE-only. So it records, and this op reads the record.
+             *
+             *   out[0] firings   out[1] disarmed cores
+             *   out[2] last exit code   out[3] last RIP   out[4] streak
+             *   out[5] core      out[6] same-RIP best streak
+             */
+            case 12: {
+                extern void yghv_s206_storm_stats(UINT64 *out16);
+                yghv_s206_storm_stats(out);
+                ok = 1;
+                break;
+            }
             default: ok = 0; break;
             }
             /*
@@ -2730,7 +2813,8 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * like. A probe that always says "absent" would have been read as
              * "hiding works".
              */
-            if (op != 6 && op != 7 && op != 8)
+            if (op != 6 && op != 7 && op != 8 && op != 9 &&
+                op != 10 && op != 11 && op != 12)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;

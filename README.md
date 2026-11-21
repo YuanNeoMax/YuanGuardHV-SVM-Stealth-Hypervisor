@@ -131,7 +131,7 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（52 个文件）
+├── hv/                       内核源码（53 个文件）
 │   ├── svm_simplevm206.cpp   206 主线（vendored SimpleSvm + 4 处缝合）
 │   ├── svm_simplevm206_x64.asm  VMRUN 循环 / 桩 / 退出 thunk
 │   ├── npt_core.c            NPT 映射与权限
@@ -139,7 +139,7 @@ YuanGuardHV/
 │   ├── mem_*.c               内存引擎（read/write/pte/bp/cache/frame/watch/...）
 │   ├── yghv_guard.c          隐藏表完整性（SHA-256）
 │   ├── yghv_sentry.c         攻击面清单与 escape 记录
-│   └── common/               头文件（43 个）
+│   └── common/               头文件（48 个）
 ├── tests/  检查器（22 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）

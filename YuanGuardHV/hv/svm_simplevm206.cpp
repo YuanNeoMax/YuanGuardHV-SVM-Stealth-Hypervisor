@@ -1054,6 +1054,167 @@ extern "C" LONG64 yghv_s206_exit_count_of(UINT64 code)
 }
 
 /*
+ * 9.637 (P1): THE EXIT-STORM WATCHDOG.
+ *
+ * WHY THIS EXISTS
+ * ---------------
+ * One of the three bugchecks in the 0x1C7 series was not a corruption at all:
+ * 2026-11-21 21:00 was 0x101 CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED with
+ * P4 = 0, i.e. CPU0 sat in a loop with interrupts gone until the watchdog fired.
+ * The exit path runs at DISPATCH with GIF = 0 for the whole handler, so an exit
+ * that keeps re-entering without making progress is not a slow path -- it is a
+ * core that cannot be interrupted. Nothing in the tree noticed that: the RDTSC
+ * budget (9.369) self-disarms only the TSC case, and every other mechanism keeps
+ * exiting forever.
+ *
+ * WHAT IT DOES
+ * ------------
+ * Per core, remember the last (exit code, guest RIP). If the SAME pair repeats
+ * S206_STORM_LIMIT times in a row, the guest is making no progress, so the
+ * intercept responsible is cleared in THIS core's VMCB and the exit is handled
+ * normally (nothing is skipped). The next occurrence therefore does not exit at
+ * all: the mechanism degrades to native behaviour instead of hanging the box.
+ *
+ * HOW IT DECIDES WHAT TO DISARM
+ * -----------------------------
+ * An explicit table, not "clear everything". Three groups must never be touched:
+ *   - VMRUN / VMLOAD / VMSAVE: the guest cannot run without them (9.244: clearing
+ *     the VMRUN bit turns the next instruction into VMEXIT_INVALID),
+ *   - SHUTDOWN: the fatal path's own marker,
+ *   - the interrupt-injection bits (INTR/NMI/SMI/INIT/VINTR) and #DB: clearing
+ *     those does not restore native behaviour, it removes delivery or the
+ *     single-step policy.
+ * What is left is the emulation set -- CPUID, MSR, RDTSC/RDPMC, IOIO, HLT, PAUSE,
+ * INVD, INVLPG(A), VMMCALL, IRET, CR writes and exceptions other than #DB --
+ * where "stop intercepting" simply means "let the CPU do it".
+ *
+ * A firing is recorded, never logged: yghv_trace performs blocking file I/O and
+ * is PASSIVE-only, and this runs at DISPATCH with GIF cleared. The record is read
+ * back through IOCTL_YGHV_VIEW op 12.
+ */
+#define S206_STORM_LIMIT 200000
+
+/* Same ceiling as SVM206_MAX_VPD, which is defined further down the file; kept
+ * local so this block can sit next to the counters it belongs with. The clamp in
+ * S206StormWatch is what makes a mismatch harmless. */
+#define S206_STORM_CORES 64
+
+#define S206_STORM_M1 1
+#define S206_STORM_M2 2
+
+typedef struct {
+    UINT64 code;
+    UINT32 which;   /* S206_STORM_M1 / S206_STORM_M2 */
+    UINT32 bit;
+} s206_storm_bit_t;
+
+static const s206_storm_bit_t g_S206StormBits[] = {
+    { SVM_EXIT_CPUID,   S206_STORM_M1, 18 },   /* SVM_INTERCEPT_MISC1_CPUID */
+    { SVM_EXIT_MSR,     S206_STORM_M1, 28 },   /* SVM_INTERCEPT_MISC1_MSR_PROT */
+    { SVM_EXIT_RDTSC,   S206_STORM_M1, 14 },
+    { SVM_EXIT_RDPMC,   S206_STORM_M1, 15 },
+    { SVM_EXIT_IOIO,    S206_STORM_M1, 27 },
+    { SVM_EXIT_HLT,     S206_STORM_M1, 24 },
+    { SVM_EXIT_PAUSE,   S206_STORM_M1, 23 },
+    { SVM_EXIT_INVD,    S206_STORM_M1, 22 },
+    { SVM_EXIT_INVLPG,  S206_STORM_M1, 25 },
+    { SVM_EXIT_INVLPGA, S206_STORM_M1, 26 },
+    { SVM_EXIT_IRET,    S206_STORM_M1, 20 },
+    { SVM_EXIT_VMMCALL, S206_STORM_M2,  1 },
+};
+
+static volatile UINT64 g_S206StormRip[S206_STORM_CORES];
+static volatile UINT64 g_S206StormCode[S206_STORM_CORES];
+static volatile LONG   g_S206StormStreak[S206_STORM_CORES];
+
+extern "C" { volatile LONG64 g_S206StormFires = 0; }
+extern "C" { volatile LONG   g_S206StormDisarms = 0; }
+extern "C" { volatile LONG64 g_S206StormLastCode = 0; }
+extern "C" { volatile LONG64 g_S206StormLastRip = 0; }
+extern "C" { volatile LONG64 g_S206StormLastStreak = 0; }
+extern "C" { volatile LONG64 g_S206StormLastCore = 0; }
+extern "C" { volatile LONG64 g_S206StormLastDisarmed = 0; }
+
+/* Clear the intercept that produced this exit, on this core only. Returns 1 when
+ * something was actually cleared. */
+static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
+{
+    UINT32 i;
+
+    if (code >= SVM_EXIT_EXCEPTION_BASE && code <= 0x5F) {
+        UINT32 bit = (UINT32)(code - SVM_EXIT_EXCEPTION_BASE);
+        if (bit == 1)                       /* #DB: the single-step policy owns it */
+            return 0;
+        VpData->GuestVmcb.ControlArea.InterceptException &= ~(1u << bit);
+        return 1;
+    }
+    if (code >= SVM_EXIT_CR0_WRITE && code <= SVM_EXIT_CR15_WRITE) {
+        UINT32 bit = (UINT32)(code - SVM_EXIT_CR0_WRITE);
+        VpData->GuestVmcb.ControlArea.InterceptCrWrite &= ~(1u << bit);
+        /* The write was being emulated with TlbControl=1; without the intercept the
+         * CPU flushes natively again, so leave the control field alone. */
+        return 1;
+    }
+    for (i = 0; i < sizeof(g_S206StormBits) / sizeof(g_S206StormBits[0]); i++) {
+        if (g_S206StormBits[i].code == code) {
+            if (g_S206StormBits[i].which == S206_STORM_M1)
+                VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~(1u << g_S206StormBits[i].bit);
+            else
+                VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~(1u << g_S206StormBits[i].bit);
+            return 1;
+        }
+    }
+    return 0;                               /* not ours to disarm: record only */
+}
+
+static __forceinline void S206StormWatch(PVIRTUAL_PROCESSOR_DATA VpData)
+{
+    ULONG core = KeGetCurrentProcessorNumber();
+    UINT64 code, rip;
+    LONG n;
+
+    if (core >= S206_STORM_CORES)
+        return;                             /* clamp: record nothing rather than panic */
+
+    code = VpData->GuestVmcb.ControlArea.ExitCode;
+    rip  = VpData->GuestVmcb.StateSaveArea.Rip;
+
+    if (g_S206StormCode[core] == code && g_S206StormRip[core] == rip) {
+        n = ++g_S206StormStreak[core];
+        if (n == S206_STORM_LIMIT) {
+            int disarmed = S206StormDisarmCore(VpData, code);
+            InterlockedIncrement64(&g_S206StormFires);
+            if (disarmed)
+                InterlockedIncrement(&g_S206StormDisarms);
+            InterlockedExchange64(&g_S206StormLastCode, (LONG64)code);
+            InterlockedExchange64(&g_S206StormLastRip, (LONG64)rip);
+            InterlockedExchange64(&g_S206StormLastStreak, (LONG64)n);
+            InterlockedExchange64(&g_S206StormLastCore, (LONG64)core);
+            InterlockedExchange64(&g_S206StormLastDisarmed, (LONG64)disarmed);
+        }
+        return;
+    }
+
+    g_S206StormCode[core]   = code;
+    g_S206StormRip[core]    = rip;
+    g_S206StormStreak[core] = 0;
+}
+
+extern "C" void yghv_s206_storm_stats(UINT64 *out)
+{
+    if (!out)
+        return;
+    out[0] = (UINT64)InterlockedCompareExchange64(&g_S206StormFires, 0, 0);
+    out[1] = (UINT64)InterlockedCompareExchange(&g_S206StormDisarms, 0, 0);
+    out[2] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastCode, 0, 0);
+    out[3] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastRip, 0, 0);
+    out[4] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastStreak, 0, 0);
+    out[5] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastCore, 0, 0);
+    out[6] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastDisarmed, 0, 0);
+    out[7] = (UINT64)S206_STORM_LIMIT;
+}
+
+/*
  * 9.448: THE CALLER-SELECTED EXTRA INTERCEPT BITS.
  *
  * These are OR'd into every VMCB at prepare time. Empty by default, which is what
@@ -3665,6 +3826,16 @@ SvHandleVmExit (
     S206ExitCount(VpData->GuestVmcb.ControlArea.ExitCode);
 
     /*
+     * 9.637 (P1): the storm watchdog, right beside the census that feeds it.
+     *
+     * Cheap in the common case -- one compare of (code, RIP) per exit and a reset
+     * when they differ, which is what every healthy exit does. It only starts
+     * counting when the guest re-enters the SAME exit at the SAME RIP, which is
+     * the definition of no progress. See the note at S206StormWatch.
+     */
+    S206StormWatch(VpData);
+
+    /*
      * 9.546: the Rip the guest was FOUND at on its first exit.
      *
      * This is the direct evidence for "where did it actually resume": StateSaveArea
@@ -5525,12 +5696,46 @@ tsc_policy_done:;
     // array, so it is legal at DISPATCH with GIF=0.
     //
     {
-        UINT64 viewNcr3 = yghv_view_pick_ncr3(
-            VpData->GuestVmcb.StateSaveArea.Cr3);
+        /*
+         * 9.636: PICK WITH THE LIVE CR3, NOT THE PREPARE-TIME ONE.
+         *
+         * This read StateSaveArea.Cr3. That field is what the VMCB said at
+         * PREPARE time: #VMEXIT does not save CR3, so from the first context
+         * switch onwards it is a value the guest stopped using -- the same
+         * defect the 9.250 NPF comment records, where matching targets against
+         * it made every verdict DENY. The live per-VCPU value is
+         * HostStackLayout.Padding1, which the CR3-write exit maintains (see the
+         * `crIdx == 3` branch) and which the NPF, #DB and INT3 paths all read.
+         *
+         * Consequence before this line: the split view could only ever be
+         * selected for whichever CR3 happened to be current when the VCPU was
+         * prepared, so an observer registered later never got the ALT table --
+         * which is what 9.290 measured as "nCr3 does not follow" and what 9.635
+         * later generalised (wrongly) into "per-CR3 cannot work".
+         */
+#if defined(YGHV_206B_GNPT)
+        UINT64 curCr3 = VpData->HostStackLayout.Padding1;
+        if (curCr3 == 0)
+            curCr3 = VpData->GuestVmcb.StateSaveArea.Cr3;
+#else
+        UINT64 curCr3 = VpData->GuestVmcb.StateSaveArea.Cr3;
+#endif
+        UINT64 viewNcr3 = yghv_view_pick_ncr3(curCr3);
         if (viewNcr3 != 0 &&
             VpData->GuestVmcb.ControlArea.NCr3 != viewNcr3)
         {
             VpData->GuestVmcb.ControlArea.NCr3 = viewNcr3;
+            /*
+             * 9.636: a TABLE switch is a translation change, so it carries the
+             * same flush requirement as every PTE flip in this file. Without it
+             * the run can keep answering from the translation the previous table
+             * left in the TLB -- which would read as "the split view does
+             * nothing" while the mechanism was in fact correct. 9.297/9.298 found
+             * that PERMISSION flips do not follow this control word on Zen3;
+             * 9.311 found address remaps do, so the two are not the same thing
+             * and the flush costs one line here.
+             */
+            VpData->GuestVmcb.ControlArea.TlbControl = 1;
             VpData->GuestVmcb.ControlArea.VmcbClean = 0;
         }
     }
