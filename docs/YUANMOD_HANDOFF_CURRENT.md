@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.642 重新测量，25 条）
+## 记录索引（9.643 重新测量，26 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -97,6 +97,7 @@
 | 9.640 看门狗还会清掉 #BP：INT3 策略的位被当成性能位 | 35 |
 | 9.641 部署一次就把六条判据一起取回来：探针运行手册 | 34 |
 | 9.642 机制位被当性能位清掉，这件事现在有门禁了 | 54 |
+| 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来 | 54 |
 
 ---
 
@@ -399,7 +400,7 @@ op15 的 Ex 钩子是让这条路**有可能**变安全的前提，但"装了钩
 自检自己在第 8 个变异（stale status block）抛
 `selftest: cannot locate the final section of the handoff`。而**单独跑一遍同一个自检是绿的** ——
 差别只在跑它的环境：`run_source_checks.ps1` 在循环开始前设 `YGHV_BUILD_IN_PROGRESS=1`，
-并且**逐个脚本**决定是否设 `YGHV_DEFER_DOC_COUNTS`（`tests/run_source_checks.ps1:167-171`）。
+并且**逐个脚本**决定是否设 `YGHV_DEFER_DOC_COUNTS`（`tests/run_source_checks.ps1:196-197`）。
 
 **真因**：定位器是
 
@@ -1536,6 +1537,60 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **位置**：`tests/intercept_clear_check.ps1`（新增）；`hv/svm_simplevm206.cpp`（两处注释）；`tests/run_source_checks.ps1`（`$scripts` 一项）。
 
+#### 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来
+
+**做什么**：这一条不是加功能，是发现 `inject write`（op 1）从落地起就在**每个 payload 前面塞最多 24 个 0x00**，同时给这类缺陷加了一道静态门禁。发现方式是读数字对不上，不是测试失败 —— 这条路径在 docs 里 grep 不到任何上机记录。
+
+**一、机制：请求和回复共用一块缓冲**
+
+`METHOD_BUFFERED` 下 `in` 与 `out` 是同一块缓冲。注入请求头 `yghv_ioctl_inject_req_t`（`hv/common/control_ioctl.h`）是 **40 字节**：op4 + pid4 + va8 + arg0 8 + arg1 8 + flags4 + pad4，所以 WRITE 的 payload 从**偏移 40** 开始。而调度器 `yghv_inject_dispatch` 在 switch 之前执行 `RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8)` —— 清的是偏移 0..63。
+
+两者相减就是缺陷：**payload 的前 24 字节被回复头清零覆盖**，随后的写把 24 个 0x00 加在调用方数据前面。客户端的布局恰好印证同一件事：`tools/yghv_ctl.ps1` 分配 `40 + n` 字节、把 payload 拷到偏移 40。
+
+**二、为什么半年没人看见**
+
+| 原因 | 具体 |
+|---|---|
+| 症状不可见 | payload 前 24 字节本来就是 0x00 时，写进去的内容完全正确；短的 ASCII 串只要不是从 0 开始填，看起来也对 |
+| 同类问题早修过一半 | map ops 6..11 用的是"先转发、后清零"，`hv/yghv_inject.c` 里写着理由与两次实测（先归咎内层、修了没用，才看见外层）。op 1 不在那段转发里，被漏掉 |
+| 没有上机记录 | 全库 grep `inject write` 零命中 ⇒ 这条路径从未被真机验证过，缺陷也就没有触发点 |
+| 没有门禁 | 9.642 抓到的是"机制位被当性能位清"，这一条是"数据在清零点之后才被读"，形状不同，旧门禁看不见 |
+
+**三、修法：先搬走，再清零，再写**
+
+旧代码其实**已经在用 pool 中转**（`yghv_inject_write_payload` 里就是 `ExAllocatePoolWithTag` + `RtlCopyMemory`），所以缺的不是「中转」这个想法，是**顺序**：它由 `case` 调用时 memset 早已执行，拷进 pool 的已经是清零后的字节。把搬运提到 memset 之前，判断与释放逻辑照原样保留。删掉 `yghv_inject_write_payload`，改为 `static NTSTATUS yghv_inj_stage(const yghv_ioctl_inject_req_t *req, const UCHAR *payload, ULONG payload_len, void **staged_out, int *err)`：校验 `0 < arg0 <= YGHV_INJ_MAX_WRITE`（64 KiB）与 `payload_len` 足够 → `ExAllocatePoolWithTag(NonPagedPool, arg0, YGHV_INJ_TAG)` → `RtlCopyMemory` 到 pool。
+
+`yghv_inject_dispatch` 在 memset **之前**插入 op 1 分支：stage → `RtlZeroMemory(out, 64)` + `*info` → 失败时 `out[1] = err` 并返回该 NTSTATUS → 成功时调 `yghv_inj_write(pid, va, staged, arg0, &done)`、`ExFreePoolWithTag`、`out[0..3]` 填 ok/rc/done/done。switch 里的旧 `case YGHV_INJECT_OP_WRITE` 整段删除，避免两条路径并存。
+
+顺带确认的语义：op 1 的返回仍是 NTSTATUS（失败可见），不像 map ops 把状态放在 `out[STATUS]` 里 —— 因为 `out[0]` 在 op 1 里是 ok 位，两者不能混。
+
+**四、新门禁 `tests/payload_after_clear_check.ps1`**
+
+规则一句话：**参数里带 `payload` 的函数，在第一次写回复（`RtlZeroMemory(out` 或 `out[n] =`）之后不得再读 `payload`**，除非函数内含标记 `YGHV-PAYLOAD-SAFE` 并写明理由。
+
+实现按花括号深度切顶层函数块。第一版没有"块已打开"标志，函数头那一行（`{ ` 还没出现）就把块判结束，导致植入的缺陷用例漏报 —— 自检当场把它抓出来（old-shape 期望 caught、实测静默），加 `$opened` 后四个用例全过：
+
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| `old-shape.c`（先清零、后读 payload） | caught | caught |
+| `fixed-shape.c`（先 stage、后清零） | 静默 | 静默 |
+| `marked.c`（带 `YGHV-PAYLOAD-SAFE`） | 静默 | 静默 |
+| `no-payload.c`（函数不接 payload） | 静默 | 静默 |
+
+**门禁做过证伪**：把 `git show HEAD:YuanGuardHV/hv/yghv_inject.c`（9.643 之前的源码）放进临时树跑同一脚本，报 `2 problem(s)`；对修后的树报 `11 payload-taking function(s) inspected, none reads the payload after clearing the reply`。一个只能对已修好的代码说 OK 的门禁没有价值，所以这一步不是可选的。
+
+**五、接入与计数（实测）**
+
+`tests/run_source_checks.ps1` 在 `intercept_clear_check.ps1` 与 `docs_check.ps1` 之间插入本检查器。实测 `scripts=22 passes=57 selftests=30`（原 21/52/26，新增 1 脚本 + 5 条 PASS，其中 4 条自检）。四处文档同步（`README.md:143` 检查器 23 → 24 个脚本 + 2 个运行器；`README.md:265`、`docs/QUICKSTART.md:63`、`docs/PLAN.md:16`、`docs/INDEX.md:59` → 22 / 57 / 30）。
+
+**六、这一条没有证明的**
+
+- **没有上机**：驱动仍是 STOPPED，注入面这次的修复只经过编译与静态门；"写 24 个 0 前缀"是静态推出来的结论（布局 40 / 清零 64 两处都写在源码里），不是抓包抓到的。
+- 门禁只认名字叫 `payload` 的参数。别的缓冲用别的名字时它不管；这是形状检查的固有边界，和 9.642 同一类局限。
+- 只覆盖"写回复"的两种写法（`RtlZeroMemory(out`、`out[n] =`）。把回复写到另一个变量名、或用 `memset` 的写法是盲区。
+
+**位置**：`hv/yghv_inject.c`（stage + op1 前置分支）；`tests/payload_after_clear_check.ps1`（新增）；`tests/run_source_checks.ps1`（`$scripts` 一项）；`README.md`、`docs/QUICKSTART.md`、`docs/PLAN.md`、`docs/INDEX.md`（计数）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1555,8 +1610,8 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 21 脚本 / 52 条 PASS（含 26 条自检）
-文档检查      : docs_check PASS（25 条记录）
-最新编号      : 9.642
+静态检查      : 22 脚本 / 57 条 PASS（含 30 条自检）
+文档检查      : docs_check PASS（26 条记录）
+最新编号      : 9.643
 ```
 

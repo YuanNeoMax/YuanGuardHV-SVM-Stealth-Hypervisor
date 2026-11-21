@@ -85,6 +85,17 @@ $scripts = @(
     # same accident with the check still installed. Self-tested with five planted
     # cases, one of them a storm body with the #BP guard removed.
     'intercept_clear_check.ps1',
+    # 9.643: a METHOD_BUFFERED request and its reply share one buffer, so the
+    # reply's 64-byte header clear runs over a payload that starts at byte 40.
+    # op 1 (inject write) shipped that way and delivered up to 24 zero bytes in
+    # front of the caller's data, invisibly: the client sends exactly 40+n bytes
+    # with the payload at offset 40, and a payload whose first 24 bytes are
+    # already 0x00 looks correct. The map ops had already been fixed by the same
+    # reasoning; one caller was missed, which is why the rule is now mechanical:
+    # no function that takes a 'payload' may read it after writing the reply,
+    # unless it carries YGHV-PAYLOAD-SAFE and says why. Verified to FAIL against
+    # the pre-9.643 source (two findings) and to pass after the staging fix.
+    'payload_after_clear_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

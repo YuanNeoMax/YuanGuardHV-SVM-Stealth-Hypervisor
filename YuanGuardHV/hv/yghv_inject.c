@@ -481,38 +481,52 @@ void yghv_inj_stats(uint64_t *out)
  * payload bytes overwritten by the reply before the copy finished. The payload
  * is therefore copied to pool first, before anything writes to out.
  */
-static NTSTATUS yghv_inject_write_payload(const yghv_ioctl_inject_req_t *req,
-                                          const UCHAR *payload, ULONG payload_len,
-                                          uint64_t *out)
+/*
+ * 9.643: THE STAGING MUST HAPPEN BEFORE THE REPLY IS CLEARED.
+ *
+ * The request header is 40 bytes and the WRITE payload starts at byte 40 of the
+ * SAME METHOD_BUFFERED buffer. The reply header is 64 bytes, so clearing the
+ * reply -- which the dispatcher does before its switch -- erases payload bytes
+ * 0..23. The write then delivered up to 24 zero bytes followed by the rest of
+ * the caller's data.
+ *
+ * Measured statically, not by a failed injection: the client sends exactly
+ * `40 + n` bytes with the payload at offset 40 (tools/yghv_ctl.ps1), and the
+ * dispatcher's RtlZeroMemory(out, 64) covered offsets 0..63 of that buffer.
+ * The map ops 6..11 already return before the clear for this exact reason; op 1
+ * was missed because a short "hello" written with no leading zeros looks
+ * correct -- the corruption is invisible for payloads whose first 24 bytes are
+ * already 0x00.
+ *
+ * So: copy the bytes into pool FIRST, then clear, then write.
+ */
+static NTSTATUS yghv_inj_stage(const yghv_ioctl_inject_req_t *req,
+                               const UCHAR *payload, ULONG payload_len,
+                               void **staged_out, int *err)
 {
     void *staged;
-    int rc;
-    unsigned long done = 0;
+
+    *staged_out = NULL;
+    if (err) *err = YGHV_INJ_OK;
 
     if (req->arg0 == 0 || req->arg0 > YGHV_INJ_MAX_WRITE) {
-        out[1] = (UINT64)YGHV_INJ_E_SIZE;
+        if (err) *err = YGHV_INJ_E_SIZE;
         return STATUS_INVALID_PARAMETER;
     }
     if (payload_len < (ULONG)req->arg0) {
-        out[1] = (UINT64)YGHV_INJ_E_SIZE;
+        if (err) *err = YGHV_INJ_E_SIZE;
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     staged = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)req->arg0, YGHV_INJ_TAG);
     if (!staged) {
-        out[1] = (UINT64)YGHV_INJ_E_WRITE;
+        if (err) *err = YGHV_INJ_E_WRITE;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlCopyMemory(staged, payload, (SIZE_T)req->arg0);
-    rc = yghv_inj_write(req->pid, (uint64_t)req->va, staged,
-                        (unsigned long)req->arg0, &done);
-    ExFreePoolWithTag(staged, YGHV_INJ_TAG);
-
-    out[1] = (UINT64)rc;
-    out[2] = (UINT64)done;
-    out[3] = (UINT64)done;
-    return rc == YGHV_INJ_OK ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    *staged_out = staged;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload_len,
@@ -575,6 +589,39 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         return STATUS_SUCCESS;
     }
 
+    /*
+     * 9.643: op 1 carries a payload that starts at byte 40 of THIS buffer --
+     * inside the 64-byte reply header cleared below. Stage it into pool first,
+     * then clear, then write; the order is the fix, not a detail.
+     */
+    if (req.op == YGHV_INJECT_OP_WRITE)
+    {
+        void *staged = NULL;
+        int err = YGHV_INJ_OK;
+        unsigned long done = 0;
+        int rc;
+        NTSTATUS sst = yghv_inj_stage(&req, (const UCHAR *)payload, payload_len,
+                                      &staged, &err);
+
+        RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
+        *info = YGHV_INJECT_HDR_QWORDS * 8;
+
+        if (!NT_SUCCESS(sst)) {
+            out[1] = (UINT64)err;
+            return sst;
+        }
+
+        rc = yghv_inj_write(req.pid, (uint64_t)req.va, staged,
+                            (unsigned long)req.arg0, &done);
+        ExFreePoolWithTag(staged, YGHV_INJ_TAG);
+
+        out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
+        out[1] = (UINT64)rc;
+        out[2] = (UINT64)done;
+        out[3] = (UINT64)done;
+        return (rc == YGHV_INJ_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
     RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
     *info = YGHV_INJECT_HDR_QWORDS * 8;
 
@@ -589,10 +636,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         if (rc != YGHV_INJ_OK) st = STATUS_UNSUCCESSFUL;
         break;
     }
-    case YGHV_INJECT_OP_WRITE:
-        st = yghv_inject_write_payload(&req, (const UCHAR *)payload, payload_len, out);
-        out[0] = (out[1] == 0) ? 1 : 0;
-        break;
 
     case YGHV_INJECT_OP_FREE:
     {
