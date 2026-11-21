@@ -288,11 +288,24 @@ foreach ($script in $scripts) {
 
 
 $env:YGHV_DEFER_DOC_COUNTS = $null
-# 9.608: cleared so the post-build docs_check pass compares the REAL artifact.
-# When build.bat calls this runner the comparison is still against the previous
-# artifact, so the hash check stays deferred for that invocation; the runner
-# prints a reminder that the post-build pass is what enforces it.
-$env:YGHV_BUILD_IN_PROGRESS = '1'
+# 9.644: CLEAR the flag here -- which is what this comment has always claimed and
+# what the code did not do.
+#
+# docs_check.ps1 skips the image-hash comparison while YGHV_BUILD_IN_PROGRESS is
+# set, printing "[SKIP] docs: image hash deferred to the post-build pass". There is
+# no such pass: this line SET the flag again immediately before the only second
+# pass that exists, so inside a suite run the claim on INDEX's "bin ==" line was
+# never compared with anything. Measured: every green run printed that SKIP line,
+# and the only enforcement was a human running docs_check.ps1 alone -- the same
+# shape as 9.637/9.640/9.643: a gate that reports success without looking.
+#
+# Clearing it cannot resurrect the 9.608 deadlock. build.bat calls this runner
+# BEFORE compiling, so the second pass compares the same pair the in-loop
+# docs_check already sees: INDEX's claim against the artifacts that exist now. It
+# fails only when the claim matches neither the deployed copy nor bin, which is a
+# stale claim by definition. The deadlock was demanding a hash the author could not
+# know yet; docs_check accepting ANY existing artifact is what removed it.
+$env:YGHV_BUILD_IN_PROGRESS = $null
 $statsPath = Join-Path $PSScriptRoot 'check_stats.txt'
 $line = "scripts=$($scripts.Count) passes=$passCount selftests=$selfTestCount"
 [IO.File]::WriteAllText($statsPath, $line, (New-Object Text.UTF8Encoding($false)))
