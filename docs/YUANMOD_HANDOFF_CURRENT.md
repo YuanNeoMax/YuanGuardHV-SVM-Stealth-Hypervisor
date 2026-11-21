@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.648 重新测量，31 条）
+## 记录索引（9.649 重新测量，32 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -103,6 +103,7 @@
 | 9.646 一次部署要取回的注入面证据：四个判据、一个 `jmp $` 页面，和「还原失败就不许释放」 | 59 |
 | 9.647 mem-bp 的 NPF/INT3 从来没有「调用者」的证据：命中计数 + 环记录 + 叶翻转，三段一起看 | 50 |
 | 9.648 视图调度末尾那一行豁免漏一次就答反一次：case 标签集合与豁免集合必须相等 | 47 |
+| 9.649 需要 PASSIVE 的内核 API 不能出现在 VMEXIT 路径上：9.645 那三个原语今天合规，但没有东西保证明天的第 10 个 | 83 |
 
 ---
 
@@ -1879,6 +1880,89 @@ README 的运行顺序与检查器表、`docs/INDEX.md`、`docs/PLAN.md`、`docs
 
 **位置**：`YuanGuardHV/tests/view_op_exempt_check.ps1`（新增）、`YuanGuardHV/tests/run_source_checks.ps1`（清单）。
 
+#### 9.649 拦截位之外的另一半：需要 PASSIVE 的 API 不能出现在 VMEXIT 路径上
+
+`irql_contract_check.ps1`（9.353）只回答**一个方向**：这个 helper 从 VMEXIT 路径跑安不安全？
+它自己算出 island 集（从 `Sv*` 处理器可达的一切），再拒绝任何 island 函数里出现 `KeAreAllApcsDisabled()` ——
+那是第 15 次蓝屏的机制。**另一个方向从来没有门**。
+
+**为什么现在必须有**
+
+9.645 的三个原语（`inject ctx` / `hijack` / `early`）体内调
+
+| API | 要求 |
+|---|---|
+| `PsGetContextThread` | PASSIVE，可阻塞 |
+| `PsSetContextThread` | PASSIVE，可阻塞 |
+| `PsSuspendProcess` | PASSIVE，可阻塞 |
+| `PsResumeProcess` | PASSIVE，可阻塞 |
+
+它们今天只从 IOCTL 派发到达 —— 那确实是 PASSIVE。但**树里没有任何东西写过这件事**。
+失败形态是本项目反复见到的那一种：代码是对的，直到某天有人从 NPF 处理器里调它
+（那时读页已经发生在 GIF=0 的上下文里），然后是一次没有栈可读的 bugcheck。
+
+**规则（三条）**
+
+设 P = 体内调了上述四个 API 之一的函数集合：
+
+| 规则 | 判据 | 为什么要 |
+|---|---|---|
+| (a) | P 与 island 集**不相交** | island = 从 `Sv*` 可达；NPF/VMEXIT 在 DISPATCH + GIF=0，阻塞 API 在那里是 bugcheck |
+| (b) | P 里每个函数**必须**从 PASSIVE 根可达（`DriverEntry` / `DriverUnload` / `SvDriverUnload` / `yghv_control_dispatch_*`） | 谁也到不了的函数不是证据 —— 那是 9.643 的形状（修了但没有人调） |
+| (c) | 树里这样的调用点**少于 3 个就拒绝出报告** | 防止「什么也没看见」被当成绿（检查器自己的空转） |
+
+island 集与 `irql_contract_check.ps1` 用同一套算法（从 `Sv*` 走调用边），所以不存在两份口径。
+
+**自检五用例（都是真的跑过）**
+
+| 用例 | 期望 | 结果 |
+|---|---|---|
+| island 函数直接调 `PsSuspendProcess` | 抓到 | `SvFoo calls PsSuspendProcess, which needs PASSIVE_LEVEL, but SvFoo is reachable from a VMEXIT root` |
+| PASSIVE 根经一层 helper 调 | 静默 | 静默 |
+| 谁都不到达的 `Lonely` 调 `PsResumeProcess` | 抓到 | 抓到（规则 b） |
+| 从 VMEXIT 根两跳（`SvFoo`→`Mid`→`Deep`） | 抓到 | 抓到（闭包确实传递） |
+| 只在注释里提到 API 名 | 静默 | 静默（注释先被剥掉） |
+
+**证伪（对真树，不是「看起来绿了」）**
+
+在 `hv/protect.c` 的 `yghv_bp_rearm_bare`（NPF/#DB 路径上的 island 函数）里临时插一行
+`(void)PsSuspendProcess(0);`，再跑本检查器：
+
+```
+[FAIL] yghv_bp_rearm_bare calls PsSuspendProcess, which needs PASSIVE_LEVEL, but yghv_bp_rearm_bare
+       is reachable from a VMEXIT root (an NPF/VMEXIT handler runs at DISPATCH with GIF=0)
+passive_api: 1 problem(s) -- a PASSIVE-only API on a VMEXIT path is a bugcheck with no stack
+```
+
+`git checkout -- hv/protect.c` 之后 `git diff --stat` 为空，复跑：
+
+```
+[PASS] passive api: 9 call site(s) of PsGetContextThread/PsSetContextThread/PsSuspendProcess/PsResumeProcess
+       -- none reachable from a VMEXIT root, all reachable from a PASSIVE root
+       (225 function(s) in the island set, 566 from the PASSIVE roots)
+```
+
+9 个调用点里，`yghv_inj_ctx_core` 占 4（get/suspend/set/resume），`yghv_inj_early` 与 9.645 的暂停助手各占其余。
+**这 9 个调用点今天全部合规**，门禁的意义在于它们不能再悄悄多出第 10 个。
+
+**接入与计数（实测）**
+
+`tests/run_source_checks.ps1` 的清单里插在 `irql_contract_check.ps1` **之后**（同一件事的两个方向挨着放，
+读的人不会只找到一半）。实测 `scripts=24 passes=69 selftests=40`（原 23 / 63 / 35；新增 1 脚本 + 6 条 PASS，其中 5 条自检）。
+四处文档同步；`tests/` 的份数 25 → 26 是 `docs_check` 第 9 项机械核对的两个数之一。
+
+**这一条没有证明的**
+
+- 它读的是**文本**：通过函数指针到达的调用、被另一个 wrapper 包了一层的阻塞 API，都看不见。
+- 四个 API 名是一张**表**：将来新增第五个需要 PASSIVE 的内核 API，直到有人把它写进 `$passiveApis` 才被管。
+- PASSIVE 根也是按名字匹配的（`DriverEntry` / `DriverUnload` / `SvDriverUnload` / `yghv_control_dispatch_*`）：
+  将来若出现只在工作项或 notify 回调里到达的阻塞路径，规则 (b) 会误报，那时要把那个回调名补进根集合 —— 报错信息已经写明这一点。
+- 静态门禁**不代替上机**：四个 API 在对已冻结目标上的实际行为（回读是否稳定、`CONTEXT_CONTROL|CONTEXT_INTEGER` 是否够用）
+  仍然只能靠部署后跑 `tools/yghv_probe9645.ps1`（9.646）。
+
+**位置**：`YuanGuardHV/tests/passive_api_check.ps1`（新增）、`YuanGuardHV/tests/run_source_checks.ps1`（清单）。
+
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1887,8 +1971,8 @@ README 的运行顺序与检查器表、`docs/INDEX.md`、`docs/PLAN.md`、`docs
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646–9.648 只加取证手册与检查器、未重建；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.648 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646–9.649 只加取证手册与检查器、未重建；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.649 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1898,8 +1982,8 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 23 脚本 / 63 条 PASS（含 35 条自检）
-文档检查      : docs_check PASS（31 条记录）
-最新编号      : 9.648
+静态检查      : 24 脚本 / 69 条 PASS（含 40 条自检）
+文档检查      : docs_check PASS（32 条记录）
+最新编号      : 9.649
 ```
 

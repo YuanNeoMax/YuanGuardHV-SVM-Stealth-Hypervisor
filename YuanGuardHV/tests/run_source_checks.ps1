@@ -15,6 +15,12 @@ $scripts = @(
     'command_parity.ps1',
     'safety_checks.ps1',
     'irql_contract_check.ps1',
+    # 9.649: the mirror of the line above. irql_contract_check asks 'is this helper
+    # safe on a VMEXIT path?'; this asks 'does anything show this blocking API is
+    # only reached from PASSIVE?' 9.645's ctx/hijack/early call PsGet/PsSetContextThread
+    # and PsSuspend/PsResumeProcess, all four of which need PASSIVE_LEVEL, from a path
+    # that is PASSIVE today and nothing in the tree said so.
+    'passive_api_check.ps1',
     # 9.469: every #VMEXIT case in SvHandleVmExit must satisfy its RIP contract.
     # VMMCALL violated it for a long time and nothing noticed, because the
     # violation has no failure mode - the machine boots, runs, unloads cleanly,
