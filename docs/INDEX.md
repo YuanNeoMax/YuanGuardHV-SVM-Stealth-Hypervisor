@@ -1,7 +1,7 @@
 # YuanGuardHV 文档索引（v0.4.3）
 
 > **主文档**：[RELEASE_0.4.3.md](RELEASE_0.4.3.md) —— 唯一入口。能力面、架构约束、构建、限制、下一步都在这一份里。
-> **当前版本**：v0.4.3（2026-11-14）｜**最新编号**：9.660
+> **当前版本**：v0.4.3（2026-11-14）｜**最新编号**：9.661
 
 ---
 
@@ -45,21 +45,21 @@
 
 ## 当前状态（2026-11-21 17:46 实测）
 
-- **版本**：v0.4.3 ｜ **最新编号**：9.660
-- **镜像**：bin == b9a6950a3e3ac7ba
+- **版本**：v0.4.3 ｜ **最新编号**：9.661
+- **镜像**：bin == b79ced67eff67ad4
 
-  > `bin\yuanguard_hv.sys` 是 **9.660 构建**（309,120 字节，已签名；含 `mem-view integrity image <pid> [capture|check]`：对任何进程的 EXECUTE 段按 4 KB 页逐页读并用 FNV-1a 存基线或比对，比对前先问 pid + image base + SizeOfImage 是否与基线一致（不一致就报「基线属于别的进程」，不打无意义的差异），读失败报「一处都没比」而不是「没变」；含 `mem-view integrity syscall [capture|check]`：从 `IA32_LSTAR` 读 CPU 此刻真正跳转的系统调用入口，判它是否在镜像内、头 32 字节 FNV 与基线是否一致、以及 IDT 0x2E 门的归属；含 `mem-view integrity ci`：查 code-integrity options（`ZwQuerySystemInformation` 类 103）与内核调试器状态（`KUSER_SHARED_DATA+0x2A`，读不到记 0xFF 而不是"关"）；含内核自身可执行段比对 `mem-view integrity selft sys`：按加载器链表的 BaseDllName 找 ntoskrnl.exe、采 2048 页 FNV-1a 基线，并且先问「基线是不是这个镜像的」（换了镜像报 `[0]=3`，而不是打印一个无意义的差异）；含 P0 反蓝屏加固 + exit 风暴看门狗默认关闭（CPUID/MSR/VMMCALL/IRET/CR3 写/#BP 六个机制位只记录不清位）+ 强制表判据：帧归属白名单 /
+  > `bin\yuanguard_hv.sys` 是 **9.661 构建**（310,144 字节，已签名；含 `mem-view integrity sysmsr [capture|check]`：从 `IA32_CSTAR` 读 32 位兼容入口、`IA32_STAR` 读 SYSCALL 载入的选择子对、`IA32_SFMASK` 读入口强制清掉的标志位，判据分两类 —— CSTAR 地址与前 32 字节与基线比（实测）、kernel CS 是否 `0x10` 与 SFMASK 是否同时清 IF/DF/AC（documented 值）；含 `mem-view integrity image <pid> [capture|check]`：对任何进程的 EXECUTE 段按 4 KB 页逐页读并用 FNV-1a 存基线或比对，比对前先问 pid + image base + SizeOfImage 是否与基线一致（不一致就报「基线属于别的进程」，不打无意义的差异），读失败报「一处都没比」而不是「没变」；含 `mem-view integrity syscall [capture|check]`：从 `IA32_LSTAR` 读 CPU 此刻真正跳转的系统调用入口，判它是否在镜像内、头 32 字节 FNV 与基线是否一致、以及 IDT 0x2E 门的归属；含 `mem-view integrity ci`：查 code-integrity options（`ZwQuerySystemInformation` 类 103）与内核调试器状态（`KUSER_SHARED_DATA+0x2A`，读不到记 0xFF 而不是"关"）；含内核自身可执行段比对 `mem-view integrity selft sys`：按加载器链表的 BaseDllName 找 ntoskrnl.exe、采 2048 页 FNV-1a 基线，并且先问「基线是不是这个镜像的」（换了镜像报 `[0]=3`，而不是打印一个无意义的差异）；含 P0 反蓝屏加固 + exit 风暴看门狗默认关闭（CPUID/MSR/VMMCALL/IRET/CR3 写/#BP 六个机制位只记录不清位）+ 强制表判据：帧归属白名单 /
   > 观察者绑 pid / decoy 帧改连续内存 / exit 风暴看门狗 + 注入面 12–14 三条线程原语 ctx/hijack/early：冻结进程、改 RIP、回读校验、Early Bird APC）。**尚未部署**：C:\yghv_pa.sys 仍是 9.637 的
-  > `3cabfea7…abe1e`（两次启动一秒内冻死、无 dump），`yghvpa` 自那时起一直 STOPPED（`WIN32_EXIT_CODE=1077`），9.638–9.660 全部未上机。9.632 的注入深度 op6–op11：
+  > `3cabfea7…abe1e`（两次启动一秒内冻死、无 dump），`yghvpa` 自那时起一直 STOPPED（`WIN32_EXIT_CODE=1077`），9.638–9.661 全部未上机。9.632 的注入深度 op6–op11：
   > Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain）。**那一次是最后一次真机取证**：当时的
   > `C:\yghv_pa.sys` 与 bin 逐字节相同、`yghvpa` RUNNING、HypervisorPresent = True。六条里四条拿到正面
   > 证据、两条结论需更正，实况见 [YUANMOD_HANDOFF_CURRENT.md](YUANMOD_HANDOFF_CURRENT.md) 的 9.632。
   > 发布用镜像是 **v0.4.3 tag 的** `f3b88948`（从 tag `bc2b417` 重新构建），见
   > [RELEASE_0.4.3.md](RELEASE_0.4.3.md)。
-- **测试**：25 源级检查器 / 75 PASS / 45 自检（两个 docs 门只判门、不计入条数）
-- **文档**：43 条记录（9.617–9.660）
+- **测试**：26 源级检查器 / 77 PASS / 46 自检（两个 docs 门只判门、不计入条数）
+- **文档**：44 条记录（9.617–9.661）
 - **能力面**：16 项清单全部实现 + 9 个超越功能；`op0`–`op16` 全部可达。`op9` 进程摘链为
-  **明确拒绝（带理由码）**；`op14` 线程隐藏可用（system 进程被拦）；`op15` 进程事件环为新增；`op16` 内核三表核查（IDT / 自身 MajorFunction / 自身 .text）9.653 新增，9.654 起同一 op 也能比 ntoskrnl 自己的可执行段，9.655 起 `integrity ci` 报 CI options 与内核调试器状态，9.656 起 `integrity syscall` 读 CPU 正在用的系统调用入口，9.657 起 `integrity image <pid>` 哈希任何进程的可执行页，并修掉 op16 第二个参数从来没被读到过的错位（`baseline sys` 此前一直采的是我们自己的 .text）
+  **明确拒绝（带理由码）**；`op14` 线程隐藏可用（system 进程被拦）；`op15` 进程事件环为新增；`op16` 内核三表核查（IDT / 自身 MajorFunction / 自身 .text）9.653 新增，9.654 起同一 op 也能比 ntoskrnl 自己的可执行段，9.655 起 `integrity ci` 报 CI options 与内核调试器状态，9.656 起 `integrity syscall` 读 CPU 正在用的系统调用入口，9.657 起 `integrity image <pid>` 哈希任何进程的可执行页，并修掉 op16 第二个参数从来没被读到过的错位（`baseline sys` 此前一直采的是我们自己的 .text），9.661 起 `integrity sysmsr` 读 32 位兼容入口与 SYSCALL 依赖的两个 MSR
 - **上机状态**：**已上机**（2026-11-14 首次；2026-11-15 16:14 部署 9.631 镜像实测）：
   12 核虚拟化、3h 零蓝屏、5h51m 挂机、卸载 `invmrun=0x0`；op15 事件环、op4 FORCE、
   op2 保护字节闸门三项已于 11-15 实测。9.632 的注入深度六条**代码已落盘并构建通过，尚未上机**。

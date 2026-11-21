@@ -4292,6 +4292,7 @@ try {
             #   mem-view chan [drain]                      9.651 channel queue counters
             #   mem-view chan-selftest                     9.652 end-to-end queue run
             #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
+            #   mem-view integrity sysmsr [capture|check]  9.661 CSTAR/STAR/SFMASK
             #   mem-view integrity syscall [capture|check]
             #   mem-view integrity image <pid> [capture|check]
             #                                              9.653 kernel tables; 'sys'
@@ -4436,7 +4437,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4456,6 +4457,13 @@ try {
                     $modeWord2 = $(if ($null -eq $Arg4) { '' } else { "$Arg4".Trim().ToLower() })
                     $c2 = $(if ($modeWord2 -eq 'capture' -or $modeWord2 -eq 'save' -or $modeWord2 -eq 'base') { [uint64]1 }
                             elseif ($modeWord2 -eq 'check' -or $modeWord2 -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
+                }
+                elseif ($a -eq 8) {
+                    # 9.661: 'sysmsr [capture|check]' -- the same word mapping
+                    # as syscall, for CSTAR / STAR / SFMASK.
+                    $b = $(if ($integWord -eq 'capture' -or $integWord -eq 'save' -or $integWord -eq 'base') { [uint64]1 }
+                            elseif ($integWord -eq 'check' -or $integWord -eq 'compare') { [uint64]2 }
                             else { [uint64]0 })
                 }
                 elseif ($a -eq 6) {
@@ -4838,7 +4846,15 @@ try {
                         @{ bit = 21; name = 'SC_DIFF        it does NOT -- this is the finding' },
                         @{ bit = 22; name = 'SC_LSTARMOVED  LSTAR is not the address the baseline was taken at' },
                         @{ bit = 23; name = 'SC_GATE2E_OK   the int 2E gate points into an image' },
-                        @{ bit = 24; name = 'SC_GATE2E_BAD  ...or it does not' }
+                        @{ bit = 24; name = 'SC_GATE2E_BAD  ...or it does not' },
+                        @{ bit = 25; name = 'MSR_BASE       a CSTAR baseline was captured (9.661)' },
+                        @{ bit = 26; name = 'MSR_SAME       CSTAR prologue + STAR + SFMASK unchanged' },
+                        @{ bit = 27; name = 'MSR_DIFF       at least one of them changed' },
+                        @{ bit = 28; name = 'MSR_CSTARMOVED CSTAR is not the captured address' },
+                        @{ bit = 29; name = 'MSR_CSTAR_SHAPE the compat entry starts with E9 / FF25' },
+                        @{ bit = 30; name = 'MSR_CSTAR_NOIMG CSTAR is not inside any loaded image' },
+                        @{ bit = 31; name = 'MSR_SFMASK_WEAK SFMASK does not clear IF / DF / AC' },
+                        @{ bit = 32; name = 'MSR_STAR_ODD   STAR kernel CS is not the documented 0x10' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -4967,6 +4983,59 @@ try {
                         4 { Write-Host '  VERDICT: no baseline yet -- run "image <pid> capture" first.' }
                         5 { Write-Host '  VERDICT: the baseline belongs to another process or the image moved; comparison would be noise. Re-capture.' }
                         default { Write-Host '  VERDICT: reported only, nothing captured or compared.' }
+                    }
+                    return
+                }
+                if ($a -eq 8) {
+                    #
+                    # 9.661: the compat entry and the two MSRs around it. Every
+                    # number printed here is read out of the MSR by the driver, so
+                    # it is what the CPU will do on the next sysenter -- not what
+                    # the linker believed.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (sysmsr): nothing was measured.'
+                        return
+                    }
+                    $mf = [uint64]$x5
+                    $cstarPa = [uint64]$x1
+                    $starRaw = [uint64]$x3
+                    $sfRaw = [uint64]$x4
+                    $sfIf = $(if (($sfRaw -band [uint64]0x200) -ne 0) { 'yes' } else { 'NO' })
+                    $sfDf = $(if (($sfRaw -band [uint64]0x400) -ne 0) { 'yes' } else { 'NO' })
+                    $sfAc = $(if (($sfRaw -band [uint64]0x40000) -ne 0) { 'yes' } else { 'NO' })
+                    Write-Host ("mem-view integrity (sysmsr): CSTAR = 0x{0:X16}   in an image: {1}" -f $cstarPa, $(if (([uint64]$x2) -eq 1) { 'yes' } else { 'NO' }))
+                    Write-Host ("  STAR   = 0x{0:X16}   kernel CS = 0x{1:X4}" -f $starRaw, (($starRaw -shr 32) -band 0xFFFF))
+                    Write-Host ("  SFMASK = 0x{0:X16}   clears IF: {1}  DF: {2}  AC: {3}" -f $sfRaw, $sfIf, $sfDf, $sfAc)
+                    Write-Host ("  CSTAR prologue FNV-1a (32 bytes): now 0x{0:X16}  baseline 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
+                    if (([uint64]$x6) -eq 0) {
+                        Write-Host '  the prologue could not be read -- neither same nor different is claimed below'
+                    }
+                    if (($mf -band [uint64](1 -shl 29)) -ne 0) {
+                        Write-Host '  the prologue starts with a jump (E9 / FF25) -- shape test, not a verdict'
+                    }
+                    if (($mf -band [uint64](1 -shl 30)) -ne 0) {
+                        Write-Host '  CSTAR is NOT inside any loaded image: a pool trampoline has no PE header,'
+                        Write-Host '  so this is a hook by construction -- or an MSR the platform never set.'
+                    }
+                    if (($mf -band [uint64](1 -shl 31)) -ne 0) {
+                        Write-Host '  SFMASK does not clear all of IF / DF / AC: the entry no longer forces them.'
+                    }
+                    if (($mf -band [uint64](1 -shl 32)) -ne 0) {
+                        Write-Host '  STAR kernel CS is not the documented 0x10: the CPU would enter another code segment.'
+                    }
+                    if (($mf -band [uint64](1 -shl 25)) -eq 0) {
+                        Write-Host '  VERDICT: no baseline yet -- run "integrity sysmsr capture", then "check".'
+                    } elseif (($mf -band [uint64](1 -shl 28)) -ne 0) {
+                        Write-Host '  VERDICT: CSTAR is not the address the baseline was taken at. It moved, and the'
+                        Write-Host '           hash comparison is meaningless until you capture again.'
+                    } elseif (($mf -band [uint64](1 -shl 27)) -ne 0) {
+                        Write-Host '  VERDICT: one of CSTAR prologue / STAR / SFMASK differs from the baseline on this boot.'
+                    } elseif (($mf -band [uint64](1 -shl 26)) -ne 0) {
+                        Write-Host '  VERDICT: CSTAR prologue and both routing MSRs still match the baseline on this boot.'
+                        Write-Host '           Only the first 32 bytes, and only since the baseline was taken.'
+                    } else {
+                        Write-Host '  VERDICT: reported only -- capture a baseline to get a comparison.'
                     }
                     return
                 }

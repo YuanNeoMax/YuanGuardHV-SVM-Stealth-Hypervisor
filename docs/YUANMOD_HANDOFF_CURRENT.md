@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.660 重新测量，43 条）
+## 记录索引（9.661 重新测量，44 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -115,6 +115,7 @@
 | 9.658 一次部署，把所有判据都在脚本里等着：运行手册补上 9.649–9.657 的十一条读数 | 15 |
 | 9.659 vprobe 的第二个参数从来没人填：同一个错位第三次，而那句"a already carries the action"就是 bug 写下来的样子 | 48 |
 | 9.660 CR4 写也是一条机制位：9.638 只豁免了 CR3，而 prepare arm 的是 0x0018 | 32 |
+| 9.661 系统调用这条指令还骑在另外三个 MSR 上：CSTAR / STAR / SFMASK，判据分为实测与 documented 值两类 | 40 |
 
 ---
 
@@ -2475,6 +2476,46 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 - 风暴触发路径本身还没在真机上看过：`armed=0` 时 `S206StormWatch` 首行返回，而 9.637 就是在这个函数上冻机的。这条记录只保证"即使 arm 了、即使连击到了阈值，CR4 也不会被清"。
 - "CR4 被清会真的把 PCIDE 序列劈成两半"是从 `0x0018` 与那段注释推出来的，不是实测 —— 实测手段是 arm 之后压 PCIDE 密集负载（线程频繁切换），看是否出现 0x101/0x1C7 或 guest 侧异常。这台机器上还没做。
 
+#### 9.661 系统调用这条指令还骑在另外三个 MSR 上：CSTAR / STAR / SFMASK
+
+**动机**：9.656 问的是「CPU 现在跳到哪里」（`rdmsr IA32_LSTAR`），这条路径只覆盖 **64 位**调用。32 位兼容进程走的是 `sysenter`，它的入口在 `IA32_CSTAR`（`0xC0000083`）—— 一个只对 32 位调用者生效的钩子放在那里，对这台机器上所有 64 位检查都是隐形的。同一条指令还依赖另外两个 MSR：`IA32_STAR`（`0xC0000081`）决定 SYSCALL/SYSRET 载入的 CS/SS，`IA32_SFMASK`（`0xC0000084`）决定入口处 CPU 强制清掉哪些 RFLAGS 位。三个都是 `rdmsr` 一条指令就能读的事实，都不需要符号。
+
+**判据与「documented 值」的界线**（这张表把两类断言分开写，因为混在一起就是上一轮批评的那种「看起来像结论」）：
+
+| 检查 | 属于哪一类 | 为什么成立 |
+| --- | --- | --- |
+| CSTAR 与基线不同 | 实测 | 只在**这一次启动**内成立：MSR 不跨启动保留，基线过期要重采 |
+| CSTAR 前 32 字节哈希与基线不同 | 实测 | 同上；读不到时既不报 same 也不报 diff（`out[6]==0` 单独说明） |
+| CSTAR 不在任何镜像内 | 实测 | `RtlPcToFileHeader` 不认领它 —— 池 trampoline 没有 PE 头 |
+| CSTAR 前 32 字节以 `E9`/`FF25` 开头 | 形状 | 跳转开头是钩子的常见形状，但补丁也可以用别的形式写 |
+| STAR 的 kernel CS 不是 `0x10` | documented 值 | Windows 的 ring0 代码段选择子是 `0x10`；不是它说明 SYSCALL 落进**另一个代码段**（GDT 里造出来的 ring0 钩子，而不是页） |
+| SFMASK 没有同时清 IF / DF / AC | documented 值 | 缺 IF ⇒ 入口不再关中断；缺 DF ⇒ 字符串操作继承调用者的方向标志；缺 AC ⇒ SMAP 不再被强制 |
+
+**改动**：`hv/common/yghv_integrity.h` 加动作 8（`YGHV_INTEG_ACT_SYSMSR`）与八个标志位（`MSR_BASE` / `MSR_SAME` / `MSR_DIFF` / `MSR_CSTARMOVED` / `MSR_CSTAR_SHAPE` / `MSR_CSTAR_NOIMG` / `MSR_SFMASK_WEAK` / `MSR_STAR_ODD`，占 bit 25–32）；`hv/yghv_integrity.c` 加四个 MSR 常量（`STAR`/`CSTAR`/`SFMASK`/`YGHV_CS_KERNEL64`）与三个掩码位，`yghv_integ_sc_t` 扩出 `msr_ready / cstar / star / sfmask / cstar_crc` 五个字段（**和 LSTAR 基线放同一页**：它们描述的是同一条指令、同一次启动，分开存只会多一个「半边过期」的形态），新增 `integ_scan_sysmsr(mode, out)`；`STATUS` 的 flags 里加 `MSR_BASE` 并且让 `READY` 也认它；dispatch 加 `case YGHV_INTEG_ACT_SYSMSR: return integ_scan_sysmsr(a, out);` —— 这里读的是 `a`，不是 `b`（9.657 那一族的坑，头文件里已有 ARGUMENT MAPPING 段）。
+
+**客户端**：`mem-view integrity sysmsr [capture|check]`。解析走 9.656 同一套词映射（`capture|save|base`→1、`check|compare`→2），`status` 位表补到 bit 32，解码块打印 CSTAR / STAR / SFMASK 原值、kernel CS、IF/DF/AC 三问、两个哈希与六路 VERDICT。
+
+**出参**（八个 qword 刚好够，没有分块）：
+
+| 槽 | 含义 |
+| --- | --- |
+| `[0]` | 1 测到了 / 0 没测 |
+| `[1]` | CSTAR 原值（32 位兼容入口） |
+| `[2]` | 1 = 它在一个已加载镜像内 |
+| `[3]` | STAR 原值 |
+| `[4]` | SFMASK 原值 |
+| `[5]` | 标志位 |
+| `[6]` | CSTAR 前 32 字节 FNV-1a（0 = 读不到） |
+| `[7]` | 基线里同一个哈希（0 = 没有基线） |
+
+**构建**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`，第一次就过。镜像 `bin/yuanguard_hv.sys` **310,144 字节，SHA256 `b79ced67eff67ad41eb01bc2a52c04b3321c2129035472b19e3322d621b494b3`**（未部署）。静态检查仍是 `scripts=26 passes=77 selftests=46`（这一轮没加脚本）。
+
+**未证**
+
+- 三个 MSR 的真机数值一个都还没读过。`SFMASK` 的标准值 `0x47700`（AC|IOPL|NT|TF|IF|DF）是公开文档里的形态，不是我在本机量出来的；`STAR` 的 kernel CS `0x10` 同理。这两条如果实测不符，改的是**判据**而不是代码。
+- 「CSTAR 在镜像内」只对 32 位兼容入口成立的前提是这台机器上有 WOW64 路径；纯 64 位无兼容的场合 CSTAR 可能为 0，那时 `out[1]=0`、`out[2]=0`、`CSTAR_NOIMG` 不置位（代码里 `cstar != 0` 才算），这一支还没在任何机器上走到过。
+- 32 位进程真的发 `sysenter` 落进 CSTAR 这一步没验（需要能控制一个 32 位进程的行为）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2483,8 +2524,8 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.660 构建，309,120 字节，已签名，B9A6950A；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.660 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.661 构建，310,144 字节，已签名，B79CED67；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.661 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2504,6 +2545,6 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检）
 文档检查      : docs_check PASS（43 条记录）
-最新编号      : 9.660
+最新编号      : 9.661
 ```
 

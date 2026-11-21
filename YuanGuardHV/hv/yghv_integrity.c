@@ -197,6 +197,14 @@ static int integ_in_image(uint64_t pc, uint64_t *base)
  * and it is labelled as such.
  */
 #define YGHV_MSR_LSTAR 0xC0000082UL
+/* 9.661: the other three MSRs the same instruction is built out of. */
+#define YGHV_MSR_STAR   0xC0000081UL   /* the selector pair SYSCALL loads */
+#define YGHV_MSR_CSTAR  0xC0000083UL   /* the compat (32-bit) entry point */
+#define YGHV_MSR_SFMASK 0xC0000084UL   /* the flags the CPU clears on entry */
+#define YGHV_CS_KERNEL64 0x10ULL       /* the documented ring0 code selector */
+#define YGHV_SFMASK_IF   0x200ULL      /* interrupts off until the kernel says so */
+#define YGHV_SFMASK_DF   0x400ULL      /* string ops never inherit a caller's DF */
+#define YGHV_SFMASK_AC   0x40000ULL    /* SMAP is forced on, whatever the caller had */
 #define YGHV_SC_PROLOGUE 32
 
 /* integ_read_idtr lives with the IDT scan below; the gate helper needs it. */
@@ -207,6 +215,15 @@ typedef struct {
     uint64_t lstar;
     uint64_t crc;
     UCHAR    bytes[YGHV_SC_PROLOGUE];
+    /*
+     * 9.661: the compat entry and the two MSRs that route it. Same page, same
+     * lifetime: they describe one instruction and one boot.
+     */
+    int      msr_ready;
+    uint64_t cstar;
+    uint64_t star;
+    uint64_t sfmask;
+    uint64_t cstar_crc;
 } yghv_integ_sc_t;
 
 typedef struct __declspec(align(4096)) {
@@ -316,6 +333,106 @@ static int integ_scan_syscall(uint64_t mode, uint64_t *out)
 
     out[0] = 1;
     out[4] = flags;
+    return 1;
+}
+
+/* ------------------------------- the other three MSRs (9.661) ---------- */
+
+/*
+ * 9.656 asked the CPU where it jumps for a 64-bit syscall (LSTAR). This asks
+ * the same question for the instruction the CPU was born with -- and about the
+ * two MSRs that decide where the "kernel" it lands in actually is:
+ *
+ *   CSTAR   the entry for `sysenter` from 32-bit compat (WOW64) code. A hook
+ *           that only a 32-bit caller reaches is invisible to every 64-bit
+ *           check on this machine, and this is where such a hook has to live.
+ *   STAR    supplies CS/SS for SYSCALL and SYSRET. The kernel's CS field is the
+ *           documented 0x10; anything else means the "kernel" the CPU enters is
+ *           another code segment, which is a ring0 hook built out of the GDT
+ *           rather than out of a page.
+ *   SFMASK  the set of RFLAGS bits the CPU clears on entry. Windows clears
+ *           IF, DF and AC (among others) there; if a value is missing from the
+ *           mask, that flag is no longer forced at entry -- interrupts on,
+ *           direction flag inherited, SMAP not applied.
+ *
+ * None of these needs a symbol. All of them are read in four instructions.
+ *
+ * What this does NOT claim: a clean reading means these four MSRs still say
+ * what they said when the baseline was taken on THIS boot, and (for the
+ * documented selectors) that they match the documented values. It does not
+ * prove KiSystemCall32 itself is unmodified -- the prologue hash does that,
+ * for the first 32 bytes only.
+ */
+static int integ_scan_sysmsr(uint64_t mode, uint64_t *out)
+{
+    yghv_integ_sc_t *sc = &g_integ_sc_page.sc;
+    UCHAR pro[YGHV_SC_PROLOGUE];
+    uint64_t cstar;
+    uint64_t star;
+    uint64_t sfmask;
+    uint64_t crc = 0;
+    uint64_t flags = 0;
+    uint64_t need = YGHV_SFMASK_IF | YGHV_SFMASK_DF | YGHV_SFMASK_AC;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(pro, sizeof(pro));
+
+    cstar  = integ_rdmsr(YGHV_MSR_CSTAR);
+    star   = integ_rdmsr(YGHV_MSR_STAR);
+    sfmask = integ_rdmsr(YGHV_MSR_SFMASK);
+
+    out[1] = cstar;
+    out[3] = star;
+    out[4] = sfmask;
+
+    if (cstar != 0 && integ_in_image(cstar, NULL))
+        out[2] = 1;
+    else if (cstar != 0)
+        flags |= YGHV_INTEG_F_MSR_CSTAR_NOIMG;
+
+    if (cstar != 0 &&
+        yghv_safe_read((const void *)(ULONG_PTR)cstar, pro, sizeof(pro))) {
+        crc = integ_hash(pro, sizeof(pro));
+        out[6] = crc;
+        if (pro[0] == 0xE9 || (pro[0] == 0xFF && pro[1] == 0x25))
+            flags |= YGHV_INTEG_F_MSR_CSTAR_SHAPE;
+    }
+
+    if (((star >> 32) & 0xFFFFULL) != YGHV_CS_KERNEL64)
+        flags |= YGHV_INTEG_F_MSR_STAR_ODD;
+
+    if ((sfmask & need) != need)
+        flags |= YGHV_INTEG_F_MSR_SFMASK_WEAK;
+
+    if (mode == 1) {
+        sc->msr_ready = 1;
+        sc->cstar = cstar;
+        sc->star = star;
+        sc->sfmask = sfmask;
+        sc->cstar_crc = crc;
+        flags |= YGHV_INTEG_F_MSR_BASE;
+        LOG_INFO("integrity: msr baseline cstar=0x%llx star=0x%llx sfmask=0x%llx crc=0x%llx",
+                 (unsigned long long)cstar, (unsigned long long)star,
+                 (unsigned long long)sfmask, (unsigned long long)crc);
+    } else if (sc->msr_ready) {
+        out[7] = sc->cstar_crc;
+        if (sc->cstar != cstar)
+            flags |= YGHV_INTEG_F_MSR_CSTARMOVED;
+        /*
+         * A prologue that could not be read (crc == 0) is reported as such and
+         * gets neither SAME nor DIFF. Folding "unreadable" into "changed" is
+         * the false-alarm shape; folding it into "same" is the false-clean one.
+         */
+        if (mode == 2 && crc != 0) {
+            if (crc == sc->cstar_crc && sc->star == star && sc->sfmask == sfmask)
+                flags |= YGHV_INTEG_F_MSR_SAME;
+            else
+                flags |= YGHV_INTEG_F_MSR_DIFF;
+        }
+    }
+
+    out[0] = 1;
+    out[5] = flags;
     return 1;
 }
 
@@ -1255,9 +1372,12 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         }
         if (g_integ_sc_page.sc.ready)
             flags |= YGHV_INTEG_F_SC_BASE;
+        if (g_integ_sc_page.sc.msr_ready)
+            flags |= YGHV_INTEG_F_MSR_BASE;
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
                      YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE |
-                     YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE))
+                     YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE |
+                     YGHV_INTEG_F_MSR_BASE))
             flags |= YGHV_INTEG_F_READY;
 
         /*
@@ -1336,6 +1456,8 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_scan_syscall(a, out);
     case YGHV_INTEG_ACT_IMAGE:
         return integ_scan_target((uint32_t)a, b, out);
+    case YGHV_INTEG_ACT_SYSMSR:
+        return integ_scan_sysmsr(a, out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

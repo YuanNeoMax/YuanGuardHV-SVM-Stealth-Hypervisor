@@ -57,6 +57,7 @@
 #define YGHV_INTEG_ACT_CI        5   /* 9.655: signing/debug state of the box */
 #define YGHV_INTEG_ACT_SYSCALL   6   /* 9.656: the entry the CPU itself jumps to */
 #define YGHV_INTEG_ACT_IMAGE     7   /* 9.657: a target process's EXECUTE pages */
+#define YGHV_INTEG_ACT_SYSMSR    8   /* 9.661: CSTAR / STAR / SFMASK */
 
 /*
  * ARGUMENT MAPPING (9.657, learned the hard way).
@@ -100,6 +101,15 @@
 #define YGHV_INTEG_F_SC_LSTARMOVED (1ULL << 22) /* LSTAR is not the captured one */
 #define YGHV_INTEG_F_SC_GATE2E_OK  (1ULL << 23) /* the 0x2E gate points into an image */
 #define YGHV_INTEG_F_SC_GATE2E_BAD (1ULL << 24) /* ...or it does not */
+/* 9.661: the compat entry and the selectors/mask the instruction rides on. */
+#define YGHV_INTEG_F_MSR_BASE        (1ULL << 25) /* a CSTAR baseline was captured */
+#define YGHV_INTEG_F_MSR_SAME        (1ULL << 26) /* prologue + STAR + SFMASK unchanged */
+#define YGHV_INTEG_F_MSR_DIFF        (1ULL << 27) /* at least one of them changed */
+#define YGHV_INTEG_F_MSR_CSTARMOVED  (1ULL << 28) /* CSTAR is not the captured one */
+#define YGHV_INTEG_F_MSR_CSTAR_SHAPE (1ULL << 29) /* its prologue starts with E9 / FF25 */
+#define YGHV_INTEG_F_MSR_CSTAR_NOIMG (1ULL << 30) /* CSTAR is not inside any image */
+#define YGHV_INTEG_F_MSR_SFMASK_WEAK (1ULL << 31) /* IF / DF / AC are not all cleared */
+#define YGHV_INTEG_F_MSR_STAR_ODD    (1ULL << 32) /* kernel CS is not the documented 0x10 */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -144,6 +154,16 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             verdict: 0 reported only / 1 captured / 2 same / 3 different /
  *             4 no baseline / 5 the baseline belongs to another process or
  *             image (the image moved, so the comparison would be noise)
+ *   SYSMSR    a = mode (0 report, 1 capture, 2 compare)
+ *             [0] 1 measured / 0 not    [1] CSTAR (the 32-bit compat entry,
+ *             straight from the MSR)   [2] 1 = it is inside a loaded image
+ *             [3] STAR (raw)   [4] SFMASK (raw)
+ *             [5] flags   [6] FNV-1a of CSTAR's first 32 bytes now
+ *             (0 = unreadable)   [7] the same hash from the baseline, 0 if none
+ *             STAR and SFMASK are printed raw because their "documented"
+ *             values are a shape claim; the measured part is the baseline
+ *             comparison, and the two documented-value checks only add a flag
+ *             each (kernel CS 0x10, SFMASK clears IF/DF/AC).
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled
