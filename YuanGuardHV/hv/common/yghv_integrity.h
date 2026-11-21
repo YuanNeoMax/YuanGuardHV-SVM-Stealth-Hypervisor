@@ -56,6 +56,17 @@
 #define YGHV_INTEG_ACT_BASELINE  4
 #define YGHV_INTEG_ACT_CI        5   /* 9.655: signing/debug state of the box */
 #define YGHV_INTEG_ACT_SYSCALL   6   /* 9.656: the entry the CPU itself jumps to */
+#define YGHV_INTEG_ACT_IMAGE     7   /* 9.657: a target process's EXECUTE pages */
+
+/*
+ * ARGUMENT MAPPING (9.657, learned the hard way).
+ *
+ * The dispatch in control_device.c passes (action, client_b, client_c) into
+ * (action, a, b) of yghv_integrity_op. So 'a' is the caller's FIRST argument
+ * after the action name and 'b' is the SECOND. 9.654 and 9.656 both read 'b'
+ * where they meant 'a' -- which is invisible in testing, because a zero there
+ * silently selects the default branch.
+ */
 
 /* Which image SELFTEXT / BASELINE / STATUS hash (9.654). */
 #define YGHV_INTEG_WHICH_SELF    0   /* our own driver image */
@@ -122,6 +133,17 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             [5] the IDT 0x2E handler   [6] FNV-1a of the first 32 bytes
  *             (0 = unreadable)   [7] the same hash from the baseline, 0 if none
  *             b: 0 report, 1 capture baseline, 2 compare
+ *   IMAGE     a = pid, b = mode (0 report, 1 capture, 2 compare).
+ *             [0] status 1 ok / 2 no such process / 3 no image base /
+ *             4 PE parse failed / 5 no EXECUTE pages / 6 a page read failed
+ *             (nothing was compared)   [1] pid   [2] image base
+ *             [3] SizeOfImage   [4] pages hashed   [5] verdict
+ *             (bit 8 = the page set was truncated: only the first
+ *             YGHV_INTEG_TGT_PAGES pages were hashed)   [6] first differing
+ *             page index, 0xFFFFFFFF when none   [7] that page's address
+ *             verdict: 0 reported only / 1 captured / 2 same / 3 different /
+ *             4 no baseline / 5 the baseline belongs to another process or
+ *             image (the image moved, so the comparison would be noise)
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled

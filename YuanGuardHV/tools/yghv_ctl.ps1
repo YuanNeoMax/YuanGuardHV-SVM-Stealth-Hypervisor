@@ -4293,6 +4293,7 @@ try {
             #   mem-view chan-selftest                     9.652 end-to-end queue run
             #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
             #   mem-view integrity syscall [capture|check]
+            #   mem-view integrity image <pid> [capture|check]
             #                                              9.653 kernel tables; 'sys'
             #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
@@ -4435,7 +4436,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4447,6 +4448,15 @@ try {
                 $integWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
                 if ($a -eq 2) {
                     $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                }
+                elseif ($a -eq 7) {
+                    # 9.657: 'image <pid> [capture|check]' -- a pid, then a
+                    # word. Neither may reach the generic conversion.
+                    $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'pid' })
+                    $modeWord2 = $(if ($null -eq $Arg4) { '' } else { "$Arg4".Trim().ToLower() })
+                    $c2 = $(if ($modeWord2 -eq 'capture' -or $modeWord2 -eq 'save' -or $modeWord2 -eq 'base') { [uint64]1 }
+                            elseif ($modeWord2 -eq 'check' -or $modeWord2 -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
                 }
                 elseif ($a -eq 6) {
                     # 9.656: 'syscall [capture|check]' -- a word again, never an
@@ -4915,6 +4925,48 @@ try {
                         Write-Host ("  first difference: page #{0} at 0x{1:X}" -f $x4, $x5)
                         Write-Host ("    now  0x{0:X16}" -f $x6)
                         Write-Host ("    then 0x{0:X16}" -f $x7)
+                    }
+                    return
+                }
+                if ($a -eq 7) {
+                    #
+                    # 9.657: a target process's own executable pages. The driver
+                    # reads them through yghv_mem_read (the same path every other
+                    # read uses) and hashes 4 KB at a time; this prints the
+                    # status, the page count and -- when there is a difference --
+                    # the one page that differs.
+                    #
+                    $tstat = [uint64]$x0
+                    if ($tstat -ne 1) {
+                        $why = switch ($tstat) {
+                            2 { 'no such process (or it is gone)' }
+                            3 { 'the process has no image base yet' }
+                            4 { 'the PE headers of the target image did not parse' }
+                            5 { 'the image has no EXECUTE pages' }
+                            6 { 'a page read failed -- NOTHING was compared (this is not "unchanged")' }
+                            default { 'nothing was measured' }
+                        }
+                        Write-Host ("mem-view integrity (image): {0}" -f $why)
+                        if ($tstat -eq 6) {
+                            Write-Host ("  pages read before the failure: {0}" -f $x4)
+                        }
+                        return
+                    }
+                    $verdict = [uint64]$x5
+                    $trunc = (($verdict -band [uint64]0x100) -ne 0)
+                    $v = $verdict -band [uint64]0xFF
+                    Write-Host ("mem-view integrity (image): pid {0}  base 0x{1:X16}  SizeOfImage 0x{2:X}" -f $x1, [uint64]$x2, [uint64]$x3)
+                    Write-Host ("  pages hashed: {0}{1}" -f $x4, $(if ($trunc) { "  (TRUNCATED -- the first 192 EXECUTE pages only)" } else { '' }))
+                    switch ($v) {
+                        1 { Write-Host '  VERDICT: baseline captured for this process. Run again with "check" to compare.' }
+                        2 { Write-Host '  VERDICT: every hashed page is unchanged since the baseline.' }
+                        3 {
+                            Write-Host ("  VERDICT: page {0} differs (0x{1:X16})." -f $x6, [uint64]$x7)
+                            Write-Host '           The rest of the pages match, so this is a localised patch, not a reload.'
+                        }
+                        4 { Write-Host '  VERDICT: no baseline yet -- run "image <pid> capture" first.' }
+                        5 { Write-Host '  VERDICT: the baseline belongs to another process or the image moved; comparison would be noise. Re-capture.' }
+                        default { Write-Host '  VERDICT: reported only, nothing captured or compared.' }
                     }
                     return
                 }

@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.656 重新测量，39 条）
+## 记录索引（9.657 重新测量，40 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -111,6 +111,7 @@
 | 9.654 内核自己的可执行段：把 9.653 的自校验改成"任何一个镜像"，并且先问基线是不是这个镜像的 | 29 |
 | 9.655 这台机器允许什么：CI options 与内核调试器 —— 查得到的是策略，读不到的那个变量不假装读了 | 27 |
 | 9.656 系统调用跳到哪里由 CPU 说：LSTAR 与 int 2E 门，readmsr 一条就够了 | 29 |
+| 9.657 别人的可执行页：任何进程的 EXECUTE 段逐页哈希，顺手抓到 op16 参数错位（sys/syscall 一直在测自己） | 48 |
 
 ---
 
@@ -2328,6 +2329,54 @@ options 位：`0x1` CI 启用 / `0x2` 测试签名 / `0x4` 用户态 CI / `0x100
 
 **未证**：全部未上机（9.638 起第十二份未部署镜像）。`rdmsr` 在 PASSIVE 一定成功，但读到的 LSTAR 只有在 `#VMEXIT` 之外才等于 guest 的入口 —— 我们自己的 hypervisor 用 `vmrun` 时 `SYSCALL` 是 guest 里执行的，LSTAR 不由我们改，所以这条读数应该真的是 guest 的；不过这一点没有在真机上对着调试器核过。`INT 2E` 那条没有做语义验证（谁在 `0x2E` 后面），只做了"地址归属"；`KiFastCallEntry` 本身（127 之外那半）仍然要符号，所以 126 标🟡。
 
+#### 9.657 别人的可执行页：把 9.654 的页哈希用在任何进程上，顺手抓到一个参数错位
+
+**动机**：9.654 只哈希两个镜像 —— 我们自己的、和内核的。路线图 132 要的是"目标进程的 .text"，而这一条真正的收获不在功能上，在它逼出来的一个 bug：把同一套页哈希接到第三个目标时，参数要从两处不同的地方拿（pid 和模式），一接就发现前面两条拿错了位置。
+
+**抓到的真 bug：9.654 与 9.656 的第二个参数从来没被读到过**
+
+`control_device.c` 里 op 16 的派发是 `ok = yghv_integrity_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);`，也就是 dispatch 的 `a` 拿到的是**客户端动作名之后的第一个参数**，`b` 是第二个。而 `SELFTEXT` / `BASELINE` / `SYSCALL` 三个 case 读的都是 `b`：
+
+| 动作 | 客户端把参数放在 | 9.654/9.656 读的 | 实际后果 | 现在读的 |
+| --- | --- | --- | --- | --- |
+| `baseline sys` / `selft sys` | `$b` = 1（which） | `b`（= 客户端 `$c2`，恒 0） | **永远采/比我们自己的 .text**，"sys" 被静默忽略 | `a` |
+| `syscall capture` / `check` | `$b` = 1 / 2（mode） | `b`（恒 0） | 永远退化成"只报"，采不了也比不了 | `a` |
+| `major <slot>` | `$b` = slot | `a` | 一直是对的（9.653 写的那一个） | `a` |
+
+这个 bug 在测试里看不出来：错位后拿到 0，而 0 是三个动作的合法默认值（= SELF / = 只报），所以输出永远像成功。修法是三个字符，更值钱的是把映射写进代码：`yghv_integrity.c` 的 switch 与 `yghv_integrity.h` 的头注释各有一段 ARGUMENT MAPPING，写明"dispatch 的 a 是调用方动作名之后的第一个参数"。
+
+**新动作 `image`：任何进程的可执行页**
+
+`mem-view integrity image <pid> [capture|check]`。链路：`PsLookupProcessByProcessId` → 读该进程的 image base → `yghv_pe_parse` 解段表 → 只取 `IMAGE_SCN_MEM_EXECUTE` 段，按 4 KB 页用 `yghv_mem_read` 逐页读 4096 字节 → FNV-1a 64 存基线或比对 → `ObDereferenceObject`。读的是**目标进程当前的内存**，不是磁盘上的文件：文件没变、内存里被补过，这一条看得见。
+
+| 状态 `[0]` | 含义 |
+| --- | --- |
+| 1 | 测得，看 `[5]` 的 verdict |
+| 2 | 没有这个进程（或已经退出） |
+| 3 | 进程还没有 image base |
+| 4 | 目标镜像的 PE 头解析不了 |
+| 5 | 镜像里没有 EXECUTE 页 |
+| 6 | 有页读失败 —— **一处都没有比**（这不等于"没变"） |
+
+verdict `[5]` 低 8 位：0 只报 / 1 已采基线 / 2 全部一致 / 3 有差异（`[6]` 首差页序号、`[7]` 该页地址）/ 4 还没有基线 / 5 基线属于别的进程或镜像。`bit 8` 单独一位表示**页集被截断**：只有前 `YGHV_INTEG_TGT_PAGES`（192）个可执行页进了哈希 —— 截断必须说出来，否则"全部一致"会替没测过的那部分背书。
+
+**为什么基线只存一份，以及"同一个 pid"为什么不等于"同一个镜像"**
+
+基线结构记了 `pid` / `image_base` / `size`，比对前三者任一不同就报 5、不做哈希。理由是两个进程可以先后拿到同一个 pid，同一个镜像也可能被 ASLR 挪走 —— 这两种情况下把哈希差打出来，读的人会以为"被改了"，其实是"比错了对象"。这与 9.654 里 `selft sys` 的 `[0]=3`（基线属于另一个镜像）是同一个判断，只是换成进程维度。
+
+**构建：两次失败都在同一个函数上**
+
+第一次：`error: call to undeclared function 'PsLookupProcessByProcessId'`。`wdm.h` 对没引入 `ntifs.h` 的驱动不声明它（`control_device.c` 与 `protect.c` 各自本地声明过，正是这个原因）。
+
+第二次：把声明补在文件**后半段**（挨着 `ZwQuerySystemInformation` 那段），于是 `error: conflicting types for 'PsLookupProcessByProcessId'` —— 目标页扫描在文件前部，先用后声明。声明必须移到文件顶部那块本地声明里。9.655 的 `ZwQuerySystemInformation` 恰好声明在自己使用处之前，所以没暴露这个顺序问题。
+
+第三次成功：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS；镜像 `bin\yuanguard_hv.sys` 309,120 字节，SHA256 `3e12e7aa922011374cdefad6eb0f5e1221940b20eb8bd3179557220d8788b316`。静态检查 25 脚本 / 75 PASS / 45 自检（本版没加脚本，计数不变）。
+
+**未证**
+
+- 全部未上机（9.638 起第十三份未部署镜像）。"整段可执行页逐页 4096 字节、一页不落"没有在真机跑过；`yghv_mem_read` 在别的进程里读内存这件事本身，mem-scan 与 PE 解析路径用过。
+- 目标进程在我们自己的 hypervisor 下：`yghv_mem_read` 走我们自己的翻译，读到的是 guest 视角 —— 如果某个反作弊把自己 .text 的 NPT 视图换过，这里读到的是换过之后的，不是磁盘上的。这一点没有验证，也不该被当成"读到的就是文件里的样子"。
+- 192 页上界是**经验值**，不是实测：几 MB 的 .text 够装，几百 MB 可执行段的进程会被截断，只能靠 `bit 8` 让人知道没测全。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2336,8 +2385,8 @@ options 位：`0x1` CI 启用 / `0x2` 测试签名 / `0x4` 用户态 CI / `0x100
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.656 构建，307,584 字节，已签名，4DF7FB55；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.656 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.657 构建，309,120 字节，已签名，3E12E7AA；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.657 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2349,10 +2398,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op16 内核三表（IDT / 自身 MajorFunction / 自身 .text）9.653 新增；
                 9.654 起同一个 op 也能比 ntoskrnl 自己的可执行段（`selft sys`）；
                 9.655 加 `integrity ci`（CI options 与内核调试器状态，查的是策略不是变量）；
-                9.656 加 `integrity syscall [capture|check]`（LSTAR 与 IDT 0x2E 门，读的是 CPU 正在用的入口）
+                9.656 加 `integrity syscall [capture|check]`（LSTAR 与 IDT 0x2E 门，读的是 CPU 正在用的入口）；
+                9.657 加 `integrity image <pid> [capture|check]`（任何进程的 EXECUTE 段逐页哈希）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（39 条记录）
-最新编号      : 9.656
+文档检查      : docs_check PASS（40 条记录）
+最新编号      : 9.657
 ```
 

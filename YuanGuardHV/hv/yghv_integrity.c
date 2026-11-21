@@ -55,11 +55,22 @@
 #include "common/debug.h"
 #include "common/yghv_safe.h"
 #include "common/yghv_sig.h"
+#include "common/yghv_nt.h"       /* 9.657: the target's image base slot */
+#include "common/mem_engine.h"    /* 9.657: yghv_mem_read(PEPROCESS, va, ...) */
+#include "common/yghv_pe.h"       /* 9.657: section table of the target image */
 #include "common/yghv_integrity.h"
 
 /* Declared in yghv_sig.c for the same reason: the 10.0.19041 WDK headers do
  * not declare it, and the documented prototype is all we need. */
 NTKERNELAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage);
+
+/*
+ * 9.657: wdm.h leaves the process lookup undeclared for a driver that never
+ * pulled in ntifs.h. It has to sit up here, not next to the CI code below --
+ * the target-page scan uses it, and that scan is earlier in the file.
+ */
+NTKERNELAPI NTSTATUS PsLookupProcessByProcessId(HANDLE ProcessId,
+                                               PEPROCESS *Process);
 
 /* From control_device.c -- the object whose MajorFunction table action 2 reads. */
 extern PDEVICE_OBJECT yghv_control_device_object(void);
@@ -305,6 +316,228 @@ static int integ_scan_syscall(uint64_t mode, uint64_t *out)
 
     out[0] = 1;
     out[4] = flags;
+    return 1;
+}
+
+/* -------------------------------------------- a target image (9.657) ---- */
+
+/*
+ * Roadmap 132 ("a game's .text CRC") generalised to any process: hash the
+ * EXECUTE sections of a target's main image and keep the result.
+ *
+ * The read path is the existing one -- yghv_mem_read(PEPROCESS, va, ...) picks
+ * a translation strategy per call -- so this file adds no new way to touch
+ * another process's memory. What it adds is the arithmetic that makes a
+ * comparison mean something: page count, truncation flag, and the fact that a
+ * failed read is reported as "read failed" rather than folded into "changed",
+ * which is the shape the 9.644/9.648/9.651/9.652 records all complain about.
+ *
+ * ONE target at a time, on purpose. A table of eight baselines would need a
+ * policy for eviction, and an evicted baseline is indistinguishable from "this
+ * process is clean". Capturing a second process replaces the first and says so.
+ */
+#define YGHV_INTEG_TGT_PAGES 192      /* 768 KB of EXECUTE pages */
+#define YGHV_INTEG_TGT_NONE  0xFFFFFFFFu
+
+typedef struct {
+    int      ready;
+    uint32_t pid;
+    uint32_t pages;
+    uint32_t partial;         /* 1 = the image has more EXECUTE pages than fit */
+    uint64_t image_base;
+    uint64_t size;            /* SizeOfImage at capture time */
+    uint64_t addr[YGHV_INTEG_TGT_PAGES];
+    uint64_t crc[YGHV_INTEG_TGT_PAGES];
+} yghv_integ_tgt_t;
+
+typedef struct __declspec(align(4096)) {
+    yghv_integ_tgt_t t;
+    UCHAR pad[4096 - sizeof(yghv_integ_tgt_t)];
+} yghv_integ_tgt_page_t;
+
+static yghv_integ_tgt_page_t g_integ_tgt_page;
+static UCHAR g_integ_tgt_page_buf[4096];
+
+/*
+ * Status codes for out[0]. Separate values, because "I could not find the
+ * image" and "I hashed it and it is different" must never be the same number.
+ */
+#define YGHV_TGT_OK        1
+#define YGHV_TGT_NOPROC    2
+#define YGHV_TGT_NOBASE    3
+#define YGHV_TGT_NOPE      4
+#define YGHV_TGT_NOPAGES   5
+#define YGHV_TGT_READFAIL  6
+
+/* out[5] */
+#define YGHV_TGT_REPORTED     0      /* nothing was captured or compared */
+#define YGHV_TGT_CAPTURED     1
+#define YGHV_TGT_SAME         2
+#define YGHV_TGT_DIFF         3
+#define YGHV_TGT_NOBASELINE   4
+#define YGHV_TGT_OTHERIMAGE   5      /* the baseline belongs to another process/image */
+
+static int integ_scan_target(uint32_t pid, uint64_t mode, uint64_t *out)
+{
+    PEPROCESS proc = NULL;
+    yghv_pe_image_t img;
+    yghv_integ_tgt_t *t = &g_integ_tgt_page.t;
+    uint64_t addr[YGHV_INTEG_TGT_PAGES];
+    uint64_t crc[YGHV_INTEG_TGT_PAGES];
+    uint64_t base = 0;
+    uint32_t pages = 0;
+    uint32_t partial = 0;
+    uint32_t i;
+    uint32_t first_bad = YGHV_INTEG_TGT_NONE;
+    uint64_t status = YGHV_TGT_OK;
+    uint64_t verdict = YGHV_TGT_REPORTED;
+    NTSTATUS st;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(&img, sizeof(img));
+    RtlZeroMemory(addr, sizeof(addr));
+    RtlZeroMemory(crc, sizeof(crc));
+
+    out[1] = (uint64_t)pid;
+
+    if (pid == 0) {
+        out[0] = YGHV_TGT_NOPROC;
+        return 0;
+    }
+
+    st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc);
+    if (!NT_SUCCESS(st) || proc == NULL) {
+        out[0] = YGHV_TGT_NOPROC;
+        return 0;
+    }
+
+    {
+        PVOID *slot = yghv_proc_base_slot(proc);
+        PVOID v = NULL;
+
+        if (slot && yghv_safe_read(slot, &v, sizeof(v)))
+            base = (uint64_t)(ULONG_PTR)v;
+    }
+    out[2] = base;
+
+    if (base == 0) {
+        ObDereferenceObject(proc);
+        out[0] = YGHV_TGT_NOBASE;
+        return 0;
+    }
+
+    if (yghv_pe_parse(proc, base, &img) != YGHV_PE_OK) {
+        ObDereferenceObject(proc);
+        out[0] = YGHV_TGT_NOPE;
+        return 0;
+    }
+
+    out[3] = (uint64_t)img.size_of_image;
+
+    for (i = 0; i < img.section_count && pages < YGHV_INTEG_TGT_PAGES; i++) {
+        const yghv_pe_section_t *sec = &img.sections[i];
+        uint32_t sec_pages;
+        uint32_t p;
+
+        if (!sec->executable)
+            continue;
+
+        sec_pages = (sec->vsize + 0xFFFu) / 0x1000u;
+        for (p = 0; p < sec_pages; p++) {
+            uint64_t va = base + (uint64_t)sec->va + (uint64_t)p * 0x1000ull;
+            SIZE_T done = 0;
+
+            if (pages >= YGHV_INTEG_TGT_PAGES) {
+                partial = 1;
+                break;
+            }
+
+            if (!NT_SUCCESS(yghv_mem_read(proc, va, g_integ_tgt_page_buf, 0x1000,
+                                          &done, NULL)) ||
+                done != 0x1000) {
+                status = YGHV_TGT_READFAIL;
+                break;
+            }
+
+            addr[pages] = va;
+            crc[pages] = integ_hash(g_integ_tgt_page_buf, 0x1000);
+            pages++;
+        }
+        if (status == YGHV_TGT_READFAIL)
+            break;
+    }
+
+    ObDereferenceObject(proc);
+
+    if (status == YGHV_TGT_READFAIL) {
+        out[0] = YGHV_TGT_READFAIL;
+        out[4] = (uint64_t)pages;     /* how many pages WERE read */
+        return 0;
+    }
+
+    if (pages == 0) {
+        out[0] = YGHV_TGT_NOPAGES;
+        return 0;
+    }
+
+    out[0] = YGHV_TGT_OK;
+    out[4] = (uint64_t)pages;
+
+    if (mode == 1) {
+        RtlZeroMemory(t, sizeof(*t));
+        t->ready = 1;
+        t->pid = pid;
+        t->pages = pages;
+        t->partial = partial;
+        t->image_base = base;
+        t->size = (uint64_t)img.size_of_image;
+        RtlCopyMemory(t->addr, addr, (size_t)pages * sizeof(addr[0]));
+        RtlCopyMemory(t->crc, crc, (size_t)pages * sizeof(crc[0]));
+        verdict = YGHV_TGT_CAPTURED;
+        LOG_INFO("integrity: target baseline pid=%u base=0x%llx pages=%u partial=%u",
+                 (unsigned)pid, (unsigned long long)base, (unsigned)pages,
+                 (unsigned)partial);
+    } else if (mode == 2) {
+        if (!t->ready) {
+            verdict = YGHV_TGT_NOBASELINE;
+        } else if (t->pid != pid || t->image_base != base ||
+                   t->size != (uint64_t)img.size_of_image) {
+            verdict = YGHV_TGT_OTHERIMAGE;
+        } else {
+            uint32_t n = pages < t->pages ? pages : t->pages;
+            uint32_t k;
+
+            verdict = YGHV_TGT_SAME;
+            for (k = 0; k < n; k++) {
+                if (crc[k] != t->crc[k]) {
+                    verdict = YGHV_TGT_DIFF;
+                    first_bad = k;
+                    break;
+                }
+            }
+            if (verdict == YGHV_TGT_SAME && pages != t->pages) {
+                verdict = YGHV_TGT_DIFF;        /* the page set itself moved */
+                first_bad = n < pages ? n : t->pages;
+            }
+        }
+    }
+
+    /*
+     * The layout below is fixed and documented in the header, because two of
+     * these fields would otherwise fight for the same qword:
+     *   [4] pages hashed   [5] verdict (bit 8 set = the page set was truncated)
+     *   [6] first differing page index, 0xFFFFFFFF when none
+     *   [7] that page's address, 0 when none
+     * "Truncated" rides on the verdict as a bit rather than taking [7], so a
+     * difference always comes with an address to look at.
+     */
+    if (partial)
+        verdict |= 0x100u;
+    out[5] = verdict;
+    out[6] = (first_bad == YGHV_INTEG_TGT_NONE) ? (uint64_t)YGHV_INTEG_TGT_NONE
+                                                : (uint64_t)first_bad;
+    if (first_bad != YGHV_INTEG_TGT_NONE && first_bad < pages)
+        out[7] = addr[first_bad];
     return 1;
 }
 
@@ -691,6 +924,7 @@ typedef struct __declspec(align(4096)) {
 /* wdm.h does not declare it for kernel callers on this WDK. */
 NTKERNELAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG, PVOID, ULONG,
                                                     PULONG);
+
 
 static yghv_integ_ci_page_t g_integ_ci_page;
 
@@ -1082,14 +1316,26 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_scan_idt(out);
     case YGHV_INTEG_ACT_MAJOR:
         return integ_scan_major(a, out);
+    /*
+     * 9.657 -- argument mapping, written down because it was wrong for two
+     * releases and nobody could see it: control_device passes
+     * (action, client_b, client_c) into (action, a, b) here. So the client's
+     * FIRST argument after the action is this function's 'a', and its second
+     * is 'b'. Before this fix BASELINE/SELFTEXT read 'b' (always 0 from the
+     * client) and therefore always measured SELF -- "baseline sys" would have
+     * captured our own driver and reported a clean comparison against the
+     * wrong image.
+     */
     case YGHV_INTEG_ACT_SELFTEXT:
-        return integ_selft_text(b, out);
+        return integ_selft_text(a, out);
     case YGHV_INTEG_ACT_BASELINE:
-        return integ_capture_baseline(b, out);
+        return integ_capture_baseline(a, out);
     case YGHV_INTEG_ACT_CI:
         return integ_scan_ci(out);
     case YGHV_INTEG_ACT_SYSCALL:
-        return integ_scan_syscall(b, out);
+        return integ_scan_syscall(a, out);
+    case YGHV_INTEG_ACT_IMAGE:
+        return integ_scan_target((uint32_t)a, b, out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;
