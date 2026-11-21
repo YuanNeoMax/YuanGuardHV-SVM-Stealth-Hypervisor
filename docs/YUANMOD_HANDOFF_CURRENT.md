@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.639 重新测量，22 条）
+## 记录索引（9.640 重新测量，23 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -94,6 +94,7 @@
 | 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗 | 54 |
 | 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了 | 57 |
 | 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数 | 42 |
+| 9.640 看门狗还会清掉 #BP：INT3 策略的位被当成性能位 | 35 |
 
 ---
 
@@ -1410,15 +1411,50 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 
 **位置**：`hv/common/yghv_vprobe.h`、`hv/yghv_vprobe.c`、`hv/svm_simplevm206.cpp`（prepare view 块）、`tools/yghv_ctl.ps1`。
 
+#### 9.640 看门狗还会清掉 #BP：INT3 策略的位被当成性能位
+
+**做什么**：9.638 给看门狗加了 `essential` 字段，但只覆盖了 Misc/CrWrite 那两类，异常向量走的是另一条分支（`SVM_EXIT_EXCEPTION_BASE`～`0x5F`），那条分支只豁免 `bit 1`（#DB，单步策略的）。`bit 3`（#BP）没有豁免 —— 而 mem_bp 的 INT3 断点正是靠这个位成立的。清掉它的后果不是「退化为原生」，是断点写进去的 `0xCC` 留在 guest 镜像里没人接管，guest 直接在自己的指令流上崩。这与 9.637 冻机是同一个病：**机制位被当成性能位**。
+
+**一、判定依据（源码位置，机械可核）**
+
+| 事实 | 位置 |
+|---|---|
+| 异常分支只跳 `bit == 1`，其余一律 `InterceptException &= ~(1u << bit)` | `hv/svm_simplevm206.cpp` 的 `S206StormDisarmCore` 异常分支 |
+| #BP 是策略位：prepare 默认清、按 `g_BpInt3Intercept` 打开 | `hv/svm_simplevm206.cpp:6127`（`&= ~(1u << 3)`）、`:6160`（`|= (1u << 3)`） |
+| 运行期策略开关同样只动 bit 3 | `hv/svm_simplevm206.cpp:6994` / `:6996` |
+| mem_bp 的 INT3 依赖该位（`g_BpInt3Intercept` 关闭时 0xCC 无人接管） | `hv/mem_bp.c` 的 INT3 路径 |
+
+**二、改动（一处，落在异常分支）**
+
+```
+if (bit == 1) return 0;   /* #DB: single-step policy owns it */
+if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never cleared */
+```
+
+返回 2 与 CPUID/MSR/VMMCALL/IRET/CR3 写一致：进入 `essential_seen` 计数与 `last_disarmed=2`，不清位。看门狗其余行为不变（默认仍 `g_S206StormArmed = 0`，只有 `mem-view storm-arm on` 才跑）。
+
+**三、构建与检查（机械测量）**
+
+- `build.bat`（`YGHV_BAREMETAL_STEP=206` / `YGHV_206B_COEXIST=1` / `YGHV_206B_GNPT=1`）：Build SUCCESS、签名成功、`ALL MAP CHECKS PASS`、page-layout PASS（`g_view_region` 0x56000、`g_view_hot` 0x54000 均独占页）。
+- 镜像 **294,784 字节**，SHA256 **55f26bd6bb8a69437cd5a871f5f66355a0115bdc1e6395d803366fd0f573fbb0**。
+- 源码检查随构建跑：`scripts=20 passes=46 selftests=21`。
+
+**四、这一条没有证明的**
+
+- **未上机**：`last_disarmed=2` 是否真的在 #BP 上出现，只有 arm 之后跑 INT3 断点才看得到；部署仍是状态变更。
+- 异常分支的**其余向量**（#UD、#GP、#NP……）仍按「性能位」处理。目前没有机制依赖它们，但这是同一类判断，将来新增策略位要同步进这张豁免名单。
+
+**位置**：`hv/svm_simplevm206.cpp`（`S206StormDisarmCore` 异常分支）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
+驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.639 构建，已签名，019E331B；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.640 构建，已签名，55F26BD6；未部署）
 部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
@@ -1430,7 +1466,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（22 条记录）
-最新编号      : 9.639
+文档检查      : docs_check PASS（23 条记录）
+最新编号      : 9.640
 ```
 

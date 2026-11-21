@@ -1148,6 +1148,16 @@ static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
         UINT32 bit = (UINT32)(code - SVM_EXIT_EXCEPTION_BASE);
         if (bit == 1)                       /* #DB: the single-step policy owns it */
             return 0;
+        /*
+         * 9.640: #BP belongs to the INT3 policy the same way CR3 belongs to the
+         * view. mem_bp installs breakpoints by arming this bit, and clearing it
+         * here would leave the breakpoint's 0xCC byte in the guest image with
+         * nobody intercepting it -- a silent guest crash instead of a stop,
+         * which is the exact shape 9.637 died of (a mechanism bit mistaken for
+         * a performance bit). Recorded, never cleared.
+         */
+        if (bit == 3)                       /* #BP: the INT3 policy owns it */
+            return 2;
         VpData->GuestVmcb.ControlArea.InterceptException &= ~(1u << bit);
         return 1;
     }
