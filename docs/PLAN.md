@@ -256,7 +256,7 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 
 266 PK 模拟 Execute-Only 页 ⬜ · 267 PK 保护隐蔽 Hook 点 ⬜ · 268 PK 防内存扫描 ⬜ · 269 PKRU VM-exit/entry 保存恢复 ⬜ · 270 CR4.PKE 影子 ⬜
 
-### 二十、进程/线程隐藏（NPT 视图）（271–279）— 9⬜ · P0（op9/11 判死后的正解）
+### 二十、进程/线程隐藏（NPT 视图）（271–279）— 9⬜ · P0（判据已就位 9.633/9.634，机制前提待证 9.635：内核枚举遍历不受用户 CR3 影响，per-CR3 视图改不了内核枚举结果）
 
 
 271 NtQuerySystemInformation 进程视图过滤 ⬜ · 272 KPRCB 线程列表视图过滤 ⬜ · 273 PspCidTable 视图过滤 ⬜ · 274 TLIST 枚举视图过滤 ⬜ · 275 DKOM 同步 PspCidTable ⬜ · 276 DKOM 同步 UniqueProcessId ⬜ · 277 DKOM 同步句柄表 ⬜ · 278 DKOM 同步 PEB->Ldr ⬜ · 279 摘链操作 NPT 保护 ⬜
