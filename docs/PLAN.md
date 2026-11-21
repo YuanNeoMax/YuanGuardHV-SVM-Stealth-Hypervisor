@@ -433,5 +433,5 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 
 - **推送 GitHub（待解）**：git config http.proxy=http://127.0.0.1:7890，但该代理当前未监听；github.com 直连被墙（DNS 57.155.223.240 超时）。需你开启代理（Clash/V2Ray 监听 7890）后我再推。当前 main 领先 origin/main 5 个提交：8763864 / 8b062b4 / f92801c / 121fe84 / 4271b7e。
 - **分析驱动内核源码 zip**（C:/Users/Administrator/Downloads/驱动内核源码..zip，m02339 提出、m02340 暂缓）：待你发话再动。
-- **.probe/**：已清构建垃圾（剩 363 文件，保留 CrackerDrv 参考材料与驱动备份 yghv_pa_backup_*.sys）。是否整体清理待你定（参考材料建议留）。
+- **.probe/ 已清理**：原 814 文件 / 176M（264 个一次性 ps1、CrackerDrv/SakDriver 参考源码、23 个 .sys 含 4 个驱动备份）已整体删除。原始 `驱动内核源码..zip`（38M）仍在 Downloads，可从它重新解压参考材料；驱动备份的旧镜像可由 git 历史重建。
 
