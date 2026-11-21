@@ -5677,6 +5677,20 @@ try {
                     7  { 'thread not in that process' }
                     8  { 'APC refused' }
                     9  { 'free failed' }
+                    # 9.632 -- the injection-depth codes continue this table
+                    # rather than getting one of their own: the client has one
+                    # translator and one IOCTL, so two tables would be two
+                    # places to say the same thing differently.
+                    11 { 'path empty, too long, or not openable' }
+                    12 { 'image section could not be created' }
+                    13 { 'the view could not be mapped into the target' }
+                    14 { 'the image is not a usable PE (or does not match the file)' }
+                    15 { 'a relocation could not be applied' }
+                    16 { 'an import could not be resolved (see first_missing in the driver log)' }
+                    17 { 'the TLS directory could not be handled' }
+                    18 { 'DllMain did not run or did not return' }
+                    20 { 'file or image above the ceiling' }
+                    21 { 'the target could not be opened with the rights needed' }
                     default { ('code {0}' -f $c) }
                 }
             }
@@ -5789,7 +5803,196 @@ try {
                 return
             }
 
-            throw 'inject: usage: inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]]'
+
+            # ------------------------------------------------------------------
+            # 9.632 -- the six injection-depth operations (op 6..11, same IOCTL).
+            #
+            # These do not use out[0] as an ok flag: out[0] is the mapped base,
+            # so a failure and a success at base 0 would be the same value. The
+            # status lives in slot 13 and every other slot is data, zero meaning
+            # 'this operation did not fill it'. See common/yghv_map.h.
+            #
+            #   inject section <pid> <path>
+            #   inject manual  <pid> <path> [hex_base] [tls] [entry]
+            #   inject reloc   <pid> <hex_base> [hex_preferred]
+            #   inject import  <pid> <hex_base>
+            #   inject tls     <pid> <hex_base> [run]
+            #   inject entry   <pid> <hex_base> [hex_entry_va]
+            #
+            # The path crosses as ASCII bytes after the 40-byte header, because
+            # the driver turns it into a UNICODE_STRING with the ANSI conversion
+            # it already has. A path with non-ASCII characters will not survive
+            # that, so keep the file under an ASCII path.
+            $MAPQ_BASE = 0
+            $MAPQ_SIZE = 8
+            $MAPQ_SECT = 16
+            $MAPQ_ENTRY = 24
+            $MAPQ_RELOK = 32
+            $MAPQ_RELSKIP = 40
+            $MAPQ_IMPOK = 48
+            $MAPQ_IMPBAD = 56
+            $MAPQ_TLSN = 64
+            $MAPQ_TLSRUN = 72
+            $MAPQ_ENTRET = 80
+            $MAPQ_STAGE = 88
+            $MAPQ_USED = 96
+            $MAPQ_STATUS = 104
+            $MAPQ_TLS0 = 128
+
+            function Get-StageName([uint64]$s) {
+                if ($s -eq 0) { return 'none' }
+                $n = @()
+                if ($s -band 0x001) { $n += 'headers' }
+                if ($s -band 0x002) { $n += 'sections' }
+                if ($s -band 0x004) { $n += 'relocs' }
+                if ($s -band 0x008) { $n += 'imports' }
+                if ($s -band 0x010) { $n += 'protect' }
+                if ($s -band 0x020) { $n += 'tls' }
+                if ($s -band 0x040) { $n += 'entry' }
+                return ($n -join '+')
+            }
+
+            function Get-MapFlags([object[]]$words) {
+                $f = [uint32]0
+                foreach ($w in $words) {
+                    if ($null -eq $w) { continue }
+                    switch ("$w".ToLower()) {
+                        'tls'   { $f = [uint32]($f -bor 0x1) }
+                        'entry' { $f = [uint32]($f -bor 0x2) }
+                        'both'  { $f = [uint32]($f -bor 0x3) }
+                    }
+                }
+                return $f
+            }
+
+            function Test-MapOk([string]$Label, [byte[]]$out) {
+                $st = [BitConverter]::ToUInt64($out, $MAPQ_STATUS)
+                if ($st -eq 0) { return $true }
+                $stage = Get-StageName ([BitConverter]::ToUInt64($out, $MAPQ_STAGE))
+                Write-Host ("{0}: FAILED: {1} (reached: {2})" -f $Label, (Get-InjErr $st), $stage)
+                return $false
+            }
+
+            function Send-MapOp([uint32]$op, [uint32]$pidVal, [uint64]$va, [uint64]$a0, [uint64]$a1, [uint32]$fl, [byte[]]$extra) {
+                if ($null -eq $extra) {
+                    $req = New-InjReq $op $pidVal $va $a0 $a1 $fl
+                } else {
+                    $req = New-Object byte[] (40 + $extra.Length)
+                    [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                    [BitConverter]::GetBytes($pidVal).CopyTo($req, 4)
+                    [BitConverter]::GetBytes([uint64]$va).CopyTo($req, 8)
+                    [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 16)
+                    [BitConverter]::GetBytes([uint64]$a1).CopyTo($req, 24)
+                    [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 32)
+                    if ($extra.Length -gt 0) { $extra.CopyTo($req, 40) }
+                }
+                return (Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096)
+            }
+
+            function Get-PathPayload([string]$path) {
+                $b = [Text.Encoding]::ASCII.GetBytes($path)
+                if ($b.Length -eq 0) { throw 'inject: the path is empty' }
+                if ($b.Length -gt 512) { throw 'inject: the path is longer than 512 bytes' }
+                return ,$b
+            }
+
+            if ($v -eq 'section') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject section: usage: inject section <pid> <path>' }
+                $p = [uint32]::Parse($Arg2)
+                $out = Send-MapOp 6 $p 0 0 0 0 (Get-PathPayload $Arg3)
+                if (Test-MapOk 'inject section' $out) {
+                    Write-Host ("inject section: pid={0} base=0x{1:X} size=0x{2:X} sections={3} entry=0x{4:X}" -f
+                        $p, [BitConverter]::ToUInt64($out, $MAPQ_BASE), [BitConverter]::ToUInt64($out, $MAPQ_SIZE),
+                        [BitConverter]::ToUInt64($out, $MAPQ_SECT), [BitConverter]::ToUInt64($out, $MAPQ_ENTRY))
+                    Write-Host 'inject section: the view is mapped but NOT runnable -- imports are still the file''s, TLS did not run, DllMain was not called.'
+                }
+                return
+            }
+
+            if ($v -eq 'manual') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject manual: usage: inject manual <pid> <path> [hex_base] [tls] [entry]' }
+                $p = [uint32]::Parse($Arg2)
+                $wbase = [uint64]0
+                if ($null -ne $Arg4 -and "$Arg4".StartsWith('0x')) { $wbase = [Convert]::ToUInt64($Arg4.Substring(2), 16) }
+                $fl = Get-MapFlags @($Arg4, $Arg5, $Arg6)
+                $out = Send-MapOp 7 $p 0 $wbase 0 $fl (Get-PathPayload $Arg3)
+                if (Test-MapOk 'inject manual' $out) {
+                    Write-Host ("inject manual: pid={0} base=0x{1:X} size=0x{2:X} sections={3} entry=0x{4:X}" -f
+                        $p, [BitConverter]::ToUInt64($out, $MAPQ_BASE), [BitConverter]::ToUInt64($out, $MAPQ_SIZE),
+                        [BitConverter]::ToUInt64($out, $MAPQ_SECT), [BitConverter]::ToUInt64($out, $MAPQ_ENTRY))
+                    Write-Host ("inject manual: relocs ok={0} skipped={1}  imports ok={2} failed={3}  tls={4} started={5}" -f
+                        [BitConverter]::ToUInt64($out, $MAPQ_RELOK), [BitConverter]::ToUInt64($out, $MAPQ_RELSKIP),
+                        [BitConverter]::ToUInt64($out, $MAPQ_IMPOK), [BitConverter]::ToUInt64($out, $MAPQ_IMPBAD),
+                        [BitConverter]::ToUInt64($out, $MAPQ_TLSN), [BitConverter]::ToUInt64($out, $MAPQ_TLSRUN))
+                    Write-Host ("inject manual: entry returned 0x{0:X}" -f [BitConverter]::ToUInt64($out, $MAPQ_ENTRET))
+                    Write-Host "inject manual: that value is RAX as the callee left it. DllMain conventionally answers 1 for TRUE and 0 for FALSE, but nothing enforces it -- a nonzero value that is not 1 means the routine ran and chose another convention, not that the call failed."
+                }
+                return
+            }
+
+            if ($v -eq 'reloc') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject reloc: usage: inject reloc <pid> <hex_base> [hex_preferred]' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $pref = [uint64]0
+                if ($null -ne $Arg4) { $pref = [Convert]::ToUInt64(($Arg4 -replace '^0[xX]', ''), 16) }
+                $out = Send-MapOp 8 $p $bs $pref 0 0 $null
+                if (Test-MapOk 'inject reloc' $out) {
+                    Write-Host ("inject reloc: pid={0} base=0x{1:X} applied={2} skipped={3}" -f $p, $bs,
+                        [BitConverter]::ToUInt64($out, $MAPQ_RELOK), [BitConverter]::ToUInt64($out, $MAPQ_RELSKIP))
+                    if ([BitConverter]::ToUInt64($out, $MAPQ_RELOK) -eq 0) {
+                        Write-Host 'inject reloc: nothing was applied -- the image already sits at its preferred base, or it has no reloc directory.'
+                    }
+                }
+                return
+            }
+
+            if ($v -eq 'import') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject import: usage: inject import <pid> <hex_base>' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $out = Send-MapOp 9 $p $bs 0 0 0 $null
+                if (Test-MapOk 'inject import' $out) {
+                    Write-Host ("inject import: pid={0} base=0x{1:X} resolved={2} failed={3} modules_loaded={4}" -f $p, $bs,
+                        [BitConverter]::ToUInt64($out, $MAPQ_IMPOK), [BitConverter]::ToUInt64($out, $MAPQ_IMPBAD),
+                        [BitConverter]::ToUInt64($out, $MAPQ_TLSN))
+                }
+                return
+            }
+
+            if ($v -eq 'tls') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject tls: usage: inject tls <pid> <hex_base> [run]' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $fl = [uint32]0
+                if ($null -ne $Arg4 -and "$Arg4".ToLower() -eq 'run') { $fl = [uint32]1 }
+                $out = Send-MapOp 10 $p $bs 0 0 $fl $null
+                if (Test-MapOk 'inject tls' $out) {
+                    $n = [int][BitConverter]::ToUInt64($out, $MAPQ_TLSN)
+                    Write-Host ("inject tls: pid={0} base=0x{1:X} callbacks={2} started={3}" -f $p, $bs, $n,
+                        [BitConverter]::ToUInt64($out, $MAPQ_TLSRUN))
+                    for ($i = 0; $i -lt $n -and $i -lt 32; $i++) {
+                        Write-Host ("  tls[{0}] = 0x{1:X}" -f $i, [BitConverter]::ToUInt64($out, ($MAPQ_TLS0 + $i * 8)))
+                    }
+                    if ($fl -eq 0 -and $n -gt 0) { Write-Host 'inject tls: enumerated only -- add "run" to execute them.' }
+                }
+                return
+            }
+
+            if ($v -eq 'entry') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject entry: usage: inject entry <pid> <hex_base> [hex_entry_va]' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $en = [uint64]0
+                if ($null -ne $Arg4) { $en = [Convert]::ToUInt64(($Arg4 -replace '^0[xX]', ''), 16) }
+                $out = Send-MapOp 11 $p $bs $en 0 0 $null
+                if (Test-MapOk 'inject entry' $out) {
+                    Write-Host ("inject entry: pid={0} base=0x{1:X} entry=0x{2:X} ret=0x{3:X}" -f $p, $bs,
+                        [BitConverter]::ToUInt64($out, $MAPQ_ENTRY), [BitConverter]::ToUInt64($out, $MAPQ_ENTRET))
+                }
+                return
+            }
+            throw 'inject: usage: inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]|section <pid> <path>|manual <pid> <path> [base] [tls] [entry]|reloc <pid> <base> [preferred]|import <pid> <base>|tls <pid> <base> [run]|entry <pid> <base> [entry_va]]'
         }
         'pt' {
             # 9.593: page-table analysis. Where 'proc' answers "who is this

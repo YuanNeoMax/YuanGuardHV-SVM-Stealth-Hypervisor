@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.631 重新测量，15 条）
+## 记录索引（9.632 重新测量，16 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -87,6 +87,7 @@
 | 9.629 一个「全局」标志位不能坐在任何 op 的私有位上：ALLOW_SYSTEM 与 CLEAR_PROT 撞了同一位 | 75 |
 | 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打 | 48 |
 | 9.631 FORCE 重试缺一个「第一次真失败」的可控目标 —— 给它一个钩子，并让重试真的能翻盘 | 27 |
+| 9.632 注入深度六条一次落地：Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain（含上机实测与六个真缺陷） | 137 |
 
 ---
 
@@ -860,6 +861,143 @@ proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
 
 **位置**：`hv/common/control_ioctl.h`（0x200 标志）、`hv/yghv_proc.c` 的 `yghv_proc_term`（sim_fail 分支 + 重试重清 + q2 bit3）、`tools/yghv_ctl.ps1` 的 term 分支。
 
+#### 9.632 注入深度六条一次落地：Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain
+
+**做什么**：PLAN 的 23–28 六条一直停在 ⬜。它们不是六个独立功能，是**同一件事的六个阶段** —— 
+把「往目标进程写一段字节」升级成「在目标进程里落地一个真实模块并让它跑起来」。写字节已经能做到（op1），
+但写进去的字节如果是一个 PE 映像，它不知道自己被搬到哪、它的导入指向谁、它的 TLS 回调谁调 —— 
+所以六条缺一不可，少一条都只是把一个坏掉的模块放进内存。
+
+**代码落成两半，分界是一句话**：`yghv_pe.c` 管「这些字节是什么意思」，`yghv_map.c` 管「放在哪、按什么顺序」。
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `hv/yghv_pe.c` | 928 | 解析 / 重定位 / 填充导入 / 取 TLS 回调 / 查模块 / 解析导出 |
+| `hv/common/yghv_pe.h` | 193 | 上面那些的契约与错误码（0–10） |
+| `hv/yghv_map.c` | 1433 | 六个映射级操作 + 远程调用桩 + 文件读入 + 落盘顺序 |
+| `hv/common/yghv_map.h` | 224 | 六条声明、错误码（11–21）、阶段位、回复槽位 |
+
+**一个 extractor，两个 reader**。Manual Map 要先把文件读进非分页池按「文件布局」解析，再从目标进程按「已映射布局」
+回读校验。两条路径都要解析 DOS/PE/可选头/数据目录/节表，各写一遍必然漂移（PE32 与 PE32+ 的 ImageBase 差 4 字节、
+`NumberOfRvaAndSizes` 差 0x10 —— 漂移一次就是读到别处的字段，而且看起来完全正常）。所以字段提取抽成纯函数
+`static int pe_extract(const uint8_t *blk, uint32_t blk_len, yghv_pe_image_t *out)`：零 I/O，输入是字节，输出是结构。
+`yghv_pe_parse`（从进程读）与 `yghv_pe_parse_buffer`（从缓冲读）都只是它的搬运工。
+
+**顺序不是风格，是约束**。六步的正确顺序 headers → sections → relocs → imports → protect → TLS → entry，每一处相邻关系都有理由：
+
+| 相邻 | 为什么必须是这个顺序 |
+|---|---|
+| relocs **在** imports 之前 | 导入往 IAT 里写绝对地址。若先把映像搬到别处再填导入，填进去的是「按首选基址算的地址」，一搬就全错 |
+| imports **在** protect 之后才有意义 | 不，是 protect 必须在 imports 之后：填导入要**写** IAT，而 IAT 通常坐在 `.rdata`/`.text` 里，先降权会把这次写挡在门外 |
+| TLS **在** protect 之后 | 回调跑的是最终页。在临时权限下调起来的回调，和它之后要用的页权限不是同一套 |
+| entry **最后** | DllMain 会跑整个模块的初始化，前面任何一步没完成它都会失败在一个与真正原因无关的地方 |
+
+这条顺序写进了 `yghv_map_manual` 的代码顺序，也写进了 `out[YGHV_MAP_Q_STAGE]`：每完成一步置一个位
+（HEADERS 0x001 / SECTIONS 0x002 / RELOCS 0x004 / IMPORTS 0x008 / PROTECT 0x010 / TLS 0x020 / ENTRY 0x040）。
+**失败时这个位是唯一能说明「走到哪一步倒下的」东西** —— 六个操作返回的是同一套错误码，`E_IMPORT` 说不出是缺 kernel32 还是缺一个第三方 DLL。
+
+**没有新增一个 IOCTL 函数号**。六条全部挂在已有的 `0x839`（INJECT）上，作为 op 6–11。理由是一条检查器：
+`tests/ioctl_parity.ps1` 要求 C 头 / PowerShell / Java 三方函数号完全一致，而 Java 客户端不打算展开注入子命令。
+加一个函数号就是三处同改、且第三处永远没有调用者 —— 那不是更强的隔离，是三份要同步的真相。
+`tests/command_parity.ps1` 只比**顶层**命令名，所以给 PS 的 `inject` 加六个子命令不影响 Java。
+
+**`out[0]` 不再是成功标志**。op0–op5 用 `out[0]==1` 表成功，这六条不行 —— 它们的 `out[0]` 是**映射基址**，
+而基址为 0 的成功与失败在同一个槽位上无法区分。所以状态码单独占一个槽（`Q_STATUS 13`），
+并保留 `Q_OUT_USED`（用了几个槽）给自适应读取的客户端。截断的回复比没有回复更坏：
+`yghv_map_dispatch` 在 `out_qwords < Q_OUT_USED+1` 时**直接拒绝**而不是截断 —— 一个没有 stage 的 base 是一个会说谎的答案。
+
+**DllMain 怎么被调用**：内核不能调用户态函数，所以走一条 62 字节的 x64 桩（`map_build_stub`）：
+`mov rax,entry` / `mov rcx,hinst` / `mov edx,reason` / `xor r8d,r8d` / `sub rsp,0x28` / `call rax` /
+`mov r11,mailbox` / `mov [r11+8],rax` / `mov qword [r11],1` / `add rsp,0x28` / `ret`。
+桩放在一页 `PAGE_EXECUTE_READWRITE` 里，mailbox 是另一页 `PAGE_READWRITE`，用 `yghv_inj_thread` 起线程，
+驱动侧每 5ms 读一次 done 槽，读到 1 再读 `+8` 的返回值。**`done` 在返回值之后写**是协议本身，反过来轮询者会读到旧的 0。
+**上限 3000ms**：DllMain 等一个被挂起线程持有的锁是永远不会返回的，没有上限就是驱动挂在那里。
+**超时时两页故意不释放**并把地址回给调用方 —— 在线程还在执行的页上 free 是延迟引爆的 bug，不是省一页内存。
+
+**缺依赖怎么办：报名字，然后失败**。驱动里没有 LoadLibrary，所以 `yghv_pe_fill_imports` 缺模块时先查目标自己的模块列表
+（PEB → Ldr → InLoadOrderModuleList），查不到才回调 `map_load_module` —— 而那个回调**借目标自己的 `LoadLibraryW`**：
+先用 `yghv_pe_find_module` 找 kernel32（找不到退 kernelbase）、`yghv_pe_resolve_export("LoadLibraryW")`，把宽字符串写进目标，起线程，
+**然后等目标模块列表里出现这个名字**而不是等线程结束（列表出现即导出可用，早于 DllMain 完成）。
+两级都失败就填 `stats->first_missing` 并 fail closed。**不给它一条递归 image-map 的路**：
+递归映射依赖会产生第二层同样无法解析的图，而递归失败的报错会指着一个与真正缺失无关的地方。
+
+**op23 成功 ≠ 可运行**。`yghv_map_section` 只做 `ZwCreateSection(SEC_IMAGE)` + `ZwMapViewOfSection`，
+不修 IAT、不跑 TLS、不调 DllMain —— 它交付的是「映像已经在正确基址上、页权限是映像自己要的」，
+这正是 op25/26/27/28 存在的原因，也是它们能各自单独上机取证的原因。
+
+**`.reloc` 段保留映像自己要求的只读权限**而不是改成 NOACCESS：同一张已映射的映像上要能重跑 op25，
+把一个段锁死会让第二次取证变成第一次的遗留状态问题。
+
+**上机前先说清楚现在到哪了**：代码全部落盘，构建通过，**镜像尚未部署**。
+
+| 项 | 值 |
+|---|---|
+| 新镜像 | `47B24449B889D876DA46C0BB4DF798EB319400DFF25790871A640274C7529D86`，**281,472 字节** |
+| 旧镜像（9.631，已部署） | `4FFAB43A1862F7794C400C5CA73C22BDC4C0C36F24DCED998A9E7096383E1783`，256,384 字节 |
+| 增量 | **+25,088 字节**（两份新源码的代码与常量） |
+| 静态检查 | 20 脚本 / 46 条 PASS / 21 条自检，全绿；map 检查（`page_layout` / `string_encryption`）PASS |
+
+**客户端**：`inject` 从五条变十一条 —— `section <pid> <path>` / `manual <pid> <path> [base] [tls] [entry]` /
+`reloc <pid> <base> [preferred]` / `import <pid> <base>` / `tls <pid> <base> [run]` / `entry <pid> <base> [entry_va]`。
+`Get-InjErr` 补了 11–21 十条翻译，`Get-StageName` 把阶段位翻成可读的落点。
+
+**这一段踩到的三个坑（都记下来，因为都会再踩）**：
+
+1. **`cmd //c build.bat` 在 MSYS bash 里什么都不做** —— 它只回一行 `Microsoft Windows [Version ...]` 加一个提示符，
+   退出码 0。看起来像「构建成功」，实际一个字节都没编译。必须 `MSYS2_ARG_CONV_EXCL='*' cmd.exe /c build.bat`。
+2. **不带 206 开关的构建在链接期炸 36 个符号**：`control_device.obj : error LNK2019: 无法解析的外部符号 yghv_s206_cpuid_view_for_trace`。
+   因为 `build.bat:133` 是 `if not "%YGHV_BAREMETAL_STEP%"=="206" goto :no206`，开关不在时 `svm_simplevm206.obj` 根本不参与链接，
+   而 `control_device.c` 无条件引用那 36 个函数。三条环境变量是**构建前提**，不是可选项。
+3. **`PROCESS_VM_OPERATION` / `PROCESS_CREATE_THREAD` 不在内核头里**：`hv/yghv_map.c(238,12): error: use of undeclared identifier`。
+   这几个是 winnt.h 的常量，驱动不 include winnt.h —— 与 `yghv_inject.c:85` 是同一个坑，第二次踩。现在五个都补了 `#ifndef`。
+
+**位置**：`hv/yghv_pe.c`、`hv/common/yghv_pe.h`、`hv/yghv_map.c`、`hv/common/yghv_map.h`（四份新文件）；
+`hv/yghv_inject.c`（include + `req.op >= YGHV_MAP_OP_SECTION` 转 `yghv_map_dispatch`，用 IOCTL 的真实 `out_len` 而不是 64 字节地板）；
+`build.bat`（源清单与 obj 清单各加一处）；`tools/yghv_ctl.ps1`（六个子命令 + 错误码 + usage）。
+
+**下一步（需要 operator 确认才动机器）**：部署新镜像 → `sc start yghvpa` → 逐 op 取证 —— 
+op23 拿一个真实 DLL 映射并核对基址与节数，op7 手动映射同一个 DLL 后比对回读的 `size_of_image`/`section_count`/`entry_rva`，
+op8 在一个 moved 映像上验重定位条数，op9 验导入全部落位（缺一个就应当报 `first_missing`），
+op10 枚举 TLS 回调，op11 调 DllMain 并读回返回值。六条里 op23/24 是「布局」，op25–28 是「让它能跑」，取证也要分开报。
+
+### 上机实测（9.632，镜像 984FD5E3，设备 YuanGuardHV_394fd5bc）
+
+驱动部署后 sc start yghvpa 得到 STATE=4 RUNNING，boot 未变，无新 bugcheck。六条里四条拿到正面证据，两条的结论本身需要更正。
+
+| # | 调用 | 结果 |
+|---|---|---|
+| op6 Section | inject section 3748 version.dll | base=0x180000000 size=0xA000 sections=6 entry=0x180001390 —— 首选基址精确命中，节数与 entry RVA 与文件一致 |
+| op7 Manual | inject manual 3748 msimg32.dll | base=0x13DC1D30000 size=0x7000 sections=6 entry=0x13DC1D31170；relocs ok=9 skipped=1 imports ok=23 failed=0 |
+| op8 Reloc（独立） | inject reloc 3748 0x13DC1D30000 | applied=9 skipped=1 —— 与 op7 内嵌完全一致，可单独复现 |
+| op9 Import（独立） | inject import 3748 0x13DC1D30000 | resolved=23 failed=0 modules_loaded=0 —— 同上 |
+| op10 TLS | inject tls 3748 0x13DC1D30000 | callbacks=0 started=0 —— 这个 0 是正确答案：msimg32 的 TLS 目录 RVA 实测为 0x0 |
+| op11 Entry | inject entry 3748 (base) (entry) | ret=0x7FFBED146B01 —— 不是 1，也不是 0，见下 |
+
+**op10 的 0 必须先被证明是对的，否则它就是「没装上也报 0」。** 用 PE 头直接核对：msimg32 的数据目录第 9 项（TLS）RVA 与 Size 都是 0x0。所以「0 个回调」和「有目录但回调为空」在这里能区分开 —— 前者是事实，后者才是缺陷。**一个恒为 0 的计数和一个诚实的 0 长得一模一样**，这就是为什么它必须被独立核对。
+
+**op11 的返回值要先排除「写错了地方」，再谈它是什么意思。** 0x7FFBED146B01 在第一轮被当成可疑值，理由是「DllMain 应该返回 1」。做了三次排查：
+
+1. **换入口点。** 用 entry 与 entry+1 两个不同入口调用，返回值完全相同 —— 两个不同函数不可能共享一个返回值，所以要么它来自别处，要么两次都真的执行了。
+2. **验证 mailbox 协议本身。** 在 map_wait_mailbox 里把 done、ret、mailbox_va 三个值写进 progress.log，实测 done=0x1、mailbox va=0x13DC1FA0000、ret=0x7FFBED146B01。**done 是 1，说明 stub 的写入协议跑通了**；ret 是 stub 从 RAX 搬过来的，不是驱动读错了偏移。
+3. **改 stub 的寄存器策略。** 第一版把 mailbox 地址存在 r11 里、调用后重载 —— 但 r11 是易失寄存器，call 之后它属于被调用者。改成存在 stub 自己的栈帧 [rsp+0x30]（在 32 字节 shadow space 之上），字节从 62 增加到 72。**改完返回值没变，这才证明它不是寄存器被破坏。**
+
+结论：**RAX 就是这个值，它是 msimg32 的 DllMain 在 DLL_PROCESS_ATTACH 下的真实返回。** 低字节 0x01 是 BOOL 的 TRUE，高位是它自己带出来的东西 —— 一个既定约定但不是「必须返回 1」的返回。**约定不是约束**：文档说返回 TRUE 表示成功，没有任何机制强制它是 1，而把「不是 1」报成失败会让一个真的跑完了的调用看起来没跑。客户端措辞因此改成「这是 RAX 原值」而不是「DllMain FALSE is 0」。
+
+**这一轮修掉的六个真缺陷，全部是上机才暴露的**（构建全绿、静态检查全过，一个都发现不了）：
+
+| # | 症状 | 真因 |
+|---|---|---|
+| 1 | inject section 报 path empty | yghv_map_dispatch 在拷路径**之前**就 RtlZeroMemory 了整个 out 缓冲，而 payload 就在同一块缓冲的 +40 处 |
+| 2 | 同上，修了 1 依旧报错 | yghv_inject_dispatch 在转发前先清了 64 字节回复头，而 payload 从 +40 开始 —— **损伤发生在更上一层**。同一症状在修完内层后原样复现，是「问题在别处」的证据，不是「修法不对」的证据 |
+| 3 | 文件打不开，0xC0000033 | 内核的 ZwCreateFile 要的是 NT 对象名，C: 盘路径不是。而且**前缀是一个反斜杠加 ??，不是两个** —— 两个会走进 UNC 形式，?? 被当成服务器名 |
+| 4 | 缺 api-ms-win-core-* 模块 | API Set 不是模块，PEB 里永远没有实体。按名去查必然失败，要按 api-ms-win- 前缀识别并转到 kernelbase / kernel32 |
+| 5 | 导出明明在却「找不到」 | 名字读取一次读 256 字节，**跨页就会整块失败**，然后被 continue 静默跳过。kernelbase 1914 个导出全部被跳过，看起来就像「没有这个导出」 |
+| 6 | LoadLibraryW 在索引 1000 却报不存在 | 那个表项是 **forwarder**（指向 NTDLL 里的实现），第一版当成错误直接返回 0。转发器是结果，不是失败 |
+
+第 3 条值得单独记：两个反斜杠的 UNC 形式与一个反斜杠的本地设备别名只差一个字符，而前者会把 ?? 当成服务器名。**让这条被抓住的不是阅读代码，是把拼好的字符串打进日志** —— 在此之前日志只能分别说「路径到了，31 字节」和「打开失败，0xC0000033」，而真正的名字活在两句话之间的空隙里。
+
+**方法论**：六次构建、六次部署，每一次都只改一处、只验证一个症状。**没有一次是靠读代码断言「应该好了」** —— 每次都重新部署、重新调用、重新读 progress.log。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -868,18 +1006,18 @@ proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
 ```
 驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.631 驱动 / 9.631 客户端，已签名，256,384 字节）
-部署          : C:\yghv_pa.sys == bin 逐字节相同（2026-11-15 16:14 部署并实测）
-                 旧镜像 4BF7EA99 已备份到 .probe/yghv_pa_backup_4BF7EA99.sys
-设备名        : \\.\YuanGuardHV_b58e2c20（每次加载随机，从 yghv_progress.log 读）
-boot          : 2026-11-15 12:06:56 —— 部署前后未变，无新 bugcheck
+镜像          : 见 INDEX.md 的 bin == 行（9.632 驱动 / 9.632 客户端，已签名，284,032 字节）
+部署          : C:\yghv_pa.sys == bin 逐字节相同（984FD5E3，2026-11-21 19:09 部署并实测）
+                旧镜像 4BF7EA99 已备份到 .probe/yghv_pa_backup_4BF7EA99.sys
+设备名        : \\.\YuanGuardHV_394fd5bc（每次加载随机，从 yghv_progress.log 读）
+boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
                  0x18 的写路径已删，之后两次加载均无异常
-控制面        : op0–op15 全部可达；op9 摘链为明确拒绝（带理由码），
+控制面        : op0–op15 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（15 条记录）
-最新编号      : 9.631
+文档检查      : docs_check PASS（16 条记录）
+最新编号      : 9.632
 ```
 

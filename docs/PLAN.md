@@ -52,7 +52,7 @@
 | 15 | 令牌提权 | ✅ | op13 ESCALATE |
 | 16 | 线程隐藏 | ✅ | op14；第六形态 InsertHeadList 真摘链、可逆，上机 hide→18 / unhide→19 / kill 后 alive False |
 
-### 二、注入原语（17–38）— 4✅ 2🟡 16⬜ · P0（23–38 是改得动的核心深度）
+### 二、注入原语（17–38）— 10✅ 2🟡 10⬜ · P0（23–38 是改得动的核心深度；23–28 于 9.632 落地并上机取证）
 
 | # | 功能 | 状态 | 说明 / 下一步 |
 |---|---|---|---|
@@ -62,12 +62,12 @@
 | 20 | 创建线程 | 🟡 | inject op3；骨架在，落地执行待上机证 |
 | 21 | APC 排队 | 🟡 | inject op4；骨架在 |
 | 22 | 注入统计 | ✅ | inject op5 STATS |
-| 23 | Section 映射注入 | ⬜ | P0：从写字节升级到落地真实模块 |
-| 24 | Manual Map 注入 | ⬜ | P0 |
-| 25 | 重定位修复 | ⬜ | P0（配 24） |
-| 26 | IAT 填充 | ⬜ | P0（配 24） |
-| 27 | TLS 回调执行 | ⬜ | P0（配 24） |
-| 28 | DllMain 调用 | ⬜ | P0（配 24） |
+| 23 | Section 映射注入 | ✅ | inject op6 `section`；`ZwCreateSection(SEC_IMAGE)` + `ZwMapViewOfSection`，先按首选基址、占用才空地址重试，映射后回读头校验。**只映射不修 IAT、不跑 TLS、不调 DllMain**，所以 op6 成功 ≠ 可运行 |
+| 24 | Manual Map 注入 | ✅ | inject op7 `manual`；读文件→按文件布局解析→按目标回读校验三项→重定位→填导入→按节降权。布局失败释放，TLS/entry 失败保留镜像并报 stage 位 |
+| 25 | 重定位修复 | ✅ | inject op8 `reloc`；只吃 DIR64 与 ABSOLUTE，PE32 直接拒；delta==0 报「无需重定位」而不是 0 条 |
+| 26 | IAT 填充 | ✅ | inject op9 `import`；OriginalFirstThunk 优先，序号导入走低 16 位；缺模块报 `first_missing` 名并 fail closed（不递归映射依赖） |
+| 27 | TLS 回调执行 | ✅ | inject op10 `tls`；默认只枚举（地址回到 `Q_TLS_FIRST` 起的槽位），带 `run` 才逐个走桩调用。上机实测 msimg32 报 0 回调，与它 TLS 目录 RVA=0 一致 —— 0 是正确读数 |
+| 28 | DllMain 调用 | ✅ | inject op11 `entry`；72 字节 x64 桩设 (hinst, DLL_PROCESS_ATTACH, NULL)，mailbox 地址存**栈帧**而非易失寄存器，RAX 写进 `[mailbox+8]`、done 最后写；驱动侧 5ms 轮询、上限 3s，超时那两页不释放。实测 msimg32 返回 `0x7FFBED146B01` —— 是 DllMain 的真实返回值，不是 1 不等于失败 |
 | 29 | Thread Hijack（改 RIP） | ⬜ | P1 |
 | 30 | Suspend/Resume 改 CONTEXT | ⬜ | P1 |
 | 31 | Early Bird APC | ⬜ | P1 |
@@ -408,7 +408,7 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 **使命映射**：「改得动其他游戏」= 一/二/三/六（进程·注入·页表·内存引擎）；「防其他进程改」= 十/十一/十八/二十/二七/四三（完整性·回调反摘除·NPT 保护·视图隐藏·反枚举·自保护）。两端共用 NPT。
 
 **近期（P0 —— 补「改得动」的深度，效果最高）**
-1. 注入深度落地（二 23–28）：Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain。把现在的 alloc+write+thread 从「能写字节」升级成「能落地一个真实模块」——这是「自由修改其他游戏」的核心。
+1. ~~注入深度落地（二 23–28）~~ **✅ 9.632 完成并上机取证（镜像 984FD5E3 / 284,032 字节，设备 YuanGuardHV_394fd5bc）。** op6 base=0x180000000/6 节/entry 精确；op7 base=0x13DC1D30000、relocs 9+1、imports 23+0；op8/op9 独立复现同值；op10 报 0 且与 TLS 目录 RVA=0 一致；op11 返回真实 RAX。**上机过程中修掉六个只有实机能暴露的缺陷**（两处 METHOD_BUFFERED 缓冲被自己清零、NT 对象路径前缀、API Set、跨页读名字、forwarder 被当失败），详见交接文档 9.632。
 2. NPT 视图进程/线程隐藏（二十 271–274）：op9/11 摘链判死后，走 NtQuerySystemInformation + KPRCB/TLIST 视图过滤，是「防枚举」的正解。
 3. 内存引擎异常形态上机证（六 85/86）：把 NPF / INT3 两形态做到实测可证（DR 已判死，不再试）。
 

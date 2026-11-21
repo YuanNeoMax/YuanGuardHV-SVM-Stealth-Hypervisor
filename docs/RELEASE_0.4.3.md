@@ -155,7 +155,7 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 | 偏移派生（按导出名反汇编取 disp）| `yghv_offsets.c:89` |
 | 线程链表探针（唯一性判据）| `yghv_proc.c:165` |
 | 令牌探针（EX_FAST_REF 低 4 位）| `yghv_proc.c:255` |
-| 注入：分配 | `yghv_inject.c:156` |
+| 注入：分配 | `yghv_inject.c:157` |
 | 页表：逐层树 + 交叉校验 | `yghv_pt.c:82` |
 | 窗口：初始化（解析 win32kfull 导出）| `yghv_win.c:70` |
 | 句柄降权：注册 | `yghv_obguard.c:79` |
