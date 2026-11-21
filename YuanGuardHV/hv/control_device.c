@@ -12,6 +12,7 @@
 #include "mem_coop.h"     /* Phase 7: guard cooperation */
 #include "mem_island.h"   /* Phase 6: island (direct-map) access */
 #include "mem_view.h"     /* Tier 4.1/4.3: split view + aliasing */
+#include "yghv_cid.h"     /* 9.634: the CID table as an independent enumeration */
 #include "mem_watch.h"    /* Tier 4.6: NPF watchpoints */
 #include "mem_time.h"     /* Tier 4.2: O(1) snapshot/rollback */
 #include "mem_cache.h"    /* Tier 4.7: cache behaviour control */
@@ -2659,9 +2660,77 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 ok = yghv_view_diff((uint64_t)a, out);
                 break;
             }
+            /*
+             * 9.634 op 8: THE CID TABLE, AS AN INDEPENDENT ENUMERATION.
+             *
+             * Riding on the existing VIEW function number instead of taking a new
+             * one, because ioctl_parity requires C, PowerShell and Java to agree on
+             * the function-number set -- a new number means editing three files for
+             * a probe that has exactly one caller.
+             *
+             * What it answers: "does the handle table still contain this process",
+             * which is the question 271 has to be judged against. A process hidden
+             * from NtQuerySystemInformation but still resolvable by pid is hidden
+             * only from programs that do not know how to look.
+             *
+             * a = caller buffer (unused here), b = max ids. Returns the count in
+             * out[0] and the stats in out[1..6].
+             */
+            case 8: {
+                /*
+                 * 9.634: THE CID QUESTION, ANSWERED BY THE EXPORTED LOOKUP.
+                 *
+                 * a = a single pid to test (0 = sweep instead), b = sweep ceiling.
+                 *
+                 *   out[0] resolved / single-pid verdict
+                 *   out[1] probed          out[2] denied
+                 *   out[3] missing         out[4] max pid
+                 *   out[5] raw NTSTATUS for the single-pid case
+                 *
+                 * A pid that does not resolve has two causes that mean opposite
+                 * things -- genuinely absent (what a hide looks like) versus refused
+                 * by a protection rule (the process is present and the caller learned
+                 * nothing). out[2] and out[5] keep them apart.
+                 */
+                if ((ULONG_PTR)a == 0) {
+                    yghv_cid_stats_t st;
+                    uint32_t n = yghv_cid_sweep((uint32_t)b, &st);
+                    out[0] = (UINT64)n;
+                    out[1] = (UINT64)st.probed;
+                    out[2] = (UINT64)st.denied;
+                    out[3] = (UINT64)st.missing;
+                    out[4] = (UINT64)st.max_pid;
+                    out[5] = 0;
+                } else {
+                    long vst = 0;
+                    int ok = yghv_cid_pid_resolvable((uint32_t)a, &vst);
+                    out[0] = (UINT64)(ok ? 1 : 0);
+                    out[1] = 1;
+                    out[2] = 0;
+                    out[3] = (UINT64)(ok ? 0 : 1);
+                    out[4] = (UINT64)a;
+                    out[5] = (UINT64)(uint32_t)vst;
+                }
+                info = 8 * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
             default: ok = 0; break;
             }
-            if (op != 6 && op != 7)
+            /*
+             * 9.634: op 8 belongs in this list for the same reason as 6 and 7 --
+             * it fills out[0] itself.
+             *
+             * Measured: the first run of the pid probe answered "pid=4
+             * resolvable=0 status=0x00000000". The status was SUCCESS and the
+             * verdict was 0, which cannot both be true. The cause was this line
+             * overwriting the answer with the dispatch's own ok flag (0 for every
+             * op that does not set it), so a successful lookup was reported as a
+             * refusal -- and a refusal is exactly what a successful hide looks
+             * like. A probe that always says "absent" would have been read as
+             * "hiding works".
+             */
+            if (op != 6 && op != 7 && op != 8)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;

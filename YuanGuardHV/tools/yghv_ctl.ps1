@@ -4302,7 +4302,8 @@ try {
                 'unobserver'  { $op = 5 }
                 'pick'        { $op = 6 }
                 'diff'        { $op = 7 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff' }
+                'cid'         { $op = 8 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4326,24 +4327,36 @@ try {
             # positive one: silently adding 2^32 would make -1900265472 look like
             # a legitimate CR3.
             #
-            function ConvertFrom-ViewHex($Value, [string]$What) {
+            #
+            # 9.634: A BARE NUMBER IS DECIMAL, ONLY 0x IS HEX.
+            #
+            # This used to force base 16 on everything, so `mem-view cid 13904`
+            # sent 0x13904 = 80132 and the probe answered "no such process" about a
+            # pid that was running at the time. Both spellings are legitimate -- a
+            # CR3 is almost always written 0x..., a pid almost never -- so the
+            # prefix decides, and a bare digit string is what it looks like.
+            #
+            # The negative check stays, and stays FIRST: a PowerShell hex literal
+            # above 0x7FFFFFFF is stored as Int32 and arrives here already negative,
+            # and silently adding 2^32 would turn a destroyed value into a
+            # plausible-looking address.
+            function ConvertFrom-ViewNum($Value, [string]$What) {
                 if ($null -eq $Value) { return [uint64]0 }
                 $t = ("$Value").Trim()
-                # An ABSENT argument reaches here as "" once it has been
-                # stringified, not as $null -- the first version checked $null
-                # then called .Substring(2) on an empty string and threw out of
-                # range. Measure the empty case, do not infer it from the null one.
                 if ($t.Length -eq 0) { return [uint64]0 }
                 if ($t.StartsWith('-')) {
                     throw ("mem-view: $What got a NEGATIVE number ($t). A PowerShell hex literal above 0x7FFFFFFF is stored as Int32 and loses its sign; pass it as a quoted string '0x...' instead.")
                 }
-                if ($t.StartsWith('0x') -or $t.StartsWith('0X')) { $t = $t.Substring(2) }
-                if ($t.Length -eq 0) { return [uint64]0 }
-                return [Convert]::ToUInt64($t, 16)
+                if ($t.StartsWith('0x') -or $t.StartsWith('0X')) {
+                    $h = $t.Substring(2)
+                    if ($h.Length -eq 0) { return [uint64]0 }
+                    return [Convert]::ToUInt64($h, 16)
+                }
+                return [Convert]::ToUInt64($t, 10)
             }
-            $a  = ConvertFrom-ViewHex $Arg2 'a'
-            $b  = ConvertFrom-ViewHex $Arg3 'b'
-            $c2 = ConvertFrom-ViewHex $Arg4 'c'
+            $a  = ConvertFrom-ViewNum $Arg2 'a'
+            $b  = ConvertFrom-ViewNum $Arg3 'b'
+            $c2 = ConvertFrom-ViewNum $Arg4 'c'
 
             $req = New-Object byte[] 32
             [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
@@ -4357,6 +4370,44 @@ try {
             # Reported here rather than as a bare ok/0 because "the tables agree"
             # and "the read failed" are different answers and the caller has to be
             # able to tell them apart.
+            #
+            # 9.634: op 8 -- the CID table, an enumeration that is NOT
+            # ActiveProcessLinks. 271 has to be judged against this one: a process
+            # absent from NtQuerySystemInformation but still resolvable by pid is
+            # hidden only from programs that do not know how to look.
+            #
+            # 9.634: the CID question, answered by PsLookupProcessByProcessId --
+            # the exported function whose ONLY input is that table. A pid that does
+            # not resolve has two causes that mean opposite things, so the raw status
+            # is reported: absent (a hide) versus refused (still present).
+            if ($op -eq 8) {
+                $v   = [BitConverter]::ToUInt64($out,0)
+                $prb = [BitConverter]::ToUInt64($out,8)
+                $den = [BitConverter]::ToUInt64($out,16)
+                $mis = [BitConverter]::ToUInt64($out,24)
+                $mx  = [BitConverter]::ToUInt64($out,32)
+                $raw = [BitConverter]::ToUInt64($out,40)
+
+                if ($prb -eq 1) {
+                    Write-Host ("mem-view cid: pid={0} resolvable={1} status=0x{2:X8}" -f $a, $v, $raw)
+                    if ($v -eq 1) {
+                        Write-Host '  the CID table still answers for this pid'
+                    } elseif ($raw -eq 0xC0000022) {
+                        Write-Host '  REFUSED by a protection rule -- the process is PRESENT;'
+                        Write-Host '  this is not evidence of a hide, it is evidence of a gate'
+                    } else {
+                        Write-Host '  absent from the CID table (no such process)'
+                    }
+                    return
+                }
+
+                Write-Host ("mem-view cid sweep: pids 4..{0} probed={1} resolved={2}" -f $mx, $prb, $v)
+                Write-Host ("  denied={0} missing={1}" -f $den, $mis)
+                if ($prb -ge 512) {
+                    Write-Host '  NOTE: the sweep hit its 512-lookup cap; this is a PREFIX of the pid space'
+                }
+                return
+            }
             if ($op -eq 7) {
                 if ([BitConverter]::ToUInt64($out,0) -eq 0) {
                     Write-Host ("mem-view diff: could not read both tables for gpa=0x{0:X}" -f $a)
