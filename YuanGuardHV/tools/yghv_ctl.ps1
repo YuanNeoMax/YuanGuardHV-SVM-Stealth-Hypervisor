@@ -4293,6 +4293,7 @@ try {
             #   mem-view chan-selftest                     9.652 end-to-end queue run
             #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
             #   mem-view integrity sysmsr [capture|check]  9.661 CSTAR/STAR/SFMASK
+            #   mem-view integrity selfprot [capture|check] 9.662 our own dispatch table
             #   mem-view integrity syscall [capture|check]
             #   mem-view integrity image <pid> [capture|check]
             #                                              9.653 kernel tables; 'sys'
@@ -4437,7 +4438,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8; 'selfprot'=9 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4457,6 +4458,12 @@ try {
                     $modeWord2 = $(if ($null -eq $Arg4) { '' } else { "$Arg4".Trim().ToLower() })
                     $c2 = $(if ($modeWord2 -eq 'capture' -or $modeWord2 -eq 'save' -or $modeWord2 -eq 'base') { [uint64]1 }
                             elseif ($modeWord2 -eq 'check' -or $modeWord2 -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
+                }
+                elseif ($a -eq 9) {
+                    # 9.662: 'selfprot [capture|check]' -- a word again.
+                    $b = $(if ($integWord -eq 'capture' -or $integWord -eq 'save' -or $integWord -eq 'base') { [uint64]1 }
+                            elseif ($integWord -eq 'check' -or $integWord -eq 'compare') { [uint64]2 }
                             else { [uint64]0 })
                 }
                 elseif ($a -eq 8) {
@@ -4854,7 +4861,13 @@ try {
                         @{ bit = 29; name = 'MSR_CSTAR_SHAPE the compat entry starts with E9 / FF25' },
                         @{ bit = 30; name = 'MSR_CSTAR_NOIMG CSTAR is not inside any loaded image' },
                         @{ bit = 31; name = 'MSR_SFMASK_WEAK SFMASK does not clear IF / DF / AC' },
-                        @{ bit = 32; name = 'MSR_STAR_ODD   STAR kernel CS is not the documented 0x10' }
+                        @{ bit = 32; name = 'MSR_STAR_ODD   STAR kernel CS is not the documented 0x10' },
+                        @{ bit = 33; name = 'SP_BASE        a pointer baseline was captured (9.662)' },
+                        @{ bit = 34; name = 'SP_SAME        every MajorFunction slot still points where it did' },
+                        @{ bit = 35; name = 'SP_DIFF        at least one does not' },
+                        @{ bit = 36; name = 'SP_UNLOAD      DriverUnload was replaced' },
+                        @{ bit = 37; name = 'SP_HANDLER_NOIMG a handler is not claimed by any image' },
+                        @{ bit = 38; name = 'SP_DEVOBJ      the device object DriverObject is not ours' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -4983,6 +4996,49 @@ try {
                         4 { Write-Host '  VERDICT: no baseline yet -- run "image <pid> capture" first.' }
                         5 { Write-Host '  VERDICT: the baseline belongs to another process or the image moved; comparison would be noise. Re-capture.' }
                         default { Write-Host '  VERDICT: reported only, nothing captured or compared.' }
+                    }
+                    return
+                }
+                if ($a -eq 9) {
+                    #
+                    # 9.662: the table we installed, compared pointer by pointer.
+                    # No hash and no symbol: if a slot no longer holds the
+                    # function it held at capture time, that is the finding,
+                    # whatever the bytes at the new address look like.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (selfprot): no device object -- nothing to compare.'
+                        return
+                    }
+                    $pf = [uint64]$x5
+                    $differ = [uint64]$x1
+                    Write-Host ("mem-view integrity (selfprot): device 0x{0:X16}  driver 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
+                    if (($pf -band [uint64](1 -shl 33)) -eq 0) {
+                        Write-Host '  VERDICT: no baseline yet -- run "integrity selfprot capture" and come back.'
+                    } else {
+                        Write-Host ("  MajorFunction slots differing: {0}" -f $differ)
+                        if ($differ -gt 0) {
+                            Write-Host ("  first: slot 0x{0:X}  now 0x{1:X16}  then 0x{2:X16}" -f [uint64]$x2, [uint64]$x3, [uint64]$x4)
+                        }
+                        if (($pf -band [uint64](1 -shl 36)) -ne 0) {
+                            Write-Host '  DriverUnload is not the function that was there when the baseline was taken.'
+                        }
+                        if (($pf -band [uint64](1 -shl 37)) -ne 0) {
+                            Write-Host '  a handler is not claimed by any loaded image: a pool trampoline has no PE header.'
+                        }
+                        if (($pf -band [uint64](1 -shl 38)) -ne 0) {
+                            Write-Host '  the device object no longer points back at our driver object.'
+                        }
+                        if (($pf -band [uint64](1 -shl 34)) -ne 0) {
+                            Write-Host '  VERDICT: every slot still points where it pointed at capture time.'
+                            Write-Host '           That is the table, not the code at those addresses -- selft covers the code.'
+                        } elseif (($pf -band [uint64](1 -shl 35)) -ne 0) {
+                            Write-Host '  VERDICT: the dispatch table was rewritten after the baseline. Pointer equality is the'
+                            Write-Host '           whole evidence here; it holds even when the new target is inside our own image,'
+                            Write-Host '           which is exactly the case an image-ownership test cannot see.'
+                        } else {
+                            Write-Host '  VERDICT: reported only -- capture a baseline to get a comparison.'
+                        }
                     }
                     return
                 }

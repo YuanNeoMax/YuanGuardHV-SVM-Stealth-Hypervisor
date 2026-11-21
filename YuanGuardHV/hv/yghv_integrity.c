@@ -336,6 +336,132 @@ static int integ_scan_syscall(uint64_t mode, uint64_t *out)
     return 1;
 }
 
+/* ------------------------------- our own entry points (9.662) --------- */
+
+/*
+ * 9.653 asked whether a MajorFunction handler is claimed by SOME image. That
+ * passes for a hook written inside our own image -- and a driver is the one
+ * place an attacker can put a hook without a new image at all (patch the
+ * code, or repoint the table at another function of ours).
+ *
+ * So this records the pointers themselves at capture time and compares the
+ * pointers later. Pointer equality is a weaker-sounding test than a hash and
+ * a stronger one in practice: it needs no assumptions about what the bytes
+ * mean, and it survives matching against an attacker who moved a page table.
+ *
+ * What is checked: DriverObject identity, every MajorFunction slot 0..
+ * IRP_MJ_MAXIMUM_FUNCTION, DriverUnload, the device object's DriverObject
+ * back-pointer, and -- separately flagged -- whether each non-NULL handler is
+ * still claimed by a loaded image (a pointer can be ours AND point at pool
+ * memory if someone rewrote it after we captured ours).
+ *
+ * What this does NOT claim: that the code AT those addresses is unmodified.
+ * That is TEXT_OK's job (9.653). This one answers a different question -- is
+ * the table still the table we installed -- and the two are cheap together.
+ */
+typedef struct {
+    int      ready;
+    uint32_t slots;                 /* how many slots were captured */
+    uint64_t driver_object;
+    uint64_t device_object;
+    uint64_t unload;
+    uint64_t fn[IRP_MJ_MAXIMUM_FUNCTION + 1];
+} yghv_integ_sp_t;
+
+typedef struct __declspec(align(4096)) {
+    yghv_integ_sp_t sp;
+    UCHAR pad[4096 - sizeof(yghv_integ_sp_t)];
+} yghv_integ_sp_page_t;
+
+static yghv_integ_sp_page_t g_integ_sp_page;
+
+static int integ_scan_selfprot(uint64_t mode, uint64_t *out)
+{
+    yghv_integ_sp_t *sp = &g_integ_sp_page.sp;
+    PDEVICE_OBJECT dev = yghv_control_device_object();
+    PDRIVER_OBJECT drv;
+    uint64_t flags = 0;
+    uint32_t slot;
+    uint32_t differs = 0;
+    uint32_t first = 0xFFFFFFFFu;
+    uint64_t first_now = 0;
+    uint64_t first_then = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+
+    if (dev == NULL || dev->DriverObject == NULL) {
+        out[0] = 0;
+        return 0;
+    }
+    drv = dev->DriverObject;
+
+    out[6] = (uint64_t)(ULONG_PTR)dev;
+    out[7] = (uint64_t)(ULONG_PTR)drv;
+
+    if (mode == 1 || (mode == 0 && !sp->ready)) {
+        sp->device_object = (uint64_t)(ULONG_PTR)dev;
+        sp->driver_object = (uint64_t)(ULONG_PTR)drv;
+        sp->unload = (uint64_t)(ULONG_PTR)drv->DriverUnload;
+        sp->slots = 0;
+        for (slot = 0; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+            sp->fn[slot] = (uint64_t)(ULONG_PTR)drv->MajorFunction[slot];
+            if (drv->MajorFunction[slot] != NULL)
+                sp->slots++;
+        }
+        sp->ready = 1;
+        flags |= YGHV_INTEG_F_SP_BASE;
+        LOG_INFO("integrity: self-protection baseline slots=%u unload=0x%llx",
+                 sp->slots, (unsigned long long)sp->unload);
+    } else if (sp->ready) {
+        if (sp->driver_object != (uint64_t)(ULONG_PTR)drv) {
+            /* a different driver object means every pointer below is suspect */
+            flags |= YGHV_INTEG_F_SP_DIFF;
+            differs = 1;
+        }
+        for (slot = 0; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+            uint64_t now = (uint64_t)(ULONG_PTR)drv->MajorFunction[slot];
+
+            if (now == sp->fn[slot])
+                continue;
+            differs++;
+            if (first == 0xFFFFFFFFu) {
+                first = slot;
+                first_now = now;
+                first_then = sp->fn[slot];
+            }
+        }
+        if (sp->unload != (uint64_t)(ULONG_PTR)drv->DriverUnload) {
+            flags |= YGHV_INTEG_F_SP_UNLOAD;
+            differs++;
+        }
+        if (dev->DriverObject != drv) {
+            /* cannot happen in the same breath as the read above, kept as a
+             * shape: if it ever fires, the device object is not ours */
+            flags |= YGHV_INTEG_F_SP_DEVOBJ;
+        }
+        for (slot = 0; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+            PDRIVER_DISPATCH fn = drv->MajorFunction[slot];
+
+            if (fn == NULL)
+                continue;
+            if (!integ_in_image((uint64_t)(ULONG_PTR)fn, NULL))
+                flags |= YGHV_INTEG_F_SP_HANDLER_NOIMG;
+        }
+        if (differs == 0)
+            flags |= YGHV_INTEG_F_SP_SAME;
+        else
+            flags |= YGHV_INTEG_F_SP_DIFF;
+    }
+
+    out[0] = 1;
+    out[1] = differs;
+    out[2] = first;
+    out[3] = first_now;
+    out[4] = first_then;
+    out[5] = flags;
+    return 1;
+}
+
 /* ------------------------------- the other three MSRs (9.661) ---------- */
 
 /*
@@ -1374,10 +1500,13 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
             flags |= YGHV_INTEG_F_SC_BASE;
         if (g_integ_sc_page.sc.msr_ready)
             flags |= YGHV_INTEG_F_MSR_BASE;
+        if (g_integ_sp_page.sp.ready)
+            flags |= YGHV_INTEG_F_SP_BASE;
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
                      YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE |
                      YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE |
-                     YGHV_INTEG_F_MSR_BASE))
+                     YGHV_INTEG_F_MSR_BASE |
+                     YGHV_INTEG_F_SP_BASE))
             flags |= YGHV_INTEG_F_READY;
 
         /*
@@ -1458,6 +1587,8 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_scan_target((uint32_t)a, b, out);
     case YGHV_INTEG_ACT_SYSMSR:
         return integ_scan_sysmsr(a, out);
+    case YGHV_INTEG_ACT_SELFPROT:
+        return integ_scan_selfprot(a, out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

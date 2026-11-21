@@ -58,6 +58,7 @@
 #define YGHV_INTEG_ACT_SYSCALL   6   /* 9.656: the entry the CPU itself jumps to */
 #define YGHV_INTEG_ACT_IMAGE     7   /* 9.657: a target process's EXECUTE pages */
 #define YGHV_INTEG_ACT_SYSMSR    8   /* 9.661: CSTAR / STAR / SFMASK */
+#define YGHV_INTEG_ACT_SELFPROT  9   /* 9.662: are our own entry points still ours */
 
 /*
  * ARGUMENT MAPPING (9.657, learned the hard way).
@@ -110,6 +111,13 @@
 #define YGHV_INTEG_F_MSR_CSTAR_NOIMG (1ULL << 30) /* CSTAR is not inside any image */
 #define YGHV_INTEG_F_MSR_SFMASK_WEAK (1ULL << 31) /* IF / DF / AC are not all cleared */
 #define YGHV_INTEG_F_MSR_STAR_ODD    (1ULL << 32) /* kernel CS is not the documented 0x10 */
+/* 9.662: pointer equality on the table we installed ourselves. */
+#define YGHV_INTEG_F_SP_BASE          (1ULL << 33) /* a pointer baseline was captured */
+#define YGHV_INTEG_F_SP_SAME          (1ULL << 34) /* every slot still points where it did */
+#define YGHV_INTEG_F_SP_DIFF          (1ULL << 35) /* at least one does not */
+#define YGHV_INTEG_F_SP_UNLOAD        (1ULL << 36) /* DriverUnload was replaced */
+#define YGHV_INTEG_F_SP_HANDLER_NOIMG (1ULL << 37) /* a handler is not claimed by any image */
+#define YGHV_INTEG_F_SP_DEVOBJ        (1ULL << 38) /* the device object's DriverObject is not ours */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -164,6 +172,13 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             values are a shape claim; the measured part is the baseline
  *             comparison, and the two documented-value checks only add a flag
  *             each (kernel CS 0x10, SFMASK clears IF/DF/AC).
+ *   SELFPROT  a = mode (0 report, capturing on first use, 1 capture, 2 compare)
+ *             [0] 1 measured / 0 no device object
+ *             [1] how many MajorFunction slots differ   [2] the first one
+ *             [3] its pointer now   [4] its pointer in the baseline
+ *             [5] flags   [6] device object   [7] driver object
+ *             Pointer equality, not a hash: a hook placed by rewriting the
+ *             table is caught here even when the target is inside our image.
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled

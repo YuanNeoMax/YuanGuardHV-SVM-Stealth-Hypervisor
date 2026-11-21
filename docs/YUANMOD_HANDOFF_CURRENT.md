@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.661 重新测量，44 条）
+## 记录索引（9.662 重新测量，45 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -116,6 +116,7 @@
 | 9.659 vprobe 的第二个参数从来没人填：同一个错位第三次，而那句"a already carries the action"就是 bug 写下来的样子 | 48 |
 | 9.660 CR4 写也是一条机制位：9.638 只豁免了 CR3，而 prepare arm 的是 0x0018 | 32 |
 | 9.661 系统调用这条指令还骑在另外三个 MSR 上：CSTAR / STAR / SFMASK，判据分为实测与 documented 值两类 | 40 |
+| 9.662 我们自己的派发表还是我们自己的吗：指针相等，「在镜像内」看不见的钩子它看得见 | 30 |
 
 ---
 
@@ -2516,6 +2517,36 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 - 「CSTAR 在镜像内」只对 32 位兼容入口成立的前提是这台机器上有 WOW64 路径；纯 64 位无兼容的场合 CSTAR 可能为 0，那时 `out[1]=0`、`out[2]=0`、`CSTAR_NOIMG` 不置位（代码里 `cstar != 0` 才算），这一支还没在任何机器上走到过。
 - 32 位进程真的发 `sysenter` 落进 CSTAR 这一步没验（需要能控制一个 32 位进程的行为）。
 
+#### 9.662 自保护的一个具体问题：我们自己的派发表还是我们自己的吗
+
+**动机**：9.653 的 MajorFunction 检查问的是「这个 handler 能不能被某个镜像认领」。这个问法有个洞 —— 钩子完全可以**就在我们自己的镜像里**：改我们的一段代码，或者把表里的指针指向我们自己另一个函数。两种都不需要新镜像，所以「在镜像内」全部通过。
+
+**为什么用指针相等而不是哈希**：哈希要求先定义「应该是什么」，而我们的派发表在加载时就是既成事实；指针相等只需要在某一刻记下它，之后逐槽比对。它也更难被绕过 —— 攻击者可以造一个字节序列骗过哈希，但要让 `MajorFunction[i]` 等于某个特定函数地址，只能真的把地址写进去。**两件事是互补的**：这张表回答「表还是不是我们装的那张」，`selft` 回答「那些地址上的字节还是不是我们的字节」。
+
+**检查什么**（五条，每条都单独对应一个标志位）
+
+| 检查 | 标志 | 为什么单独列
+| --- | --- | --- |
+| `DriverObject` 是否还是捕获时那个 | `SP_DIFF`（同一个分支） | 换了驱动对象，下面每个槽的比对都没有意义 |
+| `MajorFunction[0..IRP_MJ_MAXIMUM_FUNCTION]` 逐槽指针相等 | `SP_SAME` / `SP_DIFF` | 主判据 |
+| `DriverUnload` 是否被换掉 | `SP_UNLOAD` | 卸载例程被改是最省事的一种接管，且它不在 MajorFunction 表里 |
+| 每个非 NULL handler 是否仍被某个镜像认领 | `SP_HANDLER_NOIMG` | 指针可以是我们捕获的、同时指向池内存（有人在捕获之后重写了表） |
+| 设备对象的 `DriverObject` 是否指回我们 | `SP_DEVOBJ` | 同一行代码里读两次，理论上不会不一致；留着是因为「不一致」本身就是结论 |
+
+**改动**：`hv/common/yghv_integrity.h` 加动作 9（`YGHV_INTEG_ACT_SELFPROT`）与六个标志位（bit 33–38）；`hv/yghv_integrity.c` 新增 `integ_scan_selfprot(mode, out)` 与页精确状态 `g_integ_sp_page`（`ready / slots / driver_object / device_object / unload / fn[IRP_MJ_MAXIMUM_FUNCTION+1]`），`STATUS` 的 flags 加 `SP_BASE` 并让 `READY` 也认它；dispatch 加 `case YGHV_INTEG_ACT_SELFPROT: return integ_scan_selfprot(a, out);`（读 `a`，同前两轮）。
+
+**出参**：`[0]` 1 测到 / 0 没有设备对象、`[1]` 有差异的槽数、`[2]` 第一个差异槽、`[3]` 它现在的指针、`[4]` 基线里的指针、`[5]` 标志位、`[6]` 设备对象、`[7]` 驱动对象。
+
+**客户端**：`mem-view integrity selfprot [capture|check]`；`status` 位表补到 bit 38；解码块打印两个对象地址、差异槽数与第一个差异槽的前后指针、四条单点说明与三路 VERDICT（没基线 / 表被重写 / 逐槽相同 —— 最后一句明确写「这是表不是代码」）。
+
+**构建**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`，一次过。镜像 **311,680 字节，SHA256 `6fbab352f2b8de3c10065c0b3e214543a4c39f07194fe5f7875f17e2c8a53431`**（未部署）。静态检查仍 `scripts=26 passes=77 selftests=46`。
+
+**未证**
+
+- 三个 VERDICT 分支一条都没在真机上走过。捕获分支只在 `mode==0` 第一次调用时自动跑，所以「先 capture 再 check」和「直接 check」这两条路径的差别（前者显式、后者隐式）也都没验。
+- 只覆盖**本驱动**的 DriverObject。别的驱动的表要对象目录遍历才能拿到（同 9.653 的边界），本轮没做。
+- `DriverObject` 换了的分支把 `differs` 置 1 但不报具体槽，理由是「换了对象之后逐槽比没有意义」；这条判断本身没有对照实验。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2524,8 +2555,8 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.661 构建，310,144 字节，已签名，B79CED67；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.661 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.662 构建，311,680 字节，已签名，6FBAB352；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.662 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2541,10 +2572,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.657 加 `integrity image <pid> [capture|check]`（任何进程的 EXECUTE 段逐页哈希）；
                 9.658 起部署手册 `tools/yghv_probe9640.ps1` 一次取回 9.649–9.657 的全部读数（11 条）；
                 9.659 起 op9 的强制表/按 slot 读 source 才真的接上参数（此前读恒 0，见 tests/shifted_arg_check.ps1）；
-                9.660 起风暴看门狗也不清 CR4 写拦截（PCIDE 的 mov cr4/cr3/cr4 必须整段在模拟里）
+                9.660 起风暴看门狗也不清 CR4 写拦截（PCIDE 的 mov cr4/cr3/cr4 必须整段在模拟里）；
+                9.661 起 op16 能读 CSTAR/STAR/SFMASK；9.662 起能按指针比对自家派发表（selfprot）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检）
 文档检查      : docs_check PASS（43 条记录）
-最新编号      : 9.661
+最新编号      : 9.662
 ```
 
