@@ -102,9 +102,30 @@ static struct {
     uint32_t pages;          /* pages actually hashed */
     uint32_t partial;        /* 1 = .text is bigger than the page table */
     uint64_t base;           /* our image base when the baseline was taken */
+    uint64_t size;           /* its SizeOfImage then, so a reload is visible */
     uint64_t addr[YGHV_INTEG_TEXT_PAGES];
     uint64_t crc[YGHV_INTEG_TEXT_PAGES];
 } g_integ_text;
+
+/*
+ * 9.654: the same measurement for the KERNEL's own executable sections.
+ *
+ * Separate state, not a parameter of the block above, because the two
+ * baselines have different lifetimes and very different sizes: ours is a few
+ * hundred KB and is taken by the driver itself, the kernel's is megabytes and
+ * only means anything while that exact ntoskrnl is running. Sharing one array
+ * would let a capture for one target silently invalidate the other.
+ */
+static struct {
+    int      ready;
+    uint32_t pages;
+    uint32_t partial;
+    uint32_t which;          /* YGHV_INTEG_WHICH_KERNEL when captured */
+    uint64_t base;           /* image base the baseline was taken against */
+    uint64_t size;           /* its SizeOfImage at capture time */
+    uint64_t addr[YGHV_INTEG_SYS_PAGES];
+    uint64_t crc[YGHV_INTEG_SYS_PAGES];
+} g_integ_sys;
 
 /*
  * FNV-1a, 64 bit. Chosen over a CRC table because it needs no table: the whole
@@ -332,35 +353,37 @@ static int integ_scan_major(uint64_t start, uint64_t *out)
     return 1;
 }
 
-/* ------------------------------------------------------- our own .text pages */
+/* ------------------------------------------------- executable section pages */
 
 /*
- * Executable sections of OUR image, hashed per 4 KB page. The headers are read
+ * Executable sections of an image, listed as 4 KB pages. The headers are read
  * through the safe layer as well: this runs after a load, but "the image that
  * contains us" is still a pointer arithmetic chain, and the tree has paid twice
  * for trusting one of those.
+ *
+ * 9.654 generalised this from "our image" to "any image", because the kernel's
+ * executable sections are the same question with a bigger answer. The caller
+ * supplies the module and the table's own bound, so the two targets cannot
+ * share one silent truncation.
  */
-static int integ_collect_pages(uint64_t *addr, uint32_t *count, uint32_t *partial)
+static int integ_collect_pages(uint64_t base, uint64_t size, uint32_t max_pages,
+                               uint64_t *addr, uint32_t *count, uint32_t *partial)
 {
-    YGHV_SIG_MODULE self;
     IMAGE_DOS_HEADER *dos;
     IMAGE_NT_HEADERS64 *nt;
     IMAGE_SECTION_HEADER *sec;
     uint8_t hdr[0x1000];
     uint32_t i;
     uint32_t pages = 0;
-    uint64_t base;
     uint32_t nsec;
     uint32_t hdr_bytes;
 
-    RtlZeroMemory(&self, sizeof(self));
-    if (!yghv_sig_module_self(&self) || self.base == 0 || self.size == 0)
+    if (base == 0 || size == 0 || max_pages == 0)
         return 0;
 
-    base = self.base;
     hdr_bytes = sizeof(hdr);
-    if (hdr_bytes > self.size)
-        hdr_bytes = self.size;
+    if (hdr_bytes > size)
+        hdr_bytes = (uint32_t)size;
     RtlZeroMemory(hdr, sizeof(hdr));
     if (!yghv_safe_read((const void *)(ULONG_PTR)base, hdr, hdr_bytes))
         return 0;
@@ -401,9 +424,9 @@ static int integ_collect_pages(uint64_t *addr, uint32_t *count, uint32_t *partia
             uint64_t pa = va + (uint64_t)p * 0x1000;
 
             /* the last page of a section may be shorter; hash what exists */
-            if (pa + 0x1000 > base + self.size)
+            if (pa + 0x1000 > base + size)
                 break;
-            if (pages >= YGHV_INTEG_TEXT_PAGES) {
+            if (pages >= max_pages) {
                 *partial = 1;
                 break;
             }
@@ -418,28 +441,34 @@ static int integ_collect_pages(uint64_t *addr, uint32_t *count, uint32_t *partia
 }
 
 /*
- * Hash the pages recorded in g_integ_text.addr[0..pages).
+ * Hash the pages in addr[0..pages).
  *
- * baseline == NULL  -> STORE the hashes (this is the baseline capture)
- * baseline != NULL  -> COMPARE, and report the first page that differs
+ * baseline == NULL  -> STORE the hashes into crc[] (this is the capture)
+ * baseline != NULL  -> COMPARE against it, and report the first page that differs
+ *
+ * 9.654: addr/crc are arguments now instead of being read out of the module's
+ * own static block. The old shape meant the kernel's pages had to be written
+ * into OUR table to be hashed, which is the same defect as a check that can
+ * only be pointed at one fixture: it looks general and is not testable.
  *
  * Returns 0 when a page cannot be read at all; a caller must not turn that into
  * "unchanged".
  */
-static int integ_hash_pages(uint64_t *baseline, uint32_t pages,
-                            uint64_t *first_bad, uint64_t *crc_now,
-                            uint64_t *crc_then)
+static int integ_hash_pages(const uint64_t *addr, uint64_t *crc,
+                            const uint64_t *baseline, uint32_t pages,
+                            uint32_t max_pages, uint64_t *first_bad,
+                            uint64_t *crc_now, uint64_t *crc_then)
 {
     uint8_t page[0x1000];
     uint32_t i;
     uint64_t bad = ~0ULL;
 
-    if (pages > YGHV_INTEG_TEXT_PAGES)
+    if (addr == NULL || pages > max_pages)
         return 0;
 
     for (i = 0; i < pages; i++) {
         uint64_t h;
-        uint64_t pa = g_integ_text.addr[i];
+        uint64_t pa = addr[i];
 
         RtlZeroMemory(page, sizeof(page));
         if (!yghv_safe_read((const void *)(ULONG_PTR)pa, page, sizeof(page)))
@@ -447,7 +476,8 @@ static int integ_hash_pages(uint64_t *baseline, uint32_t pages,
         h = integ_hash(page, sizeof(page));
 
         if (baseline == NULL) {
-            g_integ_text.crc[i] = h;
+            if (crc)
+                crc[i] = h;
         } else if (h != baseline[i] && bad == ~0ULL) {
             bad = (uint64_t)i;
             if (crc_now)
@@ -464,68 +494,197 @@ static int integ_hash_pages(uint64_t *baseline, uint32_t pages,
 
 /* ---------------------------------------------------------------- dispatch */
 
-static int integ_capture_baseline(uint64_t *out)
+/*
+ * 9.654: resolve the image a baseline is about.
+ *
+ * SELF comes from yghv_sig_module_self (the image that contains this driver).
+ * KERNEL is resolved by NAME through the loader list, which is the route that
+ * keeps working when the export table does not help: ntoskrnl exports no symbol
+ * for "the kernel image", so "ntoskrnl.exe" as a BaseDllName is the only handle
+ * there is. by_name validates the entry it reads, so a failed match is a zero,
+ * not a dereference.
+ */
+static int integ_target(uint32_t which, YGHV_SIG_MODULE *mod)
 {
-    YGHV_SIG_MODULE self;
+    RtlZeroMemory(mod, sizeof(*mod));
+
+    if (which == YGHV_INTEG_WHICH_SELF)
+        return yghv_sig_module_self(mod);
+
+    if (which == YGHV_INTEG_WHICH_KERNEL)
+        return yghv_sig_module_by_name(L"ntoskrnl.exe", mod);
+
+    return 0;
+}
+
+/*
+ * 9.654: is the baseline still ABOUT the image that is loaded now?
+ *
+ * A stored address array is only meaningful for the image it was taken from.
+ * A driver reload moves our own base; a kernel update or hotpatch moves the
+ * kernel's. Hashing the old addresses against a new image would produce a
+ * "difference" that says nothing, and hashing them against a freed image is
+ * worse. So the caller asks this first: 1 = same image, 0 = replaced,
+ * -1 = could not resolve (which is not the same as "same").
+ */
+static int integ_same_image(uint32_t which, YGHV_SIG_MODULE *mod)
+{
+    uint64_t base;
+    uint64_t size;
+
+    if (!integ_target(which, mod) || mod->base == 0 || mod->size == 0)
+        return -1;
+
+    if (which == YGHV_INTEG_WHICH_SELF) {
+        base = g_integ_text.base;
+        size = g_integ_text.size;
+    } else {
+        base = g_integ_sys.base;
+        size = g_integ_sys.size;
+    }
+
+    if (base == 0)
+        return -1;              /* nothing was ever captured */
+
+    return (mod->base == base && mod->size == size) ? 1 : 0;
+}
+
+static int integ_capture_baseline(uint64_t which, uint64_t *out)
+{
+    YGHV_SIG_MODULE mod;
     uint32_t pages = 0;
     uint32_t partial = 0;
+    uint32_t max_pages;
+    int ok;
 
     RtlZeroMemory(out, 8 * sizeof(uint64_t));
-    RtlZeroMemory(&g_integ_text, sizeof(g_integ_text));
 
-    if (!integ_collect_pages(g_integ_text.addr, &pages, &partial) || pages == 0)
-        return 0;
-
-    RtlZeroMemory(&self, sizeof(self));
-    if (!yghv_sig_module_self(&self))
-        return 0;
-
-    g_integ_text.base = self.base;
-    g_integ_text.pages = pages;
-    g_integ_text.partial = partial;
-
-    if (!integ_hash_pages(NULL, pages, NULL, NULL, NULL)) {
-        RtlZeroMemory(&g_integ_text, sizeof(g_integ_text));
+    if (!integ_target((uint32_t)which, &mod) || mod.base == 0 || mod.size == 0) {
+        out[7] = 1;             /* resolved nothing: say so, do not touch state */
         return 0;
     }
-    g_integ_text.ready = 1;
 
-    LOG_INFO("integrity: text baseline captured pages=%u partial=%u",
-             pages, partial);
+    if (which == YGHV_INTEG_WHICH_SELF) {
+        max_pages = YGHV_INTEG_TEXT_PAGES;
+        RtlZeroMemory(&g_integ_text, sizeof(g_integ_text));
+        if (!integ_collect_pages(mod.base, mod.size, max_pages,
+                                 g_integ_text.addr, &pages, &partial) ||
+            pages == 0)
+            return 0;
+        g_integ_text.base = mod.base;
+        g_integ_text.size = mod.size;
+        g_integ_text.pages = pages;
+        g_integ_text.partial = partial;
+        ok = integ_hash_pages(g_integ_text.addr, g_integ_text.crc, NULL, pages,
+                              max_pages, NULL, NULL, NULL);
+        if (!ok) {
+            RtlZeroMemory(&g_integ_text, sizeof(g_integ_text));
+            return 0;
+        }
+        g_integ_text.ready = 1;
+    } else {
+        max_pages = YGHV_INTEG_SYS_PAGES;
+        RtlZeroMemory(&g_integ_sys, sizeof(g_integ_sys));
+        if (!integ_collect_pages(mod.base, mod.size, max_pages,
+                                 g_integ_sys.addr, &pages, &partial) ||
+            pages == 0)
+            return 0;
+        g_integ_sys.base = mod.base;
+        g_integ_sys.size = mod.size;
+        g_integ_sys.pages = pages;
+        g_integ_sys.partial = partial;
+        g_integ_sys.which = YGHV_INTEG_WHICH_KERNEL;
+        ok = integ_hash_pages(g_integ_sys.addr, g_integ_sys.crc, NULL, pages,
+                              max_pages, NULL, NULL, NULL);
+        if (!ok) {
+            RtlZeroMemory(&g_integ_sys, sizeof(g_integ_sys));
+            return 0;
+        }
+        g_integ_sys.ready = 1;
+    }
+
+    LOG_INFO("integrity: baseline captured which=%u pages=%u partial=%u",
+             (unsigned)which, pages, partial);
 
     out[0] = 1;
     out[1] = 1;
     out[2] = (uint64_t)pages;
     out[3] = partial ? 1 : 0;
+    out[4] = mod.base;
+    out[5] = mod.size;
     return 1;
 }
 
-static int integ_selft_text(uint64_t *out)
+static int integ_selft_text(uint64_t which, uint64_t *out)
 {
     uint64_t first_bad = ~0ULL;
     uint64_t crc_now = 0;
     uint64_t crc_then = 0;
+    const uint64_t *addr;
+    const uint64_t *baseline;
+    uint32_t pages;
+    uint32_t partial;
+    uint32_t max_pages;
 
     RtlZeroMemory(out, 8 * sizeof(uint64_t));
 
-    if (!g_integ_text.ready || g_integ_text.pages == 0) {
+    if (which == YGHV_INTEG_WHICH_SELF) {
+        addr = g_integ_text.addr;
+        baseline = g_integ_text.crc;
+        pages = g_integ_text.pages;
+        partial = g_integ_text.partial;
+        max_pages = YGHV_INTEG_TEXT_PAGES;
+        if (!g_integ_text.ready)
+            pages = 0;
+    } else {
+        addr = g_integ_sys.addr;
+        baseline = g_integ_sys.crc;
+        pages = g_integ_sys.pages;
+        partial = g_integ_sys.partial;
+        max_pages = YGHV_INTEG_SYS_PAGES;
+        if (!g_integ_sys.ready)
+            pages = 0;
+    }
+
+    if (pages == 0) {
         out[0] = 0;             /* no baseline: a clean reading would be a lie */
         return 0;
     }
 
-    if (!integ_hash_pages(g_integ_text.crc, g_integ_text.pages,
+    {
+        YGHV_SIG_MODULE mod;
+        int same = integ_same_image((uint32_t)which, &mod);
+
+        if (same < 0) {
+            out[0] = 4;         /* the image we measured is not there any more */
+            return 0;
+        }
+        if (same == 0) {
+            /*
+             * 9.654: the baseline belongs to a different image. Reporting
+             * "identical" here would be the worst answer in this file: the
+             * pages it compared are not the pages anyone cares about.
+             */
+            out[0] = 3;
+            out[1] = mod.base;
+            out[2] = mod.size;
+            return 0;
+        }
+    }
+
+    if (!integ_hash_pages(addr, NULL, baseline, pages, max_pages,
                           &first_bad, &crc_now, &crc_then)) {
-        out[0] = 2;             /* could not read our own pages */
+        out[0] = 2;             /* could not read the pages */
         return 0;
     }
 
     out[0] = 1;
     out[1] = (first_bad == ~0ULL) ? 1 : 0;
-    out[2] = (uint64_t)g_integ_text.pages;
-    out[3] = g_integ_text.partial ? 1 : 0;
+    out[2] = (uint64_t)pages;
+    out[3] = partial ? 1 : 0;
     if (first_bad != ~0ULL) {
         out[4] = first_bad;
-        out[5] = g_integ_text.addr[first_bad];
+        out[5] = addr[first_bad];
         out[6] = crc_now;
         out[7] = crc_then;
     }
@@ -578,15 +737,74 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
             if (g_integ_text.partial)
                 flags |= YGHV_INTEG_F_TEXT_PARTIAL;
             {
+                YGHV_SIG_MODULE mod;
                 uint64_t bad = ~0ULL;
-                if (integ_hash_pages(g_integ_text.crc, g_integ_text.pages,
+                if (integ_same_image(YGHV_INTEG_WHICH_SELF, &mod) == 1 &&
+                    integ_hash_pages(g_integ_text.addr, NULL, g_integ_text.crc,
+                                     g_integ_text.pages, YGHV_INTEG_TEXT_PAGES,
                                      &bad, NULL, NULL) && bad == ~0ULL)
                     flags |= YGHV_INTEG_F_TEXT_OK;
             }
         }
+        if (g_integ_sys.ready) {
+            flags |= YGHV_INTEG_F_SYS_BASE;
+            if (g_integ_sys.partial)
+                flags |= YGHV_INTEG_F_SYS_PARTIAL;
+            {
+                YGHV_SIG_MODULE mod;
+                uint64_t bad = ~0ULL;
+                if (integ_same_image(YGHV_INTEG_WHICH_KERNEL, &mod) == 1 &&
+                    integ_hash_pages(g_integ_sys.addr, NULL, g_integ_sys.crc,
+                                     g_integ_sys.pages, YGHV_INTEG_SYS_PAGES,
+                                     &bad, NULL, NULL) && bad == ~0ULL)
+                    flags |= YGHV_INTEG_F_SYS_OK;
+            }
+        }
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
-                     YGHV_INTEG_F_TEXT_BASE))
+                     YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE))
             flags |= YGHV_INTEG_F_READY;
+
+        /*
+         * 9.654: b selects WHICH block the eight qwords describe. Three tables
+         * plus two page-hash tables do not fit, and silently dropping the
+         * kernel's counts would make "never captured" and "captured and clean"
+         * print the same line -- the exact defect this module exists to avoid.
+         */
+        if (b == YGHV_INTEG_WHICH_KERNEL) {
+            uint64_t first_bad = ~0ULL;
+            uint64_t crc_now = 0;
+            uint64_t crc_then = 0;
+            int hres = 0;
+
+            if (g_integ_sys.ready) {
+                YGHV_SIG_MODULE mod;
+                int same = integ_same_image(YGHV_INTEG_WHICH_KERNEL, &mod);
+
+                if (same == 0)
+                    hres = 3;   /* the baseline is about a different image */
+                else if (same < 0)
+                    hres = 2;   /* cannot resolve it: not a clean reading */
+                else
+                    hres = integ_hash_pages(g_integ_sys.addr, NULL,
+                                            g_integ_sys.crc, g_integ_sys.pages,
+                                            YGHV_INTEG_SYS_PAGES, &first_bad,
+                                            &crc_now, &crc_then) ? 1 : 2;
+                /* page differences are reported through out[5..7], not here */
+            }
+            out[0] = flags;
+            out[1] = g_integ_sys.base;
+            out[2] = (uint64_t)g_integ_sys.pages;
+            out[3] = g_integ_sys.partial ? 1 : 0;
+            /* 1 = re-hashed OK, 2 = could not read, 3 = baseline is a
+             * different image (9.654), 0 = no baseline at all. */
+            out[4] = g_integ_sys.ready ? (uint64_t)(hres ? hres : 2) : 0;
+            if (first_bad != ~0ULL) {
+                out[5] = first_bad;
+                out[6] = crc_now;
+                out[7] = crc_then;
+            }
+            return 1;
+        }
 
         out[0] = flags;
         out[1] = idt_base;
@@ -603,9 +821,9 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
     case YGHV_INTEG_ACT_MAJOR:
         return integ_scan_major(a, out);
     case YGHV_INTEG_ACT_SELFTEXT:
-        return integ_selft_text(out);
+        return integ_selft_text(b, out);
     case YGHV_INTEG_ACT_BASELINE:
-        return integ_capture_baseline(out);
+        return integ_capture_baseline(b, out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

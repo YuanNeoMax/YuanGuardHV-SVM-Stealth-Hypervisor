@@ -24,7 +24,9 @@
  * -----------------------------------
  *  - "in an image" is not "unmodified". A hook that patches bytes INSIDE
  *    ntoskrnl is in an image and passes the IDT/MajorFunction test. That is
- *    what the .text page hashes are for, and they are OUR pages only.
+ *    what the .text page hashes are for: 9.653 covered OUR pages, 9.654 added
+ *    the same measurement for the kernel's own executable sections (roadmap
+ *    133), selected by the `b` argument of SELFTEXT/BASELINE/STATUS.
  *  - SSDT (roadmap 121/122), KiFastCallEntry/KiSystemCall64 (126/127) and
  *    Zw/Nt pointer tables are NOT here: on this build ntoskrnl exports none of
  *    those symbols (measured from the on-disk export table in 9.653's record),
@@ -53,6 +55,10 @@
 #define YGHV_INTEG_ACT_SELFTEXT  3
 #define YGHV_INTEG_ACT_BASELINE  4
 
+/* Which image SELFTEXT / BASELINE / STATUS hash (9.654). */
+#define YGHV_INTEG_WHICH_SELF    0   /* our own driver image */
+#define YGHV_INTEG_WHICH_KERNEL  1   /* ntoskrnl.exe, resolved by name */
+
 /* out[0] of STATUS is a bitmask of what this module has actually looked at. */
 #define YGHV_INTEG_F_READY        (1ULL << 0)  /* something was measured */
 #define YGHV_INTEG_F_IDT_OK       (1ULL << 1)  /* every live vector is in an image */
@@ -62,6 +68,9 @@
 #define YGHV_INTEG_F_TEXT_BASE    (1ULL << 5)  /* a baseline exists */
 #define YGHV_INTEG_F_TEXT_OK      (1ULL << 6)  /* and the pages still hash to it */
 #define YGHV_INTEG_F_TEXT_PARTIAL (1ULL << 7)  /* .text larger than the page table */
+#define YGHV_INTEG_F_SYS_BASE     (1ULL << 8)  /* 9.654: kernel .text baseline exists */
+#define YGHV_INTEG_F_SYS_OK       (1ULL << 9)  /* and those pages still hash to it */
+#define YGHV_INTEG_F_SYS_PARTIAL  (1ULL << 10) /* kernel .text larger than the table */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -83,14 +92,34 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             [4],[5] first offender    [6],[7] second offender
  *             Two pairs, because three would write out[8] -- one qword past
  *             the reply buffer (9.643 is the same mistake in another form).
- *   SELFTEXT  [0] 1 measured / 0 no baseline / 2 our pages unreadable
+ *   SELFTEXT  [0] 1 measured / 0 no baseline / 2 pages unreadable
  *             [1] 1 identical   [2] pages   [3] partial
  *             [4] first bad page index   [5] its address
  *             [6] hash now   [7] hash in the baseline
  *   BASELINE  [0] 1 captured / 0 failed   [2] pages   [3] partial
+ *
+ * b selects the image for SELFTEXT / BASELINE / STATUS (9.654):
+ *   b = 0 (or absent)  our own driver image     -- 192 page slots
+ *   b = 1              ntoskrnl.exe .text       -- 2048 page slots
+ *
+ * STATUS with b = 1 answers the kernel block instead of the IDT/MajorFunction
+ * block, because three tables plus two page-hash table counts do not fit in
+ * eight qwords:
+ *             [0] flags   [1] image base   [2] pages   [3] partial
+ *             [4] 1 = the pages still hash to the baseline (0 = never taken,
+ *                 2 = unreadable)   [5] first bad page index
+ *             [6] hash now   [7] hash in the baseline
  */
 
 /* How many pages of .text the baseline covers (reported, not guessed). */
 #define YGHV_INTEG_TEXT_PAGES 192
+
+/*
+ * 9.654: the kernel image is an order of magnitude bigger than ours, so its
+ * table gets its own bound. 2048 pages = 8 MB of executable sections, which
+ * covers ntoskrnl with room to spare; anything bigger sets SYS_PARTIAL rather
+ * than being silently truncated (and STATUS prints the count actually hashed).
+ */
+#define YGHV_INTEG_SYS_PAGES  2048
 
 #endif /* YGHV_INTEGRITY_H */

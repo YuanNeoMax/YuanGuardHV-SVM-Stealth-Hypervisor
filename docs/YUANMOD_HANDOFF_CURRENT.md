@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.653 重新测量，36 条）
+## 记录索引（9.654 重新测量，37 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -108,6 +108,7 @@
 | 9.651 排队的写有五个计数器，此前没人能读：op 14 给它们一个窗口，并当场被两道门禁核对 | 71 |
 | 9.652 队列里从来没有过东西：op 15 用驱动自己的一页把发布→排空→落帧跑完，判据是帧里的字节 | 68 |
 | 9.653 内核用它来跳转的三张表：IDT / 自身 MajorFunction / 自身 .text，判据只有一个 —— 地址能不能被镜像认领 | 32 |
+| 9.654 内核自己的可执行段：把 9.653 的自校验改成"任何一个镜像"，并且先问基线是不是这个镜像的 | 29 |
 
 ---
 
@@ -594,7 +595,7 @@ to type "System.UInt32". Error: "Value was either too large or too small for a U
 看上去像"命令成功但没数据"。
 
 **这不是新 bug，是同一个 bug 的第二次出现。** 9.608 已经在
-`Split-ProcQword`（`tools/yghv_ctl.ps1:5657`）里用"模 2^32"修过一次，
+`Split-ProcQword`（`tools/yghv_ctl.ps1` 里定义的那个 qword 拆分函数）里用"模 2^32"修过一次，
 注释写得很清楚；但那个函数是**函数内的嵌套作用域**，
 `proc threads` 和 `pt cr3` 两个分支根本拿不到它，于是各自复制了旧写法。
 
@@ -718,8 +719,8 @@ zero                      lo=0x00000000 hi=0x00000000  OK
 bad=0
 ```
 
-同时把两处遗留的统一到这个函数：`Split-ProcQword`（`tools/yghv_ctl.ps1:5197` 附近，
-原来自己算一遍）与 `proc notify` 的 pid/ppid 拆分（`tools/yghv_ctl.ps1:5477`，
+同时把两处遗留的统一到这个函数：`Split-ProcQword`（`tools/yghv_ctl.ps1` 里定义的那个，
+原来自己算一遍）与 `proc notify` 的 pid/ppid 拆分（同一个脚本里，
 原来用"先取模再相减再除"——那个写法碰巧是精确的，因为被除数低位已清零，
 但"碰巧精确"正是前两版劈 qword 被发布的同一个理由）。
 
@@ -769,9 +770,9 @@ op7 根本不读 flags 的其它位，所以它"能用"纯属运气。
 #define YGHV_PROC_F_ALLOW_SYSTEM  0x100u  /* pid 4 / pid 0 refused without it */
 ```
 
-客户端两处同步：`tools/yghv_ctl.ps1:1197` 的 `New-ProcReq` 统一入口
+客户端两处同步：`tools/yghv_ctl.ps1` 里 `New-ProcReq` 这个统一入口
 （`if ($env:YGHV_ALLOW_SYSTEM -eq '1') { $fl = $fl -bor 0x100 }`），
-与 `tools/yghv_ctl.ps1:5190` 附近 `proc threads` 的 `"system"` 关键字。
+与 `proc threads` 的 `"system"` 关键字（同一个脚本）。
 **默认仍是拒绝** —— 环境变量与关键字都要求操作者主动说出"我指的是 pid 0 或 4"。
 
 **这一条的形状**：注释写着 "flags field for any op" 的那一行，
@@ -829,7 +830,7 @@ o[6] = stats[5];                    /* probe best closed */
 o[7] = ((stats[7] & 0xFFFFULL) << 16) | (stats[6] & 0xFFFFULL);  /* reason | best_off */
 ```
 
-而客户端（`tools/yghv_ctl.ps1:5249`）把这三个标成了
+而客户端（`tools/yghv_ctl.ps1` 的 `thread_list_head` 输出块）把这三个标成了
 `thread_list_head` / `token` / `thread_list_entry`。所以：
 
 - `0x89` 不是 `thread_list_head`，是 **"一共走过 137 个节点"**（探针 best_good）；
@@ -2240,6 +2241,35 @@ out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
 
 **未证**：全部未上机（9.638 起第九份未部署镜像）；IDT 只读 `min(limit+1, 4096)` 字节，超过 256 向量的机器会漏；`RtlPcToFileHeader` 对未映射地址的行为没测（不否认可疑地址会不会被认领）；页哈希基线只在内存，卸载即失；192 页对约 300KB 的镜像是否够、哪些段是 EXECUTE 都未在真机核对；`major` 只覆盖本驱动，别的驱动 MajorFunction 需要另一套（要对象目录遍历）。
 
+#### 9.654 内核自己的可执行段：把 9.653 的自校验改成"任何一个镜像"
+
+**动机**：9.653 留给自己的窟窿写在头文件里 —— `"in an image" is not "unmodified"`。IDT 与 MajorFunction 判的是"handler 地址能不能被 `RtlPcToFileHeader` 认领"，所以一个把 ntoskrnl 内部字节补掉的 inline hook 完全通过：地址仍在镜像里，字节早已不是加载时的字节。路线图 133（系统模块 .text 完整性）就是这一条。9.653 的页哈希只能比**我们自己**的页，比不了内核的。
+
+**为什么不是"再加一张表"**：原实现里 `integ_collect_pages` 只认 `yghv_sig_module_self`，`integ_hash_pages` 直接读 `g_integ_text.addr[]`。要把内核的页塞进去只能先写进我们自己的数组 —— 那就是"只能指向一个夹具的检查"：看着通用，其实是把被测对象和测试台绑在一起。所以这一条先把两个函数泛化：
+
+| 原形 | 现形 | 为什么 |
+|---|---|---|
+| `integ_collect_pages(addr, &count, &partial)` | `integ_collect_pages(base, size, max_pages, addr, &count, &partial)` | 镜像由调用方给，页表上界也由调用方给 —— 两个目标不能共享同一次静默截断 |
+| `integ_hash_pages(baseline, pages, ...)` 内部读 `g_integ_text.addr` | `integ_hash_pages(addr, crc, baseline, pages, max_pages, ...)` | 同上：数组是参数，不是全局 |
+
+**两个基线分开放**，不是一个结构里的两个槽：我们的镜像几百 KB、内核几 MB；我们的基线在驱动活着的时候一直有效，内核的只在"这一次启动的这个 ntoskrnl"里有效。合成一个数组就会出现"采一次覆盖另一个"。
+
+**内核镜像怎么找**：`yghv_sig_module_by_name(L"ntoskrnl.exe", &mod)` —— 走加载器链表的 BaseDllName。不用 `module_by_reference`（导出名那条更稳）的原因很直接：**引导器要的是"这个内核镜像"，而 ntoskrnl 没有任何导出能指回"我是内核镜像"这件事本身**；导出名只能指到某个函数所在模块，而我们要的正是那个模块。`by_name` 会校验它读到的 KLDR 条目（指针规范性、对齐、名字长度、镜像大小），失败就跳过而不是解引用。
+
+**动作选择**：`b` 参数（op 16 的第三个数）现在兼作"哪个镜像"：
+- `b = 0`（或缺省）自己，192 页槽位；
+- `b = 1` ntoskrnl.exe 的可执行段，2048 页槽位（8 MB，够装内核的 .text 还有余）。
+
+`SELFTEXT` / `BASELINE` 直接吃 `b`。`STATUS` 不能：三张表加两张页表的计数塞不进八个 qword，所以 `STATUS` 在 `b = 1` 时改答内核那一块（`[0]` 标志 `[1]` 镜像基址 `[2]` 页数 `[3]` partial `[4]` 复算结果 1/2/0 `[5]` 首个坏页 `[6][7]` 两个哈希），而默认那颗仍然答 IDT/MajorFunction。**这不是省事，是不许"没采过"和"采过且干净"打印成同一行** —— 这个模块存在的理由就是这一条。
+
+标志位加三位：`SYS_BASE`(bit8) / `SYS_OK`(bit9) / `SYS_PARTIAL`(bit10)。`READY`(bit0) 现在也认 `SYS_BASE`：只采过内核基线也算"量过东西"。
+
+**客户端**：`mem-view integrity selft sys` / `baseline sys` / `status sys`（`sys`/`kernel`/`nt` 三个词等价）。第二个词的含义按 action 分派 —— `major` 的第二个词是起始槽位（数字），其余三个是镜像选择（词）。**词不能被丢进 `ConvertFrom-ViewNum`**，那是 9.651 在 op 14 上踩过的同一个坑（"drain" 也进过那个函数）。`status` 的位表补到 11 位，`sys` 那次单独打印内核块。
+
+**基线会过期，这条也修了**：一个存着页地址的数组只对"它被采集时那个镜像"有意义。驱动重载会移动我们自己的基址，内核更新或热补丁会移动内核的。拿旧地址去比新镜像是"算出一个没意义的差异"，比这更糟的是内核镜像已经不在了还去读那些地址。所以加了 `integ_same_image(which, &mod)`：1 = 同一个镜像，0 = 换了，-1 = 解析不出来（**"解析不出来"不等于"同一个"**）。三处都先问它：`SELFTEXT` 换过就报 `[0]=3` 并给出当前 base/size，镜像不在了报 `[0]=4`；`STATUS` 只有在同一个镜像时才复算哈希，所以 bit6/bit9 不会在换了镜像之后还亮着；`status sys` 的 `[4]` 也因此多了一个值 3（"基线属于另一个镜像，重采"）。
+
+**未证**：全部未上机（9.638 起第十份未部署镜像）。2048 页对这台机器的 ntoskrnl 够不够、它到底有几个 EXECUTE 段、按 `size` 遍历进去的页里有没有不可读的（比如已经分页出去的 .text），都只有真机能答 —— 页读失败会被报成 `selft` 的 `[0]=2`（"读不了"），不会被当成"没变"，但"读不了"的占比多少不知道。`by_name` 在本机从没跑过，它读 KLDR 条目的偏移是硬编码的，每条都校验（指针规范性、对齐、名字长度、镜像大小），所以失败形态是"解析不出来"而不是崩溃 —— 但也没有实测。基线只在内存，卸载即失；换内核后旧基线必须重采，这一点现在能看出来了（`[0]=3`），但**重采本身还要人来点** —— 驱动不会自动重采，理由是这样一来"基线漂移"就无声无息了。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2248,8 +2278,8 @@ out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.653 构建，302,976 字节，已签名，8A3567E8；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.653 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.654 构建，306,048 字节，已签名，E6930244；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.654 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2258,10 +2288,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
                 op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确；
-                op16 内核三表（IDT / 自身 MajorFunction / 自身 .text）9.653 新增
+                op16 内核三表（IDT / 自身 MajorFunction / 自身 .text）9.653 新增；
+                9.654 起同一个 op 也能比 ntoskrnl 自己的可执行段（`selft sys`）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（36 条记录）
-最新编号      : 9.653
+文档检查      : docs_check PASS（37 条记录）
+最新编号      : 9.654
 ```
 

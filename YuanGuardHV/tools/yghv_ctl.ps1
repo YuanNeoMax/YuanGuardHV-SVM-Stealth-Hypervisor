@@ -4289,6 +4289,11 @@ try {
             #   mem-view observers [0..7]                  9.637 slot: cr3, pid, dead
             #   mem-view storm                             9.637 exit-storm watchdog
             #   mem-view storm-arm <on|off>                9.638 arm/disarm it
+            #   mem-view chan [drain]                      9.651 channel queue counters
+            #   mem-view chan-selftest                     9.652 end-to-end queue run
+            #   mem-view integrity [status|idt|major|selft|baseline] [sys]
+            #                                              9.653 kernel tables; 'sys'
+            #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
@@ -4433,7 +4438,24 @@ try {
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
-                $b  = $(if ($null -eq $Arg3 -or "$Arg3".Trim().Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                # 9.654: the second word means different things by action. For
+                # MAJOR it is the first slot to look at (a number); for STATUS /
+                # SELFTEXT / BASELINE it is WHICH image -- 'sys' or 'kernel' for
+                # ntoskrnl.exe. 'sys' must not reach ConvertFrom-ViewNum, which
+                # would throw on a word (9.651 learned this for op 14).
+                $integWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
+                if ($a -eq 2) {
+                    $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                }
+                elseif ($integWord -eq 'sys' -or $integWord -eq 'kernel' -or $integWord -eq 'nt') {
+                    $b = [uint64]1
+                }
+                elseif ($integWord.Length -eq 0) {
+                    $b = [uint64]0
+                }
+                else {
+                    $b = ConvertFrom-ViewNum $Arg3 'which'
+                }
                 $c2 = [uint64]0
                 $integArgsSet = $true
             } elseif ($op -eq 14) {
@@ -4732,6 +4754,44 @@ try {
                 $x5 = [BitConverter]::ToUInt64($out,40)
                 $x6 = [BitConverter]::ToUInt64($out,48)
                 $x7 = [BitConverter]::ToUInt64($out,56)
+                if ($a -eq 0 -and $b -eq 1) {
+                    # 9.654: the kernel's own executable sections.
+                    Write-Host 'mem-view integrity (status sys):'
+                    Write-Host ("  flags          0x{0:X}" -f $x0)
+                    $fs = @(
+                        @{ bit = 8;  name = 'SYS_BASE       a kernel .text baseline exists' },
+                        @{ bit = 9;  name = 'SYS_OK         kernel .text still hashes to it' },
+                        @{ bit = 10; name = 'SYS_PARTIAL    only the first 2048 executable pages were hashed' }
+                    )
+                    foreach ($one in $fs) {
+                        $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
+                        Write-Host ("  [{0}] {1}" -f $mark, $one.name)
+                    }
+                    Write-Host ("  image base     0x{0:X}" -f $x1)
+                    Write-Host ("  pages          {0} executable page(s) in the baseline" -f $x2)
+                    Write-Host ("  partial        {0}" -f $x3)
+                    if ($x4 -eq 0) {
+                        Write-Host '  re-hash        not taken -- bit8 is 0, run: mem-view integrity baseline sys'
+                    } elseif ($x4 -eq 2) {
+                        Write-Host '  re-hash        FAILED -- a page could not be read; not a clean reading'
+                    } elseif ($x4 -eq 3) {
+                        Write-Host '  re-hash        stale -- the baseline belongs to a different image'
+                        Write-Host '                 (kernel replaced since capture). Re-run: mem-view integrity baseline sys'
+                    } else {
+                        Write-Host '  re-hash        taken'
+                        if ($x5 -ne 0) {
+                            Write-Host ("  first bad page {0}  at 0x{1:X}" -f $x5, $x5)
+                            Write-Host ("  hash now       0x{0:X}" -f $x6)
+                            Write-Host ("  hash baseline  0x{0:X}" -f $x7)
+                            Write-Host '  VERDICT: the kernel image changed under us -- a byte patch that'
+                            Write-Host '           RtlPcToFileHeader would have called "in an image".'
+                        } else {
+                            Write-Host '  VERDICT: every hashed kernel page still matches its baseline.'
+                        }
+                    }
+                    Write-Host '  NOTE: this can only see what the baseline saw; capture it on this boot.'
+                    return
+                }
                 if ($a -eq 0) {
                     Write-Host 'mem-view integrity (status):'
                     Write-Host ("  flags         0x{0:X}   idt base 0x{1:X} limit 0x{2:X}" -f $x0, $x1, $x2)
@@ -4743,7 +4803,10 @@ try {
                         @{ bit = 4;  name = 'MAJOR_OK       no non-image handler in what was walked' },
                         @{ bit = 5;  name = 'TEXT_BASE      a .text baseline exists' },
                         @{ bit = 6;  name = 'TEXT_OK        our .text still hashes to the baseline' },
-                        @{ bit = 7;  name = 'TEXT_PARTIAL   only the first 192 executable pages were hashed' }
+                        @{ bit = 7;  name = 'TEXT_PARTIAL   only the first 192 executable pages were hashed' },
+                        @{ bit = 8;  name = 'SYS_BASE       a kernel .text baseline exists (9.654)' },
+                        @{ bit = 9;  name = 'SYS_OK         kernel .text still hashes to it' },
+                        @{ bit = 10; name = 'SYS_PARTIAL    kernel .text was truncated to 2048 pages' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -4800,19 +4863,32 @@ try {
                     return
                 }
                 if ($a -eq 3) {
+                    $whoWord = $(if ($b -eq 1) { 'sys (ntoskrnl.exe)' } else { 'self' })
                     if ($x0 -eq 0) {
-                        Write-Host 'mem-view integrity (selft): NO BASELINE -- action 4 first.'
+                        Write-Host ("mem-view integrity (selft {0}): NO BASELINE -- mem-view integrity baseline {1} first." -f $whoWord, $(if ($b -eq 1) { 'sys' } else { 'self' }))
                         Write-Host '           An empty comparison is not a clean comparison.'
                         return
                     }
                     if ($x0 -eq 2) {
-                        Write-Host 'mem-view integrity (selft): our own pages could not be read.'
+                        Write-Host ("mem-view integrity (selft {0}): the pages could not be read." -f $whoWord)
                         return
                     }
-                    Write-Host ("mem-view integrity (selft): {0} page(s), partial={1}, identical={2}" -f $x2, $x3, $x1)
+                    if ($x0 -eq 3) {
+                        Write-Host ("mem-view integrity (selft {0}): the baseline is about a DIFFERENT image." -f $whoWord)
+                        Write-Host ("  loaded now: base 0x{0:X} size 0x{1:X}" -f $x1, $x2)
+                        Write-Host '  Comparing pages of two different images would print a difference that'
+                        Write-Host '  means nothing. Re-capture: mem-view integrity baseline ' -NoNewline
+                        Write-Host $(if ($b -eq 1) { 'sys' } else { 'self' })
+                        return
+                    }
+                    if ($x0 -eq 4) {
+                        Write-Host ("mem-view integrity (selft {0}): the image we measured is gone." -f $whoWord)
+                        return
+                    }
+                    Write-Host ("mem-view integrity (selft {0}): {1} page(s), partial={2}, identical={3}" -f $whoWord, $x2, $x3, $x1)
                     if ($x1 -eq 1) {
-                        Write-Host '  VERDICT: our executable sections still hash to the baseline.'
-                        Write-Host '           Only OUR pages, and only since the baseline was taken.'
+                        Write-Host ("  VERDICT: the executable sections of {0} still hash to the baseline." -f $whoWord)
+                        Write-Host '           Only the pages the baseline saw, and only since it was taken.'
                     } else {
                         Write-Host ("  first difference: page #{0} at 0x{1:X}" -f $x4, $x5)
                         Write-Host ("    now  0x{0:X16}" -f $x6)
@@ -4821,11 +4897,18 @@ try {
                     return
                 }
                 if ($a -eq 4) {
+                    $whoWord = $(if ($b -eq 1) { 'sys (ntoskrnl.exe)' } else { 'self' })
                     if ($x0 -eq 1) {
-                        Write-Host ("mem-view integrity (baseline): captured {0} page(s), partial={1}" -f $x2, $x3)
+                        Write-Host ("mem-view integrity (baseline {0}): captured {1} page(s), partial={2}" -f $whoWord, $x2, $x3)
+                        Write-Host ("  image base 0x{0:X}  size 0x{1:X}" -f $x4, $x5)
                     } else {
-                        Write-Host 'mem-view integrity (baseline): capture FAILED -- no image went into it.'
-                        Write-Host '           The walk needs our module entry; a failure here is not a clean read.'
+                        Write-Host ("mem-view integrity (baseline {0}): capture FAILED -- no image went into it." -f $whoWord)
+                        if ($x7 -eq 1) {
+                            Write-Host '           The module itself could not be resolved by name.'
+                        } else {
+                            Write-Host '           The image was found but its executable pages were not.'
+                        }
+                        Write-Host '           A failed capture is not a clean read.'
                     }
                     return
                 }
