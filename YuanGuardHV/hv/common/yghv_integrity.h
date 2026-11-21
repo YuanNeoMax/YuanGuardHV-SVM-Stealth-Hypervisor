@@ -1,0 +1,96 @@
+/*
+ * yghv_integrity.h -- 9.653: does anything own a table it should not own?
+ *
+ * WHAT THIS ASKS
+ * --------------
+ * Every "protect against being changed" claim in this tree is about OUR
+ * structures (NPT tables, breakpoint slots, view pages). None of them asks the
+ * other direction: are the kernel tables we RELY ON still pointing where the
+ * kernel put them?
+ *
+ * Three tables decide whether every syscall, every page fault and every IRP
+ * reaches the code the kernel intended:
+ *
+ *   the IDT            (what a #PF, a #DB and every other vector runs)
+ *   a driver's MajorFunction table (where an IRP is dispatched)
+ *   our own .text      (the code that does all of the above)
+ *
+ * A hook does not have to be clever to be invisible: it only has to be in a
+ * place nobody reads. This module reads all three and answers with COUNTS OF
+ * THINGS THAT ARE NOT IN A LOADED IMAGE -- the one property a trampoline in
+ * pool memory cannot fake, because it is not a module and has no PE header.
+ *
+ * WHAT IT DELIBERATELY DOES NOT CLAIM
+ * -----------------------------------
+ *  - "in an image" is not "unmodified". A hook that patches bytes INSIDE
+ *    ntoskrnl is in an image and passes the IDT/MajorFunction test. That is
+ *    what the .text page hashes are for, and they are OUR pages only.
+ *  - SSDT (roadmap 121/122), KiFastCallEntry/KiSystemCall64 (126/127) and
+ *    Zw/Nt pointer tables are NOT here: on this build ntoskrnl exports none of
+ *    those symbols (measured from the on-disk export table in 9.653's record),
+ *    so locating them needs signature work, not a table read.
+ *  - Coverage of MajorFunction is OUR driver object. Enumerating other drivers
+ *    means walking \Driver or the object directory, which is a different
+ *    capability with different failure modes.
+ *
+ * IRQL
+ * ----
+ * PASSIVE only, all of it. RtlPcToFileHeader walks the loader list, the IDT
+ * read is a plain memory read and the self-hash touches several hundred KB;
+ * none of that belongs in an exit path. The dispatch refuses above PASSIVE
+ * rather than returning a plausible zero.
+ */
+#ifndef YGHV_INTEGRITY_H
+#define YGHV_INTEGRITY_H
+
+#include <ntddk.h>
+#include <stdint.h>
+
+/* Rides on IOCTL_YGHV_VIEW op 16, a = action, b = a parameter (page slot etc). */
+#define YGHV_INTEG_ACT_STATUS    0
+#define YGHV_INTEG_ACT_IDT       1
+#define YGHV_INTEG_ACT_MAJOR     2
+#define YGHV_INTEG_ACT_SELFTEXT  3
+#define YGHV_INTEG_ACT_BASELINE  4
+
+/* out[0] of STATUS is a bitmask of what this module has actually looked at. */
+#define YGHV_INTEG_F_READY        (1ULL << 0)  /* something was measured */
+#define YGHV_INTEG_F_IDT_OK       (1ULL << 1)  /* every live vector is in an image */
+#define YGHV_INTEG_F_IDT_RAN      (1ULL << 2)  /* the IDT was read at all */
+#define YGHV_INTEG_F_MAJOR_RAN    (1ULL << 3)
+#define YGHV_INTEG_F_MAJOR_OK     (1ULL << 4)
+#define YGHV_INTEG_F_TEXT_BASE    (1ULL << 5)  /* a baseline exists */
+#define YGHV_INTEG_F_TEXT_OK      (1ULL << 6)  /* and the pages still hash to it */
+#define YGHV_INTEG_F_TEXT_PARTIAL (1ULL << 7)  /* .text larger than the page table */
+
+/*
+ * One action, up to eight qwords out. out[0] is always this action's own
+ * verdict (op 16 is exempt from the dispatch's ok-overwrite).
+ */
+int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
+
+/*
+ * OUT LAYOUTS (b is only read by MAJOR, as the first slot to look at).
+ *
+ *   STATUS    [0] flag bitmask above   [1] IDT base   [2] IDT limit
+ *             [3] present gates        [4] gates not in an image
+ *             [5] MajorFunction slots checked  [6] not in an image
+ *             [7] executable pages in the baseline
+ *   IDT       [0] present gates        [1] not in an image
+ *             [2..7] three (vector, handler) pairs, zero-filled
+ *   MAJOR     [0] start slot           [1] offenders   [2] slots checked
+ *             [3] resume slot (0 = the table ends here)
+ *             [4],[5] first offender    [6],[7] second offender
+ *             Two pairs, because three would write out[8] -- one qword past
+ *             the reply buffer (9.643 is the same mistake in another form).
+ *   SELFTEXT  [0] 1 measured / 0 no baseline / 2 our pages unreadable
+ *             [1] 1 identical   [2] pages   [3] partial
+ *             [4] first bad page index   [5] its address
+ *             [6] hash now   [7] hash in the baseline
+ *   BASELINE  [0] 1 captured / 0 failed   [2] pages   [3] partial
+ */
+
+/* How many pages of .text the baseline covers (reported, not guessed). */
+#define YGHV_INTEG_TEXT_PAGES 192
+
+#endif /* YGHV_INTEGRITY_H */

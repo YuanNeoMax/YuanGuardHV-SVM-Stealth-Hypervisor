@@ -1,0 +1,613 @@
+/*
+ * yghv_integrity.c -- 9.653: the three tables that decide where the kernel goes.
+ *
+ * WHY THIS IS NOT ANOTHER SELF-CHECK
+ * ----------------------------------
+ * yghv_guard.c already hashes pages we OWN (tier 7.3): it answers "did someone
+ * scribble on a table of ours". Every protection claim in the tree is written
+ * from that side. This file asks the other question, which nothing in the tree
+ * has asked: are the tables the KERNEL dispatches through still pointing at
+ * code that belongs to a loaded image?
+ *
+ * The property it tests is narrow on purpose: an address either lies inside a
+ * mapped module image (RtlPcToFileHeader can name it) or it does not. A
+ * trampoline in pool memory cannot fake that -- it has no PE header, so no
+ * loader entry covers it. "In an image" is NOT "unmodified"; a hook that
+ * patches bytes inside ntoskrnl passes this test, and that is exactly what the
+ * .text page hashes in action 3 are for (on our own pages only, for now).
+ *
+ * WHAT EACH ACTION ANSWERS
+ * ------------------------
+ *   STATUS    bitmask of what has been measured, plus the IDT base and the
+ *             number of vectors, so a caller can tell "clean" from "never ran"
+ *             -- the failure this tree has paid for four times (9.644, 9.648,
+ *             9.651, 9.652).
+ *   IDT       every gate that has a handler, classified: in an image, or not.
+ *             The first three offenders are returned as (vector, handler).
+ *   MAJOR     our driver object's MajorFunction entries, same classification,
+ *             paginated four slots at a time because 28 slots do not fit in
+ *             eight qwords.
+ *   SELFTEXT  FNV-1a per 4 KB page of our own executable sections against a
+ *             baseline captured in memory. Reports the FIRST differing page,
+ *             its address, and both hashes -- a page index alone would not say
+ *             whether the change is ours.
+ *   BASELINE  capture the page hashes now (PASSIVE, several hundred KB of
+ *             reads, so it is an explicit action and not a side effect of
+ *             status).
+ *
+ * WHY THE IDT AND NOT THE SSDT
+ * ----------------------------
+ * Measured on this build from the on-disk export table: ntoskrnl exports
+ * NEITHER KeServiceDescriptorTable NOR KiServiceTable NOR KiFastCallEntry NOR
+ * KiSystemCall64 (3070 exports scanned). Roadmap 121/122/125/126/127 need
+ * signature work, not a table read, so they are not pretending to be here.
+ * The IDT is reachable with one instruction and needs no symbol at all, which
+ * makes it the honest first slice of section 10.
+ *
+ * IRQL: PASSIVE only. The dispatch refuses otherwise and says so through
+ * out[0] = 0 (STATUS bitmask empty), rather than returning a clean-looking
+ * zero from a context where the reads would be guesses. KeAreAllApcsDisabled()
+ * is the test -- KeGetCurrentIrql() does not link on this toolchain.
+ */
+#include <ntddk.h>
+#include <ntimage.h>          /* IMAGE_* and IMAGE_FIRST_SECTION */
+#include <stdint.h>
+#include "common/debug.h"
+#include "common/yghv_safe.h"
+#include "common/yghv_sig.h"
+#include "common/yghv_integrity.h"
+
+/* Declared in yghv_sig.c for the same reason: the 10.0.19041 WDK headers do
+ * not declare it, and the documented prototype is all we need. */
+NTKERNELAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage);
+
+/* From control_device.c -- the object whose MajorFunction table action 2 reads. */
+extern PDEVICE_OBJECT yghv_control_device_object(void);
+
+typedef struct _yghv_integ_idt_gate {
+    uint16_t off_low;
+    uint16_t selector;
+    uint16_t ist_type;
+    uint16_t off_mid;
+    uint32_t off_high;
+    uint32_t reserved;
+} yghv_integ_idt_gate_t;
+
+_Static_assert(sizeof(yghv_integ_idt_gate_t) == 16, "IDT gate is 16 bytes");
+
+#define YGHV_INTEG_IDT_VECTORS 256
+
+/* Last measurement, so STATUS can report it without re-walking everything. */
+static struct {
+    int      ran;
+    uint32_t vectors;        /* gates that carry a handler */
+    uint32_t nonimage;       /* how many of those are NOT in a loaded image */
+    uint64_t base;
+    uint64_t limit;
+    uint64_t first_vec;
+    uint64_t first_handler;
+    uint64_t first_base;     /* image base of the first offender, 0 if none */
+} g_integ_idt;
+
+static struct {
+    int      ran;
+    uint32_t checked;
+    uint32_t nonimage;
+    uint64_t first_slot;
+    uint64_t first_fn;
+} g_integ_major;
+
+static struct {
+    int      ready;
+    uint32_t pages;          /* pages actually hashed */
+    uint32_t partial;        /* 1 = .text is bigger than the page table */
+    uint64_t base;           /* our image base when the baseline was taken */
+    uint64_t addr[YGHV_INTEG_TEXT_PAGES];
+    uint64_t crc[YGHV_INTEG_TEXT_PAGES];
+} g_integ_text;
+
+/*
+ * FNV-1a, 64 bit. Chosen over a CRC table because it needs no table: the whole
+ * state is eight bytes and a multiply, and a page hash is compared against
+ * another page hash rather than against a published constant.
+ */
+static uint64_t integ_hash(const uint8_t *p, uint64_t len)
+{
+    uint64_t h = 0xCBF29CE484222325ULL;
+    uint64_t i;
+
+    for (i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x00000100000001B3ULL;
+    }
+    return h;
+}
+
+/*
+ * The one classification everything here rests on.
+ *
+ * Returns 1 when 'pc' is covered by a loaded module image, and writes that
+ * image's base to *base (optional). A zero address is not an image -- an IDT
+ * gate with no handler must not be counted as an offender, which is why the
+ * caller filters those out BEFORE asking.
+ */
+static int integ_in_image(uint64_t pc, uint64_t *base)
+{
+    PVOID image_base = NULL;
+
+    if (pc == 0)
+        return 0;
+
+    image_base = RtlPcToFileHeader((PVOID)(ULONG_PTR)pc, &image_base);
+    if (image_base == NULL)
+        return 0;
+    if (base)
+        *base = (uint64_t)(ULONG_PTR)image_base;
+    return 1;
+}
+
+/* ---------------------------------------------------------------- the IDT */
+
+static int integ_read_idtr(uint64_t *base, uint16_t *limit)
+{
+    struct {
+        uint16_t limit;
+        uint64_t base;
+    } __attribute__((packed)) idtr;
+
+    __asm__ volatile("sidt %0" : "=m"(idtr));
+    if (base)
+        *base = idtr.base;
+    if (limit)
+        *limit = idtr.limit;
+    return 1;
+}
+
+/*
+ * Walk every gate that has a handler and ask whether its offset triple lands in
+ * an image. Reads go through yghv_safe_read so a nonsense IDTR is a counted
+ * refusal instead of a page fault -- the tree has two bugchecks from exactly
+ * that shape (canonical_deref_check's header).
+ */
+static int integ_scan_idt(uint64_t *out)
+{
+    yghv_integ_idt_gate_t gates[YGHV_INTEG_IDT_VECTORS];
+    uint64_t base = 0;
+    uint16_t limit = 0;
+    uint32_t i;
+    uint32_t bytes;
+    uint32_t vectors = 0;
+    uint32_t nonimage = 0;
+    uint32_t reported = 0;
+
+    RtlZeroMemory(gates, sizeof(gates));
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+
+    integ_read_idtr(&base, &limit);
+    g_integ_idt.base = base;
+    g_integ_idt.limit = (uint64_t)limit;
+
+    if (base == 0 || limit < 16) {
+        g_integ_idt.ran = 0;
+        out[0] = 0;
+        return 0;
+    }
+
+    bytes = (uint32_t)limit + 1;
+    if (bytes > sizeof(gates))
+        bytes = sizeof(gates);
+
+    if (!yghv_safe_read((const void *)(ULONG_PTR)base, gates, bytes)) {
+        g_integ_idt.ran = 0;
+        out[0] = 0;
+        return 0;
+    }
+
+    for (i = 0; i < bytes / sizeof(gates[0]); i++) {
+        uint64_t handler;
+        uint64_t img = 0;
+
+        /* present bit is 0x80 of the type/attribute byte */
+        if ((gates[i].ist_type & 0x8000u) == 0)
+            continue;
+
+        handler = (uint64_t)gates[i].off_low |
+                  ((uint64_t)gates[i].off_mid << 16) |
+                  ((uint64_t)gates[i].off_high << 32);
+        if (handler == 0)
+            continue;
+
+        vectors++;
+        if (integ_in_image(handler, &img))
+            continue;
+
+        nonimage++;
+        if (reported == 0) {
+            g_integ_idt.first_vec = (uint64_t)i;
+            g_integ_idt.first_handler = handler;
+            g_integ_idt.first_base = img;
+        }
+        if (reported < 3) {
+            out[2 + reported * 2] = (uint64_t)i;
+            out[3 + reported * 2] = handler;
+            reported++;
+        }
+    }
+
+    g_integ_idt.vectors = vectors;
+    g_integ_idt.nonimage = nonimage;
+    g_integ_idt.ran = 1;
+
+    out[0] = (uint64_t)vectors;
+    out[1] = (uint64_t)nonimage;
+    return 1;
+}
+
+/* ------------------------------------------------------- MajorFunction table */
+
+/*
+ * Two offenders per call, and the reason is arithmetic, not taste:
+ * IRP_MJ_MAXIMUM_FUNCTION is 0x1b (28 slots) and eight qwords must also carry
+ * the start index, the counts and the resume point. With three pairs the third
+ * would write out[7] and out[8] -- the latter one qword PAST the reply buffer,
+ * which is exactly the kind of off-by-one that the 9.643 record is about
+ * (payload vs reply header in one buffer). Two pairs, and the layout is:
+ *
+ *   out[0] start slot   out[1] offenders   out[2] slots checked
+ *   out[3] resume slot (0 = the table ends here)
+ *   out[4],[5] first offender   out[6],[7] second offender
+ */
+#define YGHV_INTEG_MAJOR_CHUNK 2
+
+static int integ_scan_major(uint64_t start, uint64_t *out)
+{
+    PDEVICE_OBJECT dev = yghv_control_device_object();
+    PDRIVER_OBJECT drv;
+    uint32_t slot;
+    uint32_t checked = 0;
+    uint32_t nonimage = 0;
+    uint32_t reported = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+
+    if (dev == NULL || dev->DriverObject == NULL) {
+        g_integ_major.ran = 0;
+        out[0] = start;
+        return 0;
+    }
+    drv = dev->DriverObject;
+
+    if (start > IRP_MJ_MAXIMUM_FUNCTION) {
+        out[0] = start;
+        out[7] = 1;         /* past the end: this is the last chunk */
+        return 1;
+    }
+
+    for (slot = (uint32_t)start; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+        PDRIVER_DISPATCH fn = drv->MajorFunction[slot];
+
+        if (fn == NULL)
+            continue;
+        checked++;
+        if (integ_in_image((uint64_t)(ULONG_PTR)fn, NULL))
+            continue;
+
+        nonimage++;
+        if (reported == 0) {
+            g_integ_major.first_slot = (uint64_t)slot;
+            g_integ_major.first_fn = (uint64_t)(ULONG_PTR)fn;
+        }
+        if (reported < YGHV_INTEG_MAJOR_CHUNK) {
+            out[4 + reported * 2] = (uint64_t)slot;
+            out[5 + reported * 2] = (uint64_t)(ULONG_PTR)fn;
+            reported++;
+        }
+        if (reported == YGHV_INTEG_MAJOR_CHUNK) {
+            /*
+             * Two offenders fill the pairs. Stop HERE and let the caller
+             * resume from the next slot: truncating silently would make a
+             * partially scanned table read like a fully scanned one, which is
+             * the exact shape this tree keeps writing records about.
+             */
+            out[0] = start;
+            out[1] = (uint64_t)nonimage;
+            out[2] = (uint64_t)checked;
+            out[3] = (uint64_t)(slot + 1);
+            out[7] = 0;
+            g_integ_major.ran = 1;
+            g_integ_major.checked = checked;
+            g_integ_major.nonimage = nonimage;
+            return 1;
+        }
+    }
+
+    out[0] = start;
+    out[1] = (uint64_t)nonimage;
+    out[2] = (uint64_t)checked;
+    out[3] = 0;                 /* no resume: the table ends here */
+    out[7] = 1;
+    g_integ_major.ran = 1;
+    g_integ_major.checked = checked;
+    g_integ_major.nonimage = nonimage;
+    return 1;
+}
+
+/* ------------------------------------------------------- our own .text pages */
+
+/*
+ * Executable sections of OUR image, hashed per 4 KB page. The headers are read
+ * through the safe layer as well: this runs after a load, but "the image that
+ * contains us" is still a pointer arithmetic chain, and the tree has paid twice
+ * for trusting one of those.
+ */
+static int integ_collect_pages(uint64_t *addr, uint32_t *count, uint32_t *partial)
+{
+    YGHV_SIG_MODULE self;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS64 *nt;
+    IMAGE_SECTION_HEADER *sec;
+    uint8_t hdr[0x1000];
+    uint32_t i;
+    uint32_t pages = 0;
+    uint64_t base;
+    uint32_t nsec;
+    uint32_t hdr_bytes;
+
+    RtlZeroMemory(&self, sizeof(self));
+    if (!yghv_sig_module_self(&self) || self.base == 0 || self.size == 0)
+        return 0;
+
+    base = self.base;
+    hdr_bytes = sizeof(hdr);
+    if (hdr_bytes > self.size)
+        hdr_bytes = self.size;
+    RtlZeroMemory(hdr, sizeof(hdr));
+    if (!yghv_safe_read((const void *)(ULONG_PTR)base, hdr, hdr_bytes))
+        return 0;
+
+    dos = (IMAGE_DOS_HEADER *)hdr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    if (dos->e_lfanew <= 0 || (uint32_t)dos->e_lfanew + 0x108 > hdr_bytes)
+        return 0;
+
+    nt = (IMAGE_NT_HEADERS64 *)(hdr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return 0;
+
+    nsec = nt->FileHeader.NumberOfSections;
+    sec = IMAGE_FIRST_SECTION(nt);
+    if ((uint32_t)((uint8_t *)sec - hdr) + nsec * sizeof(*sec) > hdr_bytes)
+        return 0;
+
+    *partial = 0;
+    for (i = 0; i < nsec; i++) {
+        uint64_t va;
+        uint64_t vsize;
+        uint32_t npages;
+        uint32_t p;
+
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+            continue;
+
+        va = base + sec[i].VirtualAddress;
+        vsize = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize
+                                        : sec[i].SizeOfRawData;
+        if (vsize == 0)
+            continue;
+        npages = (uint32_t)((vsize + 0xFFF) / 0x1000);
+
+        for (p = 0; p < npages; p++) {
+            uint64_t pa = va + (uint64_t)p * 0x1000;
+
+            /* the last page of a section may be shorter; hash what exists */
+            if (pa + 0x1000 > base + self.size)
+                break;
+            if (pages >= YGHV_INTEG_TEXT_PAGES) {
+                *partial = 1;
+                break;
+            }
+            if (addr)
+                addr[pages] = pa;
+            pages++;
+        }
+    }
+
+    *count = pages;
+    return pages != 0;
+}
+
+/*
+ * Hash the pages recorded in g_integ_text.addr[0..pages).
+ *
+ * baseline == NULL  -> STORE the hashes (this is the baseline capture)
+ * baseline != NULL  -> COMPARE, and report the first page that differs
+ *
+ * Returns 0 when a page cannot be read at all; a caller must not turn that into
+ * "unchanged".
+ */
+static int integ_hash_pages(uint64_t *baseline, uint32_t pages,
+                            uint64_t *first_bad, uint64_t *crc_now,
+                            uint64_t *crc_then)
+{
+    uint8_t page[0x1000];
+    uint32_t i;
+    uint64_t bad = ~0ULL;
+
+    if (pages > YGHV_INTEG_TEXT_PAGES)
+        return 0;
+
+    for (i = 0; i < pages; i++) {
+        uint64_t h;
+        uint64_t pa = g_integ_text.addr[i];
+
+        RtlZeroMemory(page, sizeof(page));
+        if (!yghv_safe_read((const void *)(ULONG_PTR)pa, page, sizeof(page)))
+            return 0;
+        h = integ_hash(page, sizeof(page));
+
+        if (baseline == NULL) {
+            g_integ_text.crc[i] = h;
+        } else if (h != baseline[i] && bad == ~0ULL) {
+            bad = (uint64_t)i;
+            if (crc_now)
+                *crc_now = h;
+            if (crc_then)
+                *crc_then = baseline[i];
+        }
+    }
+
+    if (first_bad)
+        *first_bad = bad;
+    return 1;
+}
+
+/* ---------------------------------------------------------------- dispatch */
+
+static int integ_capture_baseline(uint64_t *out)
+{
+    YGHV_SIG_MODULE self;
+    uint32_t pages = 0;
+    uint32_t partial = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(&g_integ_text, sizeof(g_integ_text));
+
+    if (!integ_collect_pages(g_integ_text.addr, &pages, &partial) || pages == 0)
+        return 0;
+
+    RtlZeroMemory(&self, sizeof(self));
+    if (!yghv_sig_module_self(&self))
+        return 0;
+
+    g_integ_text.base = self.base;
+    g_integ_text.pages = pages;
+    g_integ_text.partial = partial;
+
+    if (!integ_hash_pages(NULL, pages, NULL, NULL, NULL)) {
+        RtlZeroMemory(&g_integ_text, sizeof(g_integ_text));
+        return 0;
+    }
+    g_integ_text.ready = 1;
+
+    LOG_INFO("integrity: text baseline captured pages=%u partial=%u",
+             pages, partial);
+
+    out[0] = 1;
+    out[1] = 1;
+    out[2] = (uint64_t)pages;
+    out[3] = partial ? 1 : 0;
+    return 1;
+}
+
+static int integ_selft_text(uint64_t *out)
+{
+    uint64_t first_bad = ~0ULL;
+    uint64_t crc_now = 0;
+    uint64_t crc_then = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+
+    if (!g_integ_text.ready || g_integ_text.pages == 0) {
+        out[0] = 0;             /* no baseline: a clean reading would be a lie */
+        return 0;
+    }
+
+    if (!integ_hash_pages(g_integ_text.crc, g_integ_text.pages,
+                          &first_bad, &crc_now, &crc_then)) {
+        out[0] = 2;             /* could not read our own pages */
+        return 0;
+    }
+
+    out[0] = 1;
+    out[1] = (first_bad == ~0ULL) ? 1 : 0;
+    out[2] = (uint64_t)g_integ_text.pages;
+    out[3] = g_integ_text.partial ? 1 : 0;
+    if (first_bad != ~0ULL) {
+        out[4] = first_bad;
+        out[5] = g_integ_text.addr[first_bad];
+        out[6] = crc_now;
+        out[7] = crc_then;
+    }
+    return 1;
+}
+
+int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (out == NULL)
+        return 0;
+
+    /*
+     * PASSIVE only, and it is REFUSED rather than approximated. Every read in
+     * this file walks the loader list or hashes hundreds of KB; at DISPATCH the
+     * answers would be incomplete and would look like "clean".
+     *
+     * The test is KeAreAllApcsDisabled() and NOT KeGetCurrentIrql(): this
+     * toolchain lowers the latter to __readcr8, which ntoskrnl.lib does not
+     * export. Measured in this build as
+     * "yghv_integrity.obj : error LNK2019: unresolved external symbol __readcr8".
+     * mem_engine.c carries the same note; the substitute is equivalent for this
+     * purpose: TRUE at APC_LEVEL and above, false at PASSIVE.
+     */
+    if (KeAreAllApcsDisabled()) {
+        RtlZeroMemory(out, 8 * sizeof(uint64_t));
+        return 0;
+    }
+
+    switch (action) {
+    case YGHV_INTEG_ACT_STATUS: {
+        uint64_t flags = 0;
+        uint64_t idt_base = 0;
+        uint16_t idt_limit = 0;
+
+        RtlZeroMemory(out, 8 * sizeof(uint64_t));
+        integ_read_idtr(&idt_base, &idt_limit);
+
+        if (g_integ_idt.ran) {
+            flags |= YGHV_INTEG_F_IDT_RAN;
+            if (g_integ_idt.nonimage == 0)
+                flags |= YGHV_INTEG_F_IDT_OK;
+        }
+        if (g_integ_major.ran) {
+            flags |= YGHV_INTEG_F_MAJOR_RAN;
+            if (g_integ_major.nonimage == 0)
+                flags |= YGHV_INTEG_F_MAJOR_OK;
+        }
+        if (g_integ_text.ready) {
+            flags |= YGHV_INTEG_F_TEXT_BASE;
+            if (g_integ_text.partial)
+                flags |= YGHV_INTEG_F_TEXT_PARTIAL;
+            {
+                uint64_t bad = ~0ULL;
+                if (integ_hash_pages(g_integ_text.crc, g_integ_text.pages,
+                                     &bad, NULL, NULL) && bad == ~0ULL)
+                    flags |= YGHV_INTEG_F_TEXT_OK;
+            }
+        }
+        if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
+                     YGHV_INTEG_F_TEXT_BASE))
+            flags |= YGHV_INTEG_F_READY;
+
+        out[0] = flags;
+        out[1] = idt_base;
+        out[2] = (uint64_t)idt_limit;
+        out[3] = (uint64_t)g_integ_idt.vectors;
+        out[4] = (uint64_t)g_integ_idt.nonimage;
+        out[5] = (uint64_t)g_integ_major.checked;
+        out[6] = (uint64_t)g_integ_major.nonimage;
+        out[7] = (uint64_t)g_integ_text.pages;
+        return 1;
+    }
+    case YGHV_INTEG_ACT_IDT:
+        return integ_scan_idt(out);
+    case YGHV_INTEG_ACT_MAJOR:
+        return integ_scan_major(a, out);
+    case YGHV_INTEG_ACT_SELFTEXT:
+        return integ_selft_text(out);
+    case YGHV_INTEG_ACT_BASELINE:
+        return integ_capture_baseline(out);
+    default:
+        RtlZeroMemory(out, 8 * sizeof(uint64_t));
+        return 0;
+    }
+}

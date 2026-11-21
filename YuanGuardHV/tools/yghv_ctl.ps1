@@ -4301,6 +4301,7 @@ try {
             }
             $v = "$Arg1".ToLower()
             $op = -1; $a=[uint64]0; $b=[uint64]0; $c2=[uint64]0
+            $integArgsSet = $false
             switch ($v) {
                 'init'        { $op = 0 }
                 'stop'        { $op = 1 }
@@ -4320,7 +4321,8 @@ try {
                 'storm-arm'   { $op = 13 }
                 'chan'        { $op = 14 }
                 'chan-selftest' { $op = 15 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm|chan|chan-selftest' }
+                'integrity'   { $op = 16 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm|chan|chan-selftest|integrity' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4418,6 +4420,22 @@ try {
                 if ($onName -eq 'on' -or $onName -eq '1' -or $onName -eq 'arm') { $a = [uint64]1 }
                 elseif ($onName -eq 'off' -or $onName -eq '0' -or $onName -eq 'disarm') { $a = [uint64]2 }
                 else { $a = [uint64]0 }
+            } elseif ($op -eq 16) {
+                #
+                # 9.653: 'integrity <action> [slot]'. Both words, both mapped
+                # here -- the generic conversion below would throw on either.
+                #
+                # No argument means STATUS, for the same reason as op 9: a bare
+                # 'mem-view integrity' must not silently run a scan that walks
+                # every IDT gate.
+                #
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4 }
+                $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
+                if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
+                else { $a = ConvertFrom-ViewNum $Arg2 'action' }
+                $b  = $(if ($null -eq $Arg3 -or "$Arg3".Trim().Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                $c2 = [uint64]0
+                $integArgsSet = $true
             } elseif ($op -eq 14) {
                 # 9.651: the argument is a WORD, not an address. Anything the
                 # caller types other than 'drain' just reads the counters; a
@@ -4436,7 +4454,7 @@ try {
             }
             # op 10 derived b from the NAME ('own'/'disown'/'allow' is the second
             # word, Arg2), so re-parsing Arg3 here would overwrite it with 0.
-            if ($op -ne 10 -and -not $modeSet) {
+            if ($op -ne 10 -and -not $modeSet -and -not $integArgsSet) {
                 $b  = ConvertFrom-ViewNum $Arg3 'b'
                 $c2 = ConvertFrom-ViewNum $Arg4 'c'
             }
@@ -4690,6 +4708,130 @@ try {
             # The five counters it records had no reader until this op existed,
             # so "watch queued and drained" was advice with no window.
             #
+            #
+            # 9.653: op 16 -- THE TABLES THE KERNEL DISPATCHES THROUGH.
+            #
+            # Everything else this client can ask is about memory we chose to
+            # touch. This is the opposite direction: is the IDT, is our own
+            # MajorFunction table, is our own .text still saying what the image
+            # says? A trampoline in pool memory cannot fake being inside a
+            # loaded module, so RtlPcToFileHeader naming an address (or not) is
+            # the whole test -- "in an image" is not "unmodified", which is why
+            # action 4 exists and why the text hashes are ours only.
+            #
+            # Argument words, both of them: 'mem-view integrity <action> [slot]'
+            # with action in status|idt|major|selft|baseline, and slot only for
+            # the paginated MajorFunction walk.
+            #
+            if ($op -eq 16) {
+                $x0 = [BitConverter]::ToUInt64($out,0)
+                $x1 = [BitConverter]::ToUInt64($out,8)
+                $x2 = [BitConverter]::ToUInt64($out,16)
+                $x3 = [BitConverter]::ToUInt64($out,24)
+                $x4 = [BitConverter]::ToUInt64($out,32)
+                $x5 = [BitConverter]::ToUInt64($out,40)
+                $x6 = [BitConverter]::ToUInt64($out,48)
+                $x7 = [BitConverter]::ToUInt64($out,56)
+                if ($a -eq 0) {
+                    Write-Host 'mem-view integrity (status):'
+                    Write-Host ("  flags         0x{0:X}   idt base 0x{1:X} limit 0x{2:X}" -f $x0, $x1, $x2)
+                    $f = @(
+                        @{ bit = 0;  name = 'READY          something has been measured' },
+                        @{ bit = 1;  name = 'IDT_OK         every present gate points into an image' },
+                        @{ bit = 2;  name = 'IDT_RAN        the IDT has been walked at least once' },
+                        @{ bit = 3;  name = 'MAJOR_RAN      MajorFunction has been walked at least once' },
+                        @{ bit = 4;  name = 'MAJOR_OK       no non-image handler in what was walked' },
+                        @{ bit = 5;  name = 'TEXT_BASE      a .text baseline exists' },
+                        @{ bit = 6;  name = 'TEXT_OK        our .text still hashes to the baseline' },
+                        @{ bit = 7;  name = 'TEXT_PARTIAL   only the first 192 executable pages were hashed' }
+                    )
+                    foreach ($one in $f) {
+                        $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
+                        Write-Host ("  [{0}] {1}" -f $mark, $one.name)
+                    }
+                    Write-Host ("  idt: {0} present gate(s), {1} not in an image" -f $x3, $x4)
+                    Write-Host ("  major: {0} slot(s) checked, {1} not in an image" -f $x5, $x6)
+                    Write-Host ("  text: {0} executable page(s) in the baseline" -f $x7)
+                    if (($x0 -band ([uint64]2)) -ne 0 -and ($x0 -band ([uint64]16)) -ne 0) {
+                        Write-Host '  VERDICT: nothing here is dispatching into pool memory.'
+                    } elseif (($x0 -band ([uint64]2)) -eq 0 -or ($x0 -band ([uint64]16)) -eq 0) {
+                        Write-Host '  VERDICT: an offender was found -- re-run the matching action to'
+                        Write-Host '           get the (vector|slot, handler) pairs.'
+                    }
+                    Write-Host '  NOTE: bit3/bit4 zero means the walk never ran, not that it is clean.'
+                    return
+                }
+                if ($a -eq 1) {
+                    Write-Host ("mem-view integrity (idt): {0} present gate(s), {1} not in an image" -f $x0, $x1)
+                    $pairs = @(@{ v = $x2; h = $x3 }, @{ v = $x4; h = $x5 }, @{ v = $x6; h = $x7 })
+                    $shown = 0
+                    foreach ($one in $pairs) {
+                        if ($one.h -ne 0) {
+                            Write-Host ("  vector 0x{0:X2}  handler 0x{1:X}" -f $one.v, $one.h)
+                            $shown++
+                        }
+                    }
+                    if ($shown -eq 0) { Write-Host '  (no offender reported)' }
+                    if ($x0 -eq 0) {
+                        Write-Host '  VERDICT: the IDT could not be read -- this is NOT a clean result.'
+                    } elseif ($x1 -eq 0) {
+                        Write-Host '  VERDICT: every present gate points inside a loaded image.'
+                        Write-Host '           Still not proof of no hook: a patch INSIDE ntoskrnl passes this.'
+                    } else {
+                        Write-Host ("  VERDICT: {0} gate(s) dispatch into memory that belongs to no image." -f $x1)
+                        Write-Host '           A trampoline in pool cannot be named by RtlPcToFileHeader;'
+                        Write-Host '           that is what these pairs are.'
+                    }
+                    return
+                }
+                if ($a -eq 2) {
+                    Write-Host ("mem-view integrity (major {0}..): {1} checked, {2} not in an image" -f $x0, $x2, $x1)
+                    if ($x4 -ne 0 -or $x6 -ne 0) {
+                        if ($x4 -ne 0) { Write-Host ("  slot 0x{0:X2}  handler 0x{1:X}" -f $x4, $x5) }
+                        if ($x6 -ne 0) { Write-Host ("  slot 0x{0:X2}  handler 0x{1:X}" -f $x6, $x7) }
+                    } else {
+                        Write-Host '  (no offender in this chunk)'
+                    }
+                    if ($x3 -ne 0) {
+                        Write-Host ("  resume at slot 0x{0:X2}: mem-view integrity major {0}" -f $x3)
+                    } else {
+                        Write-Host '  VERDICT: the whole table was walked (resume 0 = end).'
+                    }
+                    return
+                }
+                if ($a -eq 3) {
+                    if ($x0 -eq 0) {
+                        Write-Host 'mem-view integrity (selft): NO BASELINE -- action 4 first.'
+                        Write-Host '           An empty comparison is not a clean comparison.'
+                        return
+                    }
+                    if ($x0 -eq 2) {
+                        Write-Host 'mem-view integrity (selft): our own pages could not be read.'
+                        return
+                    }
+                    Write-Host ("mem-view integrity (selft): {0} page(s), partial={1}, identical={2}" -f $x2, $x3, $x1)
+                    if ($x1 -eq 1) {
+                        Write-Host '  VERDICT: our executable sections still hash to the baseline.'
+                        Write-Host '           Only OUR pages, and only since the baseline was taken.'
+                    } else {
+                        Write-Host ("  first difference: page #{0} at 0x{1:X}" -f $x4, $x5)
+                        Write-Host ("    now  0x{0:X16}" -f $x6)
+                        Write-Host ("    then 0x{0:X16}" -f $x7)
+                    }
+                    return
+                }
+                if ($a -eq 4) {
+                    if ($x0 -eq 1) {
+                        Write-Host ("mem-view integrity (baseline): captured {0} page(s), partial={1}" -f $x2, $x3)
+                    } else {
+                        Write-Host 'mem-view integrity (baseline): capture FAILED -- no image went into it.'
+                        Write-Host '           The walk needs our module entry; a failure here is not a clean read.'
+                    }
+                    return
+                }
+                Write-Host ("mem-view integrity: unknown action {0}" -f $a)
+                return
+            }
             #
             # 9.652: op 15 -- RUN THE QUEUE ON A DRIVER FRAME.
             #

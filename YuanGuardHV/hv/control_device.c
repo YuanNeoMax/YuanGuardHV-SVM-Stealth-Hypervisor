@@ -29,6 +29,7 @@
 #include "common/yghv_pt.h"
 #include "common/yghv_win.h" /* 9.594: window capture suppression */     /* 9.593: CR3 decode + page-table analysis */
 #include "common/yghv_channel.h" /* 9.651: the doorbell's write queue, as numbers */
+#include "common/yghv_integrity.h" /* 9.653: IDT / MajorFunction / own .text */
 #include "debug.h"
 
 /*
@@ -2875,6 +2876,23 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 ok = yghv_channel_selftest(out);
                 break;
             }
+            /*
+             * 9.653 op 16: THE TABLES THE KERNEL DISPATCHES THROUGH.
+             *
+             * Everything else in this tree protects what we own. This asks the
+             * other direction: is the IDT / a driver's dispatch table / our own
+             * .text still pointing at code that belongs to a loaded image?
+             *
+             *   a = action: 0 status, 1 idt, 2 major, 3 selft, 4 baseline
+             *   b = first MajorFunction slot for action 2
+             *
+             * Every action fills out[0] itself (this op is exempt from the
+             * ok-overwrite below, same reason as op 6..15).
+             */
+            case 16: {
+                ok = yghv_integrity_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);
+                break;
+            }
             default: ok = 0; break;
             }
             /*
@@ -2892,7 +2910,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              */
             if (op != 6 && op != 7 && op != 8 && op != 9 &&
                 op != 10 && op != 11 && op != 12 && op != 13 && op != 14 &&
-                op != 15)
+                op != 15 && op != 16)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;
@@ -4260,6 +4278,16 @@ NTSTATUS yghv_control_device_init(PDRIVER_OBJECT driver) {
     LOG_INFO("control device created");
     return STATUS_SUCCESS;
 #endif /* YGHV_NO_DEVICE */
+}
+
+/*
+ * 9.653: the integrity module reads the MajorFunction table of the driver object
+ * that owns this device. Exposed as an accessor rather than as a second extern
+ * of the static below, so the pointer cannot be cached by a caller across
+ * device creation.
+ */
+PDEVICE_OBJECT yghv_control_device_object(void) {
+    return g_yghv_device;
 }
 
 void yghv_control_device_cleanup(PDRIVER_OBJECT driver) {

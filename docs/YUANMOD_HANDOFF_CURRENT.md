@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.652 重新测量，35 条）
+## 记录索引（9.653 重新测量，36 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -107,6 +107,7 @@
 | 9.650 CPUID 门铃在 #VMEXIT 里做物理写：exit 只排队，写交给 PASSIVE 线程 —— 顺带修掉三个门禁大小写不敏感的根集合 | 98 |
 | 9.651 排队的写有五个计数器，此前没人能读：op 14 给它们一个窗口，并当场被两道门禁核对 | 71 |
 | 9.652 队列里从来没有过东西：op 15 用驱动自己的一页把发布→排空→落帧跑完，判据是帧里的字节 | 68 |
+| 9.653 内核用它来跳转的三张表：IDT / 自身 MajorFunction / 自身 .text，判据只有一个 —— 地址能不能被镜像认领 | 32 |
 
 ---
 
@@ -2207,6 +2208,38 @@ out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
 `docs/ISSUES.md`（P0-4 的判据从「看计数」升级成「先自检」）。
 
 
+#### 9.653 内核用它来跳转的三张表：IDT / 自身 MajorFunction / 自身 .text
+
+**动机**：本轮前半（9.644 / 9.648 / 9.651 / 9.652）修的全是"我们有窗口但没人看"——门禁设了开关、计数器没有读取路径、队列没有发布者。这条走反方向：树里每一处"防改"都在保护**我们自己**的结构（NPT 表、断点槽、视图页），没有一处问过"内核自己靠什么跳转，那些表还指着镜像里的代码吗"。路线图第十节（129/130/131/134）要的就是这个。
+
+**为什么先做这三张表，不是 SSDT**：本机构建上直接解析 `C:\Windows\System32\ntoskrnl.exe` 的 PE 导出表（node 读 Binary），**3070 个导出里没有** KeServiceDescriptorTable / KeServiceDescriptorTableShadow / KiServiceTable / KiFastCallEntry / KiSystemCall64（正则 /ServiceDescriptor|KiServiceTable|KiFastCall|IDT|KiSystemCall/i 只命中 HalConvertDeviceIdtToIrql、IoClearActivityIdThread 等无关项）。路线图 121/122/125/126/127 拿不到符号，只能走签名扫描，所以不在这里假装。IDT 一条 `sidt` 就能读，MajorFunction 只要自己的 DriverObject，.text 只要自己的镜像 —— 三者零符号依赖。
+
+**判据：一个属性**。`RtlPcToFileHeader(addr, &base)` 能命名该地址（base 非空）即"在这个地址属于某个已加载镜像"；返回 NULL 即不属于任何镜像。池里的 trampoline 没有 PE 头，装不了这一点。**"在镜像里"不等于"没被改"**：把 ntoskrnl 里的字节补掉照样通过，这正是 action 3/4 的页哈希要补的洞（仅覆盖本驱动自己的可执行段）。
+
+**五个动作（IOCTL_YGHV_VIEW op 16，a=action，b=槽位）**
+
+| action | 名字 | 答什么 |
+|---|---|---|
+| 0 | status | 已测过什么的位掩码 + IDT base/limit + 各类计数；**bit3/bit4 为 0 表示没跑过，不是干净** |
+| 1 | idt | 每个 present gate 的 handler 是否在镜像内，前三对 (vector, handler) |
+| 2 | major | 自己 DriverObject 的 MajorFunction，分页走，按 (slot, handler) 报 |
+| 3 | selft | 自身可执行段每 4KB 页 FNV-1a 对比基线，报第一处差异的页号/地址/两个哈希 |
+| 4 | baseline | 现在采基线（PASSIVE，几百 KB 读，所以是显式动作而不是 status 的副作用） |
+
+**三处实现决定**
+
+1. **MajorFunction 每次只报 2 对**（不是 3）：IRP_MJ_MAXIMUM_FUNCTION 是 0x1b（28 槽），八个 qword 还要放起始槽、计数、续抓点；报 3 对时第三对会写 out[7] 与 **out[8]——越出 64 字节回复缓冲一个 qword**。这是 9.643（payload 与回复头共用缓冲）同一族的 off-by-one，静态算出来的，未上机。布局因此定成 `[0]起始 [1]非镜像数 [2]已查槽数 [3]续抓点 [4][5]第一对 [6][7]第二对`。
+2. **拒绝而不是近似**：`KeAreAllApcsDisabled()` 为真即返回 0（status 位掩码空），不返回一个"看起来干净"的零。**不能用 KeGetCurrentIrql()**：本工具链把它降成 `__readcr8`，ntoskrnl.lib 不导出，实测 `yghv_integrity.obj : error LNK2019: unresolved external symbol __readcr8`（mem_engine.c 早有同一条注释）。这一条是构建逼出来的，不是设计出来的。
+3. **页哈希上界 192 页**（`YGHV_INTEG_TEXT_PAGES`），超了置 `TEXT_PARTIAL` 位而不是静默截断：截断读起来就是"全查了"。
+
+**接线**：`hv/common/yghv_integrity.h`（动作/标志/出参布局注释）、`hv/yghv_integrity.c`、`hv/control_device.c`（include、`case 16`、豁免表加 `op != 16`、新增 `yghv_control_device_object()` 访问器而不暴露 static 设备指针）、`build.bat`（编译/链接各一行）、`tools/yghv_ctl.ps1`（`mem-view integrity <status|idt|major|selft|baseline>`，无参=status，按四个分支打印并给 VERDICT）。门禁 `view_op_exempt_check` 报 `11 reply-filling op(s) (op 6 .. op 16) all listed`。
+
+**构建**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS；镜像 **302,976 字节 SHA256 8a3567e8b066e0e0b1311ffaec49edf8895cf3b6ffceab5c36b434a691edc8e2**。静态检查 `scripts=25 passes=75 selftests=45`。
+
+**五次构建失败，五次都不是逻辑错误**：① 新增 hv 源文件后 `docs_check` 报 `README.md:134 claims 53 for hv/ file count, disk has 54` —— 该项数是 hv/ 顶层文件数，新增 `hv/yghv_integrity.c` 后 53→54；README 里 `common/` 头文件数 48→49 一起改（新增 `common/yghv_integrity.h`）；② 加了一行 include 把 `control_device.c` 的总派发推到 631，`RELEASE_0.4.3.md:154` 里那条 `control_device.c` 派发行的行号（当时写 630）立刻被 `source_citation_check` 抓住（`the target moved and the number did not`）⇒ 改成 631。**写文档时不要把刚刚漂移过的行号原样抄进来 —— 抄一次就在文档里造出一个假引用。**③ 上一轮链接失败删掉了 `bin/yuanguard_hv.sys`，`docs_check` 于是报 `INDEX.md claims image FFE909C0FA85FE4D, which matches no artifact` —— 链接失败会带走上一份好镜像，这是 9.652 记过的同一条教训的第二次出现；④ `error: use of undeclared identifier 'PASSIVE'`（把 `PASSIVE_LEVEL` 写成 `PASSIVE`）；⑤ 链接阶段 `LNK2019: unresolved external symbol __readcr8`，见上面第 2 条。这一组里只有 ⑤ 值得记住：**本工具链上 `KeGetCurrentIrql()` 会变成一个没人导出的符号**，项目里早就有这条注释，我照抄了却没照做。
+
+**未证**：全部未上机（9.638 起第九份未部署镜像）；IDT 只读 `min(limit+1, 4096)` 字节，超过 256 向量的机器会漏；`RtlPcToFileHeader` 对未映射地址的行为没测（不否认可疑地址会不会被认领）；页哈希基线只在内存，卸载即失；192 页对约 300KB 的镜像是否够、哪些段是 EXECUTE 都未在真机核对；`major` 只覆盖本驱动，别的驱动 MajorFunction 需要另一套（要对象目录遍历）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2215,19 +2248,20 @@ out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.652 构建，299,904 字节，已签名，FFE909C0；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.652 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.653 构建，302,976 字节，已签名，8A3567E8；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.653 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
                  0x18 的写路径已删，之后两次加载均无异常
-控制面        : op0–op15 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
+控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
                 视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
                 op9 摘链为明确拒绝（带理由码），
-                op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
+                op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确；
+                op16 内核三表（IDT / 自身 MajorFunction / 自身 .text）9.653 新增
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（35 条记录）
-最新编号      : 9.652
+文档检查      : docs_check PASS（36 条记录）
+最新编号      : 9.653
 ```
 
