@@ -52,7 +52,7 @@
 | 15 | 令牌提权 | ✅ | op13 ESCALATE |
 | 16 | 线程隐藏 | ✅ | op14；第六形态 InsertHeadList 真摘链、可逆，上机 hide→18 / unhide→19 / kill 后 alive False |
 
-### 二、注入原语（17–38）— 10✅ 2🟡 10⬜ · P0（23–38 是改得动的核心深度；23–28 于 9.632 落地并上机取证）
+### 二、注入原语（17–38）— 10✅ 5🟡 7⬜ · P0（23–38 是改得动的核心深度；23–28 于 9.632 落地并上机取证，29–31 于 9.645 落地未上机）
 
 | # | 功能 | 状态 | 说明 / 下一步 |
 |---|---|---|---|
@@ -68,9 +68,9 @@
 | 26 | IAT 填充 | ✅ | inject op9 `import`；OriginalFirstThunk 优先，序号导入走低 16 位；缺模块报 `first_missing` 名并 fail closed（不递归映射依赖） |
 | 27 | TLS 回调执行 | ✅ | inject op10 `tls`；默认只枚举（地址回到 `Q_TLS_FIRST` 起的槽位），带 `run` 才逐个走桩调用。上机实测 msimg32 报 0 回调，与它 TLS 目录 RVA=0 一致 —— 0 是正确读数 |
 | 28 | DllMain 调用 | ✅ | inject op11 `entry`；72 字节 x64 桩设 (hinst, DLL_PROCESS_ATTACH, NULL)，mailbox 地址存**栈帧**而非易失寄存器，RAX 写进 `[mailbox+8]`、done 最后写；驱动侧 5ms 轮询、上限 3s，超时那两页不释放。实测 msimg32 返回 `0x7FFBED146B01` —— 是 DllMain 的真实返回值，不是 1 不等于失败 |
-| 29 | Thread Hijack（改 RIP） | ⬜ | P1 |
-| 30 | Suspend/Resume 改 CONTEXT | ⬜ | P1 |
-| 31 | Early Bird APC | ⬜ | P1 |
+| 29 | Thread Hijack（改 RIP） | 🟡 | inject op13 `hijack`（9.645）：`PsSuspendProcess` 冻结进程 → `PsGetContextThread` → 改 RIP/RSP/RCX → `PsSetContextThread` → **无条件回读校验**（不符报 `E_VERIFY` 25）→ 解冻。**未上机** |
+| 30 | Suspend/Resume 改 CONTEXT | 🟡 | inject op12 `ctx`（9.645）：同 29 但不强制写 RIP（`new_rip==0` 只读回）。「挂起线程」在内核里不存在（km 头文件零命中、`ntoskrnl` 无 `*SuspendThread*`），粒度只能到进程 —— 这一条的形状是被这个事实决定的，不是选的。**未上机** |
+| 31 | Early Bird APC | 🟡 | inject op14 `early`（9.645）：冻结 → 取上下文 → 排队 APC → 再取上下文比对 **RIP 未移动**（证明它真的停在原地）→ 解冻；`RESUME` 位强制，因为没有 unfreeze op，冻了不解就是永久挂死。**未上机** |
 | 32 | Process Hollowing | ⬜ | P1 |
 | 33 | Process Doppelgänging | ⬜ | P2 |
 | 34 | Process Herpaderping | ⬜ | P2 |
@@ -412,9 +412,9 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 2. NPT 视图进程/线程隐藏（二十 271–274）：op9/11 摘链判死后，走 NtQuerySystemInformation + KPRCB/TLIST 视图过滤，是「防枚举」的正解。**当前进度**：探针 `mem-view vprobe setup/abtest/obs-on/obs-off/teardown/source` 已全在驱动里（op 9 action 0–6）；9.636 的 abtest 六步全部落在 MAIN 表（`s2` 没读到 decoy），但同一 CR3 手问能选中 ALT —— 未答问题收窄成一句「pick 的输入是不是过期值」，`source` 就是判它的。**9.639 再加一条旁路**：`mem-view vprobe abtest force` 让 prepare 直接按命令选表、pick 完全不参与 —— `honoured`+`s2 DECOY` 说明换表与可见性都正常、问题只在 pick 输入；`honoured` 有而 `s2` 仍 REAL 说明换表对 guest 不可见（NPT TLB），修 pick 无用、要回 9.297 的 TLB 主线。
 3. 内存引擎异常形态上机证（六 85/86）：把 NPF / INT3 两形态做到实测可证（DR 已判死，不再试）。
 
-**当前阻塞（2026-11-22）**：9.637 部署后两次 `sc start` 都秒级整机冻死且无 dump；9.638 把 exit 风暴看门狗默认关闭、`CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 标为 essential（只计数不清位），9.640 又把异常向量的 `#BP` 补进同一类（mem_bp 的 INT3 策略位）。四份镜像（9.638 / 9.639 / 9.640 / 9.643）都已构建，**最新 9.643 = 294,784 字节 / `1151100f…`，全部未部署** —— 部署属状态变更，要 operator 明确同意。未部署期间上面第 2、3 项都跑不了（探针和 NPF/INT3 都在驱动里）。一次部署即可把三条判据一起取回来，不必逐份上机。
+**当前阻塞（2026-11-22）**：9.637 部署后两次 `sc start` 都秒级整机冻死且无 dump；9.638 把 exit 风暴看门狗默认关闭、`CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 标为 essential（只计数不清位），9.640 又把异常向量的 `#BP` 补进同一类（mem_bp 的 INT3 策略位）。五份镜像（9.638 / 9.639 / 9.640 / 9.643 / 9.645）都已构建，**最新 9.645 = 297,344 字节 / `b51cb24f…`，全部未部署** —— 部署属状态变更，要 operator 明确同意。未部署期间上面第 2、3 项都跑不了（探针和 NPF/INT3 都在驱动里）。一次部署即可把三条判据一起取回来，不必逐份上机。
 
-**未部署期间做的事（都是静态可证的）**：9.641 部署运行手册（`tools/yghv_probe9640.ps1`，一次部署取回六条判据）；9.642 拦截位清零门禁（机制位被当性能位清掉 → 静态 FAIL）；9.643 修掉注入写丢前 24 字节（`METHOD_BUFFERED` 的 40 字节请求头 vs 64 字节回复清零）+ 载荷门禁；9.644 让镜像哈希校验真的执行（原来每次套件都打印「已豁免」，而那一遍并不存在）。四条都不改行为面，但都堵住了「门禁报绿却没看着」这类事故。
+**未部署期间做的事（都是静态可证的）**：9.641 部署运行手册（`tools/yghv_probe9640.ps1`，一次部署取回六条判据）；9.642 拦截位清零门禁（机制位被当性能位清掉 → 静态 FAIL）；9.643 修掉注入写丢前 24 字节（`METHOD_BUFFERED` 的 40 字节请求头 vs 64 字节回复清零）+ 载荷门禁；9.644 让镜像哈希校验真的执行（原来每次套件都打印「已豁免」，而那一遍并不存在）；9.645 注入面 29–31 三条线程原语（ctx / hijack / early）落地 + 客户端接线。前四条不改行为面、都堵住「门禁报绿却没看着」这类事故，9.645 是唯一新增能力面的。
 
 **中期（P1 —— 补「防改动」第一道 + hypervisor 核心）**
 4. 内核完整性（十 121–137）：SSDT / IDT / MajorFunction / .text CRC —— 防其他模块篡改。

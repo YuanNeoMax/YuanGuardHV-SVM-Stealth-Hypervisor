@@ -6131,6 +6131,11 @@ try {
                     18 { 'DllMain did not run or did not return' }
                     20 { 'file or image above the ceiling' }
                     21 { 'the target could not be opened with the rights needed' }
+                    # 9.645 -- thread context primitives
+                    22 { 'get/set thread context refused' }
+                    23 { 'suspend/resume of the target process refused' }
+                    24 { 'pid 0/4 or this very process: refusing to freeze it' }
+                    25 { 'the context write did not stick (readback differs)' }
                     default { ('code {0}' -f $c) }
                 }
             }
@@ -6243,6 +6248,93 @@ try {
                 return
             }
 
+
+            # ------------------------------------------------------------------
+            # 9.645 -- the three thread-context ops (12 ctx / 13 hijack / 14 early).
+            #
+            # Same 40 bytes as every other op in this IOCTL, but the fields sit
+            # where the driver's second view says they sit:
+            #   off 0 op, 4 pid, 8 tid, 12 flags, 16 rip, 24 arg, 32 rsp
+            #
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject early  <pid> <tid> <hex_routine> [hex_arg]
+            #
+            # ctx and hijack both read the context back and say whether the swap
+            # stuck: "the set call returned success" is not a fact about what the
+            # thread will execute next.
+            function New-InjXReq([uint32]$op, [uint32]$pidVal, [uint32]$tid, [uint32]$fl, [uint64]$rip, [uint64]$arg, [uint64]$rsp) {
+                $req = New-Object byte[] 40
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint32]$tid).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 12)
+                [BitConverter]::GetBytes([uint64]$rip).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]$arg).CopyTo($req, 24)
+                [BitConverter]::GetBytes([uint64]$rsp).CopyTo($req, 32)
+                return ,$req
+            }
+            function Get-InjXHex([object]$s) {
+                if ($null -eq $s -or "$s" -eq '' -or "$s".ToLower() -eq 'nofreeze') { return [uint64]0 }
+                return [Convert]::ToUInt64(("$s" -replace '^0[xX]', ''), 16)
+            }
+            function Show-InjX([string]$who, [byte[]]$o, [int]$mode) {
+                $ok   = [BitConverter]::ToUInt64($o, 0)
+                $rc   = [BitConverter]::ToUInt64($o, 8)
+                $rip0 = [BitConverter]::ToUInt64($o, 16)
+                $rsp0 = [BitConverter]::ToUInt64($o, 24)
+                $rcx0 = [BitConverter]::ToUInt64($o, 32)
+                $rip1 = [BitConverter]::ToUInt64($o, 40)
+                $rsp1 = [BitConverter]::ToUInt64($o, 48)
+                $bits = [BitConverter]::ToUInt64($o, 56)
+                if ($ok -eq 0) {
+                    Write-Host ("{0}: NO ({1})  rip=0x{2:X} rsp=0x{3:X} bits=0x{4:X}" -f $who, (Get-InjErr $rc), $rip0, $rsp0, $bits)
+                    return
+                }
+                if ($mode -eq 1) {
+                    Write-Host ("{0}: tid={1} rip 0x{2:X} -> 0x{3:X}  bits=0x{4:X}" -f $who, $rcx0, $rip0, $rip1, $bits)
+                    Write-Host ("{0}: {1} / {2} / {3}" -f $who,
+                        $(if (($bits -band 2) -ne 0) { 'APC inserted' } else { 'APC NOT inserted' }),
+                        $(if (($bits -band 4) -ne 0) { 'process resumed' } else { 'process still frozen' }),
+                        $(if (($bits -band 8) -ne 0) { 'RIP did not move before the resume (the thread had not run yet)' } else { 'RIP moved while frozen -- something else is steering that thread' }))
+                    return
+                }
+                Write-Host ("{0}: rip 0x{1:X} -> 0x{2:X}  rsp 0x{3:X} -> 0x{4:X}  rcx(before)=0x{5:X}" -f $who, $rip0, $rip1, $rsp0, $rsp1, $rcx0)
+                Write-Host ("{0}: {1} / {2} / {3}" -f $who,
+                    $(if (($bits -band 1) -ne 0) { 'process frozen around the swap' } else { 'no freeze (the caller owned the race)' }),
+                    $(if (($bits -band 2) -ne 0) { 'context written' } else { 'read-only' }),
+                    $(if (($bits -band 4) -ne 0) { 'readback matched' } elseif (($bits -band 8) -ne 0) { 'READBACK MISMATCH -- the thread kept its own RIP' } else { 'no readback' }))
+            }
+
+            if ($v -eq 'ctx' -or $v -eq 'hijack' -or $v -eq 'early') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                    throw ('inject ' + $v + ': usage: inject ' + $v + ' <pid> <tid> ...')
+                }
+                if ($v -eq 'hijack' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
+                    throw 'inject hijack: needs the new RIP: inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]'
+                }
+                if ($v -eq 'early' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
+                    throw 'inject early: needs the APC routine: inject early <pid> <tid> <hex_routine> [hex_arg]'
+                }
+                $p   = [uint32]::Parse($Arg2)
+                $tid = [uint32]::Parse($Arg3)
+                $fl  = [uint32]0
+                if ("$Arg7".ToLower() -eq 'nofreeze') { $fl = [uint32]1 }
+                if ($v -eq 'early') { $fl = [uint32]2 }
+                $opc = 12
+                if ($v -eq 'hijack') { $opc = 13 }
+                if ($v -eq 'early')  { $opc = 14 }
+                $rip = Get-InjXHex $Arg4
+                $arg = Get-InjXHex $Arg5
+                $rsp = Get-InjXHex $Arg6
+                $req = New-InjXReq $opc $p $tid $fl $rip $arg $rsp
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                Show-InjX ('inject ' + $v + (' (pid ' + $p + ')')) $out $(if ($v -eq 'early') { 1 } else { 0 })
+                if ([BitConverter]::ToUInt64($out, 0) -eq 0 -and [BitConverter]::ToUInt64($out, 8) -eq 25) {
+                    Write-Host 'inject: a mismatch means the write reached the saved context but the readback disagreed -- with no freeze the thread was still running; retry without nofreeze.'
+                }
+                return
+            }
 
             # ------------------------------------------------------------------
             # 9.632 -- the six injection-depth operations (op 6..11, same IOCTL).

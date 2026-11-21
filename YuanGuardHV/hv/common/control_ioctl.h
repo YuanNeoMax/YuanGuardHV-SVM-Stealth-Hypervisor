@@ -1000,6 +1000,49 @@ typedef struct {
 } yghv_ioctl_inject_req_t;
 
 /*
+ * 9.645: ops 12..14 (ctx / hijack / early) need a thread id AND three 64-bit
+ * values AND a flag word. The header above has op, pid, va, arg0, arg1, flags
+ * -- six fields for four needs, and `flags` alone cannot carry a tid and two
+ * option bits at once. Rather than widen the request (which every existing
+ * client already sends at 40 bytes), the same 40 bytes are read through a
+ * second, narrower view:
+ *
+ *   off  0  op      12 ctx / 13 hijack / 14 early
+ *   off  4  pid
+ *   off  8  tid      (32-bit: a thread id is a ULONG)
+ *   off 12  flags    YGHV_INJ_XT_*
+ *   off 16  rip      new RIP / APC routine
+ *   off 24  arg      new RCX / APC argument
+ *   off 32  rsp      new RSP, 0 = leave the stack alone
+ *
+ * The overlay is asserted to be exactly sizeof(yghv_ioctl_inject_req_t) in
+ * yghv_inject.c, so a future field added to one without the other breaks the
+ * build instead of silently reading the wrong dword.
+ */
+#define YGHV_INJECT_OP_CTX     12
+#define YGHV_INJECT_OP_HIJACK  13
+#define YGHV_INJECT_OP_EARLY   14
+
+/* Do not suspend the target process around the context swap. The caller then
+ * owns the race: the thread must already be in a wait, or the readback check
+ * will (correctly) report that the write did not stick. */
+#define YGHV_INJ_XT_NO_FREEZE 0x1u
+/* early: resume the suspended process after the APC is queued. Without it the
+ * APC sits queued and the process stays frozen -- useful for a two-step plan
+ * (queue now, release later) and the honest default for a probe. */
+#define YGHV_INJ_XT_RESUME    0x2u
+
+typedef struct {
+    ULONG  op;
+    ULONG  pid;
+    ULONG  tid;
+    ULONG  flags;
+    UINT64 rip;
+    UINT64 arg;
+    UINT64 rsp;
+} yghv_ioctl_inj_xthread_req_t;
+
+/*
  * 9.593: page-table analysis (CR3 decode + per-level tree + range shape).
  *
  * A SEPARATE function number from PTE_PROBE because that one answers "what PA

@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.644 重新测量，27 条）
+## 记录索引（9.645 重新测量，28 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -99,6 +99,7 @@
 | 9.642 机制位被当性能位清掉，这件事现在有门禁了 | 54 |
 | 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来 | 56 |
 | 9.644 门禁说它豁免了哈希校验，因为「构建后有第二遍」—— 那一遍不存在 | 34 |
+| 9.645 注入 29/30/31 一次落地：改 RIP、改 CONTEXT、Early Bird —— 内核里根本没有 suspend thread | 88 |
 
 ---
 
@@ -1628,6 +1629,94 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **位置**：`tests/run_source_checks.ps1`（第二遍之前的标志与注释；`docs_check` 的第二次执行现在真的比对镜像哈希）。
 
+#### 9.645 注入 29/30/31 一次落地：改 RIP、改 CONTEXT、Early Bird —— 内核里根本没有 suspend thread
+
+**一、先弄清楚内核里到底有什么，这决定了三条原语长什么样**
+
+这三项在路线图上分别是 29 Thread Hijack（改 RIP）、30 Suspend/Resume 改 CONTEXT、31 Early Bird APC。
+动手前先做了一件本该更早做的事：查 WDK 的 km 头文件里到底有没有线程挂起/取设上下文这一族 API。
+
+| 查什么 | 结果 |
+|---|---|
+| `Include/10.0.19041.0/km` 里 grep `SuspendThread / GetContextThread / SetContextThread / ResumeThread` | **零命中**。这个目录确实带线程 API（`PsLookupThreadByThreadId` 就在 `ntifs.h` 里），所以零命中不是「头文件不全」 |
+| `ntoskrnl.lib` 的导出 | `PsGetContextThread`、`PsSetContextThread`、`PsSuspendProcess`、`PsResumeProcess` 都在（各三处，含 `__imp_` 形式） |
+| `NtSuspendThread / ZwSuspendThread / NtResumeThread / ZwResumeThread / PsSuspendThread / KeSuspendThread` | **一个都没有**，`ntoskrnl.lib` 与 `ntoskrnl.exe` 都扫不到 |
+
+结论：**「挂起一个线程」在内核里没有公开路径**，只有「挂起整个进程」。所以三条原语的形态不是选出来的，
+是被这个事实逼出来的：冻结粒度只能到进程，线程粒度只能靠 get/set context 去改寄存器。
+声明是手工写在 `yghv_inject.c` 里的（`NTKERNELAPI NTSTATUS PsGetContextThread(PETHREAD, PCONTEXT, KPROCESSOR_MODE)` 等四条），
+因为 km 头文件没有它们，而链接器有。
+
+**二、三条原语的形状**
+
+三条共用同一个 40 字节请求的第二视图 `yghv_ioctl_inj_xthread_req_t`
+（`op`/`pid`/`tid`/`flags` 各 4 字节在偏移 0/4/8/12，`rip`/`arg`/`rsp` 各 8 字节在 16/24/32），
+并用一个编译期断言把「第二视图与老请求结构等长」钉死 —— 同一个缓冲被两种结构读，
+长度一旦漂移就是字段错位，而字段错位在 IOCTL 里的表现是「改了一个不存在的寄存器」。
+
+| op | 名字 | 做什么 | 拒绝条件 |
+|---|---|---|---|
+| 12 | `ctx` | 冻结进程 → 取上下文（`CONTEXT_CONTROL|CONTEXT_INTEGER`）→ 写 RIP（rcx/rsp 有值才写）→ 设回 → **无条件再取一次回读** | `tid == 0`（E_SIZE）、`pid` 是 0/4/本进程（E_SELF）、get/set 被拒（E_CTX）、回读不符（E_VERIFY） |
+| 13 | `hijack` | 同上，但 RIP 必须写 | 同上 |
+| 14 | `early` | 冻结 → 取上下文 → 排队一个 APC（routine 由 Arg4 给）→ 再取上下文比对 **RIP 没有移动**（证明它真的还停在原地等 APC）→ 解冻 | 缺 `RESUME` 位（E_SIZE）、其余同上 |
+
+错误码从 22 起（`YGHV_INJ_E_CTX 22` / `E_SUSPEND 23` / `E_SELF 24` / `E_VERIFY 25`），
+因为 0–10 是注入面的、11–21 是映射面的，号段是这几轮唯一没有撞过的东西。
+
+**三、为什么 early 把 RESUME 位做成强制**
+
+`early` 的整个工艺流程里，「冻结」是它自己的动作，不是调用方要的副产品：APC 要在目标线程还停在原地时排队，
+排完必须放开。而这个驱动**没有** unfreeze op —— 没有任何一条控制面命令能解冻一个被冻住的进程。
+所以「冻结了但没解冻」不是性能问题，是把目标进程永久挂死，而且从控制面救不回来。
+于是 `YGHV_INJ_XT_RESUME` 在 `early` 里不是选项而是前提：不给就 E_SIZE 拒绝，宁可不做。
+
+**四、op 号 12..14 的位置，是被自家门禁逼出来的**
+
+第一版把 12..14 的分支放在 dispatch 最前面（紧接 9.632 的 map 注释之后），构建在自家门禁上失败：
+
+```
+[FAIL] payload_after_clear_check.ps1 exited 1
+  yghv_inject.c: NTSTATUS yghv_inject_dispatch writes the reply at line 912
+                  and then still reads payload at line 935
+```
+
+这是 9.643 那条门禁在按文本顺序判断：「清回复头之后又读了 payload」。
+而实际的两个分支互斥（op 12..14 与 op 6..11 不可能同时命中），运行时不会互相踩。
+**但修法不是给它贴 `YGHV-PAYLOAD-SAFE` 标记** —— 那等于把这条门禁在这条最该受它管的函数上关掉。
+改成把 12..14 整块移到两个携带 payload 的分支（map 转发、op 1 写）之后、最终 switch 之前：
+语义等价（按 op 分派，顺序无关），文本顺序也变成「所有 payload 读都在所有回复清零之前」，
+门禁保持严格且不需要豁免。第一次移的时候只移到了 map 转发之后，门禁立刻改口指向 op 1 的
+`yghv_inj_stage`，这才看清真正的约束是「排在任何 payload 读之前都不行」，最终落在最末尾。
+
+顺带修掉一个同类陷阱：map 转发原先的条件是 `req.op >= YGHV_MAP_OP_SECTION`（无上界），
+任何新 op 号只要 ≥ 6 都会被静默路由到 map 模块，而 map 模块对未知 op 的回答是写在调用方不看的槽位里的一个状态码。
+改成 `>= SECTION && <= ENTRY` 有界之后，12..14 才可能被自己的分支接住。
+
+**五、构建与检查**
+
+- 构建（`YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`）：Build SUCCESS、签名成功、ALL MAP CHECKS PASS、page-layout PASS。
+- 镜像：`bin\yuanguard_hv.sys`，**297,344 字节，SHA256 `b51cb24f17743c5802ac105d35a4a69ae3664347d5d95aa53cd55ed628ddbd20`**（未部署）。
+- 静态检查：22 脚本 / 57 条 PASS / 30 条自检（`tests/check_stats.txt` 实测）。
+- 客户端：`inject ctx|hijack|early`，40 字节请求按偏移手写（`New-InjXReq`），输出 rip/rsp 前后值与位标志
+  （冻结 / 写入 / 回读一致 / 不符 四项），错误码 22–25 有中文文案；AST 解析 `PARSE OK`。
+
+**六、这一条没有证明的**
+
+- **三条原语一次都没有上机。** 驱动 `yghvpa` 仍是 `STOPPED`（1077），9.638 之后没有任何镜像被部署；
+  所有关于 `PsGetContextThread` 行为的判断都来自头文件与导出表，不是实测。
+- 对**已冻结**线程在 `UserMode` 下取上下文是否稳定，没有实测依据。冻结的是整个进程，线程还在，理论上可取；
+  但「理论上」在这个项目里已经错过很多次（9.290 的 nCr3、9.634 的 CID 布局都是这么错的）。
+- `CONTEXT_CONTROL | CONTEXT_INTEGER` 是否够用：够改 RIP/RSP/RCX，但如果目标在被冻结点上处于异常展开或
+  wow64 兼容态，取回的上下文含义会不同。这条只能靠上机证。
+- `PsSuspendProcess` 对持有内核锁的进程有副作用（它的实现就是遍历线程插 APC 等它们停），
+  冻一个正在做 I/O 或持锁的进程可能拖住调用方。没有实测，也没有超时机制 —— 真出问题会表现为 **IOCTL 不返回**。
+- `early` 的「RIP 没动」只能证明**这一刻**没有跑，不能证明 APC 会在预期的系统调用返回点被投递。
+
+**位置**：`YuanGuardHV/hv/yghv_inject.c`（三条实现 + dispatch 分派与有界转发）、
+`YuanGuardHV/hv/common/yghv_inject.h`（22–25 错误码与三个原型）、
+`YuanGuardHV/hv/common/control_ioctl.h`（op 12–14、`YGHV_INJ_XT_*` 两个位、第二视图结构）、
+`YuanGuardHV/tools/yghv_ctl.ps1`（`inject ctx|hijack|early` 与输出解码）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1636,8 +1725,8 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.643 构建，294,784 字节，已签名，1151100F；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.643 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.645 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1648,7 +1737,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 22 脚本 / 57 条 PASS（含 30 条自检）
-文档检查      : docs_check PASS（27 条记录）
-最新编号      : 9.644
+文档检查      : docs_check PASS（28 条记录）
+最新编号      : 9.645
 ```
 
