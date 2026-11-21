@@ -28,6 +28,7 @@
 #include "common/yghv_inject.h" /* 9.592: injection primitives */
 #include "common/yghv_pt.h"
 #include "common/yghv_win.h" /* 9.594: window capture suppression */     /* 9.593: CR3 decode + page-table analysis */
+#include "common/yghv_channel.h" /* 9.651: the doorbell's write queue, as numbers */
 #include "debug.h"
 
 /*
@@ -2817,6 +2818,42 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 ok = yghv_s206_storm_state(&out[0], &out[1], &out[2]);
                 break;
             }
+            /*
+             * 9.651 op 14: THE CHANNEL'S WRITE QUEUE, AS NUMBERS.
+             *
+             * 9.650 moved the doorbell's physical writes out of the CPUID exit
+             * and into a PASSIVE drain thread, and recorded the effect in five
+             * counters. Nothing could read them: yghv_channel_stats_get() had no
+             * caller anywhere in the tree, and the channel's own STATS op only
+             * answers "calls". An operator told to watch queued / drained /
+             * queue_wrap after a load was being sent to look at a number with no
+             * window -- the same failure as a gate that goes green about
+             * something nobody can observe.
+             *
+             *   out[0] queued      out[1] drained     out[2] drain_fail
+             *   out[3] queue_wrap  out[4] no_thread   out[5] calls
+             *   out[6] fault       out[7] last_seq
+             *
+             * a = 1 drains first (the same PASSIVE work the thread does), so a
+             * caller can empty the queue and read the result in one round trip.
+             */
+            case 14: {
+                yghv_channel_stats_t cs;
+                if (a == 1)
+                    (void)yghv_channel_drain();
+                RtlZeroMemory(&cs, sizeof(cs));
+                yghv_channel_stats_get(&cs);
+                out[0] = cs.queued;
+                out[1] = cs.drained;
+                out[2] = cs.drain_fail;
+                out[3] = cs.queue_wrap;
+                out[4] = cs.no_thread;
+                out[5] = cs.calls;
+                out[6] = cs.fault;
+                out[7] = cs.last_seq;
+                ok = 1;
+                break;
+            }
             default: ok = 0; break;
             }
             /*
@@ -2833,7 +2870,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * "hiding works".
              */
             if (op != 6 && op != 7 && op != 8 && op != 9 &&
-                op != 10 && op != 11 && op != 12 && op != 13)
+                op != 10 && op != 11 && op != 12 && op != 13 && op != 14)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;

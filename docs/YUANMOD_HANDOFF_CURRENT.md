@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.650 重新测量，33 条）
+## 记录索引（9.651 重新测量，34 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -105,6 +105,7 @@
 | 9.648 视图调度末尾那一行豁免漏一次就答反一次：case 标签集合与豁免集合必须相等 | 47 |
 | 9.649 需要 PASSIVE 的内核 API 不能出现在 VMEXIT 路径上：9.645 那三个原语今天合规，但没有东西保证明天的第 10 个 | 87 |
 | 9.650 CPUID 门铃在 #VMEXIT 里做物理写：exit 只排队，写交给 PASSIVE 线程 —— 顺带修掉三个门禁大小写不敏感的根集合 | 98 |
+| 9.651 排队的写有五个计数器，此前没人能读：op 14 给它们一个窗口，并当场被两道门禁核对 | 71 |
 
 ---
 
@@ -2066,6 +2067,77 @@ PowerShell 的 `-match` 默认**大小写不敏感**，所以 `$_ -match '^Sv'` 
 
 
 
+#### 9.651 门铃的写队列，现在有窗口可看：九个计数器里五个此前没人能读
+
+**为什么单开一条**
+
+9.650 把 CPUID 门铃的物理写搬出了 exit（那条调用就是 9.373 的 0x139），代价是写的结果不再当场可见：
+它变成「排队 → PASSIVE 线程写 → 计数器涨」。而这些计数器今天没有任何读取路径：
+
+| 事实 | 位置 | 含义 |
+|---|---|---|
+| `yghv_channel_stats_get()` 全树零调用者 | `hv/yghv_channel.c` | 五个新计数器（queued / drained / drain_fail / queue_wrap / no_thread）只能靠调试器看 |
+| 通道自己的 STATS op 只答 `calls` | `hv/yghv_channel.c` 的 `case YGHV_CH_OP_STATS` | 门铃侧也读不到队列 |
+| ISSUES P0-4 的判据写着「看 queued / drained / queue_wrap」 | `docs/ISSUES.md` | 判据指向一个没有窗口的数字 |
+
+这和 9.644（哈希门禁被自己的标志跳过）、9.648（豁免名单漏 op 就答反）是同一形状：不是代码错，是**没人能看见**。
+
+**修法（四处）**
+
+| 改动 | 位置 | 作用 |
+|---|---|---|
+| @IOCTL_YGHV_VIEW@ 新增 op 14 | `hv/control_device.c` | 把 `yghv_channel_stats_get` 的 12 个字段里最要紧的 8 个摆进回复 |
+| op 14 进豁免名单 | 同上，9.634 那一行 | 9.648 的门禁立刻核对：case 有 op 14、豁免表也有 |
+| `mem-view chan [drain]` | `tools/yghv_ctl.ps1` | 客户端命令；第二个词是 drain 时先清空队列再读 |
+| 头文件包含 | `hv/control_device.c` | `common/yghv_channel.h`，用它自己的结构体，不复制字段 |
+
+op 14 的八个 qword：`out[0] queued / out[1] drained / out[2] drain_fail / out[3] queue_wrap /
+out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
+`a=1` 先调 `yghv_channel_drain()`（与线程做的是同一件 PASSIVE 工作），所以 `mem-view chan drain`
+一次往返就能清空并读结果。
+
+**为什么是 mem-view 而不是通道自己**
+
+通道是 guest 侧 CPUID 协议，本仓库没有任何 CPUID 门铃的客户端命令。要把这五个数字交给 operator，
+只能走设备 IOCTL —— 也就是 VIEW 面。名字上注意区分：控制面的 op14 是线程隐藏，这里的 op 14 是
+`IOCTL_YGHV_VIEW` 内部的 sub-op，两个命名空间无关。
+
+**判据（客户端直接给结论）**
+
+| 读数 | 客户端结论 |
+|---|---|
+| `no_thread > 0` | 写被拒：drain 线程不存在（DriverEntry 里 init 失败），整条写路径关闭 |
+| `queue_wrap > 0` | 环被覆盖：有写丢失，32 槽不够或线程没跑 |
+| `queued == 0` | 自加载以来没人发过写请求，读数不作判据 |
+| `drained == queued 且 drain_fail == 0` | 每一次排队写都在 PASSIVE 落到了帧上 |
+| `drain_fail > 0` | 线程执行了但写失败，配合 mem-pa stats 的 map_failures 看帧 |
+| 其余 | 还有 `queued - drained - drain_fail` 个在队里，`mem-view chan drain` 清一次 |
+
+**构建与检查**
+
+- 编译中途失败一次：`source_citation_check` 报 RELEASE 文档里引用的总派发函数行号偏了一行
+  （我在 include 段插了一行，把它从 629 推到 630）→ 改成 630 后通过。这类失败是插入行的必然后果，
+  不是新缺陷。
+- 终局：Build SUCCESS、签名成功、ALL MAP CHECKS PASS、page-layout PASS；
+  镜像 **298,880 字节 SHA256 2ebbbae055fb2020da4e47cb52847037cc634065f0145857bed6e3bc9dc00ca8**。
+- 两处门禁当场核对新 op：`[PASS] view op exemption: 9 reply-filling op(s) (op 6 .. op 14) all listed ...
+  none stale, none missing`；`[PASS] island write: 190 write-API call site(s) ... 118 function(s) in the
+  island set`。
+- 静态套件 `scripts=25 passes=75 selftests=45`，`ALL SOURCE CHECKS PASS`。
+
+**未证**
+
+- 这个 op **没有上机跑过**：驱动自 9.637 两次冻机后 STOPPED（1077），9.638 之后一律未部署。
+  op 14 的读数、`a=1` 的 drain 路径、以及「drain 线程真的把写落到帧上」全部只有静态依据。
+- 客户端 `mem-view chan` 只做过 AST 解析（`PARSE OK lines=6795`），没有对着活设备跑过一次。
+- `queue_wrap` 的 32 槽是否够用没有量过：真实写速率取决于 guest 何时发门铃请求，
+  本仓库没有产生该流量的客户端工具。
+
+**位置**：`YuanGuardHV/hv/control_device.c`（op 14 + 豁免 + include）、
+`YuanGuardHV/tools/yghv_ctl.ps1`（`mem-view chan`）、
+`docs/ISSUES.md`（P0-4 的读取路径）、`docs/RELEASE_0.4.3.md`（行号随插入更新）。
+
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2074,8 +2146,8 @@ PowerShell 的 `-match` 默认**大小写不敏感**，所以 `$_ -match '^Sv'` 
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.650 构建，298,880 字节，已签名，C7C27C0B；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.650 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.651 构建，298,880 字节，已签名，2EBBBAE0；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.651 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2086,7 +2158,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（33 条记录）
-最新编号      : 9.650
+文档检查      : docs_check PASS（34 条记录）
+最新编号      : 9.651
 ```
 

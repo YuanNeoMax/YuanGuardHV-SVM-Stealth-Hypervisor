@@ -4318,7 +4318,8 @@ try {
                 'observers'   { $op = 11 }
                 'storm'       { $op = 12 }
                 'storm-arm'   { $op = 13 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm' }
+                'chan'        { $op = 14 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm|chan' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4416,6 +4417,14 @@ try {
                 if ($onName -eq 'on' -or $onName -eq '1' -or $onName -eq 'arm') { $a = [uint64]1 }
                 elseif ($onName -eq 'off' -or $onName -eq '0' -or $onName -eq 'disarm') { $a = [uint64]2 }
                 else { $a = [uint64]0 }
+            } elseif ($op -eq 14) {
+                # 9.651: the argument is a WORD, not an address. Anything the
+                # caller types other than 'drain' just reads the counters; a
+                # word would otherwise reach ConvertFrom-ViewNum and throw.
+                $chName = $(if ($null -eq $Arg2) { '' } else { "$Arg2".Trim().ToLower() })
+                $a = $(if ($chName -eq 'drain' -or $chName -eq '1') { [uint64]1 } else { [uint64]0 })
+                $b = [uint64]0
+                $c2 = [uint64]0
             } elseif ($op -eq 11) {
                 # No argument means "walk all slots" -- 9.637: a dead observer is
                 # invisible in the stats (obs_count already went down), so the
@@ -4671,6 +4680,54 @@ try {
             # non-zero means some intercept was fighting the guest, and the
             # recorded code/RIP says which one.
             #
+            #
+            # 9.651: op 14 -- THE DOORBELL'S WRITE QUEUE.
+            #
+            # 9.650 stopped the CPUID exit from writing memory (a memory-manager
+            # call at DISPATCH with GIF=0; 9.373 measured 0x139 at 20 Hz for
+            # exactly that) and queued the write for a PASSIVE thread instead.
+            # The five counters it records had no reader until this op existed,
+            # so "watch queued and drained" was advice with no window.
+            #
+            if ($op -eq 14) {
+                $qn  = [BitConverter]::ToUInt64($out,0)
+                $dr  = [BitConverter]::ToUInt64($out,8)
+                $df  = [BitConverter]::ToUInt64($out,16)
+                $qw  = [BitConverter]::ToUInt64($out,24)
+                $nt  = [BitConverter]::ToUInt64($out,32)
+                $cl  = [BitConverter]::ToUInt64($out,40)
+                $fa  = [BitConverter]::ToUInt64($out,48)
+                $ls  = [BitConverter]::ToUInt64($out,56)
+                Write-Host 'mem-view chan:'
+                Write-Host ("  {0,-12} {1}" -f 'queued', $qn)
+                Write-Host ("  {0,-12} {1}" -f 'drained', $dr)
+                Write-Host ("  {0,-12} {1}" -f 'drain_fail', $df)
+                Write-Host ("  {0,-12} {1}" -f 'queue_wrap', $qw)
+                Write-Host ("  {0,-12} {1}" -f 'no_thread', $nt)
+                Write-Host ("  {0,-12} {1}" -f 'calls', $cl)
+                Write-Host ("  {0,-12} {1}" -f 'fault', $fa)
+                Write-Host ("  {0,-12} 0x{1:X}" -f 'last_seq', $ls)
+                if ($nt -gt 0) {
+                    Write-Host '  VERDICT: writes were REFUSED because no drain thread exists.'
+                    Write-Host '           The thread is created in DriverEntry; non-zero here means'
+                    Write-Host '           init failed and the whole write path is closed.'
+                } elseif ($qw -gt 0) {
+                    Write-Host '  VERDICT: the queue wrapped -- an undrained slot was overwritten,'
+                    Write-Host '           so some writes were LOST. The 32-slot ring is too small for'
+                    Write-Host '           this write rate, or the drain thread never ran.'
+                } elseif ($qn -eq 0) {
+                    Write-Host '  VERDICT: no channel write has been attempted since load.'
+                    Write-Host '           Nothing to judge -- drive one and read this again.'
+                } elseif ($dr -eq $qn -and $df -eq 0) {
+                    Write-Host '  VERDICT: every queued write reached its frame at PASSIVE.'
+                } elseif ($df -gt 0) {
+                    Write-Host '  VERDICT: the drain thread could not perform a queued write.'
+                    Write-Host '           Compare with mem-pa stats: map failures point at the frame.'
+                } else {
+                    Write-Host ("  VERDICT: {0} write(s) still queued -- drain with: mem-view chan drain" -f ($qn - $dr - $df))
+                }
+                return
+            }
             if ($op -eq 13) {
                 $armed = [BitConverter]::ToUInt64($out,0)
                 $ess   = [BitConverter]::ToUInt64($out,8)
