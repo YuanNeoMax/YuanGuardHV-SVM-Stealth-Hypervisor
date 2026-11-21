@@ -54,6 +54,7 @@
 #define YGHV_INTEG_ACT_MAJOR     2
 #define YGHV_INTEG_ACT_SELFTEXT  3
 #define YGHV_INTEG_ACT_BASELINE  4
+#define YGHV_INTEG_ACT_CI        5   /* 9.655: signing/debug state of the box */
 
 /* Which image SELFTEXT / BASELINE / STATUS hash (9.654). */
 #define YGHV_INTEG_WHICH_SELF    0   /* our own driver image */
@@ -71,6 +72,13 @@
 #define YGHV_INTEG_F_SYS_BASE     (1ULL << 8)  /* 9.654: kernel .text baseline exists */
 #define YGHV_INTEG_F_SYS_OK       (1ULL << 9)  /* and those pages still hash to it */
 #define YGHV_INTEG_F_SYS_PARTIAL  (1ULL << 10) /* kernel .text larger than the table */
+/* 9.655: what the code-integrity query said, and what it implies for us. */
+#define YGHV_INTEG_F_CI_RAN       (1ULL << 11) /* the query returned successfully */
+#define YGHV_INTEG_F_CI_ENABLED   (1ULL << 12) /* options bit 0: CI is on at all */
+#define YGHV_INTEG_F_CI_TESTSIGN  (1ULL << 13) /* options bit 1: test signing on */
+#define YGHV_INTEG_F_CI_UMCI      (1ULL << 14) /* options bit 2: user-mode CI on */
+#define YGHV_INTEG_F_CI_HVCI      (1ULL << 15) /* options bit 8: HVCI (memory integrity) */
+#define YGHV_INTEG_F_CI_DEBUGGER  (1ULL << 16) /* a kernel debugger is enabled */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -97,6 +105,13 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             [4] first bad page index   [5] its address
  *             [6] hash now   [7] hash in the baseline
  *   BASELINE  [0] 1 captured / 0 failed   [2] pages   [3] partial
+ *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
+ *             [2] NTSTATUS of the query   [3] Length the kernel reported
+ *             [4] 1 = a kernel debugger is enabled
+ *             [5] how many "loosened" indicators were seen, counted from
+ *                 {CI not enabled, test signing on, debugger on} -- a count,
+ *                 not a verdict, because two of the three are legitimate on a
+ *                 developer machine
  *
  * b selects the image for SELFTEXT / BASELINE / STATUS (9.654):
  *   b = 0 (or absent)  our own driver image     -- 192 page slots

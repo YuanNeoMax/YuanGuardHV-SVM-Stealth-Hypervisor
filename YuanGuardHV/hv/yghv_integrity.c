@@ -504,6 +504,111 @@ static int integ_hash_pages(const uint64_t *addr, uint64_t *crc,
  * there is. by_name validates the entry it reads, so a failed match is a zero,
  * not a dereference.
  */
+/*
+ * 9.655: the state of the box, not the state of a table.
+ *
+ * Roadmap 135/136 are "test signing detected" and "g_CiOptions verified". The
+ * honest half of that is a QUERY, not a table read: the kernel will tell any
+ * caller its code-integrity options in four words, and those options ARE what
+ * g_CiOptions mirrors. Reading the variable itself needs its address, and
+ * ntoskrnl exports no such symbol (measured in 9.653), so this reports what is
+ * provable and says nothing about the variable.
+ *
+ * It also reports the one state that makes every other guarantee on this page
+ * meaningless: a kernel debugger attached can patch anything at any time.
+ */
+#define YGHV_CI_CLASS 103       /* SystemCodeIntegrityInformation */
+
+typedef struct _YGHV_CI_INFO {
+    ULONG Length;
+    ULONG Options;
+} YGHV_CI_INFO;
+
+/* KUSER_SHARED_DATA.KdDebuggerEnabled -- mapped in every process, no symbol. */
+#define YGHV_KUSER_BASE   0xFFFFF78000000000ULL
+#define YGHV_KUSER_DBG    0x2A
+
+#define YGHV_CI_OPT_ENABLED  0x00000001UL
+#define YGHV_CI_OPT_TESTSIGN 0x00000002UL
+#define YGHV_CI_OPT_UMCI     0x00000004UL
+#define YGHV_CI_OPT_HVCI     0x00000100UL
+
+typedef struct {
+    int    ran;
+    ULONG  options;
+    ULONG  status;
+    ULONG  length;
+    UCHAR  debugger;
+} yghv_integ_ci_t;
+
+/* Page-exact: the 9.637/9.638 lesson about a hot struct sharing a page. */
+typedef struct __declspec(align(4096)) {
+    yghv_integ_ci_t ci;
+    UCHAR pad[4096 - sizeof(yghv_integ_ci_t)];
+} yghv_integ_ci_page_t;
+
+/* wdm.h does not declare it for kernel callers on this WDK. */
+NTKERNELAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG, PVOID, ULONG,
+                                                    PULONG);
+
+static yghv_integ_ci_page_t g_integ_ci_page;
+
+static int integ_scan_ci(uint64_t *out)
+{
+    yghv_integ_ci_t *ci = &g_integ_ci_page.ci;
+    YGHV_CI_INFO info;
+    UCHAR dbg = 0;
+    NTSTATUS st;
+    uint64_t loosened = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(&info, sizeof(info));
+    info.Length = (ULONG)sizeof(info);
+
+    st = ZwQuerySystemInformation(YGHV_CI_CLASS, &info, (ULONG)sizeof(info),
+                                 NULL);
+
+    RtlZeroMemory(ci, sizeof(*ci));
+    ci->status = (ULONG)st;
+    ci->length = info.Length;
+
+    if (!NT_SUCCESS(st))
+        return 0;               /* out[0] stays 0: nothing was measured */
+
+    ci->ran = 1;
+    ci->options = info.Options;
+
+    /*
+     * The shared page is read through the guarded reader rather than
+     * dereferenced: it is a fixed address, and 9.649's rule is that a kernel
+     * read of a fixed address must go through the one helper that can fail.
+     */
+    if (yghv_safe_read((const void *)(YGHV_KUSER_BASE + YGHV_KUSER_DBG), &dbg,
+                       1))
+        ci->debugger = dbg;
+    else
+        ci->debugger = 0xFF;    /* could not read: not the same as "off" */
+
+    if (!(info.Options & YGHV_CI_OPT_ENABLED))
+        loosened++;
+    if (info.Options & YGHV_CI_OPT_TESTSIGN)
+        loosened++;
+    if (ci->debugger == 1)
+        loosened++;
+
+    LOG_INFO("integrity: ci options=0x%08X status=0x%08X debugger=%u",
+             info.Options, (unsigned)st, (unsigned)ci->debugger);
+
+    out[0] = 1;
+    out[1] = (uint64_t)info.Options;
+    out[2] = (uint64_t)(ULONG)st;
+    out[3] = (uint64_t)info.Length;
+    out[4] = (ci->debugger == 1) ? 1 : 0;
+    out[5] = loosened;
+    out[6] = (ci->debugger == 0xFF) ? 1 : 0;   /* the read failed, say so */
+    return 1;
+}
+
 static int integ_target(uint32_t which, YGHV_SIG_MODULE *mod)
 {
     RtlZeroMemory(mod, sizeof(*mod));
@@ -760,8 +865,22 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
                     flags |= YGHV_INTEG_F_SYS_OK;
             }
         }
+        if (g_integ_ci_page.ci.ran) {
+            flags |= YGHV_INTEG_F_CI_RAN;
+            if (g_integ_ci_page.ci.options & YGHV_CI_OPT_ENABLED)
+                flags |= YGHV_INTEG_F_CI_ENABLED;
+            if (g_integ_ci_page.ci.options & YGHV_CI_OPT_TESTSIGN)
+                flags |= YGHV_INTEG_F_CI_TESTSIGN;
+            if (g_integ_ci_page.ci.options & YGHV_CI_OPT_UMCI)
+                flags |= YGHV_INTEG_F_CI_UMCI;
+            if (g_integ_ci_page.ci.options & YGHV_CI_OPT_HVCI)
+                flags |= YGHV_INTEG_F_CI_HVCI;
+            if (g_integ_ci_page.ci.debugger == 1)
+                flags |= YGHV_INTEG_F_CI_DEBUGGER;
+        }
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
-                     YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE))
+                     YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE |
+                     YGHV_INTEG_F_CI_RAN))
             flags |= YGHV_INTEG_F_READY;
 
         /*
@@ -824,6 +943,8 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_selft_text(b, out);
     case YGHV_INTEG_ACT_BASELINE:
         return integ_capture_baseline(b, out);
+    case YGHV_INTEG_ACT_CI:
+        return integ_scan_ci(out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

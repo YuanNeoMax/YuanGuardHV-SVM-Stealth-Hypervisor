@@ -4291,7 +4291,7 @@ try {
             #   mem-view storm-arm <on|off>                9.638 arm/disarm it
             #   mem-view chan [drain]                      9.651 channel queue counters
             #   mem-view chan-selftest                     9.652 end-to-end queue run
-            #   mem-view integrity [status|idt|major|selft|baseline] [sys]
+            #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
             #                                              9.653 kernel tables; 'sys'
             #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
@@ -4434,7 +4434,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4806,7 +4806,13 @@ try {
                         @{ bit = 7;  name = 'TEXT_PARTIAL   only the first 192 executable pages were hashed' },
                         @{ bit = 8;  name = 'SYS_BASE       a kernel .text baseline exists (9.654)' },
                         @{ bit = 9;  name = 'SYS_OK         kernel .text still hashes to it' },
-                        @{ bit = 10; name = 'SYS_PARTIAL    kernel .text was truncated to 2048 pages' }
+                        @{ bit = 10; name = 'SYS_PARTIAL    kernel .text was truncated to 2048 pages' },
+                        @{ bit = 11; name = 'CI_RAN         the code-integrity query succeeded (9.655)' },
+                        @{ bit = 12; name = 'CI_ENABLED     code integrity is enforcing' },
+                        @{ bit = 13; name = 'CI_TESTSIGN    test signing is ON' },
+                        @{ bit = 14; name = 'CI_UMCI        user-mode code integrity is on' },
+                        @{ bit = 15; name = 'CI_HVCI        memory integrity (HVCI) is on' },
+                        @{ bit = 16; name = 'CI_DEBUGGER    a kernel debugger is enabled' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -4893,6 +4899,52 @@ try {
                         Write-Host ("  first difference: page #{0} at 0x{1:X}" -f $x4, $x5)
                         Write-Host ("    now  0x{0:X16}" -f $x6)
                         Write-Host ("    then 0x{0:X16}" -f $x7)
+                    }
+                    return
+                }
+                if ($a -eq 5) {
+                    #
+                    # 9.655: the state of the box. Nothing here is a table this
+                    # driver owns -- it is the four words the kernel will tell
+                    # any caller, plus the one shared-page byte that says a
+                    # debugger is attached. Two of those states are normal on a
+                    # developer machine, so the output counts them instead of
+                    # calling them bad.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (ci): the query FAILED -- nothing was measured.'
+                        Write-Host ("  NTSTATUS 0x{0:X8}" -f $x2)
+                        return
+                    }
+                    $opt = [uint32]$x1
+                    $bits = @(
+                        @{ m = 0x00000001; name = 'CI enabled' },
+                        @{ m = 0x00000002; name = 'TEST SIGNING on' },
+                        @{ m = 0x00000004; name = 'user-mode CI on' },
+                        @{ m = 0x00000008; name = 'UMCI audit mode' },
+                        @{ m = 0x00000100; name = 'HVCI (memory integrity) on' },
+                        @{ m = 0x00001000; name = 'flighting' },
+                        @{ m = 0x00002000; name = 'enforced' }
+                    )
+                    Write-Host ("mem-view integrity (ci): options 0x{0:X8}  length {1}  NTSTATUS 0x{2:X8}" -f $opt, $x3, $x2)
+                    foreach ($one in $bits) {
+                        $mark = $(if (($opt -band $one.m) -ne 0) { 'yes' } else { ' no' })
+                        Write-Host ("  [{0}] 0x{1:X8} {2}" -f $mark, $one.m, $one.name)
+                    }
+                    if ($x6 -eq 1) {
+                        Write-Host '  kernel debugger: COULD NOT READ the shared page -- not the same as off'
+                    } elseif ($x4 -eq 1) {
+                        Write-Host '  kernel debugger: ENABLED'
+                    } else {
+                        Write-Host '  kernel debugger: off'
+                    }
+                    Write-Host ("  loosened indicators: {0} of 3 (CI off / test signing / debugger)" -f $x5)
+                    Write-Host ("  raw options bits beyond the ones named above: 0x{0:X8}" -f ($opt -band [uint32]0xFFFFD0F0))
+                    if ($x5 -eq 0) {
+                        Write-Host '  VERDICT: the box is in its normal enforcing state.'
+                    } else {
+                        Write-Host '  VERDICT: at least one loosened indicator -- expected on a test rig,'
+                        Write-Host '           suspicious on a machine that is supposed to be locked down.'
                     }
                     return
                 }
