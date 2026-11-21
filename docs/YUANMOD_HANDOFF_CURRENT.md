@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.658 重新测量，41 条）
+## 记录索引（9.659 重新测量，42 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -113,6 +113,7 @@
 | 9.656 系统调用跳到哪里由 CPU 说：LSTAR 与 int 2E 门，readmsr 一条就够了 | 29 |
 | 9.657 别人的可执行页：任何进程的 EXECUTE 段逐页哈希，顺手抓到 op16 参数错位（sys/syscall 一直在测自己） | 48 |
 | 9.658 一次部署，把所有判据都在脚本里等着：运行手册补上 9.649–9.657 的十一条读数 | 15 |
+| 9.659 vprobe 的第二个参数从来没人填：同一个错位第三次，而那句"a already carries the action"就是 bug 写下来的样子 | 48 |
 
 ---
 
@@ -2393,6 +2394,54 @@ verdict `[5]` 低 8 位：0 只报 / 1 已采基线 / 2 全部一致 / 3 有差�
 - 不跳到 271 那条之外去"顺便"改什么：新加的全是只读取数。
 
 **未证**：只跑过 `-NoStart`（打印镜像/目标哈希与服务状态，不碰机器），新加的那一段从未对着活着的驱动执行过。`-TargetPid` 也没有在真机上试过 —— 目标进程的可执行页在 capture 与 check 之间是否真的不动，取决于挑的是哪个进程，脚本管不了这件事。
+#### 9.659 vprobe 的第二个参数从来没人填：同一个错位，第三次
+
+**为什么单独记一条**：9.657 记的是"integrity 的 SELFTEXT/BASELINE/SYSCALL 读错了一个参数"。那本来是**三处**，只是当时只看到一处。9.659 是同一句话的第二次兑现 —— 这次在 vprobe 里，而它影响的正是 271 前提实验的两个关键动作（强制表、按 slot 读 source）。
+
+| 记录 | 谁 | 读的字母 | 实际是 | 后果 |
+| --- | --- | --- | --- | --- |
+| 9.654 / 9.656 | integrity SELFTEXT/BASELINE | `b` | 调用方的 c（恒 0） | `baseline sys` 采的是**我们自己**的 .text；`syscall capture` 退化成只报 |
+| 9.657 修 | integrity | 改读 `a` | 调用方的 b | 修好，并写下 ARGUMENT MAPPING 段 |
+| 9.659 修 | vprobe SOURCE/ABTEST/FORCE | `b` | 调用方的 c（恒 0） | `force alt` = release、`abtest force` 跑未强制序列、`source 1` 永远看 slot 0 |
+
+**调用形态**：`control_device.c` 的 op 9 是
+
+```
+case 9: ok = yghv_vprobe_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);
+```
+
+即被调函数里 `action` = 调用方的 a、`a` = 调用方的 **b**、`b` = 调用方的 **c**。客户端 op 9 只填 b（force 选择子、source slot），c 恒 0 —— 所以 `yghv_vprobe.c` 里那三处读 `b` 等于永远读 0。
+
+**最刺眼的一点**：出错那段上面的注释写着
+
+```
+/* 9.638: the slot index rides in b, because a already carries the action. */
+```
+
+"a already carries the action" —— 不成立：action 是**独立的第一个参数**，`a` 是空闲的。这句话本身就是 bug 写下来的样子，而且它读起来像个理由，所以 9.636/9.639 两轮都没人再问。
+
+**为什么它一直没被读数抓到**：因为两处错位都"看起来像结论"。9.636 的 `abtest force` 若真跑起来会走未强制序列，s2 读到 REAL；9.636 那次 s2 读到 REAL 被记成"per-CR3 视图对 guest 不可见"，而真正的原因至少还有一个候选（pick 输入过期）。也就是说这条错位与 9.639 想分离的那个歧义**重叠**了：旁路没通电，结论自然拿不到。这正是 9.639 记录里"两种互斥含义"必须靠强制表来分的原因 —— 而强制表本身当时是按错的参数读的。
+
+**改动**：`hv/yghv_vprobe.c` 的 dispatch 删掉那句注释，换成 ARGUMENT MAPPING 段（写明 control_device 的调用形态、`a` 是调用方第一个参数、以及"这句话当年是 bug 写下来的样子"），`(void)b;` 之后 `vp_abtest((int)(a != 0), out)` / `vp_source((uint32_t)(a < VP_MAX_VPD ? a : 0), out)` / `vp_force(a, out)`。客户端不用改：op 9 的 `$b` 经通用路径落到客户端 b，正是 vprobe 的 `a`。
+
+**门禁**：`tests/shifted_arg_check.ps1`。规则只有一句 —— `control_device.c` 里凡是按 `(uint32_t)a` 形态调用的 `*_op` 助手，其函数体内必须出现 `ARGUMENT MAPPING` 标记（标记只在**函数体内**算，写在定义上方的注释不算；文件里找不到定义也算问题）。写这个标记强迫作者说清"哪个字母是什么"，也就是 9.659 那句错话要写对。5 条自检：无标记被抓 / 有标记静默 / 找不到定义被抓 / 普通调用不算 / 体内无标记但上方有不算。
+
+**证伪**：把 `git show b2b37de:YuanGuardHV/hv/yghv_vprobe.c` 放回原位跑这道门禁，输出
+
+```
+[FAIL] shifted args: dispatcher yghv_vprobe_op takes over the caller's letters a/b but its body carries no ARGUMENT MAPPING note
+```
+
+修好的版本通过并打印 `[PASS] shifted args: 2 shifted dispatcher(s) (yghv_integrity_op, yghv_vprobe_op) all carry the mapping note`。已接进 `tests/run_source_checks.ps1`（`view_op_exempt_check.ps1` 之后、`docs_check.ps1` 之前）。
+
+**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **309,120 字节，SHA256 `cbc8ef5dcf284c759b4ab298f52d22e3283dcf42a7b694daceaf3280a9701d95`**（未部署）。字节数与 9.657 相同、哈希不同：`/Brepro` 下同一段落替换成等长内容时文件长度可以不变，哈希才是同一性判据 —— 记录里不写"大小没变所以等于没改"这种话。检查 `scripts=26 passes=76 selftests=45`（新增门禁计入 1 条 PASS，它的 5 条自检按套件的计数规则 `^\[PASS\].*self-test` 不计入自检数，故自检仍是 45）。
+
+**未证**
+
+- 这条修的是**读数通道**，不是 271 的机制前提。修好后 `abtest force` 才第一次真的会去强制表；强制表能不能让 guest 看见，仍然要靠上机取 `s2`。
+- 门禁只认 `control_device.c` 里 `(uint32_t)a` 这一种调用形态。若以后有别的派发器用 `(uint32_t)cmd` 之类的名字传第一参数，这道门禁看不见它 —— 它是"这一族错误的记忆"，不是一般性的类型检查。
+- 只覆盖 `hv/*.c`（顶层），`hv/common/` 下若有同类派发器不会被扫。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2401,8 +2450,8 @@ verdict `[5]` 低 8 位：0 只报 / 1 已采基线 / 2 全部一致 / 3 有差�
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.657 构建，309,120 字节，已签名，3E12E7AA；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.657 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.659 构建，309,120 字节，已签名，CBC8EF5D；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.659 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2416,10 +2465,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.655 加 `integrity ci`（CI options 与内核调试器状态，查的是策略不是变量）；
                 9.656 加 `integrity syscall [capture|check]`（LSTAR 与 IDT 0x2E 门，读的是 CPU 正在用的入口）；
                 9.657 加 `integrity image <pid> [capture|check]`（任何进程的 EXECUTE 段逐页哈希）；
-                9.658 起部署手册 `tools/yghv_probe9640.ps1` 一次取回 9.649–9.657 的全部读数（11 条）
+                9.658 起部署手册 `tools/yghv_probe9640.ps1` 一次取回 9.649–9.657 的全部读数（11 条）；
+                9.659 起 op9 的强制表/按 slot 读 source 才真的接上参数（此前读恒 0，见 tests/shifted_arg_check.ps1）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（41 条记录）
-最新编号      : 9.658
+静态检查      : 26 脚本 / 76 条 PASS（含 45 条自检）
+文档检查      : docs_check PASS（42 条记录）
+最新编号      : 9.659
 ```
 

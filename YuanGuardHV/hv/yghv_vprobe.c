@@ -594,19 +594,37 @@ static int vp_force(uint64_t sel, uint64_t *out) {
 
 int yghv_vprobe_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out) {
 
+    /*
+     * 9.659 -- ARGUMENT MAPPING, the third time this trap fired.
+     *
+     * control_device.c calls this as
+     *     yghv_vprobe_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out)
+     * so 'action' is the caller's action, 'a' is the caller's FIRST argument
+     * and 'b' is the SECOND. The action is already its own parameter, which
+     * means 'a' is free -- and until this fix the three actions that take an
+     * argument read 'b', i.e. the caller's second argument, which the client
+     * never sets. The comment that used to sit here said "the slot index
+     * rides in b, because a already carries the action"; that sentence was
+     * the bug written down.
+     *
+     * Consequence, quietly: 'vprobe force alt' read 0 = release, and
+     * 'vprobe abtest force' ran the unforced sequence -- so the 9.639 bypass
+     * would have reported "not forced" and been read as "the switch does not
+     * work".
+     */
+    (void)b;
     switch (action) {
     case YGHV_VPROBE_ACT_SETUP:    return vp_setup(out);
-    /* 9.639: b != 0 runs the sequence with the table forced, not observed. */
-    case YGHV_VPROBE_ACT_ABTEST:   return vp_abtest((int)(b != 0), out);
+    /* 9.639: a != 0 runs the sequence with the table forced, not observed. */
+    case YGHV_VPROBE_ACT_ABTEST:   return vp_abtest((int)(a != 0), out);
     case YGHV_VPROBE_ACT_OBS_ON:   return vp_obs(1, out);
     case YGHV_VPROBE_ACT_OBS_OFF:  return vp_obs(0, out);
     case YGHV_VPROBE_ACT_TEARDOWN: return vp_teardown(out);
     case YGHV_VPROBE_ACT_STATUS:   return vp_status(out);
-    /* 9.638: the slot index rides in b, because a already carries the action. */
-    case YGHV_VPROBE_ACT_SOURCE:   return vp_source((uint32_t)(b < VP_MAX_VPD ? b : 0), out);
-    case YGHV_VPROBE_ACT_FORCE:    return vp_force(b, out);
+    /* 9.638: the slot index is the caller's first argument. */
+    case YGHV_VPROBE_ACT_SOURCE:   return vp_source((uint32_t)(a < VP_MAX_VPD ? a : 0), out);
+    case YGHV_VPROBE_ACT_FORCE:    return vp_force(a, out);
     default:
-        (void)a;
         return 0;
     }
 }

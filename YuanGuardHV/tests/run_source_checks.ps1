@@ -119,6 +119,14 @@ $scripts = @(
     # the set of exempt numbers must now be equal -- missing = overwritten reply,
     # stale = the guard quietly off for a future op that reuses the number.
     'view_op_exempt_check.ps1',
+    # 9.659: control_device.c passes its own a/b/c into a helper as
+    # (action, a, b, out), so inside the helper 'a' is the caller's b and 'b'
+    # is the caller's c. Three helpers shipped reading the wrong one and
+    # returning 0 -- 9.654/9.656 (integrity SELFTEXT/BASELINE/SYSCALL), fixed in
+    # 9.657, and 9.659 (vprobe SOURCE/ABTEST/FORCE). A helper called in that
+    # shape must now carry an ARGUMENT MAPPING note in its body. Verified to
+    # FAIL against the pre-9.659 yghv_vprobe.c (one finding) and to pass after.
+    'shifted_arg_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round
