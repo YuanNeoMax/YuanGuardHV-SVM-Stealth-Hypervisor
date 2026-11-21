@@ -215,6 +215,13 @@ int  yghv_channel_init(void);
 void yghv_channel_stop(void);
 int  yghv_channel_drain(void);
 
+/*
+ * 9.652: publish one write through the real queue and drain it, on a frame the
+ * driver owns. Passes when the FRAME holds the value afterwards - not when the
+ * call returns success. PASSIVE only (the drain is the memory-manager path).
+ */
+int  yghv_channel_selftest(uint64_t *out);
+
 /* Queue depth. Power of two: the slot is seq & (depth-1). */
 #define YGHV_CH_QUEUE 32
 

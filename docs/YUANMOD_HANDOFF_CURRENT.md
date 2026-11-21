@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.651 重新测量，34 条）
+## 记录索引（9.652 重新测量，35 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -106,6 +106,7 @@
 | 9.649 需要 PASSIVE 的内核 API 不能出现在 VMEXIT 路径上：9.645 那三个原语今天合规，但没有东西保证明天的第 10 个 | 87 |
 | 9.650 CPUID 门铃在 #VMEXIT 里做物理写：exit 只排队，写交给 PASSIVE 线程 —— 顺带修掉三个门禁大小写不敏感的根集合 | 98 |
 | 9.651 排队的写有五个计数器，此前没人能读：op 14 给它们一个窗口，并当场被两道门禁核对 | 71 |
+| 9.652 队列里从来没有过东西：op 15 用驱动自己的一页把发布→排空→落帧跑完，判据是帧里的字节 | 68 |
 
 ---
 
@@ -2138,6 +2139,74 @@ out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
 `docs/ISSUES.md`（P0-4 的读取路径）、`docs/RELEASE_0.4.3.md`（行号随插入更新）。
 
 
+#### 9.652 队列有计数器，却没有任何东西能往里面放：一个只用驱动自己的帧就能跑完的自检
+
+**为什么单开一条**
+
+9.650 把门铃的写搬出 exit，9.651 给五个计数器开了窗口。两件事都成立，但它们证明的是**同一句话的两半**：
+「exit 只排队」有静态门禁，「队列现在有人能看」有 op 14。真正缺的是第三条 ——
+**队列里从来没有过东西**：
+
+| 缺什么 | 原因 |
+|---|---|
+| 唯一的发布者是 CPUID 门铃 | 用户态发 CPUID 需要原生 helper，本仓库没有任何一个；客户端只有 `guest-cpuid`（打印 leaf） |
+| 所以 `ch_enqueue` 从未被调用过 | 门铃写请求进来之前，32 槽环永远是空的 |
+| 所以「PASSIVE 真的把值写进帧」从未被观测 | `drained` 只能是 0，读它等于读一个恒等式 |
+
+这和 9.644（哈希门禁被自己的标志跳过）、9.648（豁免名单漏项）、9.651（计数器没有窗口）是同一族的第四层：
+**能力写好了，但没有任何一条路径能把它跑起来**。
+
+**做法：用驱动自己的帧跑完整条链**
+
+新 op 15（`IOCTL_YGHV_VIEW`）在 PASSIVE 上做四件事，全部是**真代码**，不是模拟：
+
+1. `MmAllocateContiguousMemory(0x1000)` 拿一页，置零，`MmGetPhysicalAddress` 取 PA；
+2. `ch_enqueue(pa, 'SELFTEST')` —— 门铃用的同一个发布函数（含 `KeSetEvent`、`queue_wrap` 计数）；
+3. `yghv_channel_drain()` 最多 20 次、每次间隔 `KeDelayExecutionThread` 1 ms —— 排空线程用的同一个工作者；
+4. `yghv_pa_read_u64(pa, &back)` —— **判据是帧里的字节，不是调用返回值**。
+
+`out[0] 1 = 帧里就是那个值 / 2 = 排了但一直没排空`
+（其余：序号、帧 PA、回读值、本次排空条数、线程是否在、queued 与 drain_fail 增量）。
+
+三条安全取舍：
+
+| 取舍 | 理由 |
+|---|---|
+| 页在槽 `done != 0` 时才释放 | 请求还挂在队里就释放，等于留一个指向已释放帧的排队写 —— 9.373 那一类 |
+| 超时（20 ms）则**故意泄漏**该页，报 2 | 宁可掉一页，不要一个 use-after-free；4 KB 的代价 |
+| 用 `KeDelayExecutionThread` 而不是 `KeStallExecutionProcessor` | 后者在本工具链的导入库里没有（链接期 `LNK2019 __imp_KeStallExecutionProcessor`，见下面构建记录） |
+
+**它证明什么、不证明什么**
+
+| 已证（这次运行后）| 未证 |
+|---|---|
+| 发布 → 环槽 → 排空 → MDL 物理写 → 帧内容，这条链在 PASSIVE 上成立 | CPUID 拦截本身（真门铃仍需要原生 helper） |
+| `queue_wrap` / `drained` / `drain_fail` 的增量来自真实流量 | 排空线程会自己醒（这里的 drain 是显式调用，不是 `KeSetEvent` 唤醒的那条路） |
+
+**构建（含两个失败教训）**
+
+- 第一次链接失败：`yghv_channel.obj : error LNK2019: 无法解析的外部符号 __imp_KeStallExecutionProcessor`。
+  这条值得记：WDK 的 km 导入库里没有它，树里所有 PASSIVE 等待用的都是 `KeDelayExecutionThread`（`yghv_map.c` / `yghv_inject.c`
+  同一用法）→ 改 1 ms 间隔的 20 次轮询。
+- 第二次构建**在自家门禁上失败**：`[FAIL] INDEX.md claims image 2EBBBAE055FB2020, which matches no artifact`。
+  原因是上一次链接失败时 `bin\yuanguard_hv.sys` 被删掉，工作区里只剩 `C:\yghv_pa.sys`（9.637 的 3cabfea7）——
+  门禁拒绝一切对不存在产物的声明，这是对的。**教训：链接失败会带走上一份好镜像，INDEX 会因此在下一轮构建前变成假陈述。**
+  处理：把 INDEX 临时指向仍在的那份（3cabfea7），构建产出新镜像后再指回来。
+- 终局：Build SUCCESS、签名成功、ALL MAP CHECKS PASS、page-layout PASS；
+  镜像 **299,904 字节 SHA256 ffe909c0fa85fe4dc1a72b92441acf8f579614e51f1994ef4a143eabadf12f56**。
+- 门禁：`[PASS] view op exemption: 10 reply-filling op(s) (op 6 .. op 15) all listed ... none stale, none missing`。
+
+**未证**
+
+- op 15 **没有上机跑过**：驱动自 9.637 两次冻机后 STOPPED（1077）。判据、泄漏路径、20 ms 上限都只有静态依据。
+- 客户端 `mem-view chan-selftest` 只做过 AST 解析，没有对着活设备跑过。
+- `KeDelayExecutionThread` 在 IOCTL 上下文里 20 ms 的等待对目标进程无副作用这一点，是常识而非本机实测。
+
+**位置**：`YuanGuardHV/hv/yghv_channel.c`（`yghv_channel_selftest`）、`YuanGuardHV/hv/common/yghv_channel.h`（原型）、
+`YuanGuardHV/hv/control_device.c`（op 15 + 豁免）、`YuanGuardHV/tools/yghv_ctl.ps1`（`mem-view chan-selftest`）、
+`docs/ISSUES.md`（P0-4 的判据从「看计数」升级成「先自检」）。
+
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2146,8 +2215,8 @@ out[4] no_thread / out[5] calls / out[6] fault / out[7] last_seq`。
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.651 构建，298,880 字节，已签名，2EBBBAE0；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.651 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.652 构建，299,904 字节，已签名，FFE909C0；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.652 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2158,7 +2227,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（34 条记录）
-最新编号      : 9.651
+文档检查      : docs_check PASS（35 条记录）
+最新编号      : 9.652
 ```
 

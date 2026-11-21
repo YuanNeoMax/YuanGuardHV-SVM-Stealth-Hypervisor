@@ -4319,7 +4319,8 @@ try {
                 'storm'       { $op = 12 }
                 'storm-arm'   { $op = 13 }
                 'chan'        { $op = 14 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm|chan' }
+                'chan-selftest' { $op = 15 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm|chan|chan-selftest' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4689,6 +4690,51 @@ try {
             # The five counters it records had no reader until this op existed,
             # so "watch queued and drained" was advice with no window.
             #
+            #
+            # 9.652: op 15 -- RUN THE QUEUE ON A DRIVER FRAME.
+            #
+            # 9.650 made the exit queue its writes and 9.651 let you read the
+            # counters, but nothing in this repository can raise the CPUID
+            # doorbell, so "the queue publishes and PASSIVE writes the frame"
+            # had no exerciser. This op does it end to end on a page the driver
+            # owns and reports what the FRAME reads back -- success is the value
+            # arriving, not the call returning.
+            #
+            if ($op -eq 15) {
+                $st  = [BitConverter]::ToUInt64($out,0)
+                $sq  = [BitConverter]::ToUInt64($out,8)
+                $pa  = [BitConverter]::ToUInt64($out,16)
+                $bk  = [BitConverter]::ToUInt64($out,24)
+                $dn  = [BitConverter]::ToUInt64($out,32)
+                $up  = [BitConverter]::ToUInt64($out,40)
+                $qd  = [BitConverter]::ToUInt64($out,48)
+                $fd  = [BitConverter]::ToUInt64($out,56)
+                Write-Host 'mem-view chan-selftest:'
+                Write-Host ("  frame pa      0x{0:X}" -f $pa)
+                Write-Host ("  sequence      {0}" -f $sq)
+                Write-Host ("  frame readback 0x{0:X}" -f $bk)
+                Write-Host ("  drained       {0}" -f $dn)
+                Write-Host ("  thread up     {0}" -f $up)
+                Write-Host ("  queued delta  {0}   drain_fail delta {1}" -f $qd, $fd)
+                if ($st -eq 1) {
+                    Write-Host '  VERDICT: PASS -- the value the publisher queued is IN the frame.'
+                    Write-Host '           The queue, the drain and the MDL write all work at PASSIVE.'
+                    Write-Host '           Still unproven: the CPUID interception that publishes, and'
+                    Write-Host '           that the thread wakes on its own (this op drains explicitly).'
+                } elseif ($st -eq 2) {
+                    Write-Host '  VERDICT: INCONCLUSIVE -- the request was queued but never drained.'
+                    Write-Host '           The driver LEAKED that page on purpose (a queued write may'
+                    Write-Host '           still target it). Check drain_fail delta and thread up.'
+                } elseif ($sq -eq 0) {
+                    Write-Host '  VERDICT: FAIL -- the publisher refused: there is no drain thread.'
+                    Write-Host '           yghv_channel_init() did not create it, so every doorbell'
+                    Write-Host '           write is refused with FAULT.'
+                } else {
+                    Write-Host '  VERDICT: FAIL -- the request was drained but the frame did not'
+                    Write-Host '           take the value: the write path itself is broken, not the queue.'
+                }
+                return
+            }
             if ($op -eq 14) {
                 $qn  = [BitConverter]::ToUInt64($out,0)
                 $dr  = [BitConverter]::ToUInt64($out,8)

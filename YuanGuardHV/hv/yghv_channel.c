@@ -547,3 +547,97 @@ void yghv_channel_stats_get(yghv_channel_stats_t *out) {
     out->queue_wrap = (uint64_t)InterlockedCompareExchange64(&g_ch.s.queue_wrap, 0, 0);
     out->no_thread  = (uint64_t)InterlockedCompareExchange64(&g_ch.s.no_thread, 0, 0);
 }
+
+/*
+ * 9.652: THE QUEUE, EXERCISED END TO END, WITHOUT A GUEST.
+ *
+ * Everything 9.650/9.651 added is invisible until something publishes a write
+ * request, and the only publisher in the tree is a CPUID doorbell that no client
+ * here can raise (a user-mode CPUID needs a native helper, and this repository
+ * has none). So "the exit queues and PASSIVE writes the frame" has only ever
+ * been READ, never observed - the same shape as 9.644's hash gate and 9.651's
+ * counters, one layer down.
+ *
+ * This runs the two real pieces at PASSIVE over a frame the driver owns:
+ *
+ *   ch_enqueue(page_pa, MAGIC)      the publisher the exit path calls
+ *   yghv_channel_drain()            the worker the drain thread calls
+ *   yghv_pa_read_u64(page_pa, ...)  did the FRAME actually change
+ *
+ * What it does NOT prove: the CPUID interception itself (a real doorbell is
+ * still needed), and that the thread wakes on KeSetEvent (the drain here is the
+ * explicit call). Both stay recorded as unproven.
+ *
+ * The page is freed only when the slot is finished. If the request is still
+ * undrained after a bounded wait, the page is LEAKED on purpose: freeing a frame
+ * a queued write may still target is exactly the 9.373 class of bug.
+ *
+ *   out[0] 1 = the frame holds the queued value, 2 = queued but never drained
+ *   out[1] sequence the publisher returned (0 = refused: no drain thread)
+ *   out[2] the frame's physical address
+ *   out[3] what the frame reads back
+ *   out[4] requests the last drain handled
+ *   out[5] g_ch_up at call time
+ *   out[6] queued delta      out[7] drain_fail delta
+ */
+#define YGHV_CH_SELFTEST_MAGIC 0x53454C4654455354ULL   /* 'SELFTEST' */
+
+int yghv_channel_selftest(uint64_t *out) {
+    PHYSICAL_ADDRESS high;
+    PVOID page;
+    uint64_t pa, seq, back = 0, q0, f0;
+    LONG64 done = 0;
+    int spins, n = 0, ok = 0;
+
+    if (!out)
+        return 0;
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = 0; out[5] = 0; out[6] = 0; out[7] = 0;
+    out[5] = InterlockedCompareExchange(&g_ch_up, 1, 1) ? 1 : 0;
+
+    high.QuadPart = 0xFFFFFFFFULL;      /* same ceiling main.c uses for one page */
+    page = MmAllocateContiguousMemory((SIZE_T)0x1000, high);
+    if (!page)
+        return 0;
+    RtlZeroMemory(page, 0x1000);
+    pa = (uint64_t)MmGetPhysicalAddress(page).QuadPart;
+    out[2] = pa;
+
+    q0 = (uint64_t)InterlockedCompareExchange64(&g_ch.s.queued, 0, 0);
+    f0 = (uint64_t)InterlockedCompareExchange64(&g_ch.s.drain_fail, 0, 0);
+
+    seq = ch_enqueue(pa, YGHV_CH_SELFTEST_MAGIC);
+    out[1] = seq;
+    if (seq) {
+        /*
+         * 9.652: KeStallExecutionProcessor is NOT in this toolchain's import
+         * library (LNK2019 on __imp_KeStallExecutionProcessor). The tree's
+         * PASSIVE wait is KeDelayExecutionThread with a negative interval, used
+         * by yghv_map.c and yghv_inject.c for the same purpose: give the other
+         * side a chance without spinning the core.
+         */
+        for (spins = 0; spins < 20; spins++) {
+            LARGE_INTEGER tick;
+            n += yghv_channel_drain();
+            done = InterlockedCompareExchange(&ch_slot(seq)->done, 0, 0);
+            if (done != 0)
+                break;
+            tick.QuadPart = -10000;                 /* 1 ms, relative */
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &tick);
+        }
+        out[4] = (uint64_t)n;
+        if (done != 0) {
+            (void)yghv_pa_read_u64(pa, &back);
+            out[3] = back;
+            ok = (done == 1 && back == YGHV_CH_SELFTEST_MAGIC) ? 1 : 0;
+        } else {
+            ok = 2;   /* still in flight: the page stays alive */
+        }
+    }
+    out[6] = (uint64_t)InterlockedCompareExchange64(&g_ch.s.queued, 0, 0) - q0;
+    out[7] = (uint64_t)InterlockedCompareExchange64(&g_ch.s.drain_fail, 0, 0) - f0;
+    if (done != 0)
+        MmFreeContiguousMemory(page);
+    out[0] = (uint64_t)ok;
+    return ok;
+}

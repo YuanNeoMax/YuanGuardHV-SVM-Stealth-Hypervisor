@@ -2854,6 +2854,27 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 ok = 1;
                 break;
             }
+            /*
+             * 9.652 op 15: RUN THE WRITE QUEUE FOR REAL, ON A DRIVER FRAME.
+             *
+             * 9.650 queues the doorbell's writes and 9.651 gave the counters a
+             * window, but nothing in this repository can raise the CPUID
+             * doorbell (that needs a native user-mode helper). So the claim
+             * "the queue publishes and PASSIVE puts the value in the frame" had
+             * no exerciser at all. This runs the same two functions on a frame
+             * the driver allocates and reports what the FRAME reads back.
+             *
+             *   out[0] 1 = the frame holds the queued value, 2 = queued but
+             *          never drained (the page is leaked on purpose)
+             *   out[1] sequence   out[2] frame PA   out[3] frame readback
+             *   out[4] drained    out[5] thread up  out[6] queued delta
+             *   out[7] drain_fail delta
+             */
+            case 15: {
+                extern int yghv_channel_selftest(UINT64 *out);
+                ok = yghv_channel_selftest(out);
+                break;
+            }
             default: ok = 0; break;
             }
             /*
@@ -2870,7 +2891,8 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * "hiding works".
              */
             if (op != 6 && op != 7 && op != 8 && op != 9 &&
-                op != 10 && op != 11 && op != 12 && op != 13 && op != 14)
+                op != 10 && op != 11 && op != 12 && op != 13 && op != 14 &&
+                op != 15)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;
