@@ -51,6 +51,10 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
  */
 int yghv_proc_init(void);
 
+/* 9.663: callback addresses, for the "is our registration still there" scan. */
+uint64_t yghv_proc_notify_ex_addr(void);
+uint64_t yghv_proc_notify_thread_addr(void);
+
 /* Release every APC and event this module still owns. Called at unload so a
  * frozen thread is never left waiting on an event inside a dead image. */
 void yghv_proc_cleanup(void);

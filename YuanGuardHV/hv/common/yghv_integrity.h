@@ -59,6 +59,7 @@
 #define YGHV_INTEG_ACT_IMAGE     7   /* 9.657: a target process's EXECUTE pages */
 #define YGHV_INTEG_ACT_SYSMSR    8   /* 9.661: CSTAR / STAR / SFMASK */
 #define YGHV_INTEG_ACT_SELFPROT  9   /* 9.662: are our own entry points still ours */
+#define YGHV_INTEG_ACT_NOTIFY   10   /* 9.663: is our notify registration still there */
 
 /*
  * ARGUMENT MAPPING (9.657, learned the hard way).
@@ -118,6 +119,11 @@
 #define YGHV_INTEG_F_SP_UNLOAD        (1ULL << 36) /* DriverUnload was replaced */
 #define YGHV_INTEG_F_SP_HANDLER_NOIMG (1ULL << 37) /* a handler is not claimed by any image */
 #define YGHV_INTEG_F_SP_DEVOBJ        (1ULL << 38) /* the device object's DriverObject is not ours */
+/* 9.663: our callbacks found in the kernel's own writable data. */
+#define YGHV_INTEG_F_NFY_RAN          (1ULL << 39) /* the scan has been run at least once */
+#define YGHV_INTEG_F_NFY_PROC         (1ULL << 40) /* the process callback is still referenced */
+#define YGHV_INTEG_F_NFY_THREAD       (1ULL << 41) /* the thread callback is still referenced */
+#define YGHV_INTEG_F_NFY_PARTIAL      (1ULL << 42) /* the scan stopped at its page cap */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -179,6 +185,11 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             [5] flags   [6] device object   [7] driver object
  *             Pointer equality, not a hash: a hook placed by rewriting the
  *             table is caught here even when the target is inside our image.
+ *   NOTIFY    [0] 1 measured / 0 nothing to look for or no kernel image
+ *             [1] the process callback address   [2] how many kernel-data slots
+ *             hold it (0 = the registration was un-linked)   [3] the first such
+ *             address   [4] the thread callback   [5] how many slots hold it
+ *             [6] pages scanned   [7] flags (bit40/41 = found, bit42 = capped)
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled

@@ -57,7 +57,8 @@
 #include "common/yghv_sig.h"
 #include "common/yghv_nt.h"       /* 9.657: the target's image base slot */
 #include "common/mem_engine.h"    /* 9.657: yghv_mem_read(PEPROCESS, va, ...) */
-#include "common/yghv_pe.h"       /* 9.657: section table of the target image */
+#include "common/yghv_pe.h"
+#include "common/yghv_proc.h" /* 9.663: our own callback addresses */       /* 9.657: section table of the target image */
 #include "common/yghv_integrity.h"
 
 /* Declared in yghv_sig.c for the same reason: the 10.0.19041 WDK headers do
@@ -333,6 +334,162 @@ static int integ_scan_syscall(uint64_t mode, uint64_t *out)
 
     out[0] = 1;
     out[4] = flags;
+    return 1;
+}
+
+/* -------------------------------- our notifications (9.663) ------------ */
+
+/*
+ * Roadmap 143-147 (callback un-linking). The classic way to switch a notify
+ * registration off is not to call PsRemoveCreateProcessNotifyRoutine -- it is
+ * to zero the slot in the kernel's own array, so the kernel simply never calls
+ * us again and nothing reports an error.
+ *
+ * We do not have a symbol for that array and never will (ntoskrnl exports no
+ * PspCreateProcessNotifyRoutine). What we do have is the one value the array
+ * is guaranteed to contain if our registration is live: OUR function address.
+ * PsSetCreateProcessNotifyRoutineEx stores it with the low bit set (the "this
+ * is the Ex flavour" tag), PsSetCreateThreadNotifyRoutine stores it plain -- so
+ * both are found by masking the low bit and comparing 8-byte values.
+ *
+ * That turns "is our callback still registered" into a memory search over
+ * ntoskrnl's writable data, which needs a symbol for nothing. Bounded on
+ * purpose: YGHV_INTEG_NFY_PAGES pages (16 MB) of writable non-execute sections,
+ * and the flag says so when the cap was hit.
+ *
+ * What this does NOT claim: that every copy found is the array slot we care
+ * about (a pointer can also sit in a pool block or a cached structure). A hit
+ * count of ZERO is the finding; a count above zero means "still referenced
+ * somewhere in the kernel's data", which is what an un-link would remove.
+ */
+#define YGHV_INTEG_NFY_PAGES 4096
+
+/* Defined further down with the rest of the image helpers; used here first. */
+static int integ_target(uint32_t which, YGHV_SIG_MODULE *mod);
+
+static int integ_collect_data_pages(uint64_t base, uint64_t size, uint32_t max_pages,
+                                     uint64_t *addr, uint32_t *count, uint32_t *partial)
+{
+    PIMAGE_DOS_HEADER dos;
+    PIMAGE_NT_HEADERS64 nt;
+    PIMAGE_SECTION_HEADER sec;
+    UCHAR hdr[0x1000];
+    uint32_t i;
+    uint32_t pages = 0;
+
+    *count = 0;
+    *partial = 0;
+    if (base == 0 || size < sizeof(IMAGE_DOS_HEADER))
+        return 0;
+    RtlZeroMemory(hdr, sizeof(hdr));
+    if (!yghv_safe_read((const void *)(ULONG_PTR)base, hdr, sizeof(hdr)))
+        return 0;
+    dos = (PIMAGE_DOS_HEADER)hdr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    if ((uint64_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > sizeof(hdr))
+        return 0;
+    nt = (PIMAGE_NT_HEADERS64)(hdr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return 0;
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        uint32_t ch = sec[i].Characteristics;
+        uint64_t va;
+        uint64_t end;
+
+        if ((ch & IMAGE_SCN_MEM_WRITE) == 0 || (ch & IMAGE_SCN_MEM_EXECUTE) != 0)
+            continue;
+        va = base + sec[i].VirtualAddress;
+        end = va + sec[i].Misc.VirtualSize;
+        if (sec[i].Misc.VirtualSize == 0)
+            continue;
+        for (; va + 0x1000 <= end; va += 0x1000) {
+            if (pages >= max_pages) {
+                *partial = 1;
+                break;
+            }
+            addr[pages++] = va;
+        }
+        if (*partial)
+            break;
+    }
+    *count = pages;
+    return pages > 0;
+}
+
+static struct {
+    int      ran;
+    uint64_t addr[YGHV_INTEG_NFY_PAGES];
+} g_integ_nfy;
+
+static UCHAR g_integ_nfy_buf[0x1000];
+
+static int integ_scan_notify(uint64_t *out)
+{
+    YGHV_SIG_MODULE mod;
+    uint32_t pages = 0;
+    uint32_t partial = 0;
+    uint32_t i;
+    uint32_t j;
+    uint64_t ex_cb = yghv_proc_notify_ex_addr();
+    uint64_t th_cb = yghv_proc_notify_thread_addr();
+    uint32_t ex_hits = 0;
+    uint32_t th_hits = 0;
+    uint64_t ex_first = 0;
+    uint64_t th_first = 0;
+    uint64_t flags = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = ex_cb;
+    out[4] = th_cb;
+
+    if (ex_cb == 0 && th_cb == 0)
+        return 0;
+    if (!integ_target(YGHV_INTEG_WHICH_KERNEL, &mod))
+        return 0;
+    if (!integ_collect_data_pages(mod.base, mod.size, YGHV_INTEG_NFY_PAGES,
+                                  g_integ_nfy.addr, &pages, &partial))
+        return 0;
+
+    for (i = 0; i < pages; i++) {
+        uint64_t *q = (uint64_t *)g_integ_nfy_buf;
+        uint32_t n;
+
+        if (!yghv_safe_read((const void *)(ULONG_PTR)g_integ_nfy.addr[i],
+                            g_integ_nfy_buf, 0x1000))
+            continue;
+        for (j = 0, n = 0; j < 0x1000 / 8; j++, n++) {
+            uint64_t v = q[n] & ~1ULL;
+
+            if (v == 0)
+                continue;
+            if (ex_cb != 0 && v == ex_cb) {
+                ex_hits++;
+                if (ex_first == 0)
+                    ex_first = g_integ_nfy.addr[i] + j * 8;
+            } else if (th_cb != 0 && v == th_cb) {
+                th_hits++;
+                if (th_first == 0)
+                    th_first = g_integ_nfy.addr[i] + j * 8;
+            }
+        }
+    }
+
+    out[0] = 1;
+    out[2] = ex_hits;
+    out[3] = ex_first;
+    out[5] = th_hits;
+    out[6] = pages;
+    if (ex_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_PROC;
+    if (th_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_THREAD;
+    if (partial)
+        flags |= YGHV_INTEG_F_NFY_PARTIAL;
+    LOG_INFO("integrity: notify scan pages=%u proc_hits=%u thread_hits=%u",
+             pages, ex_hits, th_hits);
+    out[7] = flags;
     return 1;
 }
 
@@ -1502,11 +1659,13 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
             flags |= YGHV_INTEG_F_MSR_BASE;
         if (g_integ_sp_page.sp.ready)
             flags |= YGHV_INTEG_F_SP_BASE;
+        if (g_integ_nfy.ran)
+            flags |= YGHV_INTEG_F_NFY_RAN;
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
                      YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE |
                      YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE |
                      YGHV_INTEG_F_MSR_BASE |
-                     YGHV_INTEG_F_SP_BASE))
+                     YGHV_INTEG_F_SP_BASE | YGHV_INTEG_F_NFY_RAN))
             flags |= YGHV_INTEG_F_READY;
 
         /*
@@ -1589,6 +1748,8 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_scan_sysmsr(a, out);
     case YGHV_INTEG_ACT_SELFPROT:
         return integ_scan_selfprot(a, out);
+    case YGHV_INTEG_ACT_NOTIFY:
+        return integ_scan_notify(out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

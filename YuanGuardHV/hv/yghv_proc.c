@@ -156,6 +156,28 @@ static void yghv_proc_ring_push(ULONG pid, ULONG ppid, ULONG create)
  */
 extern int yghv_view_pid_exit(uint64_t pid);
 
+/*
+ * 9.663: the two callback addresses, so the integrity module can look for
+ * them in the kernel's own tables. They are static functions here; handing
+ * out the address is the smallest thing that lets another file ask "is this
+ * registration still in the array" without duplicating the registration.
+ */
+/* Both are defined further down; the address is all this file needs. */
+static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
+                                PPS_CREATE_NOTIFY_INFO CreateInfo);
+static VOID yghv_proc_thread_notify(HANDLE ProcessId, HANDLE ThreadId,
+                                    BOOLEAN Create);
+
+uint64_t yghv_proc_notify_ex_addr(void)
+{
+    return (uint64_t)(ULONG_PTR)&yghv_proc_notify_ex;
+}
+
+uint64_t yghv_proc_notify_thread_addr(void)
+{
+    return (uint64_t)(ULONG_PTR)&yghv_proc_thread_notify;
+}
+
 static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
                                 PPS_CREATE_NOTIFY_INFO CreateInfo)
 {

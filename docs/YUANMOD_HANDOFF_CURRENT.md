@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.662 重新测量，45 条）
+## 记录索引（9.663 重新测量，46 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -117,6 +117,7 @@
 | 9.660 CR4 写也是一条机制位：9.638 只豁免了 CR3，而 prepare arm 的是 0x0018 | 32 |
 | 9.661 系统调用这条指令还骑在另外三个 MSR 上：CSTAR / STAR / SFMASK，判据分为实测与 documented 值两类 | 40 |
 | 9.662 我们自己的派发表还是我们自己的吗：指针相等，「在镜像内」看不见的钩子它看得见 | 30 |
+| 9.663 把我们的注册从内核数组里找出来：没有符号可读，就搜那个值 —— 命中为零才是结论，命中一处只算被引用 | 49 |
 
 ---
 
@@ -2547,6 +2548,55 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 - 只覆盖**本驱动**的 DriverObject。别的驱动的表要对象目录遍历才能拿到（同 9.653 的边界），本轮没做。
 - `DriverObject` 换了的分支把 `differs` 置 1 但不报具体槽，理由是「换了对象之后逐槽比没有意义」；这条判断本身没有对照实验。
 
+#### 9.663 把我们的注册从内核数组里找出来：命中为零才是结论
+
+**动机**：9.653 起这个模块一直在回答「内核用它来跳转的那张表还是不是它」。回调这条线问的是另一种事 —— 把一次注册**关掉**的最省事做法不是调 `PsRemoveCreateProcessNotifyRoutine`，而是把内核数组里那一槽清零：内核从此不再叫我们，没有任何调用返回错误，没有任何日志。这是路线图 143–147（回调反摘除）真正要防的动作。
+
+**为什么是值搜索而不是符号**：`PspCreateProcessNotifyRoutine`、`PspCreateThreadNotifyRoutine`、`PspLoadImageNotifyRoutine` 一个都不在 ntoskrnl 的导出表里（9.653 那次实测：3070 个导出，`/Service|Notify|Routine/` 一条都命中不到需要的那个符号），所以「读那个数组」这条路从符号层面就是堵死的。
+
+能用的东西只有一件：**如果我们的注册还活着，那个数组里必然含有我们自己的回调地址**。`PsSetCreateProcessNotifyRoutineEx` 存的是带低位置 1 的地址（Ex 口味标记），`PsSetCreateThreadNotifyRoutine` 存裸指针，所以按 `q & ~1ULL` 比较 8 字节值就能同时兼容两种。于是「我们的注册还在不在」变成了一个对 ntoskrnl 可写数据段的内存搜索 —— 不需要任何符号。
+
+**判据的界线（这一条比指标本身重要）**
+
+| 观测 | 结论 |
+| --- | --- |
+| 命中 0 处 | 这是结论：扫描覆盖的内核可写数据里已经没有我们的地址，注册被摘掉了（或从未成功注册） |
+| 命中 1 处以上 | 只能说明「仍被内核数据引用」。数组槽里应该有，但池块、缓存结构里也可能出现同一个地址 |
+| 扫描页数打满 4096 页（`NFY_PARTIAL`） | 命中 0 的证明力下降，所以这个位上必须一起打印 |
+
+**改动**
+
+- `hv/yghv_proc.c`：新增 `yghv_proc_notify_ex_addr()` / `yghv_proc_notify_thread_addr()`，返回 `&yghv_proc_notify_ex` / `&yghv_proc_thread_notify`。两个回调都是 `static`，取地址前补了前向声明（否则在定义之前取地址编不过）。`hv/common/yghv_proc.h` 加两条原型。
+- `hv/yghv_integrity.c`：新增 `integ_collect_data_pages()`（只收 `IMAGE_SCN_MEM_WRITE` 且非 `EXECUTE` 的段，按 4 KB 页，上限 `YGHV_INTEG_NFY_PAGES 4096`＝16 MB）、状态 `g_integ_nfy` 与一页扫描缓冲、`integ_scan_notify()`（`integ_target(YGHV_INTEG_WHICH_KERNEL)` 取 ntoskrnl 基址与大小 → 收页 → 每页 `yghv_safe_read` → 逐 8 字节比两个回调）。dispatch 加 `case YGHV_INTEG_ACT_NOTIFY`；`STATUS` 加 `NFY_RAN` 并让 `READY` 认它。
+- `hv/common/yghv_integrity.h`：动作 10 与四个标志位 bit 39–42。
+- 客户端 `mem-view integrity notify`（无参数）：扫描页数与 `CAPPED` 提示、两个回调地址与各自的命中数、第一个命中地址；某一路命中 0 时直接打印「这就是被摘除的样子：槽被清零，没有 API 报错」。
+
+**出参**
+
+| 槽 | 含义 |
+| --- | --- |
+| `[0]` | 1 = 测到；0 = 没有内核镜像或没有回调地址可取 |
+| `[1]` | 进程回调地址 |
+| `[2]` | 内核数据里持有该地址的槽数（0 = 被摘） |
+| `[3]` | 第一个这样的地址 |
+| `[4]` | 线程回调地址 |
+| `[5]` | 它的命中槽数 |
+| `[6]` | 实际扫描的页数 |
+| `[7]` | 标志位（bit40/41 命中、bit42 打满上限） |
+
+**构建五次才过，五次都不是这条功能的逻辑错误**
+
+1. 第一次在预构建的 `docs_check` 停下：`index has 45 rows for 46 records` / `record 9.663 has no index row` / `INDEX.md highest number is 9.662` —— 记录已经写进去，索引行与公告编号还没跟上。这是每次加记录都会走的顺序，只是这次先跑了构建。
+2. 第二次停在 `source_citation_check`：`RELEASE_0.4.3.md line 669 cites yghv_proc.c` 的那个行号（当时写 1298）`is BLANK - the target moved and the number did not`。我给 `yghv_proc.c` 顶部插了约 17 行（前向声明 + 两个取地址函数），把后面全体往下推。**这个引用其实早就指错了** —— 它指向的是 `yghv_thread_detach_locked`，那个函数现在在 1933 行；因为 1298 那一行恰好不是空行，检查器一直没报。检查器能抓的是「目标变成空行」，抓不到「目标漂到别处但仍在内容里」，所以这次是它顺路替我抓到的。已改成 `yghv_proc.c:1933`。
+3. 第三次与第二次同因：我在上面第 2 条里**把那个死行号原样抄进了这条记录**，检查器于是把它当成新的一条活引用再报一次。改成叙述形式（只留 target 名字，不写 `:NNN`）后通过 —— 这条和 9.653 那次是同一条教训，隔了十轮又踩。
+4. 第四次是真正的编译错误：`yghv_integrity.c(446,10): error: call to undeclared function 'integ_target'` —— 我把扫描器插在文件前部，而 `integ_target` 定义在 1387 行。补一条前向声明。
+
+**顺带看到的一个连锁**：套件在第一个 FAIL 之后就不再往下跑，`check_stats.txt` 因此被写成 `passes=69`（少掉后面八个脚本），紧接着 `docs_check` 报 `README.md claims 77 PASS for 26 scripts, check_stats.txt says 69` —— **一个检查失败会让后面的检查连带改变数字，而那些数字又被当成独立证据**。所以这里绿灯的含义永远是「整条链都跑完了」，不是「每个数字都独立成立」。
+
+**构建**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`，第五次才过（前四次全是文档与声明顺序的事，见下）。镜像 `bin/yuanguard_hv.sys` **314,240 字节，SHA256 `2ba356ddaab6ed7243693b8b3ae04c70bfa2397c6fa7826c3a42834ecf175a18`**（未部署）。静态检查 `scripts=26 passes=77 selftests=46`（这一轮没加脚本）。
+
+**写的时候抓到一处自己的手误**：`out[7]` 被写了两遍 —— 先 `flags | (partial ? 1<<40 : 0)`，末尾又统一赋 `flags`，前一行等于把 partial 位丢掉。只留最后一行。这一族问题（同一个回复槽写两次、后写覆盖前写）和 9.634 的 `out[0]` 被 `ok` 覆盖是同一个形状。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2555,8 +2605,8 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.662 构建，311,680 字节，已签名，6FBAB352；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.662 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.663 构建，314,240 字节，已签名，2BA356DD；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.663 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2573,10 +2623,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.658 起部署手册 `tools/yghv_probe9640.ps1` 一次取回 9.649–9.657 的全部读数（11 条）；
                 9.659 起 op9 的强制表/按 slot 读 source 才真的接上参数（此前读恒 0，见 tests/shifted_arg_check.ps1）；
                 9.660 起风暴看门狗也不清 CR4 写拦截（PCIDE 的 mov cr4/cr3/cr4 必须整段在模拟里）；
-                9.661 起 op16 能读 CSTAR/STAR/SFMASK；9.662 起能按指针比对自家派发表（selfprot）
+                9.661 起 op16 能读 CSTAR/STAR/SFMASK；9.662 起能按指针比对自家派发表（selfprot）；
+                9.663 起能搜内核可写数据里还存不存在我们的两个 notify 回调（notify）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检）
-文档检查      : docs_check PASS（43 条记录）
-最新编号      : 9.662
+文档检查      : docs_check PASS（46 条记录）
+最新编号      : 9.663
 ```
 

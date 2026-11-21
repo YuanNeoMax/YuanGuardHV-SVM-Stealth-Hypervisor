@@ -4294,6 +4294,7 @@ try {
             #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
             #   mem-view integrity sysmsr [capture|check]  9.661 CSTAR/STAR/SFMASK
             #   mem-view integrity selfprot [capture|check] 9.662 our own dispatch table
+            #   mem-view integrity notify                  9.663 is our callback still registered
             #   mem-view integrity syscall [capture|check]
             #   mem-view integrity image <pid> [capture|check]
             #                                              9.653 kernel tables; 'sys'
@@ -4438,7 +4439,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8; 'selfprot'=9 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8; 'selfprot'=9; 'notify'=10 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4867,7 +4868,11 @@ try {
                         @{ bit = 35; name = 'SP_DIFF        at least one does not' },
                         @{ bit = 36; name = 'SP_UNLOAD      DriverUnload was replaced' },
                         @{ bit = 37; name = 'SP_HANDLER_NOIMG a handler is not claimed by any image' },
-                        @{ bit = 38; name = 'SP_DEVOBJ      the device object DriverObject is not ours' }
+                        @{ bit = 38; name = 'SP_DEVOBJ      the device object DriverObject is not ours' },
+                        @{ bit = 39; name = 'NFY_RAN        the notify scan has been run (9.663)' },
+                        @{ bit = 40; name = 'NFY_PROC       the process callback is still in kernel data' },
+                        @{ bit = 41; name = 'NFY_THREAD     the thread callback is still in kernel data' },
+                        @{ bit = 42; name = 'NFY_PARTIAL    the scan stopped at its 4096-page cap' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -4996,6 +5001,37 @@ try {
                         4 { Write-Host '  VERDICT: no baseline yet -- run "image <pid> capture" first.' }
                         5 { Write-Host '  VERDICT: the baseline belongs to another process or the image moved; comparison would be noise. Re-capture.' }
                         default { Write-Host '  VERDICT: reported only, nothing captured or compared.' }
+                    }
+                    return
+                }
+                if ($a -eq 10) {
+                    #
+                    # 9.663: the classic way to switch a notify registration off
+                    # is to zero the slot in the kernel's array. No symbol exists
+                    # for that array, so this looks for the one value it must
+                    # contain -- our own callback address.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (notify): nothing was scanned (no kernel image, or no callback address).'
+                        return
+                    }
+                    $nf = [uint64]$x7
+                    Write-Host ("mem-view integrity (notify): pages scanned {0}{1}" -f [uint64]$x6, $(if (($nf -band [uint64](1 -shl 42)) -ne 0) { '  (CAPPED at 4096 -- a zero below proves less)' } else { '' }))
+                    Write-Host ("  process callback 0x{0:X16}  slots holding it: {1}" -f [uint64]$x1, [uint64]$x2)
+                    if (([uint64]$x2) -gt 0) { Write-Host ("    first at 0x{0:X16}" -f [uint64]$x3) }
+                    Write-Host ("  thread  callback 0x{0:X16}  slots holding it: {1}" -f [uint64]$x4, [uint64]$x5)
+                    if (([uint64]$x5) -gt 0) { Write-Host ("    first at 0x{0:X16}" -f [uint64]$x5) }
+                    if (($nf -band [uint64](1 -shl 40)) -eq 0) {
+                        Write-Host '  the PROCESS callback is referenced nowhere in the scanned kernel data:'
+                        Write-Host '  that is what an un-linked registration looks like (the slot was zeroed,'
+                        Write-Host '  no API was called, nothing reported an error).'
+                    }
+                    if (($nf -band [uint64](1 -shl 41)) -eq 0) {
+                        Write-Host '  the THREAD callback is referenced nowhere in the scanned kernel data.'
+                    }
+                    if (($nf -band [uint64](1 -shl 40)) -ne 0 -and ($nf -band [uint64](1 -shl 41)) -ne 0) {
+                        Write-Host '  VERDICT: both callbacks are still referenced in kernel data on this boot.'
+                        Write-Host '           A hit is a reference, not proof of the array slot -- but zero hits is a finding.'
                     }
                     return
                 }
