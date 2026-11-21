@@ -15,6 +15,20 @@ $scripts = @(
     'command_parity.ps1',
     'safety_checks.ps1',
     'irql_contract_check.ps1',
+    # 9.649: the mirror of the line above. irql_contract_check asks 'is this helper
+    # safe on a VMEXIT path?'; this asks 'does anything show this blocking API is
+    # only reached from PASSIVE?' 9.645's ctx/hijack/early call PsGet/PsSetContextThread
+    # and PsSuspend/PsResumeProcess, all four of which need PASSIVE_LEVEL, from a path
+    # that is PASSIVE today and nothing in the tree said so.
+    'passive_api_check.ps1',
+    # 9.650: the third direction of the same question. irql_contract asks 'is this
+    # helper safe on a VMEXIT path?', passive_api asks 'is this blocking API only
+    # reached from PASSIVE?', and this one asks 'does this body WRITE memory, which
+    # needs the memory manager?'. The CPUID doorbell answered guest write requests
+    # with yghv_pa_write_u64 from inside the exit -- MDL + MmMapLockedPagesSpecifyCache
+    # at DISPATCH with GIF=0, which 9.373 measured as 0x139 at 20 Hz. The channel
+    # file's own header called it island-safe, which is why nothing looked wrong.
+    'island_write_check.ps1',
     # 9.469: every #VMEXIT case in SvHandleVmExit must satisfy its RIP contract.
     # VMMCALL violated it for a long time and nothing noticed, because the
     # violation has no failure mode - the machine boots, runs, unloads cleanly,
@@ -70,6 +84,41 @@ $scripts = @(
     # stack; the stub's own comment claims it never touches the stack, and nothing
     # enforced that sentence until now. Static, self-tested, offline.
     'stub_stack_contract.ps1',
+    # 9.642: a MECHANISM intercept bit cleared as if it were a performance bit has
+    # no error code and no visible failure mode -- the guest simply never comes
+    # back. Measured twice in one session: 9.637's exit-storm watchdog cleared
+    # VMMCALL (the guest stub needs it to return at all) and the machine froze
+    # within a second of the hypervisor's first entry, twice, with no dump; 9.640
+    # found the same table about to clear #BP, which the INT3 policy owns. Both
+    # were ONE LINE inside a list that looks uniform, which is why reading the
+    # table did not catch either. This checker requires every
+    # 'Intercept* &= ~' to be a known RDTSC-style mask, policy-marked with
+    # YGHV-POLICY-CLEAR, or inside S206StormDisarmCore -- and that function must
+    # still carry all four of its guards (essential list, the CR3-write case, the
+    # #DB and the #BP exemptions), because a guard deleted by a later edit is the
+    # same accident with the check still installed. Self-tested with five planted
+    # cases, one of them a storm body with the #BP guard removed.
+    'intercept_clear_check.ps1',
+    # 9.643: a METHOD_BUFFERED request and its reply share one buffer, so the
+    # reply's 64-byte header clear runs over a payload that starts at byte 40.
+    # op 1 (inject write) shipped that way and delivered up to 24 zero bytes in
+    # front of the caller's data, invisibly: the client sends exactly 40+n bytes
+    # with the payload at offset 40, and a payload whose first 24 bytes are
+    # already 0x00 looks correct. The map ops had already been fixed by the same
+    # reasoning; one caller was missed, which is why the rule is now mechanical:
+    # no function that takes a 'payload' may read it after writing the reply,
+    # unless it carries YGHV-PAYLOAD-SAFE and says why. Verified to FAIL against
+    # the pre-9.643 source (two findings) and to pass after the staging fix.
+    'payload_after_clear_check.ps1',
+    # 9.648: the view dispatch ends with one line -- 'if (op != ...) out[0] = ok' --
+    # and every op that fills the reply itself has to be named in it. That list was
+    # forgotten once per generation of the view probe (op 8 in 9.634, op 9 in 9.636,
+    # ops 10/11/12 in 9.637, op 13 in 9.638), and each time the failure was silent
+    # in the worst direction: a successful lookup answered "refused", and a refusal
+    # is exactly what a successful hide looks like. The set of case labels >= 6 and
+    # the set of exempt numbers must now be equal -- missing = overwritten reply,
+    # stale = the guard quietly off for a future op that reuses the number.
+    'view_op_exempt_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round
@@ -262,11 +311,24 @@ foreach ($script in $scripts) {
 
 
 $env:YGHV_DEFER_DOC_COUNTS = $null
-# 9.608: cleared so the post-build docs_check pass compares the REAL artifact.
-# When build.bat calls this runner the comparison is still against the previous
-# artifact, so the hash check stays deferred for that invocation; the runner
-# prints a reminder that the post-build pass is what enforces it.
-$env:YGHV_BUILD_IN_PROGRESS = '1'
+# 9.644: CLEAR the flag here -- which is what this comment has always claimed and
+# what the code did not do.
+#
+# docs_check.ps1 skips the image-hash comparison while YGHV_BUILD_IN_PROGRESS is
+# set, printing "[SKIP] docs: image hash deferred to the post-build pass". There is
+# no such pass: this line SET the flag again immediately before the only second
+# pass that exists, so inside a suite run the claim on INDEX's "bin ==" line was
+# never compared with anything. Measured: every green run printed that SKIP line,
+# and the only enforcement was a human running docs_check.ps1 alone -- the same
+# shape as 9.637/9.640/9.643: a gate that reports success without looking.
+#
+# Clearing it cannot resurrect the 9.608 deadlock. build.bat calls this runner
+# BEFORE compiling, so the second pass compares the same pair the in-loop
+# docs_check already sees: INDEX's claim against the artifacts that exist now. It
+# fails only when the claim matches neither the deployed copy nor bin, which is a
+# stale claim by definition. The deadlock was demanding a hash the author could not
+# know yet; docs_check accepting ANY existing artifact is what removed it.
+$env:YGHV_BUILD_IN_PROGRESS = $null
 $statsPath = Join-Path $PSScriptRoot 'check_stats.txt'
 $line = "scripts=$($scripts.Count) passes=$passCount selftests=$selfTestCount"
 [IO.File]::WriteAllText($statsPath, $line, (New-Object Text.UTF8Encoding($false)))

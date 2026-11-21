@@ -1148,6 +1148,16 @@ static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
         UINT32 bit = (UINT32)(code - SVM_EXIT_EXCEPTION_BASE);
         if (bit == 1)                       /* #DB: the single-step policy owns it */
             return 0;
+        /*
+         * 9.640: #BP belongs to the INT3 policy the same way CR3 belongs to the
+         * view. mem_bp installs breakpoints by arming this bit, and clearing it
+         * here would leave the breakpoint's 0xCC byte in the guest image with
+         * nobody intercepting it -- a silent guest crash instead of a stop,
+         * which is the exact shape 9.637 died of (a mechanism bit mistaken for
+         * a performance bit). Recorded, never cleared.
+         */
+        if (bit == 3)                       /* #BP: the INT3 policy owns it */
+            return 2;
         VpData->GuestVmcb.ControlArea.InterceptException &= ~(1u << bit);
         return 1;
     }
@@ -6114,6 +6124,8 @@ SvPrepareForVirtualization (
      * So prepare owns bit 3 the same way it owns the TSC bits: cleared here, and
      * re-armed only by yghv_s206_bp_int3_apply_all() when the policy asks.
      */
+    /* YGHV-POLICY-CLEAR: #BP is a policy bit, not a performance bit -- the INT3
+     * policy (g_BpInt3Intercept) owns this line and re-arms it on request. */
     VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
 
     VpData->GuestVmcb.ControlArea.InterceptException |= (1u << 1);
@@ -6983,6 +6995,8 @@ SvTscApplyOnCore (
         if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0))
             vpData->GuestVmcb.ControlArea.InterceptException |= (1u << 3);
         else
+            /* YGHV-POLICY-CLEAR: the policy walk turning #BP off on request -- the
+             * bit belongs to g_BpInt3Intercept, never to the RDTSC-style masks. */
             vpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
         vpData->GuestVmcb.ControlArea.VmcbClean = 0;
         goto Exit;

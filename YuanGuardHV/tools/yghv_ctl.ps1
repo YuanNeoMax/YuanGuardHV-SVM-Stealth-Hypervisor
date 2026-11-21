@@ -4289,6 +4289,12 @@ try {
             #   mem-view observers [0..7]                  9.637 slot: cr3, pid, dead
             #   mem-view storm                             9.637 exit-storm watchdog
             #   mem-view storm-arm <on|off>                9.638 arm/disarm it
+            #   mem-view chan [drain]                      9.651 channel queue counters
+            #   mem-view chan-selftest                     9.652 end-to-end queue run
+            #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
+            #   mem-view integrity syscall [capture|check]
+            #                                              9.653 kernel tables; 'sys'
+            #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
@@ -4301,6 +4307,7 @@ try {
             }
             $v = "$Arg1".ToLower()
             $op = -1; $a=[uint64]0; $b=[uint64]0; $c2=[uint64]0
+            $integArgsSet = $false
             switch ($v) {
                 'init'        { $op = 0 }
                 'stop'        { $op = 1 }
@@ -4318,7 +4325,10 @@ try {
                 'observers'   { $op = 11 }
                 'storm'       { $op = 12 }
                 'storm-arm'   { $op = 13 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm' }
+                'chan'        { $op = 14 }
+                'chan-selftest' { $op = 15 }
+                'integrity'   { $op = 16 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm|chan|chan-selftest|integrity' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4416,6 +4426,54 @@ try {
                 if ($onName -eq 'on' -or $onName -eq '1' -or $onName -eq 'arm') { $a = [uint64]1 }
                 elseif ($onName -eq 'off' -or $onName -eq '0' -or $onName -eq 'disarm') { $a = [uint64]2 }
                 else { $a = [uint64]0 }
+            } elseif ($op -eq 16) {
+                #
+                # 9.653: 'integrity <action> [slot]'. Both words, both mapped
+                # here -- the generic conversion below would throw on either.
+                #
+                # No argument means STATUS, for the same reason as op 9: a bare
+                # 'mem-view integrity' must not silently run a scan that walks
+                # every IDT gate.
+                #
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6 }
+                $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
+                if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
+                else { $a = ConvertFrom-ViewNum $Arg2 'action' }
+                # 9.654: the second word means different things by action. For
+                # MAJOR it is the first slot to look at (a number); for STATUS /
+                # SELFTEXT / BASELINE it is WHICH image -- 'sys' or 'kernel' for
+                # ntoskrnl.exe. 'sys' must not reach ConvertFrom-ViewNum, which
+                # would throw on a word (9.651 learned this for op 14).
+                $integWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
+                if ($a -eq 2) {
+                    $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                }
+                elseif ($a -eq 6) {
+                    # 9.656: 'syscall [capture|check]' -- a word again, never an
+                    # address, so it must not reach ConvertFrom-ViewNum.
+                    $b = $(if ($integWord -eq 'capture' -or $integWord -eq 'save' -or $integWord -eq 'base') { [uint64]1 }
+                            elseif ($integWord -eq 'check' -or $integWord -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
+                }
+                elseif ($integWord -eq 'sys' -or $integWord -eq 'kernel' -or $integWord -eq 'nt') {
+                    $b = [uint64]1
+                }
+                elseif ($integWord.Length -eq 0) {
+                    $b = [uint64]0
+                }
+                else {
+                    $b = ConvertFrom-ViewNum $Arg3 'which'
+                }
+                $c2 = [uint64]0
+                $integArgsSet = $true
+            } elseif ($op -eq 14) {
+                # 9.651: the argument is a WORD, not an address. Anything the
+                # caller types other than 'drain' just reads the counters; a
+                # word would otherwise reach ConvertFrom-ViewNum and throw.
+                $chName = $(if ($null -eq $Arg2) { '' } else { "$Arg2".Trim().ToLower() })
+                $a = $(if ($chName -eq 'drain' -or $chName -eq '1') { [uint64]1 } else { [uint64]0 })
+                $b = [uint64]0
+                $c2 = [uint64]0
             } elseif ($op -eq 11) {
                 # No argument means "walk all slots" -- 9.637: a dead observer is
                 # invisible in the stats (obs_count already went down), so the
@@ -4426,7 +4484,7 @@ try {
             }
             # op 10 derived b from the NAME ('own'/'disown'/'allow' is the second
             # word, Arg2), so re-parsing Arg3 here would overwrite it with 0.
-            if ($op -ne 10 -and -not $modeSet) {
+            if ($op -ne 10 -and -not $modeSet -and -not $integArgsSet) {
                 $b  = ConvertFrom-ViewNum $Arg3 'b'
                 $c2 = ConvertFrom-ViewNum $Arg4 'c'
             }
@@ -4671,6 +4729,381 @@ try {
             # non-zero means some intercept was fighting the guest, and the
             # recorded code/RIP says which one.
             #
+            #
+            # 9.651: op 14 -- THE DOORBELL'S WRITE QUEUE.
+            #
+            # 9.650 stopped the CPUID exit from writing memory (a memory-manager
+            # call at DISPATCH with GIF=0; 9.373 measured 0x139 at 20 Hz for
+            # exactly that) and queued the write for a PASSIVE thread instead.
+            # The five counters it records had no reader until this op existed,
+            # so "watch queued and drained" was advice with no window.
+            #
+            #
+            # 9.653: op 16 -- THE TABLES THE KERNEL DISPATCHES THROUGH.
+            #
+            # Everything else this client can ask is about memory we chose to
+            # touch. This is the opposite direction: is the IDT, is our own
+            # MajorFunction table, is our own .text still saying what the image
+            # says? A trampoline in pool memory cannot fake being inside a
+            # loaded module, so RtlPcToFileHeader naming an address (or not) is
+            # the whole test -- "in an image" is not "unmodified", which is why
+            # action 4 exists and why the text hashes are ours only.
+            #
+            # Argument words, both of them: 'mem-view integrity <action> [slot]'
+            # with action in status|idt|major|selft|baseline, and slot only for
+            # the paginated MajorFunction walk.
+            #
+            if ($op -eq 16) {
+                $x0 = [BitConverter]::ToUInt64($out,0)
+                $x1 = [BitConverter]::ToUInt64($out,8)
+                $x2 = [BitConverter]::ToUInt64($out,16)
+                $x3 = [BitConverter]::ToUInt64($out,24)
+                $x4 = [BitConverter]::ToUInt64($out,32)
+                $x5 = [BitConverter]::ToUInt64($out,40)
+                $x6 = [BitConverter]::ToUInt64($out,48)
+                $x7 = [BitConverter]::ToUInt64($out,56)
+                if ($a -eq 0 -and $b -eq 1) {
+                    # 9.654: the kernel's own executable sections.
+                    Write-Host 'mem-view integrity (status sys):'
+                    Write-Host ("  flags          0x{0:X}" -f $x0)
+                    $fs = @(
+                        @{ bit = 8;  name = 'SYS_BASE       a kernel .text baseline exists' },
+                        @{ bit = 9;  name = 'SYS_OK         kernel .text still hashes to it' },
+                        @{ bit = 10; name = 'SYS_PARTIAL    only the first 2048 executable pages were hashed' }
+                    )
+                    foreach ($one in $fs) {
+                        $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
+                        Write-Host ("  [{0}] {1}" -f $mark, $one.name)
+                    }
+                    Write-Host ("  image base     0x{0:X}" -f $x1)
+                    Write-Host ("  pages          {0} executable page(s) in the baseline" -f $x2)
+                    Write-Host ("  partial        {0}" -f $x3)
+                    if ($x4 -eq 0) {
+                        Write-Host '  re-hash        not taken -- bit8 is 0, run: mem-view integrity baseline sys'
+                    } elseif ($x4 -eq 2) {
+                        Write-Host '  re-hash        FAILED -- a page could not be read; not a clean reading'
+                    } elseif ($x4 -eq 3) {
+                        Write-Host '  re-hash        stale -- the baseline belongs to a different image'
+                        Write-Host '                 (kernel replaced since capture). Re-run: mem-view integrity baseline sys'
+                    } else {
+                        Write-Host '  re-hash        taken'
+                        if ($x5 -ne 0) {
+                            Write-Host ("  first bad page {0}  at 0x{1:X}" -f $x5, $x5)
+                            Write-Host ("  hash now       0x{0:X}" -f $x6)
+                            Write-Host ("  hash baseline  0x{0:X}" -f $x7)
+                            Write-Host '  VERDICT: the kernel image changed under us -- a byte patch that'
+                            Write-Host '           RtlPcToFileHeader would have called "in an image".'
+                        } else {
+                            Write-Host '  VERDICT: every hashed kernel page still matches its baseline.'
+                        }
+                    }
+                    Write-Host '  NOTE: this can only see what the baseline saw; capture it on this boot.'
+                    return
+                }
+                if ($a -eq 0) {
+                    Write-Host 'mem-view integrity (status):'
+                    Write-Host ("  flags         0x{0:X}   idt base 0x{1:X} limit 0x{2:X}" -f $x0, $x1, $x2)
+                    $f = @(
+                        @{ bit = 0;  name = 'READY          something has been measured' },
+                        @{ bit = 1;  name = 'IDT_OK         every present gate points into an image' },
+                        @{ bit = 2;  name = 'IDT_RAN        the IDT has been walked at least once' },
+                        @{ bit = 3;  name = 'MAJOR_RAN      MajorFunction has been walked at least once' },
+                        @{ bit = 4;  name = 'MAJOR_OK       no non-image handler in what was walked' },
+                        @{ bit = 5;  name = 'TEXT_BASE      a .text baseline exists' },
+                        @{ bit = 6;  name = 'TEXT_OK        our .text still hashes to the baseline' },
+                        @{ bit = 7;  name = 'TEXT_PARTIAL   only the first 192 executable pages were hashed' },
+                        @{ bit = 8;  name = 'SYS_BASE       a kernel .text baseline exists (9.654)' },
+                        @{ bit = 9;  name = 'SYS_OK         kernel .text still hashes to it' },
+                        @{ bit = 10; name = 'SYS_PARTIAL    kernel .text was truncated to 2048 pages' },
+                        @{ bit = 11; name = 'CI_RAN         the code-integrity query succeeded (9.655)' },
+                        @{ bit = 12; name = 'CI_ENABLED     code integrity is enforcing' },
+                        @{ bit = 13; name = 'CI_TESTSIGN    test signing is ON' },
+                        @{ bit = 14; name = 'CI_UMCI        user-mode code integrity is on' },
+                        @{ bit = 15; name = 'CI_HVCI        memory integrity (HVCI) is on' },
+                        @{ bit = 16; name = 'CI_DEBUGGER    a kernel debugger is enabled' },
+                        @{ bit = 17; name = 'SC_INIMAGE     LSTAR points into a loaded image (9.656)' },
+                        @{ bit = 18; name = 'SC_HOOKJMP     the syscall entry starts with E9 / FF25' },
+                        @{ bit = 19; name = 'SC_BASE        a syscall prologue baseline was captured' },
+                        @{ bit = 20; name = 'SC_SAME        the prologue still hashes the same' },
+                        @{ bit = 21; name = 'SC_DIFF        it does NOT -- this is the finding' },
+                        @{ bit = 22; name = 'SC_LSTARMOVED  LSTAR is not the address the baseline was taken at' },
+                        @{ bit = 23; name = 'SC_GATE2E_OK   the int 2E gate points into an image' },
+                        @{ bit = 24; name = 'SC_GATE2E_BAD  ...or it does not' }
+                    )
+                    foreach ($one in $f) {
+                        $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
+                        Write-Host ("  [{0}] {1}" -f $mark, $one.name)
+                    }
+                    Write-Host ("  idt: {0} present gate(s), {1} not in an image" -f $x3, $x4)
+                    Write-Host ("  major: {0} slot(s) checked, {1} not in an image" -f $x5, $x6)
+                    Write-Host ("  text: {0} executable page(s) in the baseline" -f $x7)
+                    if (($x0 -band ([uint64]2)) -ne 0 -and ($x0 -band ([uint64]16)) -ne 0) {
+                        Write-Host '  VERDICT: nothing here is dispatching into pool memory.'
+                    } elseif (($x0 -band ([uint64]2)) -eq 0 -or ($x0 -band ([uint64]16)) -eq 0) {
+                        Write-Host '  VERDICT: an offender was found -- re-run the matching action to'
+                        Write-Host '           get the (vector|slot, handler) pairs.'
+                    }
+                    Write-Host '  NOTE: bit3/bit4 zero means the walk never ran, not that it is clean.'
+                    return
+                }
+                if ($a -eq 1) {
+                    Write-Host ("mem-view integrity (idt): {0} present gate(s), {1} not in an image" -f $x0, $x1)
+                    $pairs = @(@{ v = $x2; h = $x3 }, @{ v = $x4; h = $x5 }, @{ v = $x6; h = $x7 })
+                    $shown = 0
+                    foreach ($one in $pairs) {
+                        if ($one.h -ne 0) {
+                            Write-Host ("  vector 0x{0:X2}  handler 0x{1:X}" -f $one.v, $one.h)
+                            $shown++
+                        }
+                    }
+                    if ($shown -eq 0) { Write-Host '  (no offender reported)' }
+                    if ($x0 -eq 0) {
+                        Write-Host '  VERDICT: the IDT could not be read -- this is NOT a clean result.'
+                    } elseif ($x1 -eq 0) {
+                        Write-Host '  VERDICT: every present gate points inside a loaded image.'
+                        Write-Host '           Still not proof of no hook: a patch INSIDE ntoskrnl passes this.'
+                    } else {
+                        Write-Host ("  VERDICT: {0} gate(s) dispatch into memory that belongs to no image." -f $x1)
+                        Write-Host '           A trampoline in pool cannot be named by RtlPcToFileHeader;'
+                        Write-Host '           that is what these pairs are.'
+                    }
+                    return
+                }
+                if ($a -eq 2) {
+                    Write-Host ("mem-view integrity (major {0}..): {1} checked, {2} not in an image" -f $x0, $x2, $x1)
+                    if ($x4 -ne 0 -or $x6 -ne 0) {
+                        if ($x4 -ne 0) { Write-Host ("  slot 0x{0:X2}  handler 0x{1:X}" -f $x4, $x5) }
+                        if ($x6 -ne 0) { Write-Host ("  slot 0x{0:X2}  handler 0x{1:X}" -f $x6, $x7) }
+                    } else {
+                        Write-Host '  (no offender in this chunk)'
+                    }
+                    if ($x3 -ne 0) {
+                        Write-Host ("  resume at slot 0x{0:X2}: mem-view integrity major {0}" -f $x3)
+                    } else {
+                        Write-Host '  VERDICT: the whole table was walked (resume 0 = end).'
+                    }
+                    return
+                }
+                if ($a -eq 3) {
+                    $whoWord = $(if ($b -eq 1) { 'sys (ntoskrnl.exe)' } else { 'self' })
+                    if ($x0 -eq 0) {
+                        Write-Host ("mem-view integrity (selft {0}): NO BASELINE -- mem-view integrity baseline {1} first." -f $whoWord, $(if ($b -eq 1) { 'sys' } else { 'self' }))
+                        Write-Host '           An empty comparison is not a clean comparison.'
+                        return
+                    }
+                    if ($x0 -eq 2) {
+                        Write-Host ("mem-view integrity (selft {0}): the pages could not be read." -f $whoWord)
+                        return
+                    }
+                    if ($x0 -eq 3) {
+                        Write-Host ("mem-view integrity (selft {0}): the baseline is about a DIFFERENT image." -f $whoWord)
+                        Write-Host ("  loaded now: base 0x{0:X} size 0x{1:X}" -f $x1, $x2)
+                        Write-Host '  Comparing pages of two different images would print a difference that'
+                        Write-Host '  means nothing. Re-capture: mem-view integrity baseline ' -NoNewline
+                        Write-Host $(if ($b -eq 1) { 'sys' } else { 'self' })
+                        return
+                    }
+                    if ($x0 -eq 4) {
+                        Write-Host ("mem-view integrity (selft {0}): the image we measured is gone." -f $whoWord)
+                        return
+                    }
+                    Write-Host ("mem-view integrity (selft {0}): {1} page(s), partial={2}, identical={3}" -f $whoWord, $x2, $x3, $x1)
+                    if ($x1 -eq 1) {
+                        Write-Host ("  VERDICT: the executable sections of {0} still hash to the baseline." -f $whoWord)
+                        Write-Host '           Only the pages the baseline saw, and only since it was taken.'
+                    } else {
+                        Write-Host ("  first difference: page #{0} at 0x{1:X}" -f $x4, $x5)
+                        Write-Host ("    now  0x{0:X16}" -f $x6)
+                        Write-Host ("    then 0x{0:X16}" -f $x7)
+                    }
+                    return
+                }
+                if ($a -eq 6) {
+                    #
+                    # 9.656: the address the CPU itself jumps to on a syscall.
+                    # LSTAR is read from the MSR inside the driver, so this is
+                    # not "the symbol the linker knew about" -- it is the entry
+                    # in use right now. Everything printed here is a fact; the
+                    # two verdict lines say what a fact of this shape may mean.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (syscall): nothing was measured.'
+                        return
+                    }
+                    $fl = [uint64]$x4
+                    $lst = [uint64]$x1
+                    $gate = [uint64]$x5
+                    Write-Host ("mem-view integrity (syscall): LSTAR = 0x{0:X16}   in an image: {1}" -f $lst, $(if (($fl -band [uint64](1 -shl 17)) -ne 0) { 'yes' } else { 'NO' }))
+                    Write-Host ("  first 8 prologue bytes as a qword: 0x{0:X16}" -f [uint64]$x3)
+                    Write-Host ("  prologue FNV-1a (32 bytes): now 0x{0:X16}  baseline 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
+                    Write-Host ("  IDT 0x2E (legacy int 2E path): 0x{0:X16}   {1}" -f $gate, $(if (($fl -band [uint64](1 -shl 23)) -ne 0) { 'in an image' } elseif (($fl -band [uint64](1 -shl 24)) -ne 0) { 'NOT in an image' } else { 'gate absent or unreadable' }))
+                    if (($fl -band [uint64](1 -shl 18)) -ne 0) {
+                        Write-Host '  the prologue starts with a jump (E9 / FF25) -- that is a shape test, not a verdict'
+                    }
+                    if (($fl -band [uint64](1 -shl 19)) -eq 0) {
+                        Write-Host '  VERDICT: no baseline yet -- run "integrity syscall capture", then come back with "check".'
+                    } elseif (($fl -band [uint64](1 -shl 22)) -ne 0) {
+                        Write-Host '  VERDICT: LSTAR is not the address the baseline was taken at. The hash comparison below'
+                        Write-Host '           is meaningless until you capture again -- and LSTAR moving is itself a finding.'
+                    } elseif (($fl -band [uint64](1 -shl 21)) -ne 0) {
+                        Write-Host '  VERDICT: the syscall prologue changed since the baseline. Somebody patched the entry'
+                        Write-Host '           the CPU jumps to; 32-byte scope means a patch past byte 32 is invisible here.'
+                    } elseif (($fl -band [uint64](1 -shl 20)) -ne 0) {
+                        Write-Host '  VERDICT: the prologue hashes exactly as captured, and LSTAR still points into an image.'
+                    } else {
+                        Write-Host '  VERDICT: the prologue could not be read -- not the same as unchanged.'
+                    }
+                    return
+                }
+                if ($a -eq 5) {
+                    #
+                    # 9.655: the state of the box. Nothing here is a table this
+                    # driver owns -- it is the four words the kernel will tell
+                    # any caller, plus the one shared-page byte that says a
+                    # debugger is attached. Two of those states are normal on a
+                    # developer machine, so the output counts them instead of
+                    # calling them bad.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (ci): the query FAILED -- nothing was measured.'
+                        Write-Host ("  NTSTATUS 0x{0:X8}" -f $x2)
+                        return
+                    }
+                    $opt = [uint32]$x1
+                    $bits = @(
+                        @{ m = 0x00000001; name = 'CI enabled' },
+                        @{ m = 0x00000002; name = 'TEST SIGNING on' },
+                        @{ m = 0x00000004; name = 'user-mode CI on' },
+                        @{ m = 0x00000008; name = 'UMCI audit mode' },
+                        @{ m = 0x00000100; name = 'HVCI (memory integrity) on' },
+                        @{ m = 0x00001000; name = 'flighting' },
+                        @{ m = 0x00002000; name = 'enforced' }
+                    )
+                    Write-Host ("mem-view integrity (ci): options 0x{0:X8}  length {1}  NTSTATUS 0x{2:X8}" -f $opt, $x3, $x2)
+                    foreach ($one in $bits) {
+                        $mark = $(if (($opt -band $one.m) -ne 0) { 'yes' } else { ' no' })
+                        Write-Host ("  [{0}] 0x{1:X8} {2}" -f $mark, $one.m, $one.name)
+                    }
+                    if ($x6 -eq 1) {
+                        Write-Host '  kernel debugger: COULD NOT READ the shared page -- not the same as off'
+                    } elseif ($x4 -eq 1) {
+                        Write-Host '  kernel debugger: ENABLED'
+                    } else {
+                        Write-Host '  kernel debugger: off'
+                    }
+                    Write-Host ("  loosened indicators: {0} of 3 (CI off / test signing / debugger)" -f $x5)
+                    Write-Host ("  raw options bits beyond the ones named above: 0x{0:X8}" -f ($opt -band [uint32]0xFFFFD0F0))
+                    if ($x5 -eq 0) {
+                        Write-Host '  VERDICT: the box is in its normal enforcing state.'
+                    } else {
+                        Write-Host '  VERDICT: at least one loosened indicator -- expected on a test rig,'
+                        Write-Host '           suspicious on a machine that is supposed to be locked down.'
+                    }
+                    return
+                }
+                if ($a -eq 4) {
+                    $whoWord = $(if ($b -eq 1) { 'sys (ntoskrnl.exe)' } else { 'self' })
+                    if ($x0 -eq 1) {
+                        Write-Host ("mem-view integrity (baseline {0}): captured {1} page(s), partial={2}" -f $whoWord, $x2, $x3)
+                        Write-Host ("  image base 0x{0:X}  size 0x{1:X}" -f $x4, $x5)
+                    } else {
+                        Write-Host ("mem-view integrity (baseline {0}): capture FAILED -- no image went into it." -f $whoWord)
+                        if ($x7 -eq 1) {
+                            Write-Host '           The module itself could not be resolved by name.'
+                        } else {
+                            Write-Host '           The image was found but its executable pages were not.'
+                        }
+                        Write-Host '           A failed capture is not a clean read.'
+                    }
+                    return
+                }
+                Write-Host ("mem-view integrity: unknown action {0}" -f $a)
+                return
+            }
+            #
+            # 9.652: op 15 -- RUN THE QUEUE ON A DRIVER FRAME.
+            #
+            # 9.650 made the exit queue its writes and 9.651 let you read the
+            # counters, but nothing in this repository can raise the CPUID
+            # doorbell, so "the queue publishes and PASSIVE writes the frame"
+            # had no exerciser. This op does it end to end on a page the driver
+            # owns and reports what the FRAME reads back -- success is the value
+            # arriving, not the call returning.
+            #
+            if ($op -eq 15) {
+                $st  = [BitConverter]::ToUInt64($out,0)
+                $sq  = [BitConverter]::ToUInt64($out,8)
+                $pa  = [BitConverter]::ToUInt64($out,16)
+                $bk  = [BitConverter]::ToUInt64($out,24)
+                $dn  = [BitConverter]::ToUInt64($out,32)
+                $up  = [BitConverter]::ToUInt64($out,40)
+                $qd  = [BitConverter]::ToUInt64($out,48)
+                $fd  = [BitConverter]::ToUInt64($out,56)
+                Write-Host 'mem-view chan-selftest:'
+                Write-Host ("  frame pa      0x{0:X}" -f $pa)
+                Write-Host ("  sequence      {0}" -f $sq)
+                Write-Host ("  frame readback 0x{0:X}" -f $bk)
+                Write-Host ("  drained       {0}" -f $dn)
+                Write-Host ("  thread up     {0}" -f $up)
+                Write-Host ("  queued delta  {0}   drain_fail delta {1}" -f $qd, $fd)
+                if ($st -eq 1) {
+                    Write-Host '  VERDICT: PASS -- the value the publisher queued is IN the frame.'
+                    Write-Host '           The queue, the drain and the MDL write all work at PASSIVE.'
+                    Write-Host '           Still unproven: the CPUID interception that publishes, and'
+                    Write-Host '           that the thread wakes on its own (this op drains explicitly).'
+                } elseif ($st -eq 2) {
+                    Write-Host '  VERDICT: INCONCLUSIVE -- the request was queued but never drained.'
+                    Write-Host '           The driver LEAKED that page on purpose (a queued write may'
+                    Write-Host '           still target it). Check drain_fail delta and thread up.'
+                } elseif ($sq -eq 0) {
+                    Write-Host '  VERDICT: FAIL -- the publisher refused: there is no drain thread.'
+                    Write-Host '           yghv_channel_init() did not create it, so every doorbell'
+                    Write-Host '           write is refused with FAULT.'
+                } else {
+                    Write-Host '  VERDICT: FAIL -- the request was drained but the frame did not'
+                    Write-Host '           take the value: the write path itself is broken, not the queue.'
+                }
+                return
+            }
+            if ($op -eq 14) {
+                $qn  = [BitConverter]::ToUInt64($out,0)
+                $dr  = [BitConverter]::ToUInt64($out,8)
+                $df  = [BitConverter]::ToUInt64($out,16)
+                $qw  = [BitConverter]::ToUInt64($out,24)
+                $nt  = [BitConverter]::ToUInt64($out,32)
+                $cl  = [BitConverter]::ToUInt64($out,40)
+                $fa  = [BitConverter]::ToUInt64($out,48)
+                $ls  = [BitConverter]::ToUInt64($out,56)
+                Write-Host 'mem-view chan:'
+                Write-Host ("  {0,-12} {1}" -f 'queued', $qn)
+                Write-Host ("  {0,-12} {1}" -f 'drained', $dr)
+                Write-Host ("  {0,-12} {1}" -f 'drain_fail', $df)
+                Write-Host ("  {0,-12} {1}" -f 'queue_wrap', $qw)
+                Write-Host ("  {0,-12} {1}" -f 'no_thread', $nt)
+                Write-Host ("  {0,-12} {1}" -f 'calls', $cl)
+                Write-Host ("  {0,-12} {1}" -f 'fault', $fa)
+                Write-Host ("  {0,-12} 0x{1:X}" -f 'last_seq', $ls)
+                if ($nt -gt 0) {
+                    Write-Host '  VERDICT: writes were REFUSED because no drain thread exists.'
+                    Write-Host '           The thread is created in DriverEntry; non-zero here means'
+                    Write-Host '           init failed and the whole write path is closed.'
+                } elseif ($qw -gt 0) {
+                    Write-Host '  VERDICT: the queue wrapped -- an undrained slot was overwritten,'
+                    Write-Host '           so some writes were LOST. The 32-slot ring is too small for'
+                    Write-Host '           this write rate, or the drain thread never ran.'
+                } elseif ($qn -eq 0) {
+                    Write-Host '  VERDICT: no channel write has been attempted since load.'
+                    Write-Host '           Nothing to judge -- drive one and read this again.'
+                } elseif ($dr -eq $qn -and $df -eq 0) {
+                    Write-Host '  VERDICT: every queued write reached its frame at PASSIVE.'
+                } elseif ($df -gt 0) {
+                    Write-Host '  VERDICT: the drain thread could not perform a queued write.'
+                    Write-Host '           Compare with mem-pa stats: map failures point at the frame.'
+                } else {
+                    Write-Host ("  VERDICT: {0} write(s) still queued -- drain with: mem-view chan drain" -f ($qn - $dr - $df))
+                }
+                return
+            }
             if ($op -eq 13) {
                 $armed = [BitConverter]::ToUInt64($out,0)
                 $ess   = [BitConverter]::ToUInt64($out,8)
@@ -6131,6 +6564,11 @@ try {
                     18 { 'DllMain did not run or did not return' }
                     20 { 'file or image above the ceiling' }
                     21 { 'the target could not be opened with the rights needed' }
+                    # 9.645 -- thread context primitives
+                    22 { 'get/set thread context refused' }
+                    23 { 'suspend/resume of the target process refused' }
+                    24 { 'pid 0/4 or this very process: refusing to freeze it' }
+                    25 { 'the context write did not stick (readback differs)' }
                     default { ('code {0}' -f $c) }
                 }
             }
@@ -6243,6 +6681,93 @@ try {
                 return
             }
 
+
+            # ------------------------------------------------------------------
+            # 9.645 -- the three thread-context ops (12 ctx / 13 hijack / 14 early).
+            #
+            # Same 40 bytes as every other op in this IOCTL, but the fields sit
+            # where the driver's second view says they sit:
+            #   off 0 op, 4 pid, 8 tid, 12 flags, 16 rip, 24 arg, 32 rsp
+            #
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject early  <pid> <tid> <hex_routine> [hex_arg]
+            #
+            # ctx and hijack both read the context back and say whether the swap
+            # stuck: "the set call returned success" is not a fact about what the
+            # thread will execute next.
+            function New-InjXReq([uint32]$op, [uint32]$pidVal, [uint32]$tid, [uint32]$fl, [uint64]$rip, [uint64]$arg, [uint64]$rsp) {
+                $req = New-Object byte[] 40
+                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+                [BitConverter]::GetBytes([uint32]$tid).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 12)
+                [BitConverter]::GetBytes([uint64]$rip).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]$arg).CopyTo($req, 24)
+                [BitConverter]::GetBytes([uint64]$rsp).CopyTo($req, 32)
+                return ,$req
+            }
+            function Get-InjXHex([object]$s) {
+                if ($null -eq $s -or "$s" -eq '' -or "$s".ToLower() -eq 'nofreeze') { return [uint64]0 }
+                return [Convert]::ToUInt64(("$s" -replace '^0[xX]', ''), 16)
+            }
+            function Show-InjX([string]$who, [byte[]]$o, [int]$mode) {
+                $ok   = [BitConverter]::ToUInt64($o, 0)
+                $rc   = [BitConverter]::ToUInt64($o, 8)
+                $rip0 = [BitConverter]::ToUInt64($o, 16)
+                $rsp0 = [BitConverter]::ToUInt64($o, 24)
+                $rcx0 = [BitConverter]::ToUInt64($o, 32)
+                $rip1 = [BitConverter]::ToUInt64($o, 40)
+                $rsp1 = [BitConverter]::ToUInt64($o, 48)
+                $bits = [BitConverter]::ToUInt64($o, 56)
+                if ($ok -eq 0) {
+                    Write-Host ("{0}: NO ({1})  rip=0x{2:X} rsp=0x{3:X} bits=0x{4:X}" -f $who, (Get-InjErr $rc), $rip0, $rsp0, $bits)
+                    return
+                }
+                if ($mode -eq 1) {
+                    Write-Host ("{0}: tid={1} rip 0x{2:X} -> 0x{3:X}  bits=0x{4:X}" -f $who, $rcx0, $rip0, $rip1, $bits)
+                    Write-Host ("{0}: {1} / {2} / {3}" -f $who,
+                        $(if (($bits -band 2) -ne 0) { 'APC inserted' } else { 'APC NOT inserted' }),
+                        $(if (($bits -band 4) -ne 0) { 'process resumed' } else { 'process still frozen' }),
+                        $(if (($bits -band 8) -ne 0) { 'RIP did not move before the resume (the thread had not run yet)' } else { 'RIP moved while frozen -- something else is steering that thread' }))
+                    return
+                }
+                Write-Host ("{0}: rip 0x{1:X} -> 0x{2:X}  rsp 0x{3:X} -> 0x{4:X}  rcx(before)=0x{5:X}" -f $who, $rip0, $rip1, $rsp0, $rsp1, $rcx0)
+                Write-Host ("{0}: {1} / {2} / {3}" -f $who,
+                    $(if (($bits -band 1) -ne 0) { 'process frozen around the swap' } else { 'no freeze (the caller owned the race)' }),
+                    $(if (($bits -band 2) -ne 0) { 'context written' } else { 'read-only' }),
+                    $(if (($bits -band 4) -ne 0) { 'readback matched' } elseif (($bits -band 8) -ne 0) { 'READBACK MISMATCH -- the thread kept its own RIP' } else { 'no readback' }))
+            }
+
+            if ($v -eq 'ctx' -or $v -eq 'hijack' -or $v -eq 'early') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                    throw ('inject ' + $v + ': usage: inject ' + $v + ' <pid> <tid> ...')
+                }
+                if ($v -eq 'hijack' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
+                    throw 'inject hijack: needs the new RIP: inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]'
+                }
+                if ($v -eq 'early' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
+                    throw 'inject early: needs the APC routine: inject early <pid> <tid> <hex_routine> [hex_arg]'
+                }
+                $p   = [uint32]::Parse($Arg2)
+                $tid = [uint32]::Parse($Arg3)
+                $fl  = [uint32]0
+                if ("$Arg7".ToLower() -eq 'nofreeze') { $fl = [uint32]1 }
+                if ($v -eq 'early') { $fl = [uint32]2 }
+                $opc = 12
+                if ($v -eq 'hijack') { $opc = 13 }
+                if ($v -eq 'early')  { $opc = 14 }
+                $rip = Get-InjXHex $Arg4
+                $arg = Get-InjXHex $Arg5
+                $rsp = Get-InjXHex $Arg6
+                $req = New-InjXReq $opc $p $tid $fl $rip $arg $rsp
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
+                Show-InjX ('inject ' + $v + (' (pid ' + $p + ')')) $out $(if ($v -eq 'early') { 1 } else { 0 })
+                if ([BitConverter]::ToUInt64($out, 0) -eq 0 -and [BitConverter]::ToUInt64($out, 8) -eq 25) {
+                    Write-Host 'inject: a mismatch means the write reached the saved context but the readback disagreed -- with no freeze the thread was still running; retry without nofreeze.'
+                }
+                return
+            }
 
             # ------------------------------------------------------------------
             # 9.632 -- the six injection-depth operations (op 6..11, same IOCTL).

@@ -426,6 +426,316 @@ int yghv_inj_apc(unsigned long pid, unsigned long tid, uint64_t routine_va,
 }
 
 /* ------------------------------------------------------------------ */
+/* 9.645: thread context primitives (ctx / hijack / early)             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Four routines declared here because km/ does not declare them: grep over
+ * every header under Include\10.0.19041.0\km finds no mention of
+ * PsGetContextThread, PsSetContextThread, PsSuspendProcess or PsResumeProcess,
+ * while ntoskrnl.lib exports all four (measured against the .lib). Same
+ * treatment PsLookupThreadByThreadId gets above -- the signature comes from the
+ * documented kernel API, not from a guess about the export.
+ */
+NTKERNELAPI NTSTATUS PsGetContextThread(PETHREAD Thread, PCONTEXT ThreadContext,
+                                        KPROCESSOR_MODE PreviousMode);
+NTKERNELAPI NTSTATUS PsSetContextThread(PETHREAD Thread, PCONTEXT ThreadContext,
+                                        KPROCESSOR_MODE PreviousMode);
+NTKERNELAPI NTSTATUS PsSuspendProcess(PEPROCESS Process);
+NTKERNELAPI NTSTATUS PsResumeProcess(PEPROCESS Process);
+
+/* The overlay must stay exactly as large as the header it aliases; if either
+ * struct grows, the client's 40 bytes no longer describe this layout. */
+typedef char yghv_inj_xthread_size_check[
+    (sizeof(yghv_ioctl_inj_xthread_req_t) == sizeof(yghv_ioctl_inject_req_t)) ? 1 : -1];
+
+/* out[7] bits. ctx/hijack and early share the low values only where the
+ * meaning is the same; a caller reads the op it called. */
+#define YGHV_INJ_XB_FROZEN   0x1u   /* the process was suspended by this call  */
+#define YGHV_INJ_XB_WROTE    0x2u   /* ctx/hijack: a context write was issued  */
+#define YGHV_INJ_XB_VERIFIED 0x4u   /* ctx/hijack: the readback matched       */
+#define YGHV_INJ_XB_MISMATCH 0x8u   /* ctx/hijack: it did not                 */
+#define YGHV_INJ_XB_QUEUED   0x2u   /* early: the APC was inserted            */
+#define YGHV_INJ_XB_RESUMED  0x4u   /* early: the process was resumed         */
+#define YGHV_INJ_XB_RIPSAME  0x8u   /* early: RIP did not move across the queue */
+
+/*
+ * WHO MAY BE FROZEN.
+ *
+ * PsSuspendProcess stops EVERY thread in the target, so the two ways to make
+ * the machine unusable are (a) the System process, whose threads the kernel
+ * itself waits on, and (b) this very process -- the client that issued the
+ * IOCTL is inside it, and its thread is the one waiting for this call to
+ * return. Both are refused by name rather than by a range, because pid 8 is a
+ * normal process on some builds and 4 is System on every build.
+ */
+static int yghv_inj_xguard(unsigned long pid, unsigned long tid)
+{
+    if (tid == 0) return YGHV_INJ_E_SIZE;
+    if (pid == 0 || pid == 4) return YGHV_INJ_E_SELF;
+    if (pid == (unsigned long)(ULONG_PTR)PsGetCurrentProcessId())
+        return YGHV_INJ_E_SELF;
+    return YGHV_INJ_OK;
+}
+
+static int yghv_inj_xlookup(unsigned long pid, unsigned long tid,
+                            PEPROCESS *out_proc, PETHREAD *out_thread)
+{
+    PEPROCESS proc = NULL;
+    PETHREAD thread = NULL;
+    NTSTATUS st;
+
+    *out_proc = NULL;
+    *out_thread = NULL;
+
+    st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc);
+    if (!NT_SUCCESS(st)) return YGHV_INJ_E_NO_TARGET;
+
+    st = PsLookupThreadByThreadId((HANDLE)(ULONG_PTR)tid, &thread);
+    if (!NT_SUCCESS(st)) {
+        ObDereferenceObject(proc);
+        return YGHV_INJ_E_TID;
+    }
+
+    if (yghv_thread_process(thread) != proc) {
+        ObDereferenceObject(thread);
+        ObDereferenceObject(proc);
+        return YGHV_INJ_E_TID;
+    }
+
+    *out_proc = proc;
+    *out_thread = thread;
+    return YGHV_INJ_OK;
+}
+
+/*
+ * CONTROL + INTEGER, not ALL: the FPU/XSAVE area is large, is saved lazily, and
+ * a full-context round trip through it on a live thread is the one way this
+ * call can fail for reasons that have nothing to do with the swap.
+ */
+static NTSTATUS yghv_inj_get_ctx(PETHREAD thread, PCONTEXT ctx)
+{
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    return PsGetContextThread(thread, ctx, UserMode);
+}
+
+static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
+                             uint64_t new_rip, uint64_t new_rcx, uint64_t new_rsp,
+                             int write, unsigned long flags, uint64_t *out)
+{
+    PEPROCESS proc = NULL;
+    PETHREAD thread = NULL;
+    CONTEXT ctx, after;
+    NTSTATUS st;
+    int rc;
+    int frozen = 0;
+    uint64_t bits = 0;
+
+    if (!out) return YGHV_INJ_E_SIZE;
+    RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * sizeof(uint64_t));
+
+    rc = yghv_inj_xguard(pid, tid);
+    if (rc != YGHV_INJ_OK) {
+        out[1] = (UINT64)rc;
+        InterlockedIncrement64(&g_inj_fails);
+        return rc;
+    }
+    if (write && (new_rip == 0 || new_rip > YGHV_USER_VA_MAX)) rc = YGHV_INJ_E_SIZE;
+    if (new_rsp > YGHV_USER_VA_MAX) rc = YGHV_INJ_E_SIZE;
+    if (rc != YGHV_INJ_OK) {
+        out[1] = (UINT64)rc;
+        InterlockedIncrement64(&g_inj_fails);
+        return rc;
+    }
+
+    rc = yghv_inj_xlookup(pid, tid, &proc, &thread);
+    if (rc != YGHV_INJ_OK) {
+        out[1] = (UINT64)rc;
+        InterlockedIncrement64(&g_inj_fails);
+        return rc;
+    }
+
+    /*
+     * Freeze first, read second. PsSetContextThread on a running thread races
+     * with the thread's own return path: the write lands, the thread overwrites
+     * it from its saved frame on the way back to user mode, and the caller sees
+     * "the swap did nothing". Suspending the process makes the readback a fact
+     * about our write instead of a race outcome.
+     */
+    if (!(flags & YGHV_INJ_XT_NO_FREEZE)) {
+        st = PsSuspendProcess(proc);
+        if (!NT_SUCCESS(st)) {
+            rc = YGHV_INJ_E_SUSPEND;
+            goto done;
+        }
+        frozen = 1;
+        bits |= YGHV_INJ_XB_FROZEN;
+    }
+
+    st = yghv_inj_get_ctx(thread, &ctx);
+    if (!NT_SUCCESS(st)) {
+        rc = YGHV_INJ_E_CTX;
+        goto done;
+    }
+    out[2] = (UINT64)ctx.Rip;
+    out[3] = (UINT64)ctx.Rsp;
+    out[4] = (UINT64)ctx.Rcx;
+
+    if (write) {
+        ctx.Rip = new_rip;
+        ctx.Rcx = new_rcx;
+        if (new_rsp) ctx.Rsp = new_rsp;
+
+        st = PsSetContextThread(thread, &ctx, UserMode);
+        if (!NT_SUCCESS(st)) {
+            rc = YGHV_INJ_E_CTX;
+            goto done;
+        }
+        bits |= YGHV_INJ_XB_WROTE;
+    }
+
+    /*
+     * ALWAYS READ BACK. Without the freeze the readback is the only evidence
+     * that the thread did not simply overwrite the value on its way out; with
+     * the freeze it proves the write reached the saved context. Either way a
+     * bare "PsSetContextThread returned success" says nothing about what the
+     * thread will actually execute next.
+     */
+    st = yghv_inj_get_ctx(thread, &after);
+    if (!NT_SUCCESS(st)) {
+        rc = YGHV_INJ_E_CTX;
+        goto done;
+    }
+    out[5] = (UINT64)after.Rip;
+    out[6] = (UINT64)after.Rsp;
+
+    if (write) {
+        if (after.Rip == new_rip && (new_rsp == 0 || after.Rsp == new_rsp))
+            bits |= YGHV_INJ_XB_VERIFIED;
+        else
+            bits |= YGHV_INJ_XB_MISMATCH;
+    } else {
+        bits |= YGHV_INJ_XB_VERIFIED;
+    }
+
+    rc = (bits & YGHV_INJ_XB_MISMATCH) ? YGHV_INJ_E_VERIFY : YGHV_INJ_OK;
+
+done:
+    if (frozen) (void)PsResumeProcess(proc);
+    if (thread) ObDereferenceObject(thread);
+    if (proc) ObDereferenceObject(proc);
+
+    out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
+    out[1] = (UINT64)rc;
+    out[7] = bits;
+    if (rc != YGHV_INJ_OK) InterlockedIncrement64(&g_inj_fails);
+    return rc;
+}
+
+int yghv_inj_ctx(unsigned long pid, unsigned long tid, uint64_t new_rip,
+                 uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
+                 uint64_t *out)
+{
+    return yghv_inj_ctx_core(pid, tid, new_rip, new_rcx, new_rsp,
+                             new_rip != 0, flags, out);
+}
+
+int yghv_inj_hijack(unsigned long pid, unsigned long tid, uint64_t new_rip,
+                    uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
+                    uint64_t *out)
+{
+    return yghv_inj_ctx_core(pid, tid, new_rip, new_rcx, new_rsp, 1, flags, out);
+}
+
+/*
+ * EARLY BIRD: the APC is queued while the target process is frozen, so it is
+ * committed before any of its threads has run a single user instruction. That
+ * is the entire difference from op 4 -- op 4 queues onto a thread that may be
+ * anywhere, this one queues onto a thread that cannot move.
+ *
+ * RESUME IS MANDATORY. The alternative ("freeze, queue, leave it frozen") is a
+ * process stopped with no handle to un-stop it: this driver has no unfreeze op,
+ * so the caller would have to TerminateProcess a process it wanted to inject
+ * into. Refusing the call is the only outcome that leaves the machine in a
+ * state the caller can reason about.
+ */
+int yghv_inj_early(unsigned long pid, unsigned long tid, uint64_t routine_va,
+                   uint64_t arg, unsigned long flags, uint64_t *out)
+{
+    PEPROCESS proc = NULL;
+    PETHREAD thread = NULL;
+    CONTEXT ctx;
+    NTSTATUS st;
+    int rc;
+    unsigned long queued = 0;
+    uint64_t bits = 0;
+
+    if (!out) return YGHV_INJ_E_SIZE;
+    RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * sizeof(uint64_t));
+
+    rc = yghv_inj_xguard(pid, tid);
+    if (rc == YGHV_INJ_OK && !(flags & YGHV_INJ_XT_RESUME)) rc = YGHV_INJ_E_SIZE;
+    if (rc == YGHV_INJ_OK && (routine_va == 0 || routine_va > YGHV_USER_VA_MAX))
+        rc = YGHV_INJ_E_SIZE;
+    if (rc != YGHV_INJ_OK) {
+        out[1] = (UINT64)rc;
+        InterlockedIncrement64(&g_inj_fails);
+        return rc;
+    }
+
+    rc = yghv_inj_xlookup(pid, tid, &proc, &thread);
+    if (rc != YGHV_INJ_OK) {
+        out[1] = (UINT64)rc;
+        InterlockedIncrement64(&g_inj_fails);
+        return rc;
+    }
+
+    st = PsSuspendProcess(proc);
+    if (!NT_SUCCESS(st)) {
+        rc = YGHV_INJ_E_SUSPEND;
+        goto done;
+    }
+    bits |= YGHV_INJ_XB_FROZEN;
+
+    st = yghv_inj_get_ctx(thread, &ctx);
+    if (!NT_SUCCESS(st)) {
+        rc = YGHV_INJ_E_CTX;
+        (void)PsResumeProcess(proc);
+        goto done;
+    }
+    out[2] = (UINT64)ctx.Rip;
+    out[3] = (UINT64)ctx.Rsp;
+    out[4] = (UINT64)tid;
+
+    rc = yghv_inj_apc(pid, tid, routine_va, arg, &queued);
+    if (rc == YGHV_INJ_OK) bits |= YGHV_INJ_XB_QUEUED;
+
+    /* Read the context again BEFORE the resume: if RIP moved while the process
+     * was frozen, something other than this call is steering the thread and the
+     * "early" claim is already false. */
+    if (NT_SUCCESS(yghv_inj_get_ctx(thread, &ctx))) {
+        out[6] = (UINT64)ctx.Rip;
+        if (out[6] == out[2]) bits |= YGHV_INJ_XB_RIPSAME;
+    }
+    out[5] = (UINT64)queued;
+
+    st = PsResumeProcess(proc);
+    if (NT_SUCCESS(st)) bits |= YGHV_INJ_XB_RESUMED;
+    else if (rc == YGHV_INJ_OK) rc = YGHV_INJ_E_SUSPEND;
+
+done:
+    if (thread) ObDereferenceObject(thread);
+    if (proc) ObDereferenceObject(proc);
+
+    out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
+    out[1] = (UINT64)rc;
+    out[7] = bits;
+    if (rc != YGHV_INJ_OK) InterlockedIncrement64(&g_inj_fails);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
 /* Lifecycle                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -481,38 +791,52 @@ void yghv_inj_stats(uint64_t *out)
  * payload bytes overwritten by the reply before the copy finished. The payload
  * is therefore copied to pool first, before anything writes to out.
  */
-static NTSTATUS yghv_inject_write_payload(const yghv_ioctl_inject_req_t *req,
-                                          const UCHAR *payload, ULONG payload_len,
-                                          uint64_t *out)
+/*
+ * 9.643: THE STAGING MUST HAPPEN BEFORE THE REPLY IS CLEARED.
+ *
+ * The request header is 40 bytes and the WRITE payload starts at byte 40 of the
+ * SAME METHOD_BUFFERED buffer. The reply header is 64 bytes, so clearing the
+ * reply -- which the dispatcher does before its switch -- erases payload bytes
+ * 0..23. The write then delivered up to 24 zero bytes followed by the rest of
+ * the caller's data.
+ *
+ * Measured statically, not by a failed injection: the client sends exactly
+ * `40 + n` bytes with the payload at offset 40 (tools/yghv_ctl.ps1), and the
+ * dispatcher's RtlZeroMemory(out, 64) covered offsets 0..63 of that buffer.
+ * The map ops 6..11 already return before the clear for this exact reason; op 1
+ * was missed because a short "hello" written with no leading zeros looks
+ * correct -- the corruption is invisible for payloads whose first 24 bytes are
+ * already 0x00.
+ *
+ * So: copy the bytes into pool FIRST, then clear, then write.
+ */
+static NTSTATUS yghv_inj_stage(const yghv_ioctl_inject_req_t *req,
+                               const UCHAR *payload, ULONG payload_len,
+                               void **staged_out, int *err)
 {
     void *staged;
-    int rc;
-    unsigned long done = 0;
+
+    *staged_out = NULL;
+    if (err) *err = YGHV_INJ_OK;
 
     if (req->arg0 == 0 || req->arg0 > YGHV_INJ_MAX_WRITE) {
-        out[1] = (UINT64)YGHV_INJ_E_SIZE;
+        if (err) *err = YGHV_INJ_E_SIZE;
         return STATUS_INVALID_PARAMETER;
     }
     if (payload_len < (ULONG)req->arg0) {
-        out[1] = (UINT64)YGHV_INJ_E_SIZE;
+        if (err) *err = YGHV_INJ_E_SIZE;
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     staged = ExAllocatePoolWithTag(NonPagedPool, (SIZE_T)req->arg0, YGHV_INJ_TAG);
     if (!staged) {
-        out[1] = (UINT64)YGHV_INJ_E_WRITE;
+        if (err) *err = YGHV_INJ_E_WRITE;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlCopyMemory(staged, payload, (SIZE_T)req->arg0);
-    rc = yghv_inj_write(req->pid, (uint64_t)req->va, staged,
-                        (unsigned long)req->arg0, &done);
-    ExFreePoolWithTag(staged, YGHV_INJ_TAG);
-
-    out[1] = (UINT64)rc;
-    out[2] = (UINT64)done;
-    out[3] = (UINT64)done;
-    return rc == YGHV_INJ_OK ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    *staged_out = staged;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload_len,
@@ -566,13 +890,93 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
      * status is DATA in out[YGHV_MAP_Q_STATUS], not a control-flow signal.
      * Nothing else fits -- out[0] is the base, so a failure and a success at
      * base 0 would both read as "0" in the slot the older ops use for ok. */
-    if (req.op >= YGHV_MAP_OP_SECTION) {
+    if (req.op >= YGHV_MAP_OP_SECTION && req.op <= YGHV_MAP_OP_ENTRY) {
         uint32_t qwords = (uint32_t)(out_len / (ULONG)sizeof(uint64_t));
         (void)yghv_map_dispatch(req.op, req.pid, (uint64_t)req.va,
                                 (uint64_t)req.arg0, (uint64_t)req.arg1,
                                 req.flags, payload, payload_len, out, qwords);
         *info = (ULONG)(qwords * sizeof(uint64_t));
         return STATUS_SUCCESS;
+    }
+
+    /*
+     * 9.643: op 1 carries a payload that starts at byte 40 of THIS buffer --
+     * inside the 64-byte reply header cleared below. Stage it into pool first,
+     * then clear, then write; the order is the fix, not a detail.
+     */
+    if (req.op == YGHV_INJECT_OP_WRITE)
+    {
+        void *staged = NULL;
+        int err = YGHV_INJ_OK;
+        unsigned long done = 0;
+        int rc;
+        NTSTATUS sst = yghv_inj_stage(&req, (const UCHAR *)payload, payload_len,
+                                      &staged, &err);
+
+        RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
+        *info = YGHV_INJECT_HDR_QWORDS * 8;
+
+        if (!NT_SUCCESS(sst)) {
+            out[1] = (UINT64)err;
+            return sst;
+        }
+
+        rc = yghv_inj_write(req.pid, (uint64_t)req.va, staged,
+                            (unsigned long)req.arg0, &done);
+        ExFreePoolWithTag(staged, YGHV_INJ_TAG);
+
+        out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
+        out[1] = (UINT64)rc;
+        out[2] = (UINT64)done;
+        out[3] = (UINT64)done;
+        return (rc == YGHV_INJ_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+
+    /*
+     * 9.645: ops 12..14 (ctx / hijack / early) read the same 40 bytes through
+     * the narrower xthread view, and answer in the eight-qword header the older
+     * ops use (out[0] = ok, out[7] = bits), so they can too.
+     *
+     * THEY SIT BELOW BOTH PAYLOAD-CARRYING BRANCHES, AND THAT POSITION IS THE
+     * POINT. The pre-9.643 shape cleared the 64-byte reply header first and read
+     * the payload afterwards -- which erased the first 24 bytes of every path,
+     * because the payload starts at byte 40 of the same buffer. Here the
+     * branches are mutually exclusive (op 12..14 vs 6..11 vs 1), so their order
+     * does not matter at run time; it matters to the static gate, which reads
+     * text and not branching. Putting this clear above the payload reads makes
+     * the gate accuse this function of the very defect it was written to catch,
+     * and the honest answer to a false alarm is to move the code, not to paste
+     * an exemption marker over it.
+     *
+     * The bound on the forwarder above is spelled out (SECTION..ENTRY) rather
+     * than ">= 6" for the same reason the older ops were numbered below it:
+     * an unbounded "anything >= 6" silently routes every future op into the map
+     * module, whose answer to an unknown op is a status in a slot this caller
+     * is not reading.
+     */
+    if (req.op >= YGHV_INJECT_OP_CTX && req.op <= YGHV_INJECT_OP_EARLY) {
+        const yghv_ioctl_inj_xthread_req_t *x =
+            (const yghv_ioctl_inj_xthread_req_t *)(const void *)&req;
+        int rc;
+
+        *info = YGHV_INJECT_HDR_QWORDS * 8;
+        RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * sizeof(uint64_t));
+
+        switch (req.op) {
+        case YGHV_INJECT_OP_CTX:
+            rc = yghv_inj_ctx(x->pid, x->tid, x->rip, x->arg, x->rsp,
+                              x->flags, out);
+            break;
+        case YGHV_INJECT_OP_HIJACK:
+            rc = yghv_inj_hijack(x->pid, x->tid, x->rip, x->arg, x->rsp,
+                                 x->flags, out);
+            break;
+        default:
+            rc = yghv_inj_early(x->pid, x->tid, x->rip, x->arg, x->flags, out);
+            break;
+        }
+
+        return (rc == YGHV_INJ_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
     RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
@@ -589,10 +993,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         if (rc != YGHV_INJ_OK) st = STATUS_UNSUCCESSFUL;
         break;
     }
-    case YGHV_INJECT_OP_WRITE:
-        st = yghv_inject_write_payload(&req, (const UCHAR *)payload, payload_len, out);
-        out[0] = (out[1] == 0) ? 1 : 0;
-        break;
 
     case YGHV_INJECT_OP_FREE:
     {

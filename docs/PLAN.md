@@ -13,7 +13,7 @@
 
 - **定位**：AMD-V (SVM/NPT) 隐形 hypervisor。对外 = 客户端完整性保护 / 反作弊内核组件（README、CHANGELOG、GitHub 描述、Release 只讲这一半）；对内 = 反作弊调试器（既能自由修改其他游戏/进程，又能防其他进程修改）。两端共用同一套 NPT 影子页 + 岛内核判。
 - **构建**：YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1；镜像 4FFAB43A… 256,384 字节；设备名动态随机 8-hex 后缀（YuanGuardHV_xxxxxxxx）。
-- **静态门**：20 源级脚本 / 46 PASS / 21 自检，全绿。
+- **静态门**：25 源级脚本 / 75 PASS / 45 自检，全绿。
 - **已上机能力面**：进程控制 16 op、注入 6 op、页表 5 op、窗口 4 op、CPUID 门铃 8 op、内存引擎（物理映射 / 影子页 IO / NPT 重定向 + 按 PID 六类读写）、驱动基础设施全链。
 
 ### 已判死 / 已收回（换路线，不再硬试）
@@ -52,7 +52,7 @@
 | 15 | 令牌提权 | ✅ | op13 ESCALATE |
 | 16 | 线程隐藏 | ✅ | op14；第六形态 InsertHeadList 真摘链、可逆，上机 hide→18 / unhide→19 / kill 后 alive False |
 
-### 二、注入原语（17–38）— 10✅ 2🟡 10⬜ · P0（23–38 是改得动的核心深度；23–28 于 9.632 落地并上机取证）
+### 二、注入原语（17–38）— 10✅ 5🟡 7⬜ · P0（23–38 是改得动的核心深度；23–28 于 9.632 落地并上机取证，29–31 于 9.645 落地未上机）
 
 | # | 功能 | 状态 | 说明 / 下一步 |
 |---|---|---|---|
@@ -68,9 +68,9 @@
 | 26 | IAT 填充 | ✅ | inject op9 `import`；OriginalFirstThunk 优先，序号导入走低 16 位；缺模块报 `first_missing` 名并 fail closed（不递归映射依赖） |
 | 27 | TLS 回调执行 | ✅ | inject op10 `tls`；默认只枚举（地址回到 `Q_TLS_FIRST` 起的槽位），带 `run` 才逐个走桩调用。上机实测 msimg32 报 0 回调，与它 TLS 目录 RVA=0 一致 —— 0 是正确读数 |
 | 28 | DllMain 调用 | ✅ | inject op11 `entry`；72 字节 x64 桩设 (hinst, DLL_PROCESS_ATTACH, NULL)，mailbox 地址存**栈帧**而非易失寄存器，RAX 写进 `[mailbox+8]`、done 最后写；驱动侧 5ms 轮询、上限 3s，超时那两页不释放。实测 msimg32 返回 `0x7FFBED146B01` —— 是 DllMain 的真实返回值，不是 1 不等于失败 |
-| 29 | Thread Hijack（改 RIP） | ⬜ | P1 |
-| 30 | Suspend/Resume 改 CONTEXT | ⬜ | P1 |
-| 31 | Early Bird APC | ⬜ | P1 |
+| 29 | Thread Hijack（改 RIP） | 🟡 | inject op13 `hijack`（9.645）：`PsSuspendProcess` 冻结进程 → `PsGetContextThread` → 改 RIP/RSP/RCX → `PsSetContextThread` → **无条件回读校验**（不符报 `E_VERIFY` 25）→ 解冻。**未上机** |
+| 30 | Suspend/Resume 改 CONTEXT | 🟡 | inject op12 `ctx`（9.645）：同 29 但不强制写 RIP（`new_rip==0` 只读回）。「挂起线程」在内核里不存在（km 头文件零命中、`ntoskrnl` 无 `*SuspendThread*`），粒度只能到进程 —— 这一条的形状是被这个事实决定的，不是选的。**未上机** |
+| 31 | Early Bird APC | 🟡 | inject op14 `early`（9.645）：冻结 → 取上下文 → 排队 APC → 再取上下文比对 **RIP 未移动**（证明它真的停在原地）→ 解冻；`RESUME` 位强制，因为没有 unfreeze op，冻了不解就是永久挂死。**未上机** |
 | 32 | Process Hollowing | ⬜ | P1 |
 | 33 | Process Doppelgänging | ⬜ | P2 |
 | 34 | Process Herpaderping | ⬜ | P2 |
@@ -144,8 +144,8 @@
 | 82 | 物理地址映射读写 | ✅ | mem 引擎 |
 | 83 | 影子页 IO 窗口 | ✅ |  |
 | 84 | 页表重定向无痕 | ✅ |  |
-| 85 | NPF 异常拦截无痕 | 🟡 | mem-bp npf 形态；骨架在，待上机证 |
-| 86 | INT3 异常拦截无痕 | 🟡 | mem-bp int3 形态；骨架在 |
+| 85 | NPF 异常拦截无痕 | 🟡 | mem-bp npf 形态；取证手册已就位（9.647 `tools/yghv_probe_membp.ps1`），未上机 |
+| 86 | INT3 异常拦截无痕 | 🟡 | mem-bp int3 形态；同一手册的第二段（取指 + 叶翻转），未上机 |
 | 87 | DR 异常拦截无痕 | 🔴 | 判死（dr7 cores=0）→ 只走 85/86 |
 | 88 | 时间校验 | ✅ |  |
 | 89 | 按 PID 读写字节 | ✅ |  |
@@ -196,10 +196,10 @@
 | 119 | 附加线程检测 | ⬜ | P2 |
 | 120 | 线程创建回调扫描 DR0–DR3 | 🟡 | op15 事件环 + 线程回调已注册；DR 扫描待做 |
 
-### 十、内核完整性（121–137）— 17⬜ · P1（防改动核心）
+### 十、内核完整性（121–137）— 8✅ 2🟡 7⬜ · P1（防改动核心）
 
 
-全部计划中（防其他模块篡改的核心面）。121 SSDT 校验 ⬜ · 122 Shadow SSDT 校验 ⬜ · 123 NtGdi 函数指针校验 ⬜ · 124 NtUser 函数指针校验 ⬜ · 125 Wow64SystemServiceCall 校验 ⬜ · 126 KiFastCallEntry 字节校验 ⬜ · 127 KiSystemCall64 字节校验 ⬜ · 128 INT 2E 路径校验 ⬜ · 129 IDT 关键向量校验 ⬜ · 130 IDT 0xE 缺页异常校验 ⬜ · 131 MajorFunction 派发表校验 ⬜ · 132 游戏 .text 段 CRC ⬜ · 133 系统模块 .text 完整性 ⬜ · 134 驱动自身 .text 自校验 ⬜ · 135 测试签名状态检测 ⬜ · 136 g_CiOptions 校验 ⬜ · 137 驱动签名链校验 ⬜
+121 SSDT 校验 ⬜（**没有符号**：ntoskrnl.exe 的 3070 个导出里没有 `KeServiceDescriptorTable`/`KeServiceTable`，只能靠签名扫描，单独一步） · 122 Shadow SSDT 校验 ⬜（同上，win32kbase 连导出都不给） · 123 NtGdi 函数指针校验 ⬜ · 124 NtUser 函数指针校验 ⬜ · 125 Wow64SystemServiceCall 校验 ⬜ · 126 KiFastCallEntry 字节校验 🟡 9.656（**没有符号**：这条要名字表；同一节里可以做的是 CPU 自己记录的入口） · **127 KiSystemCall64 字节校验 ✅ 9.656**（`rdmsr IA32_LSTAR` 拿 CPU 此刻真正跳的入口，判镜像归属 + 头 32 字节 FNV 与基线比 + `E9`/`FF25` 形状） · **128 INT 2E 路径校验 ✅ 9.656**（IDT 0x2E 门 handler 归属，和 127 同一次 `syscall` 调用里报） · **129 IDT 关键向量校验 ✅ 9.653**（256 门逐条算 handler，问 `RtlPcToFileHeader` 能不能认领） · **130 IDT 0xE 缺页异常校验 ✅ 9.653**（同一条循环，0xE 单独列） · **131 MajorFunction 派发表校验 🟡 9.653**（已能逐槽判定，但只覆盖**本驱动**的 DriverObject；别的驱动要对象目录遍历） · 132 游戏 .text 段 CRC ⬜ · **133 系统模块 .text 完整性 ✅ 9.654**（`mem-view integrity baseline sys` 采 ntoskrnl.exe 的 2048 页 EXECUTE 基线，`selft sys` 复核；先比对 base/size 判基线是否属于当前镜像，换了报 `[0]=3`） · **134 驱动自身 .text 自校验 ✅ 9.653**（EXECUTE 段页 FNV-1a 基线 + 复核，192 页上界置 partial） · **135 测试签名状态检测 ✅ 9.655**（`mem-view integrity ci` 查 `ZwQuerySystemInformation(103)` 的 options，bit1 = 测试签名） · **136 g_CiOptions 校验 🟡 9.655**（**查的是策略不是变量**：ntoskrnl 不导出 `g_CiOptions`（9.653 实测 3070 导出），读到的是它镜像出来的 options 位；同一调用顺带报内核调试器状态） · 137 驱动签名链校验 ⬜
 
 ### 十一、回调与监控（138–147）— 2✅ 8⬜ · P1
 
@@ -410,9 +410,11 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 **近期（P0 —— 补「改得动」的深度，效果最高）**
 1. ~~注入深度落地（二 23–28）~~ **✅ 9.632 完成并上机取证（镜像 984FD5E3 / 284,032 字节，设备 YuanGuardHV_394fd5bc）。** op6 base=0x180000000/6 节/entry 精确；op7 base=0x13DC1D30000、relocs 9+1、imports 23+0；op8/op9 独立复现同值；op10 报 0 且与 TLS 目录 RVA=0 一致；op11 返回真实 RAX。**上机过程中修掉六个只有实机能暴露的缺陷**（两处 METHOD_BUFFERED 缓冲被自己清零、NT 对象路径前缀、API Set、跨页读名字、forwarder 被当失败），详见交接文档 9.632。
 2. NPT 视图进程/线程隐藏（二十 271–274）：op9/11 摘链判死后，走 NtQuerySystemInformation + KPRCB/TLIST 视图过滤，是「防枚举」的正解。**当前进度**：探针 `mem-view vprobe setup/abtest/obs-on/obs-off/teardown/source` 已全在驱动里（op 9 action 0–6）；9.636 的 abtest 六步全部落在 MAIN 表（`s2` 没读到 decoy），但同一 CR3 手问能选中 ALT —— 未答问题收窄成一句「pick 的输入是不是过期值」，`source` 就是判它的。**9.639 再加一条旁路**：`mem-view vprobe abtest force` 让 prepare 直接按命令选表、pick 完全不参与 —— `honoured`+`s2 DECOY` 说明换表与可见性都正常、问题只在 pick 输入；`honoured` 有而 `s2` 仍 REAL 说明换表对 guest 不可见（NPT TLB），修 pick 无用、要回 9.297 的 TLB 主线。
-3. 内存引擎异常形态上机证（六 85/86）：把 NPF / INT3 两形态做到实测可证（DR 已判死，不再试）。
+3. 内存引擎异常形态上机证（六 85/86）：把 NPF / INT3 两形态做到实测可证（DR 已判死，不再试）。**判据已固化**：`tools/yghv_probe_membp.ps1`（9.647）分两段 —— `[npf]` 子进程每 400 ms 往 MMF 视图写一次（写权限被拿掉才触发），`[int3]` 子进程每 50 ms 调一次自己页上的 `xor eax,eax; ret`（0xCC 要被取指）；两段都用 `mem-pte` 拿 PA 去 arm，判据 = 命中计数 + 环里一条 mode/GPA 相符的记录（INT3 另加 `shadow leaf flips>0`，9.373 之后叶翻转才是证据）。
 
-**当前阻塞（2026-11-22）**：9.637 部署后两次 `sc start` 都秒级整机冻死且无 dump；9.638 已把 exit 风暴看门狗默认关闭、`CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 标为 essential（只计数不清位）。代码已构建（294,784 字节 / `cb57e556…`）但**未部署** —— 部署属状态变更，要 operator 明确同意。未部署期间上面第 2、3 项都跑不了（探针和 NPF/INT3 都在驱动里）。
+**当前阻塞（2026-11-22）**：9.637 部署后两次 `sc start` 都秒级整机冻死且无 dump；9.638 把 exit 风暴看门狗默认关闭、`CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 标为 essential（只计数不清位），9.640 又把异常向量的 `#BP` 补进同一类（mem_bp 的 INT3 策略位）。十二份镜像（9.638 / 9.639 / 9.640 / 9.643 / 9.645 / 9.650 / 9.651 / 9.652 / 9.653 / 9.654 / 9.655 / 9.656）都已构建，**最新 9.656 = 307,584 字节 / `4df7fb55…`，全部未部署** —— 部署属状态变更，要 operator 明确同意。未部署期间上面第 2、3 项都跑不了（探针和 NPF/INT3 都在驱动里）。一次部署即可把三条判据一起取回来，不必逐份上机。
+
+**未部署期间做的事（都是静态可证的）**：9.641 部署运行手册（`tools/yghv_probe9640.ps1`，一次部署取回六条判据）；9.642 拦截位清零门禁（机制位被当性能位清掉 → 静态 FAIL）；9.643 修掉注入写丢前 24 字节（`METHOD_BUFFERED` 的 40 字节请求头 vs 64 字节回复清零）+ 载荷门禁；9.644 让镜像哈希校验真的执行（原来每次套件都打印「已豁免」，而那一遍并不存在）；9.645 注入面 29–31 三条线程原语（ctx / hijack / early）落地 + 客户端接线；9.646 注入面取证手册（`tools/yghv_probe9645.ps1`，一次部署取回 write/ctx/hijack/early 四条，用 `EB FE` 自旋页做可逆的 RIP 重定向）；9.647 mem-bp 取证手册（`tools/yghv_probe_membp.ps1`，NPF 用「子进程持续写」触发、INT3 用「子进程持续取指」触发，判据是命中计数 + 环记录 + 叶翻转）；9.648 视图豁免门禁（`tests/view_op_exempt_check.ps1`：case 标签 ≥6 的集合必须等于 `if (op != ...)` 的集合，那个名单被忘过四次，每次都是把成功报成拒绝）；9.649 阻塞 API 门禁（`tests/passive_api_check.ps1`：`PsGet/PsSetContextThread`、`PsSuspend/PsResumeProcess` 不许出现在 VMEXIT 可达集、必须能从 PASSIVE 根到达 —— `irql_contract_check` 的镜像方向，9.645 那 9 个调用点今天合规但没有东西保证明天的第 10 个）。前四条不改行为面、都堵住「门禁报绿却没看着」这类事故，9.645 是唯一新增能力面的，9.646/9.647 决定这批能力要被怎么证；9.650 修掉 CPUID 门铃在 exit 里做物理写（MDL + `MmMapLockedPagesSpecifyCache` 在 DISPATCH + GIF=0，9.373 在 `#BP` exit 里量过同一条是 0x139）—— 改成 exit 只排队、PASSIVE 线程排空 + `REPLY` 收集序号，并加 `tests/island_write_check.ps1` 门禁；同一条里还修了三个门禁根集合的大小写不敏感（`-match '^Sv'` 把整个 `svm_*` 家族当成了 VMEXIT 根）；9.651 给 9.650 的排队补上读取路径（`mem-view chan [drain]` 走 VIEW op 14 读 queued / drained / drain_fail / queue_wrap / no_thread —— 此前 `yghv_channel_stats_get()` 全树无调用者，判据指向一个没有窗口的数字）；9.652 承认那条路径本身还没被跑过 —— 门铃的唯一发布者需要用户态原生发 CPUID，本仓库没有，于是队列恒空、`drained` 只能是 0；op 15（`mem-view chan-selftest`）改由驱动自己分配一页，用真发布函数入队、真 drain 落帧、再按物理读回判据，超时（20 ms）宁可泄漏那一页也不留指向已释放帧的排队写；9.653 把「防改」从我们自己的结构转向内核自己：IDT 256 门的 handler 地址、本驱动 MajorFunction 各槽、自身可执行段页哈希，判据只有一个 —— 地址能不能被 `RtlPcToFileHeader` 认领（池 trampoline 没有 PE 头，装不了）。SSDT 那条这次没做：`ntoskrnl.exe` 的 3070 个导出里没有 `KeServiceDescriptorTable`/`KiServiceTable`/`KiSystemCall64`，拿不到符号就只能靠签名扫描，留作单独一步；9.654 把 9.653 的自校验从「我们自己」扩到「任何一个镜像」：`integ_collect_pages`/`integ_hash_pages` 改成吃镜像基址与页上界（原来内部直接读 `g_integ_text.addr[]`，等于把被测对象和测试台绑在一起），内核镜像按加载器链表的 BaseDllName 找 `ntoskrnl.exe`（ntoskrnl 没有任何导出能指回「我是内核镜像」），`mem-view integrity selft sys` 采 2048 页基线；同一条里补了「基线会不会过期」—— `integ_same_image` 先比对当时记的 base/size，换了镜像报 `[0]=3` 而不是打印一个无意义的差异，镜像不在了报 `[0]=4`。；9.655 补上另一半问题——表指向哪里与这台机器允许什么是两件事：`mem-view integrity ci` 查 `ZwQuerySystemInformation(SystemCodeIntegrityInformation=103)` 的 options（bit1 = 测试签名、bit8 = HVCI）并读 `KUSER_SHARED_DATA+0x2A` 的 `KdDebuggerEnabled`（读不到记 0xFF 并在 out[6] 单列一位，绝不打印成「关」），`g_CiOptions` 本身不读——ntoskrnl 不导出它（9.653 实测 3070 导出），读到的是它镜像出来的策略；顺手把「loosened 指标」做成 0–3 的计数而不是判决，因为开发机上测试签名与调试器是合法的。；9.656 补上「CPU 自己在用哪个入口」：`mem-view integrity syscall [capture|check]` 用 `rdmsr IA32_LSTAR`（MSR 0xC0000082）读系统调用入口、判它在不在镜像里、把前 32 字节做 FNV-1a 与基线比，并在同一次调用里报 IDT 0x2E 门的归属——126/127/128 里两条根本不需要符号，因为 CPU 自己记着这个地址；顺带给「读不到」和「读到了但不一样」又分出一位（`SC_LSTARMOVED`：LSTAR 搬家时哈希比对没有意义）。
 
 **中期（P1 —— 补「防改动」第一道 + hypervisor 核心）**
 4. 内核完整性（十 121–137）：SSDT / IDT / MajorFunction / .text CRC —— 防其他模块篡改。

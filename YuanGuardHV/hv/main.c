@@ -4954,6 +4954,16 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     yghv_proc_cleanup();
 
     /*
+     * 9.650: the channel drain thread's body lives in THIS image, so it must be
+     * stopped and joined before anything else is torn down. Anything it had not
+     * drained is performed inside yghv_channel_stop() rather than dropped.
+     */
+    {
+        extern void yghv_channel_stop(void);
+        yghv_channel_stop();
+    }
+
+    /*
      * 9.636: the view-selection probe owns two contiguous frames and one split
      * NPT leaf. It must go BEFORE yghv_protect_cleanup() below, which tears the
      * ALT table out from under it: yghv_view_remove() would then fail, the
@@ -5600,6 +5610,21 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     if (!yghv_ut_init())
         LOG_ERROR("unload-trace: allocation FAILED - unload progress will not be recorded");
     yghv_trace_u64("unload-trace pa", yghv_ut_page_pa());
+    /*
+     * 9.650: the CPUID channel performs physical WRITES, and a write needs the
+     * memory manager (MDL + MmMapLockedPagesSpecifyCache) - impossible inside an
+     * exit at DISPATCH with GIF=0, and 9.373 measured what happens when it is
+     * tried anyway (0x139 at 20 Hz). The exit now only queues; this thread is the
+     * PASSIVE side that performs the queue. Without it a channel write answers
+     * FAULT instead of pretending, which is the correct failure.
+     */
+    {
+        extern int yghv_channel_init(void);
+        if (yghv_channel_init())
+            LOG_INFO("channel: drain thread up (physical writes run at PASSIVE)");
+        else
+            LOG_ERROR("channel: drain thread FAILED - channel writes will answer FAULT");
+    }
     LOG_ERROR("driver entry pre");
 
     /* The direct-map pages returned by MmAllocateContiguousMemory are NX in

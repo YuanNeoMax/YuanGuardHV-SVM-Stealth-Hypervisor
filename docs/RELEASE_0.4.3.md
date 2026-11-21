@@ -151,7 +151,7 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 | 要找什么 | 位置 |
 |---|---|
 | 偏移表结构与 magic | `common/yghv_nt.h:53`（`YGHV_OFF_MAGIC` 在 `common/yghv_nt.h:46`）|
-| IOCTL 总派发 | `control_device.c:629` |
+| IOCTL 总派发 | `control_device.c:631` |
 | 偏移派生（按导出名反汇编取 disp）| `yghv_offsets.c:89` |
 | 线程链表探针（唯一性判据）| `yghv_proc.c:317` |
 | 令牌探针（EX_FAST_REF 低 4 位）| `yghv_proc.c:255` |

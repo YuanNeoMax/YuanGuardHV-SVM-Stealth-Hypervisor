@@ -117,22 +117,34 @@ static unsigned int yghv_ch_sub(unsigned long long va) {
 #define YGHV_CH_OP_STATS    3   /* hypervisor counters, no side effects */
 
 /*
- * 9.595: four memory primitives over the same doorbell. All island-safe
- * (DISPATCH_LEVEL, GIF=0) because they are pure physical reads/writes through
- * yghv_pa_* — the same primitives the INT3 path already uses at this IRQL.
+ * 9.595 / 9.650: four memory primitives over the same doorbell.
  *
- * MEM_* resolve the caller's VA through the guest page tables (yghv_pte_va_to_pa)
- * then read/write the resulting frame. PHYS_* take a physical address directly.
- * Both return one u64 per call through EDX:EBX (the same value channel READ uses).
+ * READS ARE ISLAND-SAFE, WRITES ARE NOT, AND 9.595 SAID THE OPPOSITE.
  *
- * The write ops are the reason this channel can replace a device handle for
- * payloads too large for one CPUID call: the caller loops MEM_WRITE 8 bytes at a
- * time. No allocation, no shared page, no object in the manager.
+ * The reads go through yghv_pa_read(), which is MmCopyMemory(PHYSICAL) - the one
+ * physical-access primitive this tree verified at DISPATCH (mem_pa.c).
+ *
+ * The writes went through yghv_pa_write_u64() -> yghv_pa_write(), which builds an
+ * MDL and calls MmMapLockedPagesSpecifyCache. That is a MEMORY-MANAGER call, not
+ * arithmetic, and this file is entered from the CPUID exit at DISPATCH with GIF=0.
+ * The same call from the same class of context is what 9.373 MEASURED: once per
+ * breakpoint it survived, at 20 Hz it produced 0x139 MISSING_GSFRAME_STACKPTR and
+ * a reboot (mem_bp.c, "WHY THIS EXISTS"). 9.595 wrote the comment above claiming
+ * physical writes were the primitive the INT3 path "already uses at this IRQL" -
+ * 9.373 had already removed exactly that use, for exactly that reason.
+ *
+ * 9.650: so a write is QUEUED here, never performed here. The exit publishes
+ * {dst_pa, value} into a fixed ring (interlocked only) and answers PENDING with
+ * the sequence number; the drain thread - PASSIVE, created at load - performs the
+ * write and records the outcome. A caller collects it with REPLY(seq). Nothing on
+ * the exit path touches the memory manager any more, and the capability survives:
+ * a caller still writes 8 bytes per doorbell, it just does not wait for it.
  */
 #define YGHV_CH_OP_MEM_READ   4   /* ARG0=guest VA → EDX:EBX = value */
-#define YGHV_CH_OP_MEM_WRITE  5   /* ARG0=guest VA, ARG1=value */
+#define YGHV_CH_OP_MEM_WRITE  5   /* ARG0=guest VA, ARG1=value → PENDING, EDX:EBX=seq */
 #define YGHV_CH_OP_PHYS_READ  6   /* ARG0=physical addr → EDX:EBX = value */
-#define YGHV_CH_OP_PHYS_WRITE 7   /* ARG0=physical addr, ARG1=value */
+#define YGHV_CH_OP_PHYS_WRITE 7   /* ARG0=physical addr, ARG1=value → PENDING, EDX:EBX=seq */
+#define YGHV_CH_OP_REPLY      8   /* ARG0=seq → OK / PENDING / FAULT (+ value echo) */
 
 #define YGHV_CH_REQ_MAGIC   0
 #define YGHV_CH_REQ_OP      4
@@ -152,12 +164,14 @@ static unsigned int yghv_ch_sub(unsigned long long va) {
 #define YGHV_CH_STATUS_BADOP    2
 #define YGHV_CH_STATUS_AUTH     3
 #define YGHV_CH_STATUS_FAULT    4   /* the caller's VA did not resolve */
+#define YGHV_CH_STATUS_PENDING  5   /* 9.650: queued; poll REPLY with the returned seq */
 
 /*
  * Handle one doorbell. Called from the CPUID exit path, which runs at DISPATCH
  * with GIF=0, so this is ISLAND-SAFE by contract: no allocation, no locks, no
- * blocking call. `guest_cr3` is the caller's address space, used only to resolve
- * the request VA to a frame.
+ * blocking call, and (9.650) no memory-manager call - a write is queued, not
+ * performed here. `guest_cr3` is the caller's address space, used only to
+ * resolve the request VA to a frame.
  *
  * On return, *out_lo / *out_hi are the two 32-bit registers the CPUID exit will
  * hand back. They always carry the ACK, so "no answer" is never ambiguous.
@@ -175,9 +189,41 @@ typedef struct {
     uint64_t fault;        /* VA did not resolve to guest memory */
     uint64_t auth_fail;
     uint64_t last_seq;
+    /* 9.650: the write queue */
+    uint64_t queued;       /* writes accepted for the drain thread */
+    uint64_t drained;      /* writes that reached the frame */
+    uint64_t drain_fail;   /* writes the drain thread could not perform */
+    uint64_t queue_wrap;   /* an undrained slot was overwritten (queue too small) */
+    uint64_t no_thread;    /* write refused because no drain thread exists */
 } yghv_channel_stats_t;
 
 void yghv_channel_stats_get(yghv_channel_stats_t *out);
+
+/*
+ * 9.650: the PASSIVE side of the channel.
+ *
+ * yghv_channel_init() creates the event and the drain thread; it is called from
+ * DriverEntry at PASSIVE. yghv_channel_stop() must run BEFORE the image can be
+ * unloaded - the thread body lives in this image - so it is called from
+ * DriverUnload next to the other joins.
+ *
+ * yghv_channel_drain() is also callable directly from a PASSIVE IOCTL, which is
+ * what a caller uses when it wants the queue emptied NOW instead of at the next
+ * wake-up. Returns the number of requests it handled.
+ */
+int  yghv_channel_init(void);
+void yghv_channel_stop(void);
+int  yghv_channel_drain(void);
+
+/*
+ * 9.652: publish one write through the real queue and drain it, on a frame the
+ * driver owns. Passes when the FRAME holds the value afterwards - not when the
+ * call returns success. PASSIVE only (the drain is the memory-manager path).
+ */
+int  yghv_channel_selftest(uint64_t *out);
+
+/* Queue depth. Power of two: the slot is seq & (depth-1). */
+#define YGHV_CH_QUEUE 32
 
 #ifdef __cplusplus
 }

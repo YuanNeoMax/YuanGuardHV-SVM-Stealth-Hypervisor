@@ -55,6 +55,13 @@
 #define YGHV_INJ_E_FREE      9   /* ZwFreeVirtualMemory failed */
 #define YGHV_INJ_E_OFFSETS   10  /* the offset table is not ready */
 
+/* 9.645 -- these continue the YGHV_MAP_E_* range (11..21) instead of reusing a
+ * number, because the client has ONE translator over both tables. */
+#define YGHV_INJ_E_CTX       22  /* PsGet/PsSetContextThread refused */
+#define YGHV_INJ_E_SUSPEND   23  /* PsSuspendProcess refused */
+#define YGHV_INJ_E_SELF      24  /* pid 0/4, or this very process */
+#define YGHV_INJ_E_VERIFY    25  /* the swap did not stick (readback differs) */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -84,6 +91,29 @@ int yghv_inj_thread(unsigned long pid, uint64_t start_va, uint64_t arg,
 
 int yghv_inj_apc(unsigned long pid, unsigned long tid, uint64_t routine_va,
                  uint64_t arg, unsigned long *queued);
+
+/*
+ * 9.645: the thread primitives -- op 12 ctx, op 13 hijack, op 14 early.
+ *
+ * All three answer in eight qwords:
+ *   [0] ok  [1] status  [2] RIP before  [3] RSP before  [4] RCX before
+ *   [5] RIP after  [6] RSP after  [7] bits
+ *
+ * bits (ctx / hijack): 1 frozen, 2 written, 4 verified, 8 verify mismatch
+ * bits (early):        1 frozen, 2 APC queued, 4 resumed, 8 RIP unchanged
+ *
+ * yghv_inj_ctx()    new_rip 0 means read-only.
+ * yghv_inj_hijack()  must write, and always reads the context back afterwards.
+ * yghv_inj_early()   queues a user APC while the process is still frozen.
+ */
+int yghv_inj_ctx(unsigned long pid, unsigned long tid, uint64_t new_rip,
+                 uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
+                 uint64_t *out);
+int yghv_inj_hijack(unsigned long pid, unsigned long tid, uint64_t new_rip,
+                    uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
+                    uint64_t *out);
+int yghv_inj_early(unsigned long pid, unsigned long tid, uint64_t routine_va,
+                   uint64_t arg, unsigned long flags, uint64_t *out);
 
 /* Diagnostics: [0] allocs [1] writes [2] threads [3] apcs [4] frees
  *              [5] fails  [6] bytes written [7] apcs still in flight */
