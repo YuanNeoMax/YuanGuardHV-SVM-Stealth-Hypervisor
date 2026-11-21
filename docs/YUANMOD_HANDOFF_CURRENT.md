@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.646 重新测量，29 条）
+## 记录索引（9.647 重新测量，30 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -101,6 +101,7 @@
 | 9.644 门禁说它豁免了哈希校验，因为「构建后有第二遍」—— 那一遍不存在 | 34 |
 | 9.645 注入 29/30/31 一次落地：改 RIP、改 CONTEXT、Early Bird —— 内核里根本没有 suspend thread | 88 |
 | 9.646 一次部署要取回的注入面证据：四个判据、一个 `jmp $` 页面，和「还原失败就不许释放」 | 59 |
+| 9.647 mem-bp 的 NPF/INT3 从来没有「调用者」的证据：命中计数 + 环记录 + 叶翻转，三段一起看 | 50 |
 
 ---
 
@@ -1777,6 +1778,56 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **位置**：`YuanGuardHV/tools/yghv_probe9645.ps1`（新增，四阶段取证手册）。
 
+#### 9.647 mem-bp 的 NPF 与 INT3 一直没有「调用者」的证据，现在有了取证据的固定流程
+
+**为什么单开一条**：PLAN 的 P0 第 2 项写的是「mem-bp NPF/INT3 上机证（替代 DR）」。DR 那条已经在 9.588 判死
+（`SvDrApplyOnCore` 走 CPUID 握手取 VPD，只在 guest 上下文应答，于是 12 核全跑过、全部在无应答分支退出），
+所以 NPF/INT3 是这条线上唯一还活着的两条。两条的机制代码都在、字节级证据也有，但**从来没有一个调用者**：
+没有一次读数能说明「命中计数之所以涨，是因为有客体碰了那一页」。计数涨了也可能涨在别处，这正是 9.643 的
+教训（IOCTL 返回 OK，前 24 字节其实一直写的是 0）。
+
+限制条件同 9.645/9.646：9.637 之后每次部署都是一次重启代价，手工在启动后敲一串命令就是会漏步。所以把
+序列固化成手册，每段收在一行判据上。
+
+**两道判据是怎么构造的**
+
+| 段 | 客体做什么 | 为什么要这个动作 | 判据 |
+|---|---|---|---|
+| `npf` | 子进程用 `mmf-loop` 每 400 ms 往 MMF 视图**写**一次 | NPF 拿掉的是 NPT 的**写**权限，只读的页面对它永远不触发 | `mem-bp: add OK` + `npf=1` + `hits>=1` + 环里有一条 `NPF W` 且 `gpa` 等于 armed 的页 |
+| `int3` | 子进程用 `exec-page spinhit` 每 50 ms **调用**自己页上那段 `xor eax,eax; ret` | 0xCC 必须被**取指**，写进去不执行等于没测（客户端的 exec 页注释里就记着这条） | `mem-bp: int3 OK` + `int3=1` + `hits>=1` + `shadow leaf flips>=1` + 环里一条 `INT3 X` 且页相符 |
+
+两段的页都不是猜的：子进程把自己 `pid` 与 `va` 写进 info 文件，手册用 `mem-pte` 把它解析成 PA，再拿 PA 去
+arm。`mem-bp add/int3` 要的就是 GPA 不是 VA（9.530 的教训：传 VA 会在拆 2 MB 页那一步报 `stage -3`，读起来像
+驱动 bug）。INT3 段另外单列 `shadow leaf flips`：9.373 之后「字节被写又被还原」不再是证据，真正的证据是
+NPT 叶在 shadow 帧与真帧之间翻过 —— 没有翻，说明 #BP 被反射回客体而不是被接管。
+
+**前置条件不是可选的**
+
+- `yghv_bp_add` 对非 PTE 引擎一律回 `stage -2`。手册先读 `mem-engine` 的 selection，不是 pte 就先设成 pte，
+  收尾再还原成原选择（还原失败只打印，不再抛）。
+- 已经 armed 的断点**不清**：读到 `count>0` 就停，并说明「另一个测试的槽不是这次能花的」。`mem-bp clear`
+  按模式清，分不清是谁的。
+- 手册**从不** start/stop 驱动：服务必须已经 Running，否则直接抛。
+
+**收尾**
+
+`finally` 里按模式各清一次（没 arm 过就是空操作）、杀掉子进程、还原引擎选择。子进程是 `Start-Process`
+起的独立 powershell，句柄留在 `$child`；即使某一段抛异常，这两件事也会执行 —— 一个还指着测试页的断点
+比没有断点更糟。
+
+**未证**
+
+- 只跑过 `-NoStart`：实测输出 `service yghvpa = Stopped` / `device (not running: no link name to read)` /
+  两段说明后返回。真正的 arm → 命中 → drain 一次都没有在机器上跑过，因为驱动仍是 `STOPPED`（1077）。
+- 判据全是**文本匹配**（诊断行、drain 行、`mem-pte` 的 `PA=`）。格式一漂移就报 FAIL 而不是报「判据过期」，
+  与 9.646 同一取舍。
+- `npf` 段不区分「写入被 ALLOW 服务」还是「客体拿到 AVE」：两种情况都说明故障真实发生过并被记录，
+  但「NPF 能透明地服务一次写」这件事本身还需要单独的证据（那属于保护面，不属于「命中」）。
+- `int3` 段要求 shadow 帧分配成功。若 arm 回 `stage -3`/`-4`（拆页或设权限失败），手册报 FAIL，而 FAIL 的
+  原因在文本里 —— 这正是它不自动重试的理由。
+
+**位置**：`YuanGuardHV/tools/yghv_probe_membp.ps1`（新增，npf/int3 两段取证手册）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1785,8 +1836,8 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646 只加运行手册未重建；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.645 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646/9.647 只加取证手册未重建；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.647 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1797,7 +1848,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 22 脚本 / 57 条 PASS（含 30 条自检）
-文档检查      : docs_check PASS（29 条记录）
-最新编号      : 9.646
+文档检查      : docs_check PASS（30 条记录）
+最新编号      : 9.647
 ```
 
