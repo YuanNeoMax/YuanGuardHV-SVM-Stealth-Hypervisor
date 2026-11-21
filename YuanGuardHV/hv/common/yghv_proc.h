@@ -55,9 +55,23 @@ int yghv_proc_init(void);
  * frozen thread is never left waiting on an event inside a dead image. */
 void yghv_proc_cleanup(void);
 
+/* 9.608b: unregister the thread-notify callback. MUST be called during unload,
+ * before the image can go away -- the kernel calls that callback from
+ * PspExitThread, and a registered callback outliving its driver is 0xCE. */
+void yghv_proc_thread_notify_off(void);
+
 /* Diagnostics: [0] ops [1] fails [2] freezes [3] thaws [4] injects
  *               [5] hides  [6] steals [7] terminates */
 void yghv_proc_stats(uint64_t *out);
+
+/*
+ * 9.620: the newer counters, kept out of yghv_proc_stats so the offsets that
+ * function already publishes do not move.
+ *   [0] process events pushed   [1] terminates that a forced retry won
+ *   [2] 1 = the Ex notify variant is live   [3] 1 = any variant is live
+ *   [4] image-name rewrites
+ */
+void yghv_proc_stats2(uint64_t *out);
 
 /* error codes reported in out[1] when out[0] == 0 */
 #define YGHV_PROC_E_OK         0
@@ -65,5 +79,10 @@ void yghv_proc_stats(uint64_t *out);
 #define YGHV_PROC_E_NO_TARGET  2
 #define YGHV_PROC_E_OFFSETS    3
 #define YGHV_PROC_E_DENIED     4
+/* 5: token hand-off refused. A token field is an EX_FAST_REF whose nibble is
+ * a borrower count, not a reference the object manager knows about; writing it
+ * by hand over-decrements the token and bugchecks 0x18 later, in PspReaper,
+ * with no frame of ours on the stack. Read still works; write never will. */
+#define YGHV_PROC_E_TOKEN_UNSAFE 5
 
 #endif /* YGHV_PROC_H */

@@ -1,7 +1,13 @@
 # YuanGuardHV
 
-> AMD-V (SVM/NPT) 隐形 Hypervisor —— 把进程保护逻辑下沉到虚拟化层。
+> **客户端完整性保护 / 反作弊内核组件** —— AMD-V (SVM/NPT) 虚拟化层实现的进程与内存防篡改。
 > 前身是内核驱动版 YuanGuard（Minecraft/Forge 进程保护），本仓库将其保护能力迁移到 AMD SVM 虚拟化层实现。
+
+**它是什么**：一个跑在虚拟化层下的**反作弊 / 客户端完整性保护**产品内核组件。
+护着的进程，别的进程改不动 —— 内存写被 NPT 拦截并回滚、句柄被回调降权、
+线程与进程的终止被拦住、代码页与数据页的完整性由 hypervisor 侧裁决而非宿主内核。
+保护语义与宿主内核解耦：宿主内核对这套逻辑"看不见"，因此连**以管理员权限运行的工具**
+同样被拦在同一个裁决点上。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -125,7 +131,7 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（49 个文件）
+├── hv/                       内核源码（53 个文件）
 │   ├── svm_simplevm206.cpp   206 主线（vendored SimpleSvm + 4 处缝合）
 │   ├── svm_simplevm206_x64.asm  VMRUN 循环 / 桩 / 退出 thunk
 │   ├── npt_core.c            NPT 映射与权限
@@ -133,7 +139,7 @@ YuanGuardHV/
 │   ├── mem_*.c               内存引擎（read/write/pte/bp/cache/frame/watch/...）
 │   ├── yghv_guard.c          隐藏表完整性（SHA-256）
 │   ├── yghv_sentry.c         攻击面清单与 escape 记录
-│   └── common/               头文件（43 个）
+│   └── common/               头文件（48 个）
 ├── tests/  检查器（22 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
@@ -417,14 +423,15 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 
 ## 文档索引
 
-**先读 [`docs/INDEX.md`](docs/INDEX.md)** —— 按问题索引，根目录 4 份，其余在 `archive/`。
+**先读 [`docs/INDEX.md`](docs/INDEX.md)** —— 按问题索引，根目录 6 份，其余在 `archive/`。
 
 | 文档 | 内容 |
 |---|---|
 | **[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)** | **★★ 主文档** —— 0.4.3 交接：能力面 / 架构约束 / 构建 / 限制 / 下一步 |
 | **`docs/INDEX.md`** | **★ 唯一入口** —— 按「你想知道什么」索引全部文档 |
 | **`docs/QUICKSTART.md`** | **跨会话快速承接** —— 三分钟上手 / 当前状态 / 八个坑 |
-| `docs/archive/v0.4.2/` | v0.4.2 的 5 份根文档（逐条记录 9.1–9.605 / 承接 / Tier 台账 / API 清单 / Guest 结论）|
+| **[`docs/YUANMOD_HANDOFF_CURRENT.md`](docs/YUANMOD_HANDOFF_CURRENT.md)** | **逐条工程记录 9.617 起** + 项目定位的完整表述 |
+| `docs/archive/v0.4.2/` | v0.4.2 的 5 份根文档（逐条记录 9.1–9.616 / 承接 / Tier 台账 / API 清单 / Guest 结论）|
 | `docs/archive/` | 更早的历史交接、评审、研究、Tier 设计计划书 |
 | **[`CHANGELOG.md`](CHANGELOG.md)** | **版本级变更摘要** —— 两个版本之间发生了什么（含 Breaking 标注）|
 | **[`docs/ISSUES.md`](docs/ISSUES.md)** | **★ 唯一的问题清单** —— P0–P3 分级 + 版本规划 + 判据纪律 |
@@ -482,7 +489,7 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 | v0.1.0 | 首个可用版本 | SVM + 多核 + 三种保护 |
 
 **完整摘要见 [`CHANGELOG.md`](CHANGELOG.md)**；当前状态见
-[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)，逐条工程记录（9.1–9.605）在
+[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)，逐条工程记录（9.1–9.616）在
 [`docs/archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`](docs/archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md)。
 
 > ⚠️ **v0.4.0 含破坏性变更**：`RealGuestMode` 的语义从"启用"反转为"禁用"。

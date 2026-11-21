@@ -70,6 +70,21 @@ typedef char yghv_assert_g_view_pages_is_one_page[(sizeof(yghv_view_region_t) ==
  * with the watch module's. Hiding the view table's page would have taken the
  * watch hit ring with it — the 15th crash's condition, relocated.
  */
+/*
+ * 9.637: ONE OBSERVER IS A PROCESS, NOT A BARE CR3.
+ *
+ * The 9.636 probe left an observer registered, the process died, and to_alt kept
+ * climbing (2400 hits measured) -- the pick was honouring a dead address space,
+ * and a CR3 that outlives its process is a CR3 the next process will own. The
+ * entry therefore carries the pid and a dead flag the notify sets.
+ */
+typedef struct {
+    uint64_t        cr3;      /* page frame (masked), 0 = free slot */
+    uint64_t        pid;      /* owning process, 0 = unnamed / legacy */
+    volatile LONG   dead;     /* process exited; pick must ignore this slot */
+    volatile LONG   _pad;
+} yghv_view_obs_t;
+
 typedef struct {
     volatile LONG   page_count;
     volatile LONG   obs_count;
@@ -77,7 +92,7 @@ typedef struct {
     volatile LONG   _pad;
     volatile LONG64 to_alt;
     volatile LONG64 to_main;
-    uint64_t        observers[YGHV_VIEW_MAX_OBSERVERS];
+    yghv_view_obs_t obs[YGHV_VIEW_MAX_OBSERVERS];
 } yghv_view_hot_t;
 
 typedef union {
@@ -93,10 +108,47 @@ DECLSPEC_ALIGN(4096) static yghv_view_hot_region_t g_view_hot_pad;  /* separatio
 #define g_view_up         (g_view_hot.s.up)
 #define g_view_to_alt     (g_view_hot.s.to_alt)
 #define g_view_to_main    (g_view_hot.s.to_main)
-#define g_view_observers  (g_view_hot.s.observers)
+#define g_view_observers  (g_view_hot.s.obs)
 
 _Static_assert(sizeof(yghv_view_hot_t) <= 4096, "view hot state fits a page");
 _Static_assert(sizeof(yghv_view_hot_region_t) == 4096, "view hot region is exactly one page");
+
+/*
+ * 9.637 (P0-a): THE FRAMES WE ARE ALLOWED TO POINT A DECOY AT.
+ *
+ * Cold state -- touched only when a caller allocates or releases a decoy frame,
+ * never by the pick on the exit path -- so it gets its own page for the same
+ * reason the hot state did (9.366): hiding one page of this module must not take
+ * another module's state with it, and this table must not be interleaved with
+ * anything the island reads on every exit.
+ *
+ * 24 slots: the probe uses 2, mem_bp one per INT3 breakpoint, and the manual
+ * path a handful. A full table refuses the add rather than silently accepting an
+ * unverifiable frame.
+ */
+#define YGHV_VIEW_MAX_OWNED 24
+
+typedef struct {
+    uint64_t      spa;        /* page frame, 0 = free slot */
+    uint32_t      tag;        /* 'VPRL'/'VPDC'/'BPSH' ... who owns it */
+    volatile LONG active;
+} yghv_view_owned_t;
+
+typedef union {
+    yghv_view_owned_t entries[YGHV_VIEW_MAX_OWNED];
+    uint8_t           page[4096];
+} yghv_view_owned_region_t;
+
+DECLSPEC_ALIGN(4096) static yghv_view_owned_region_t g_view_owned;
+DECLSPEC_ALIGN(4096) static yghv_view_owned_region_t g_view_owned_pad;  /* separation */
+
+#define g_view_owned_frames (g_view_owned.entries)
+
+_Static_assert(sizeof(yghv_view_owned_region_t) == 4096, "owned table is exactly one page");
+
+/* Default 0: a decoy must be a frame we allocated. See the header note. */
+static volatile LONG g_view_foreign_ok;
+static volatile LONG64 g_view_foreign_refused;
 
 /* Cold: only the IOCTL reporting path reads these, never the island. */
 static volatile LONG64 g_view_installs;
@@ -186,6 +238,22 @@ int yghv_view_add(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa) {
     if (KeAreAllApcsDisabled())
         return 0;                       /* PASSIVE-only: see 9.311 */
 
+    /*
+     * 9.637 (P0-a): THE DECOY MUST BE A FRAME WE STILL OWN.
+     *
+     * A decoy that came from anywhere else (a user-supplied address, a pool
+     * allocation somebody else frees, a frame recycled by the store) is a live
+     * NPT leaf pointing at memory we do not control -- the 0x1C7 mechanism. Every
+     * in-tree caller now registers its frames; the manual path has to say
+     * yghv_view_allow_foreign(1) first, which makes the exception explicit and
+     * countable instead of silent.
+     */
+    if (!yghv_view_foreign_allowed() && !yghv_view_is_owned(decoy_spa)) {
+        InterlockedIncrement64(&g_view_foreign_refused);
+        InterlockedIncrement64(&g_view_fail);
+        return 0;
+    }
+
     /* Re-splitting an existing page: just update the decoy frame. */
     slot = yghv_view_find(page);
     if (slot >= 0) {
@@ -252,21 +320,29 @@ int yghv_view_remove(uint64_t gpa) {
     return 1;
 }
 
-int yghv_view_add_observer(uint64_t cr3) {
+int yghv_view_add_observer_pid(uint64_t cr3, uint64_t pid) {
     int i;
     uint64_t pfn = cr3 & YGHV_PTE_ADDR_MASK;
 
     if (!yghv_view_ready() || !pfn)
         return 0;
 
-    /* Idempotent: registering twice is a no-op, not a second slot. */
+    /* Idempotent: registering twice is a no-op, not a second slot. Re-registering
+     * with a pid ANNOTATES the existing slot rather than duplicating it. */
     for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
-        if (g_view_observers[i] == pfn)
+        if (g_view_observers[i].cr3 == pfn) {
+            if (pid)
+                g_view_observers[i].pid = pid;
+            InterlockedExchange(&g_view_observers[i].dead, 0);
             return 1;
+        }
     }
     for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
-        if (g_view_observers[i] == 0) {
-            g_view_observers[i] = pfn;
+        if (g_view_observers[i].cr3 == 0) {
+            g_view_observers[i].pid  = pid;
+            InterlockedExchange(&g_view_observers[i].dead, 0);
+            /* Publish the frame LAST: it is the slot's validity stamp. */
+            g_view_observers[i].cr3  = pfn;
             InterlockedIncrement(&g_view_obs_count);
             return 1;
         }
@@ -275,18 +351,58 @@ int yghv_view_add_observer(uint64_t cr3) {
     return 0;                           /* table full */
 }
 
+int yghv_view_add_observer(uint64_t cr3) {
+    return yghv_view_add_observer_pid(cr3, 0);
+}
+
 int yghv_view_remove_observer(uint64_t cr3) {
     int i;
     uint64_t pfn = cr3 & YGHV_PTE_ADDR_MASK;
 
     for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
-        if (g_view_observers[i] == pfn) {
-            g_view_observers[i] = 0;
+        if (g_view_observers[i].cr3 && g_view_observers[i].cr3 == pfn) {
+            InterlockedExchange(&g_view_observers[i].dead, 1);
+            g_view_observers[i].cr3 = 0;
+            g_view_observers[i].pid = 0;
             InterlockedDecrement(&g_view_obs_count);
             return 1;
         }
     }
     return 0;
+}
+
+/*
+ * 9.637 (P0-b): THE PROCESS THAT OWNED AN OBSERVER SLOT IS GONE.
+ *
+ * Called from the process-create notify on exit (PASSIVE, before the address
+ * space is torn down). Marking dead FIRST means a pick racing this call stops
+ * honouring the slot immediately, even before the slot is cleared.
+ */
+int yghv_view_pid_exit(uint64_t pid) {
+    int i, n = 0;
+
+    if (!pid)
+        return 0;
+
+    for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
+        if (g_view_observers[i].cr3 && g_view_observers[i].pid == pid) {
+            InterlockedExchange(&g_view_observers[i].dead, 1);
+            g_view_observers[i].cr3 = 0;
+            g_view_observers[i].pid = 0;
+            InterlockedDecrement(&g_view_obs_count);
+            n++;
+        }
+    }
+    return n;
+}
+
+int yghv_view_observer_at(int index, uint64_t *cr3, uint64_t *pid, uint64_t *dead) {
+    if (index < 0 || index >= YGHV_VIEW_MAX_OBSERVERS)
+        return 0;
+    if (cr3)  *cr3  = g_view_observers[index].cr3;
+    if (pid)  *pid  = g_view_observers[index].pid;
+    if (dead) *dead = (uint64_t)InterlockedCompareExchange(&g_view_observers[index].dead, 0, 0);
+    return 1;
 }
 
 /*
@@ -316,7 +432,18 @@ uint64_t yghv_view_pick_ncr3(uint64_t guest_cr3) {
 
     pfn = guest_cr3 & YGHV_PTE_ADDR_MASK;
     for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
-        if (g_view_observers[i] && g_view_observers[i] == pfn) {
+        if (g_view_observers[i].cr3 && g_view_observers[i].cr3 == pfn) {
+            /*
+             * 9.637 (P0-b): a slot whose process has exited is NOT an observer.
+             *
+             * Measured in 9.636: after the observing process died, to_alt kept
+             * climbing (2400 hits) because its CR3 still matched, and a CR3 that
+             * outlives its process is one the next process gets handed. The dead
+             * flag is set by the exit notify before the slot is cleared, so this
+             * read is enough even if the clear has not landed yet.
+             */
+            if (InterlockedCompareExchange(&g_view_observers[i].dead, 0, 0))
+                continue;
             InterlockedIncrement64(&g_view_to_alt);
             return alt_pa;
         }
@@ -324,6 +451,83 @@ uint64_t yghv_view_pick_ncr3(uint64_t guest_cr3) {
 
     InterlockedIncrement64(&g_view_to_main);
     return main_pa;
+}
+
+/*
+ * 9.637 (P0-a): the frame registry. PASSIVE at the call sites that allocate; the
+ * lookups are plain array scans with no locks, so a wrong answer can only be
+ * "refused", never a torn frame address.
+ */
+int yghv_view_own_frame(uint64_t spa, uint32_t tag) {
+    uint64_t page = spa & ~(uint64_t)0xFFFULL;
+    int i;
+
+    if (!page)
+        return 0;
+
+    for (i = 0; i < YGHV_VIEW_MAX_OWNED; i++) {
+        if (g_view_owned_frames[i].active && g_view_owned_frames[i].spa == page)
+            return 1;                   /* already ours */
+    }
+    for (i = 0; i < YGHV_VIEW_MAX_OWNED; i++) {
+        if (!InterlockedCompareExchange(&g_view_owned_frames[i].active, 0, 0)) {
+            g_view_owned_frames[i].spa = page;
+            g_view_owned_frames[i].tag = tag;
+            InterlockedExchange(&g_view_owned_frames[i].active, 1);
+            return 1;
+        }
+    }
+    return 0;                           /* registry full: caller must not split */
+}
+
+int yghv_view_disown_frame(uint64_t spa) {
+    uint64_t page = spa & ~(uint64_t)0xFFFULL;
+    int i;
+
+    for (i = 0; i < YGHV_VIEW_MAX_OWNED; i++) {
+        if (g_view_owned_frames[i].active && g_view_owned_frames[i].spa == page) {
+            InterlockedExchange(&g_view_owned_frames[i].active, 0);
+            g_view_owned_frames[i].spa = 0;
+            g_view_owned_frames[i].tag = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int yghv_view_is_owned(uint64_t spa) {
+    uint64_t page = spa & ~(uint64_t)0xFFFULL;
+    int i;
+
+    if (!page)
+        return 0;
+    for (i = 0; i < YGHV_VIEW_MAX_OWNED; i++) {
+        if (g_view_owned_frames[i].active && g_view_owned_frames[i].spa == page)
+            return 1;
+    }
+    return 0;
+}
+
+void yghv_view_allow_foreign(int allow) {
+    InterlockedExchange(&g_view_foreign_ok, allow ? 1 : 0);
+}
+
+int yghv_view_foreign_allowed(void) {
+    return (int)InterlockedCompareExchange(&g_view_foreign_ok, 0, 0);
+}
+
+uint64_t yghv_view_refusals(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_view_foreign_refused, 0, 0);
+}
+
+uint64_t yghv_view_owned_count(void) {
+    int i, n = 0;
+
+    for (i = 0; i < YGHV_VIEW_MAX_OWNED; i++) {
+        if (g_view_owned_frames[i].active)
+            n++;
+    }
+    return (uint64_t)n;
 }
 
 void yghv_view_stats_get(yghv_view_stats_t *out) {
@@ -344,6 +548,56 @@ void yghv_view_stats_reset(void) {
     InterlockedExchange64(&g_view_fail, 0);
 }
 
+
+/*
+ * 9.633: DIFF ONE GPA BETWEEN MAIN AND ALT.
+ *
+ * The split view is only meaningful if the two tables actually disagree for a
+ * given page, and until this existed there was no way to ask. Everything about
+ * 271-274 depends on the answer: "the observer sees a filtered list" is a claim
+ * about ALT, and a claim about ALT that nothing can read is a claim nobody can
+ * check.
+ *
+ * Returns 1 when the read succeeded (whether or not the tables differ), 0 when
+ * the view is not up or the GPA is unusable. The DIFFERENCE is reported in
+ * out[6], because "the tables are identical" is a legitimate answer that must
+ * not look like a failure.
+ *
+ * PASSIVE_LEVEL: it reads the manager through the protect layer, which walks
+ * tables the caller has to be able to page in.
+ */
+int yghv_view_diff(uint64_t gpa, uint64_t *out) {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    uint64_t main_e = 0, alt_e = 0;
+    uint64_t main_fr, alt_fr;
+    int slot;
+
+    if (!out) return 0;
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = page;
+    out[7] = (uint64_t)(INT64)-1;
+
+    if (!yghv_view_ready() || !page)
+        return 0;
+
+    slot = yghv_view_find(page);
+    out[7] = (uint64_t)(INT64)slot;
+
+    if (!yghv_protect_npt_get_entry_ex(page, 0, &main_e) ||
+        !yghv_protect_npt_get_entry_ex(page, 1, &alt_e))
+        return 0;
+
+    main_fr = (main_e & YGHV_PTE_ADDR_MASK);
+    alt_fr  = (alt_e  & YGHV_PTE_ADDR_MASK);
+
+    out[0] = 1;
+    out[2] = main_fr;
+    out[3] = alt_fr;
+    out[4] = (main_e & 1) ? 1 : 0;
+    out[5] = (alt_e  & 1) ? 1 : 0;
+    out[6] = (main_fr != alt_fr) ? 1 : 0;
+    return 1;
+}
 
 /*
  * 9.336 (Tier 7.1): expose the table's address and size so the guard can hide

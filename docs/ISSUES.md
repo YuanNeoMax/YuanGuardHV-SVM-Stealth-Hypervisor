@@ -1,4 +1,4 @@
-# 问题清单与解决规划（2026-11-08 盘点）
+# 问题清单与解决规划（2026-11-08 盘点｜2026-11-15 按 9.608 实测重判）
 
 > 触发：operator 要求「重新审视之前的问题清单，规划解决」，
 > 并规定**下一版是 0.4.1，未经要求不跨大版本**。
@@ -36,17 +36,20 @@
 |---|---|---|---|---|
 | **P0-1** | **Tier 6.1 启动期控制验收** | 实现存在，从未验 | 台账唯一悬空项。验收要重启，**窗口不可回滚** | 单独一轮、要 operator 在场。**不建议放进 0.4.1** |
 | ~~**P0-2**~~ | ~~`RealGuestMode` 语义反转的下游影响~~ | ✅ **9.578 已做**：决定做出时写两行日志（含原始注册表值）；三种场景实测 | — | — |
+| **P0-3** | **三次非预期关机：两次 `0x1C7`（内存压缩 chunk 缓冲 hash 不符）+ 一次 `0x101`（CPU0 关中断自旋）** | 9.637 已把三条「能改到别人页」的路径堵上：① `mem_view` 的 decoy 帧改为**必须本驱动登记**（`own_frame`/`is_owned`，24 槽），`mem-view split` 的用户态用法因此收紧，需先 `own` 或 `allow 1`；② 观察者槽位绑 pid，进程退出由 notify 摘除，pick 跳过 dead 槽（9.636 实测 `to_alt` 对已退出进程涨到 2400）；③ `mem_bp` 影子帧改 `MmAllocateContiguousMemory` 且**释放前先把 NPT 叶还原 identity**（原顺序是反的，活跃叶指向已释放池页正是 0x1C7 的形态）。另加 exit 风暴看门狗：同核同 `(ExitCode,RIP)` 连击 200000 次清掉该核对应拦截位。**9.638 修的是这个看门狗自己**：9.637 部署后两次 `sc start` 都在 `s206b entry rc=0` 后一秒内整机冻死（2/2，无 bugcheck、无新 dump），而 9.637 在 #VMEXIT 热路径上只加了这一样东西，且原表把 `CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 与性能位并列、无豁免 —— 清掉 `VMMCALL` 就是 guest stub 再也回不来（形态与「没有 dump」完全一致）。9.638 起看门狗**默认关闭**（`armed=0` 时首行直接返回），四个机制依赖位标 `essential` 只计数不清位，`CR3` 写 exit 同样不清。 | 9.638 已构建（294,784 字节 / `cb57e556…`），**未部署、未上机**。未证：① 9.637 的挂死没有 dump 栈，死因是「唯一新增热路径改动 + 表内容 + 无 dump 形态」的推断链，`essential_storms` 是否真的非零只能在 9.638 上 arm 之后测；② 探针读数没有变好（pick 的输入仍是过期 CR3，属 P0 ① 的未答问题），9.638 只加了量它的 `mem-view vprobe source`；③ `to_alt` 对已退出进程仍会匹配的问题（9.636 实测 2400）9.637 已在代码里堵上（`vprobe obs-on` 改 `yghv_view_add_observer_pid` + 过期 CR3 刷新），但同样**没有上机**验证。 | 部署后**第一件事是 `mem-view vprobe abtest force`**（9.639 新判据）：`[ok] forced run` + `[ok] honoured` + `[ok] s2 DECOY` 三条同时成立 ⇒ 表切换与可见性都没问题，271 卡住的只是 pick 的输入；只有 `honoured` 而 s2 仍是 REAL ⇒ 换表这件事本身对 guest 不可见，pick 修好也没用。然后跑 `mem-view storm`（`armed=0`、`essential_storms` 记到非零也算正常）、`mem-view observers`（应全空）、`mem-view vprobe setup` 再 `vprobe source 0`（判定 pick 的输入是不是过期值），最后 `storm-arm on` 单独一轮观察 `last_disarmed` 是否出现 `2`；确认不冻机后再压长短混合负载看 0x1C7 是否复现 |
 
 ### P1 — 已知缺陷，影响可用性
 
 | # | 项 | 现状 | 建议 |
 |---|---|---|---|
-| **P1-1** | `mem-bp dr` **已实现，未上机** | **9.588 已真修**（v0.4.3 范围内）：地址写物理 DR0–DR3、控制位写每核 VMCB `StateSaveArea.Dr7`（`yghv_s206_dr7_apply_all`），`#DB` case 已按 Dr6 的 B0–B3 调 `yghv_bp_on_dr`。9.507 的 `REFUSED` 已被替换，`mem_bp.c` 的 DR 分支是活代码 | 只差上机：`mem-bp dr <va> w` 后目标写该页，`hits` 应从 0 变 N；12 核不蓝屏、卸载 `invmrun=0x0` |
-| **P1-4** | `IOCTL_YGHV_PROC` 的 15 个 op **全部没上机** | 9.591 接入的能力面。编译通过、`dumpbin /imports` 确认六条新符号在 IAT 里，但**「进了 IAT」与「行为正确」是两件事** | 部署 v0.4.3 镜像后逐 op 实测（需 operator 确认）；至少要跑一遍 `proc` / `proc <pid>` / `proc offsets` 三个读 op |
-| **P1-5** | `IOCTL_YGHV_INJECT` 的 6 个 op **全部没上机** | 9.592 接入。编译通过、`dumpbin /imports` 确认 `ZwAllocateVirtualMemory` / `RtlCreateUserThread` / `KeInitializeApc` / `KeInsertQueueApc` 等八条符号在 IAT 里，但**「进了 IAT」与「行为正确」是两件事**。风险最高的是 `write`：请求头 40 字节、回复头 64 字节，payload 跨过回复头，一旦拷贝顺序错了就是「写成功、目标里一段零」 | 部署后先跑只读的 `inject`（计数器）；再 `alloc` + `write` 一个 16 字节串到记事本进程并`mem-read` 回读比对；`thread` / `apc` 各需一次可控的目标程序。**需 operator 确认** |
-| **P1-6** | `IOCTL_YGHV_PT` 的 5 个 op **全部没上机** | 9.593 接入。编译通过、map 里 23 个 `yghv_pt` 符号，但**「编进镜像」与「行为正确」是两件事**。最需要实测的是 `tree` 的交叉校验：它现在是「两条路径一致就算对」，而两条路径共用同一个 `yghv_pte_read_entry`，表读取本身写错时两条会一起错、校验一起沉默 | 部署后先 `pt`（计数器）与 `pt <pid>`（CR3 解码）；再 `pt <pid> map` 一段已知范围，与 `pte-probe` 的 PA 逐点对齐；`tree` 挑一个 2M 大页与一个未映射 VA 各验一次。**需 operator 确认** |
-| **P1-7** | `IOCTL_YGHV_WIN` 的 4 个 op **全部没上机** | 9.594 接入。编译通过、win32kfull 导出解析就绪，但**「进了 IAT」与「行为正确」是两件事**。最需要实测的是：① 从 UI 线程调 `win set` 能否真实拿到 win32kfull 的导出地址（win32kfull 在无交互会话时不存在）；② Set 后回读是否一致（verify_fail 计数应为 0）；③ 从工作线程调应报 code 3（NO_GUI）而不是瞎猜 | 部署后先跑 `win`（计数器）确认 init_ok；再从 UI 线程对一个测试窗口执行 `win set <hwnd> 0x11` 并 `win get <hwnd>` 验证回读。**需 operator 确认** |
-| **P1-8** | `IOCTL_YGHV_PROC` 的 DISGUISE op **没上机** | 9.598 接入。编译通过，但改写 EPROCESS.image_file_name 的实际效果（工具是否还能看到原名）需实测 | 与 P1-4 同组，一次上机全验 |
+| **P1-1** | `mem-bp dr` **机制在结构上不可能工作（9.608 已判死）** | **9.588 的实现是真的，但它问错了上下文。** 实测：`mem-bp dr <va> w` 回 `OK`、`count=1 dr=1`，目标写该页约 200 次后 `hits=0`；`dr7 cores=0 unresolved=12`，而 `walk sawProcessors=12 indexFailures=0` —— 后两行合起来是决定性的：遍历在 12 核上全跑过、从未中断，所以回调执行了 12 次，每次都在"CPUID 握手无应答"分支退出。<br>**根因**：`SvDrApplyOnCore` 通过 `CPUID_FAKE_VPD` 取 VPD，该叶只在 `SvHandleVmExit` 里应答——即**只在 guest 上下文**；而 `SvExecuteOnEachProcessor` 把回调跑在 **host 上下文**，CPUID 原生执行，ECX 永远不是 `'SSV1'`。`SvTscApplyOnCore` / `SvFakeNcr3Resync` 同病 | **不是重试能修的**。真正的修法：每核 VPD 表，虚拟化时填充，回调里用 `KeGetCurrentProcessorNumber()` 读——不 CPUID、不竞态。那是 vendored 入口路径的改动，需一台能承受蓝屏的机器验证，**不靠猜改**。当前状态已可测（`yghv_s206_dr7_apply_stats` 导出 cores-programmed/unresolved/walk-failed），"dr OK"不再能读成"已武装" |
+| **P1-4** | `IOCTL_YGHV_PROC` 的 16 个 op **已上机（9.608 + 9.610 + 9.626），15 可用 + 1 拒绝** | 实测：0 快照回 **120 个进程**（pid/ppid/prot/base 全部合理）；1 查询、2 保护级别、3 挂起/恢复、4 结束、5 偏移诊断、6 特征码、7 线程枚举（29 线程）、8 令牌偷取、11 诊断、12 伪装、13 提权全部 ✅；**14 线程隐藏 9.610 起真摘链**（成功 q0=1 q3=退出回调已放回数；失败 q1=0xE001/0xE002 + q3 原因码 1..7），实测见 RELEASE 附录 B；**9 进程隐藏**仍回 `STATUS_NOT_IMPLEMENTED`（理由见 P1-9）；**15 进程事件环**于 9.620 新增、9.626 上机（环形 32 槽 + 序列号校验，`q2` 报注册形态、`q3` 报还能再取几条且受环容量约束）。实测：Ex 变体在本机被 `0xC0000022` 拒、basic 变体注册成功（`rc=0`），事件内容父子关系与真实 `cmd.exe` 一致 | 只剩两项：① `op9` 需要对 ActiveProcessLinks 做与 `op14` 同型的验证；② 进程隐藏的 `PspExitProcess` 遍历行为未测，不能靠"线程那一半成了"推断。`op9` 保持拒绝是正确状态 |
+| **P1-5** | `IOCTL_YGHV_INJECT` 6 个 op **部分上机（9.608）** | 实测全链路：`alloc` → `va=0x1BCC31E0000` → `write`（8 字节，err=0）→ `free`（err=0）→ `stats`（allocs=1 writes=1，计数与操作相符）。**仍未证明**的只有 op3（create thread）与 op4（APC）——两者 dispatch 都可达，但**没有证据表明写进去的代码真的执行过**，那需要一个专门的目标程序 | op3（create thread）/ op4（APC）各需一次可控的目标程序，且要**证明写进去的字节真的被执行**（例如写一段只改变自身可观测状态的 stub，再从外部读回该状态），不能用"调用返回 0"当证据 |
+| **P1-6** | `IOCTL_YGHV_PT` 5 个 op **已上机（9.608）** | 实测：op0（CR3）、op2（范围映射）、op3（页清单）、op4（统计，`q0=0x6 q1=0x1`=6 次 CR3 查询）全部 ✅。**op4 早先报 `ok=False` 是测试脚本传了零长度输出缓冲，不是缺陷** | 剩下的是 `tree` 的**交叉校验盲区**：它现在「两条路径一致就算对」，而两条路径共用同一个 `yghv_pte_read_entry`——表读取本身写错时两条会一起错、校验一起沉默。要挑一个 2M 大页与一个未映射 VA 各验一次，与 `pte-probe` 的 PA 逐点对齐 |
+| **P1-7** | `IOCTL_YGHV_WIN` 4 个 op **已上机（9.608），派发可用** | 实测：0–3 全部派发正确；`win32kfull` 在无交互会话时按设计拒绝。修掉了一个真缺陷：`case IOCTL_YGHV_WIN:` 原本被写进 `IOCTL_YGHV_CACHE` 的内层 switch（它按 op 字段 0..3 分发），**错 switch 里的 case 是合法 C**——无错误、无警告、自 9.594 起不可达，四个 op 全回 `error 1` | 剩下三项要在**交互会话**里验：① UI 线程调 `win set` 能否真拿到 win32kfull 导出地址；② Set 后回读一致（`verify_fail` 应为 0）；③ 工作线程调应报 code 3（NO_GUI）而不是瞎猜 |
+| **P1-8** | DISGUISE / 线程隐藏 / 令牌提权 —— **已上机（9.610–9.616），令牌转交于 9.618 收回** | 12 伪装映像名 ✅、13 特权提升（`SeDebugPrivilege` 一类，返回启用数 `0x39E846`）✅、14 线程隐藏 = **真摘链并已验收**（见 P1-9）。**8 号 op 的"转交"分支已删除**：见 P1-10，那条写入路径是两次 0x18 的成因 | 只剩伪装效果的对照观测；`proc token` 现在只剩读 |
+| **P1-10** | **令牌转交（op8 的 do_steal 分支）在结构上不安全 —— 9.618 已整条删除** | 两次 `0x18 REFERENCE_BY_POINTER`（11:32 Arg4=-4、11:34 Arg4=-9）的栈里**没有驱动一帧**，崩溃在 `PspReaper → PspProcessDelete → SeDeassignPrimaryToken → ObFastReplaceObject`。`!object` 显示目标 Token 的 `PointerCount = 0xFFFFFFFFFFFFFFF7`（即 -9）。真因：`EPROCESS.Token` 是 `EX_FAST_REF`，那个 nibble **不是引用计数**——`ObFastReferenceObject` 只加 nibble，对象自身 `PointerCount` 在前 0xE 个借用者身上不动，所以手工加 nibble 等于凭空造出借用者，nibble 回落时 `ObFastReplaceObject` 逐个归还它们。本机实测普通进程 nibble 是 `0xC`/`0xF`，**从不为 0**，故"nibble==0 才写"是永不触发的守卫，强清 0 又会让所有活借用者下溢 | **保留读，删掉写**（`yghv_proc_token` 只剩 `yghv_p_read64`）。`do_steal` 时返回 `out[1]=YGHV_PROC_E_TOKEN_UNSAFE(5)`、`out[3]` 给理由（1=目标槽位有活借用者／2=目标 pid 解不出／3=槽位不 canonical），IOCTL 本身仍成功。**修复已编译，未上机** |
+| **P1-9** | **摘链隐藏：第六形态已上机（9.610），"杀不掉"被重新定性为语义边界，不是缺陷** | **五次失败**（A/B 挂起、C `0x34` CACHE_MANAGER `CcGetVirtualAddress` 断言、D 顺序修复+回调重链→隐藏后进程杀不掉、E 回调只释放引用不写链表→仍杀不掉）指向同一个错误：它们写、或者没写，一个**邻居被提前捕获**的节点。第六形态改用 `InsertHeadList`，只读当前值。<br>**9.610 上机**：摘链 19→18 线程、放回 18→19、`alive after kill=False`（实验 A）；卸载 cleanup 交还节点（实验 E）；隐藏线程自退出时退出回调放回、进程 6 秒干净退出（实验 D3）；零蓝屏。<br>**分界线**：hide 之后**先 unhide 再 kill** 一切正常；hide 之后**直接 kill** 会留下退出不掉的进程对象——`PspExitThread` 要遍历线程链表 join 兄弟线程，它没有"我不在自己的链表里"这一分支。<br>**9.612 补的边界**：`pid<=4` 的 System 线程被拒绝（q3=7），此前实测 tid 4:12 被成功摘链而 System 仍在跑——那是真实风险且没有诊断价值。<br>**9.613–9.616 补的第三层**：槽位**是租约不是所有权**。十八轮 `hide→强杀` 实测前 16 轮正常、第 17 轮起永久 `table is full`——强杀路径上被摘的 ETHREAD 永远不会被标记 terminating（终止正是要遍历我们摘掉的链表），所以"线程快死了"对它恒为假。回收器改用 **owner 进程还在不在**判死：`verdict` 在锁外答、`reap` 在锁内按快照复核身份。修复后 **18/18 全部成功**，死 owner 卸载也能干净 `Stopped`。 | **接线正确，语义要说清**：隐藏 = 对枚举不可见，代价是**该进程不能被正常拆除**。诚实的客户端措辞已写进 `RELEASE` 附录 B。`op9` 进程隐藏仍是 `STATUS_NOT_IMPLEMENTED`——它要处理 ActiveProcessLinks，而 `PspExitProcess`/PatchGuard 对那条链的遍历更严格，未做同型验证前不启用。复核方法见附录 B 末节。剩余工作：无（op14 已收口） |
 | **P1-2** | `DENY` 的 AV 报告地址为 VA 0 | `MmGetVirtualForPhysical` 选择性失效 | 语义无损（确定性递 AV、零风暴）。**接受为限制**，不修 |
 | **P1-3a** | ~~同步守卫的计数器不可读~~ | ✅ **9.582 已做**：`sync-stats` 读出 8 个计数器（含 `hits`=回滚次数）；真 guest 下开 sync 稳定 | — |
 | **P1-3b** | ~~`protect-page` 对 mmf 页返回 `0x490`~~ | ✅ **9.584 实测确认**：缺 `set-target <pid>` 时报 `0x490 ERROR_NOT_FOUND`，补上后同页同 pid 立即 `OK`。根因确认，非 mmf 限制 | — |
@@ -136,7 +139,7 @@ DECOY 会让驱动自己读到零。
 
 | # | 项 | 为什么值得做 | 成本 |
 |---|---|---|---|
-| **P2-1** | **全核真 guest 下的长期稳定性** | 目前最长只跑过 ~30 秒 + G25 的 3 分钟。**没有跑过小时级** | 低（挂机观察），但要占机器 |
+| ~~**P2-1**~~ | ~~全核真 guest 下的长期稳定性~~ | ✅ **9.608 已做**：驱动连续运行 **5 小时 51 分**，零蓝屏；超额完成（目标 ≥1 小时，余量 5.8×）。而且是在**线程退出通知钩子已注册**的状态下跑的——即热路径带负载 | — |
 | ~~**P2-2**~~ | ~~全核真 guest 下的 `mem-bench` 重测~~ | ✅ **9.578 已做**：真 guest 1.81–2.38×（同字节同命中）；B 引擎比桩模式慢 13%（NPT 翻译代价）| — |
 | ~~**P2-3a**~~ | ~~「有人读到了零」的判据（刷 TLB 而不改映射）~~ | ✅ **9.580 已做**：`npt-raw <pa> f`，一次调用完成「清 A + 刷 TLB」，DECOY 完好 | — |
 | ~~**P2-3b**~~ | ~~`hidden` 计数与 NPT 实际状态的一致性检查~~ | ✅ **9.581 已做**：`sys-guard consistent`，四场景实测（含 2MB 大页误报已修）| — |
@@ -173,7 +176,11 @@ DECOY 会让驱动自己读到零。
 | `mmf-hold` 多页 | ✅ 9.529（台账 9.506 那段是**修复前**的记录，未更新）|
 | `.data` 段隐藏的目标 | ⛔ 9.535：藏 `g_npt` 页不是死锁，是把 25 个控制流变量一次清零。**列为不可藏** |
 | `loader_stealth` | ⛔ 9.499：PatchGuard 巡视的表 + 部分 stealth 比不 stealth 更糟 |
-| `mem-bp dr` 的"假成功" | ✅ 9.507 改成拒绝（功能仍不存在，见 P1-1）|
+| `mem-bp dr` 的"假成功" | ✅ 9.507 改成拒绝 → 9.588 真实现 → **9.608 判死**：实现是真的，但它问错了上下文（CPUID 只在 guest 应答，回调跑在 host）。见 P1-1 |
+| 摘链隐藏（进程） | ⛔ **仍判死**（op9）：活着的 EPROCESS 不能离开 ActiveProcessLinks，且 `PspExitProcess` 的遍历未做同型验证。见 P1-9 |
+| 摘链隐藏（线程） | ✅ **9.610–9.616 已验收**（op14）：第六形态 `InsertHeadList` 上机，摘链/放回/退出回调/卸载 cleanup/槽位回收五条全部实测通过。见 P1-9 |
+| P2-1 全核挂机 | ✅ **9.608**：5 小时 51 分零蓝屏 |
+| 首次上机 | ✅ **9.608**：加载/12 核虚拟化/3h 零蓝屏/卸载 `invmrun=0x0` |
 | Tier 5.1 TSC freeze | ⛔ 台账有理由（冻结无法证明可释放）|
 | Tier 8.1/8.3/8.4/9.3/9.4 | ⛔ 台账逐条有理由 |
 

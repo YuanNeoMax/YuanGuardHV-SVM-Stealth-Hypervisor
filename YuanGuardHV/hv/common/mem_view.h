@@ -111,4 +111,59 @@ uint64_t yghv_view_alt_pa(void);
 void yghv_view_stats_get(yghv_view_stats_t *out);
 void yghv_view_stats_reset(void);
 
+/*
+ * 9.633: compare the MAIN and ALT leaves for one GPA.
+ *
+ * Returns 1 when the read succeeded (whether or not the tables differ), 0 when
+ * the view is not up or the GPA is unusable. out[2]/out[3] are the two frames,
+ * out[4]/out[5] their present bits, and out[6] is the DIFFERENCE -- kept in its
+ * own slot because "the tables are identical" is a legitimate answer that must
+ * not look like a failure. PASSIVE_LEVEL.
+ */
+int yghv_view_diff(uint64_t gpa, uint64_t *out);
+
+/*
+ * 9.637 (P0-a): FRAME OWNERSHIP.
+ *
+ * The 0x1C7 bugchecks (three of them: 19:56, 21:00 and 00:05 on 2026-11-21/22)
+ * all reduce to one sentence from the store's own verifier -- "chunk heap
+ * buffer's hash doesn't match" -- which can only happen if something OTHER than
+ * the store wrote that frame. A decoy frame that gets freed while an ALT leaf
+ * still points at it is exactly that: the store recycles the frame, the guest's
+ * ALT view still resolves to it, and the next write lands in the store's data.
+ *
+ * So a decoy must be a frame THIS DRIVER allocated and still holds. Callers
+ * register the frame here when they allocate it and release it only after the
+ * split is removed.
+ *
+ * yghv_view_allow_foreign() is the deliberate escape hatch for the manual
+ * "split this page to this frame" test path -- off by default, and a refused
+ * add is counted in stats.failures so a silent regression cannot hide.
+ */
+int  yghv_view_own_frame(uint64_t spa, uint32_t tag);
+int  yghv_view_disown_frame(uint64_t spa);
+int  yghv_view_is_owned(uint64_t spa);
+void yghv_view_allow_foreign(int allow);
+int  yghv_view_foreign_allowed(void);
+uint64_t yghv_view_owned_count(void);
+uint64_t yghv_view_refusals(void);
+
+/*
+ * 9.637 (P0-b): AN OBSERVER HAS A LIFETIME.
+ *
+ * Registering a bare CR3 was the second half of the same defect: a CR3 belongs
+ * to a process, and when the process dies its CR3 is handed to the next one.
+ * Measured during the 9.636 probe: to_alt kept climbing for a process that had
+ * already exited (2400 hits), i.e. the pick was honouring a dead address space.
+ * Every registration therefore carries the pid that owns it, the process-exit
+ * notify removes it, and pick() skips an entry marked dead even if the removal
+ * has not run yet.
+ *
+ * pid 0 means "legacy / unnamed registration": still honoured (the manual test
+ * path uses it), never subject to the dead flag.
+ */
+int yghv_view_add_observer_pid(uint64_t cr3, uint64_t pid);
+int yghv_view_pid_exit(uint64_t pid);
+int yghv_view_observer_at(int index, uint64_t *cr3, uint64_t *pid, uint64_t *dead);
+
 #endif /* YGHV_MEM_VIEW_H */

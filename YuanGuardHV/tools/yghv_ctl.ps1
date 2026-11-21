@@ -1168,6 +1168,71 @@ function Invoke-YghvIoctl {
     return $out
 }
 
+# 9.611 -- New-ProcReq IS DEFINED HERE, NOT INSIDE THE 'proc' BRANCH.
+#
+# It used to live at the top of the 'proc' case body. A PowerShell function
+# declared inside a switch branch only EXISTS once that branch has run, so
+# 'escalate' and 'hide-thread' -- which are siblings of 'proc', not children --
+# called an undefined function and died with:
+#
+#     The term 'New-ProcReq' is not recognized as the name of a cmdlet...
+#
+# Measured: a hide-thread invocation against a live driver never reached the
+# IOCTL at all, and the experiment that followed looked like a driver failure.
+# That is the same shape as the 9.608 missing brace: the feature parses, the
+# command is documented, and it cannot run.
+function New-ProcReq {
+    # 9.612: an explicit param() block, not a parenthesised parameter list.
+    #
+    # Two reasons, and the second is the one that bit. First, this file's own
+    # client_undefined_vars.ps1 only understands param() when it enumerates
+    # declared names -- a function signature only yields its FIRST parameter,
+    # so $a0/$a1 looked like reads that nothing ever assigns. Lifting the
+    # function out of the 'proc' case (9.611) changed how the checker's
+    # string-stripping paired quotes, and the same 4 occurrences that had been
+    # invisible for a year became two hard failures. The checker was right
+    # about the shape and wrong about the file; param() makes it right about
+    # both.
+    param([uint32]$op, [uint32]$pidVal, [uint64]$a0, [uint32]$a1, [uint32]$fl)
+    # 9.629 -- one door for YGHV_PROC_F_ALLOW_SYSTEM (0x100), instead of a
+    # per-command keyword.
+    #
+    # 9.627 gave 'proc threads' a literal "system" argument, which fixed the op
+    # that happened to be under test and left the other thirteen the same way:
+    # 'proc guard 4' still answers Win32 0x5 with no syntax that could change it.
+    # The flag is not op-specific -- it says "I mean pid 0 or 4 on purpose" -- so
+    # it belongs where every request is built.
+    #
+    # The default stays refusal. Setting the variable is the operator stating an
+    # intent; nothing here sets it for them.
+    if ($env:YGHV_ALLOW_SYSTEM -eq '1') { $fl = [uint32]($fl -bor 0x100) }
+    $req = New-Object byte[] 56
+    [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+    [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
+    [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 8)
+    [BitConverter]::GetBytes([uint32]$a1).CopyTo($req, 16)
+    [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 20)
+    return ,$req
+}
+
+# 9.628 -- splitting a qword, correctly this time.
+#
+# Two wrong ways were in this file. The first was "-band 0xFFFFFFFF" (9.608,
+# 9.627): 0xFFFFFFFF is Int32 -1, so the expression promotes the qword to
+# SIGNED int64 and a legitimate packed value comes back negative.
+#
+# The second is worse because it looks like the fix. "$v / 4294967296" looks
+# exact, but PowerShell performs integer division by promoting to DOUBLE, and
+# a double holds 53 bits of mantissa. 0xFFFFFFFFFFFFFFFF / 2^32 loses its low
+# bits and the high half comes out 0 instead of 0xFFFFFFFF. Measured on this
+# machine: for v = 0x00000002FFFFFFFF the "modulo" form returns hi = 3.
+#
+# Shifting is the only form with no promotion anywhere: mask with a [uint64]
+# literal, then -shr. Verified against all-ones, zero and the 0xFFFFFFFF-low
+# case; the two forms disagree exactly where the double runs out of bits.
+function Get-QwordLo32([uint64]$v) { return [uint32]($v -band ([uint64]4294967295)) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v -shr 32) -band ([uint64]4294967295)) }
+
 function Read-YghvState {
     $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x805)) -OutputLength 12
     return @{
@@ -3921,8 +3986,8 @@ try {
                 Write-Host ("  last add raw: gpa=0x{0:X} va=0x{1:X} rip=0x{2:X} kinds={3} mode={4}" -f `
                     [BitConverter]::ToUInt64($out,80), [BitConverter]::ToUInt64($out,88),
                     [BitConverter]::ToUInt64($out,96),
-                    ([BitConverter]::ToUInt64($out,104) -band 0xFFFFFFFF),
-                    ([BitConverter]::ToUInt64($out,104) -shr 32))
+                    (Get-QwordLo32 ([BitConverter]::ToUInt64($out,104))),
+                    (Get-QwordHi32 ([BitConverter]::ToUInt64($out,104))))
                 # 9.373: leaf flips to/from the shadow frame. For INT3 mode this
                 # replaces "the byte changed" as the proof the chain ran: with a
                 # shadow the guest page keeps 0xCC and the original byte only
@@ -4216,6 +4281,14 @@ try {
             #   mem-view observer <hex_cr3>
             #   mem-view unobserver <hex_cr3>
             #   mem-view pick <hex_cr3>                    which NPT that CR3 gets
+            #   mem-view vprobe [status|setup|abtest [force]|obs-on|obs-off|teardown|source <n>|force <alt|main|off>]
+            #                                              9.636 selection probe
+            #   mem-view own <hex_spa>                    9.637 register a decoy frame
+            #   mem-view disown <hex_spa>                 9.637 release that claim
+            #   mem-view allow <0|1>                       9.637 permit foreign decoys
+            #   mem-view observers [0..7]                  9.637 slot: cr3, pid, dead
+            #   mem-view storm                             9.637 exit-storm watchdog
+            #   mem-view storm-arm <on|off>                9.638 arm/disarm it
             if ($null -eq $Arg1) {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
@@ -4236,11 +4309,127 @@ try {
                 'observer'    { $op = 4 }
                 'unobserver'  { $op = 5 }
                 'pick'        { $op = 6 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick' }
+                'diff'        { $op = 7 }
+                'cid'         { $op = 8 }
+                'vprobe'      { $op = 9 }
+                'own'         { $op = 10 }
+                'disown'      { $op = 10 }
+                'allow'       { $op = 10 }
+                'observers'   { $op = 11 }
+                'storm'       { $op = 12 }
+                'storm-arm'   { $op = 13 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm' }
             }
-            if ($null -ne $Arg2) { $a = [Convert]::ToUInt64(("$Arg2" -replace '^0[xX]',''),16) }
-            if ($null -ne $Arg3) { $b = [Convert]::ToUInt64(("$Arg3" -replace '^0[xX]',''),16) }
-            if ($null -ne $Arg4) { $c2 = [Convert]::ToUInt64(("$Arg4" -replace '^0[xX]',''),16) }
+            #
+            # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
+            # NOT THE CALLER BEING CARELESS.
+            #
+            # Measured: `mem-view observer 0x8EBC4000` answered "A parameter cannot
+            # be found that matches parameter name '1900265472'". The value had
+            # been through a PowerShell HEX LITERAL first, and 0x8EBC4000 exceeds
+            # Int32.MaxValue -- so it was stored as Int32 -1900265472, handed to
+            # the child powershell as "-1900265472", and read there as a PARAMETER
+            # NAME because it begins with a minus sign.
+            #
+            # This is the same family as 9.627/9.628 (0xFFFFFFFF is Int32 -1, and
+            # -band 0xFFFFFFFF promotes to signed int64). Four occurrences now,
+            # each in a different position: mask, shift, literal, and argument
+            # transport.
+            #
+            # The fix is not in this file -- a client cannot repair a value that
+            # was already destroyed before it was called. What it CAN do is refuse
+            # a negative address loudly instead of folding it back to a huge
+            # positive one: silently adding 2^32 would make -1900265472 look like
+            # a legitimate CR3.
+            #
+            #
+            # 9.634: A BARE NUMBER IS DECIMAL, ONLY 0x IS HEX.
+            #
+            # This used to force base 16 on everything, so `mem-view cid 13904`
+            # sent 0x13904 = 80132 and the probe answered "no such process" about a
+            # pid that was running at the time. Both spellings are legitimate -- a
+            # CR3 is almost always written 0x..., a pid almost never -- so the
+            # prefix decides, and a bare digit string is what it looks like.
+            #
+            # The negative check stays, and stays FIRST: a PowerShell hex literal
+            # above 0x7FFFFFFF is stored as Int32 and arrives here already negative,
+            # and silently adding 2^32 would turn a destroyed value into a
+            # plausible-looking address.
+            function ConvertFrom-ViewNum($Value, [string]$What) {
+                if ($null -eq $Value) { return [uint64]0 }
+                $t = ("$Value").Trim()
+                if ($t.Length -eq 0) { return [uint64]0 }
+                if ($t.StartsWith('-')) {
+                    throw ("mem-view: $What got a NEGATIVE number ($t). A PowerShell hex literal above 0x7FFFFFFF is stored as Int32 and loses its sign; pass it as a quoted string '0x...' instead.")
+                }
+                if ($t.StartsWith('0x') -or $t.StartsWith('0X')) {
+                    $h = $t.Substring(2)
+                    if ($h.Length -eq 0) { return [uint64]0 }
+                    return [Convert]::ToUInt64($h, 16)
+                }
+                return [Convert]::ToUInt64($t, 10)
+            }
+            #
+            # 9.636: op 9's first argument is an ACTION NAME, not an address.
+            # Mapped here, after ConvertFrom-ViewNum exists but before it is
+            # used, so 'vprobe setup' cannot be mistaken for a hex number. A
+            # numeric action still works for scripting.
+            #
+            if ($op -eq 10) {
+                # 9.637: a = sub-action, b = the frame (or the on/off). The name is
+                # the argument, so 'own 0xC7946000' and 'allow 1' both work without
+                # the caller having to know the numbering.
+                switch ($v) {
+                    'own'    { $a = [uint64]0; $b = ConvertFrom-ViewNum $Arg2 'frame' }
+                    'disown' { $a = [uint64]1; $b = ConvertFrom-ViewNum $Arg2 'frame' }
+                    'allow'  { $a = [uint64]2; $b = ConvertFrom-ViewNum $Arg2 'on/off' }
+                }
+                $c2 = [uint64]0
+            } elseif ($op -eq 9) {
+                $actNames = @{ 'setup'=0; 'abtest'=1; 'obs-on'=2; 'obs-off'=3; 'teardown'=4; 'status'=5; 'source'=6; 'force'=7 }
+                # A missing argument arrives as an EMPTY STRING in this client, not as
+                # $null, so both have to mean "status" -- otherwise a bare
+                # "mem-view vprobe" would silently run setup and allocate frames.
+                $actName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
+                if ($actNames.ContainsKey($actName)) { $a = [uint64]$actNames[$actName] }
+                else { $a = ConvertFrom-ViewNum $Arg2 'action' }
+                #
+                # 9.639: the SECOND word is a mode, not a number, for two actions
+                # ('abtest force' and 'force alt|main|off'). It has to be caught
+                # here because the generic Arg3 conversion below would throw on a
+                # word, and the selector rides in b.
+                #
+                $modeWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
+                $modeSet  = $false
+                if ($modeWord.Length -gt 0) {
+                    $isForceAct = ($actName -eq 'force')
+                    $isForcedAb = ($actName -eq 'abtest' -and $modeWord -eq 'force')
+                    if ($isForceAct -or $isForcedAb) {
+                        $w = $(if ($isForceAct) { $modeWord } else { 'alt' })
+                        $b = $(if ($w -eq 'alt' -or $w -eq '1') { [uint64]1 } elseif ($w -eq 'main' -or $w -eq '0') { [uint64]2 } else { [uint64]0 })
+                        $modeSet = $true
+                    }
+                }
+            } elseif ($op -eq 13) {
+                # 9.638: the argument is the STATE, not an address.
+                $onName = $(if ($null -eq $Arg2) { '' } else { "$Arg2".Trim().ToLower() })
+                if ($onName -eq 'on' -or $onName -eq '1' -or $onName -eq 'arm') { $a = [uint64]1 }
+                elseif ($onName -eq 'off' -or $onName -eq '0' -or $onName -eq 'disarm') { $a = [uint64]2 }
+                else { $a = [uint64]0 }
+            } elseif ($op -eq 11) {
+                # No argument means "walk all slots" -- 9.637: a dead observer is
+                # invisible in the stats (obs_count already went down), so the
+                # only way to see one is to read the slots themselves.
+                $a = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { [uint64]255 } else { ConvertFrom-ViewNum $Arg2 'slot' })
+            } else {
+                $a  = ConvertFrom-ViewNum $Arg2 'a'
+            }
+            # op 10 derived b from the NAME ('own'/'disown'/'allow' is the second
+            # word, Arg2), so re-parsing Arg3 here would overwrite it with 0.
+            if ($op -ne 10 -and -not $modeSet) {
+                $b  = ConvertFrom-ViewNum $Arg3 'b'
+                $c2 = ConvertFrom-ViewNum $Arg4 'c'
+            }
 
             $req = New-Object byte[] 32
             [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
@@ -4249,6 +4438,322 @@ try {
             [BitConverter]::GetBytes([uint64]$c2).CopyTo($req, 24)
 
             $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -InBytes $req -OutputLength 64
+            #
+            # 9.633: op 7 answers with the DISAGREEMENT between the two tables.
+            # Reported here rather than as a bare ok/0 because "the tables agree"
+            # and "the read failed" are different answers and the caller has to be
+            # able to tell them apart.
+            #
+            # 9.634: op 8 -- the CID table, an enumeration that is NOT
+            # ActiveProcessLinks. 271 has to be judged against this one: a process
+            # absent from NtQuerySystemInformation but still resolvable by pid is
+            # hidden only from programs that do not know how to look.
+            #
+            # 9.634: the CID question, answered by PsLookupProcessByProcessId --
+            # the exported function whose ONLY input is that table. A pid that does
+            # not resolve has two causes that mean opposite things, so the raw status
+            # is reported: absent (a hide) versus refused (still present).
+            #
+            # 9.636: op 9 -- THE SELECTION PROBE.
+            #
+            # Settles the one link 271-274 has never measured: does a per-CR3
+            # NPT choice change what a KERNEL-MODE read sees? 9.635 answered no
+            # and 271 was parked; that answer assumed the read's CR3 decided the
+            # table, but with KVA shadow off the kernel half is ONE shared frame,
+            # so the GPA a kernel read produces is identical in every process --
+            # the table the VCPU was started on is what differs, and that is
+            # chosen per-CR3 at VMRUN.
+            #
+            # abtest stages, and what each one proves:
+            #   s0  observer off + CPUID -> REAL     baseline
+            #   s1  observer on,  no exit-> REAL     the choice is made at VMRUN
+            #   s2  observer on + CPUID  -> DECOY    <<< the answer
+            #   s3  write through the VA, read back  the decoy frame is writable,
+            #                                        which is what makes 271 usable
+            #   s4  observer off, no exit-> DECOY    still the run that started
+            #   s5  observer off + CPUID -> REAL     reversible
+            #
+            if ($op -eq 9) {
+                $act = $a
+                $r0 = [BitConverter]::ToUInt64($out,0)
+                $r1 = [BitConverter]::ToUInt64($out,8)
+                $r2 = [BitConverter]::ToUInt64($out,16)
+                $r3 = [BitConverter]::ToUInt64($out,24)
+                $r4 = [BitConverter]::ToUInt64($out,32)
+                $r5 = [BitConverter]::ToUInt64($out,40)
+                $r6 = [BitConverter]::ToUInt64($out,48)
+                $r7 = [BitConverter]::ToUInt64($out,56)
+
+                if ($act -eq 0) {
+                    if ($r0 -eq 1) {
+                        Write-Host ("mem-view vprobe setup: OK  gpa=0x{0:X} decoy=0x{1:X}" -f $r2, $r3)
+                        Write-Host ("  real_va=0x{0:X} decoy_va=0x{1:X} alt=0x{2:X}" -f $r4, $r5, $r6)
+                        Write-Host ("  observer cr3=0x{0:X}  view_ready={1}" -f $r1, $r7)
+                    } else {
+                        Write-Host 'mem-view vprobe setup: FAILED (no contiguous frame pair, or the view is not up)'
+                    }
+                    return
+                }
+
+                if ($act -eq 1) {
+                    if ($r0 -eq 0) {
+                        Write-Host 'mem-view vprobe abtest: not set up -- run "mem-view vprobe setup" first'
+                        return
+                    }
+                    $flagBits = @(
+                        @( 0, 'probe set up (frames allocated)'),
+                        @( 1, 'pinned to one core'),
+                        @( 2, 's0 real (baseline)'),
+                        @( 3, 's1 real (chosen at VMRUN)'),
+                        @( 4, 's2 DECOY (kernel read reached ALT)'),
+                        @( 5, 's3 write visible through the VA'),
+                        @( 6, 's4 still decoy (no exit yet)'),
+                        @( 7, 's5 back to real'),
+                        @( 8, 'decoy frame received the write'),
+                        @( 9, 'real frame untouched'),
+                        @(10, 'the two NPT leaves disagree'),
+                        @(11, 'observer slot accepted (fresh registration)'),
+                        @(12, 'observer slot carries this pid'),
+                        @(17, 'forced run (table chosen without the pick)'),
+                        @(18, 'the prepare path honoured the force')
+                    )
+                    Write-Host 'mem-view vprobe abtest:'
+                    foreach ($fb in $flagBits) {
+                        $bit = [int]$fb[0]
+                        $on  = (($r1 -band ([uint64]1 -shl $bit)) -ne 0)
+                        $tag = $(if ($on) { 'ok  ' } else { 'NO  ' })
+                        Write-Host ("  [{0}] {1}" -f $tag, $fb[1])
+                    }
+                    Write-Host ("  s0=0x{0:X}  s1=0x{1:X}  s2=0x{2:X}" -f $r2, $r3, $r4)
+                    Write-Host ("  s3=0x{0:X}  s4=0x{1:X}  s5=0x{2:X}" -f $r5, $r6, $r7)
+                    if ((($r1 -band 16) -ne 0) -and (($r1 -band 0x20000) -ne 0)) {
+                        Write-Host '  VERDICT: FORCED table reached the read -- the table switch itself'
+                        Write-Host '           works; what failed on the observed run is the PICK INPUT.'
+                    } elseif ((($r1 -band 16) -eq 0) -and (($r1 -band 0x20000) -ne 0)) {
+                        Write-Host '  VERDICT: the table was forced and the read still saw REAL.'
+                        Write-Host '           The switch is not visible to the guest (TLB or NCr3), so the'
+                        Write-Host '           pick input is irrelevant until that is solved.'
+                    } elseif (($r1 -band 16) -ne 0) {
+                        Write-Host '  VERDICT: the per-CR3 view DOES reach a kernel-mode read;'
+                        Write-Host '           271-274 premise stands (decoy content, writable, reversible)'
+                    } else {
+                        Write-Host '  VERDICT: s2 did not see the decoy -- the selection did not take effect.'
+                        Write-Host '           Check "mem-view vprobe status": to_alt delta 0 means the pick'
+                        Write-Host '           never matched this CR3 (pick input), non-zero means the table'
+                        Write-Host '           did switch and the frame did not follow.'
+                    }
+                    return
+                }
+
+                if ($act -eq 5) {
+                    Write-Host ("mem-view vprobe status: up={0} cr3=0x{1:X}" -f $r0, $r1)
+                    Write-Host ("  gpa=0x{0:X} decoy=0x{1:X}" -f $r2, $r3)
+                    Write-Host ("  abtest runs={0}  to_alt+{1}  to_main+{2}  last_flags=0x{3:X}" -f $r6, $r4, $r5, $r7)
+                    return
+                }
+
+                if ($act -eq 6) {
+                    # 9.638: WHERE THE PICK'S CR3 COMES FROM. out[0] is the caller's
+                    # own CR3 here (not an ok flag); the live bit says the slot
+                    # exists, and the rest is comparison, not a verdict by itself.
+                    $cr3Now = $r0
+                    $live   = $r3
+                    $padHit = $r4
+                    $stHit  = $r5
+                    Write-Host ("mem-view vprobe source: slot={0} cr3_now=0x{1:X}" -f $b, $cr3Now)
+                    Write-Host ("  live_vpds={0} vpd=0x{1:X}" -f $live, $r6)
+                    if (($r7 -band 0x2000) -ne 0) {
+                        Write-Host ("  Padding1      = 0x{0:X}" -f $r1)
+                        Write-Host ("  StateSaveArea = 0x{0:X}" -f $r2)
+                        Write-Host ("  pad == state  : {0}" -f $(if (($r7 -band 0x4000) -ne 0) { 'yes' } else { 'NO' }))
+                    } else {
+                        Write-Host ("  slot {0} has no live VPD" -f $b)
+                    }
+                    Write-Host ("  live VPDs matching cr3_now: padding1={0} state={1}" -f $padHit, $stHit)
+                    if ($live -gt 0 -and $padHit -eq 0 -and $stHit -eq 0) {
+                        Write-Host '  VERDICT: NEITHER field tracks the caller CR3 -- the pick input is'
+                        Write-Host '           stale whichever field it reads; it needs a live source.'
+                    } elseif ($padHit -gt 0) {
+                        Write-Host '  VERDICT: Padding1 matches a running core -- the pick input is live;'
+                        Write-Host '           a missed alt selection is the observer CR3, not the input.'
+                    }
+                    return
+                }
+
+                if ($act -eq 7) {
+                    # 9.639: force the NPT base the next VMRUN uses, bypassing the
+                    # pick. -1 released, 0 MAIN, 1 ALT; out[2] counts how often the
+                    # prepare path actually honoured it.
+                    $cur = [int64]$r1
+                    $word = $(if ($cur -eq 1) { 'ALT' } elseif ($cur -eq 0) { 'MAIN' } else { 'released' })
+                    Write-Host ("mem-view vprobe force: now={0} hits={1}" -f $word, $r2)
+                    Write-Host '  (read a probe page from another process now: ALT shows the decoy frame)'
+                    return
+                }
+
+                Write-Host ("mem-view vprobe: action {0} -> {1}" -f $act, $(if ($r0 -ne 0) { 'OK' } else { 'FAILED' }))
+                return
+            }
+            #
+            # 9.637: op 10 -- THE DECOY WHITELIST.
+            #
+            # yghv_view_add now refuses a decoy frame this driver did not
+            # allocate itself, because a remapped leaf pointing at someone
+            # else's page is one of the mechanisms behind the 0x1C7 store
+            # corruption (a page the store owns, aliased into an unrelated GPA
+            # and written through). 'foreign_allowed' exists only so a
+            # deliberate experiment can be run with the gate open; it is off
+            # unless someone turns it on, and 'refusals' counts what the gate
+            # stopped.
+            #
+            if ($op -eq 10) {
+                $r0 = [BitConverter]::ToUInt64($out,0)
+                $r1 = [BitConverter]::ToUInt64($out,8)
+                $r2 = [BitConverter]::ToUInt64($out,16)
+                $r3 = [BitConverter]::ToUInt64($out,24)
+                $what = $(if ($a -eq 0) { 'own' } elseif ($a -eq 1) { 'disown' } else { 'allow' })
+                Write-Host ("mem-view {0}: {1}  owned={2}  foreign_allowed={3}  refusals={4}" -f $what, $(if ($r0 -ne 0) { 'OK' } else { 'REFUSED' }), $r1, $r2, $r3)
+                if ($a -eq 0 -and $r0 -eq 0) {
+                    Write-Host '  the frame was not claimed: either the 24-entry table is full'
+                    Write-Host '  or it was already owned by something else'
+                }
+                return
+            }
+            #
+            # 9.637: op 11 -- THE OBSERVER SLOTS, INCLUDING THE DEAD ONES.
+            #
+            # An observer is a CR3 plus the process that owned it. When that
+            # process exits, yghv_view_pid_exit marks the slot dead instead of
+            # clearing it, so a still-running VCPU that matches the stale CR3
+            # can be told apart from a live one. 'dead=1' on a slot whose pid
+            # is gone is the exact state that produced 2400 to_alt hits for a
+            # process that had already exited.
+            #
+            if ($op -eq 11) {
+                $r3 = [BitConverter]::ToUInt64($out,24)
+                if ($a -eq 255) {
+                    Write-Host ("mem-view observers: owned frames={0}" -f $r3)
+                    for ($i = 0; $i -lt 8; $i++) {
+                        $req2 = New-Object byte[] 32
+                        [BitConverter]::GetBytes([uint32]11).CopyTo($req2, 0)
+                        [BitConverter]::GetBytes([uint64]$i).CopyTo($req2, 8)
+                        $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -InBytes $req2 -OutputLength 64
+                        $c0 = [BitConverter]::ToUInt64($o2,0)
+                        $c1 = [BitConverter]::ToUInt64($o2,8)
+                        $c2d = [BitConverter]::ToUInt64($o2,16)
+                        if ($c0 -ne 0 -or $c1 -ne 0) {
+                            Write-Host ("  [{0}] cr3=0x{1:X}  pid={2}  dead={3}" -f $i, $c0, $c1, $c2d)
+                        } else {
+                            Write-Host ("  [{0}] empty" -f $i)
+                        }
+                    }
+                    return
+                }
+                $r0 = [BitConverter]::ToUInt64($out,0)
+                $r1 = [BitConverter]::ToUInt64($out,8)
+                $r2 = [BitConverter]::ToUInt64($out,16)
+                if ($r0 -eq 0 -and $r1 -eq 0) {
+                    Write-Host ("mem-view observers [{0}]: empty   owned frames={1}" -f $a, $r3)
+                } else {
+                    Write-Host ("mem-view observers [{0}]: cr3=0x{1:X}  pid={2}  dead={3}  owned={4}" -f $a, $r0, $r1, $r2, $r3)
+                }
+                return
+            }
+            #
+            # 9.637: op 12 -- THE EXIT-STORM WATCHDOG.
+            #
+            # The 0x101 clock-watchdog dump was a core spinning in the exit
+            # handler with interrupts off. A single intercept bit that keeps
+            # firing on the same instruction (an exit that does not make
+            # progress) is the shape that does it, so SvHandleVmExit now counts
+            # repeats of the same (code, RIP) per core and disarms that bit
+            # after 200000 in a row. 'disarms' is the number of times it had to:
+            # non-zero means some intercept was fighting the guest, and the
+            # recorded code/RIP says which one.
+            #
+            if ($op -eq 13) {
+                $armed = [BitConverter]::ToUInt64($out,0)
+                $ess   = [BitConverter]::ToUInt64($out,8)
+                $fr    = [BitConverter]::ToUInt64($out,16)
+                Write-Host ("mem-view storm-arm: armed={0} essential_storms={1} firings={2}" -f $armed,$ess,$fr)
+                if ($armed -eq 0) {
+                    Write-Host '  the watchdog is OFF: the exit path is byte-for-byte the pre-9.637 one'
+                } else {
+                    Write-Host '  the watchdog is ON: 200000 repeats of one (code,RIP) will disarm a'
+                    Write-Host '  performance-only intercept; essential bits are recorded, never cleared'
+                }
+                return
+            }
+            if ($op -eq 12) {
+                $n = @('fires','disarms','last_code','last_rip','last_streak','last_core','last_disarmed','limit')
+                Write-Host 'mem-view storm:'
+                for ($i = 0; $i -lt 8; $i++) {
+                    $val = [BitConverter]::ToUInt64($out, 8*$i)
+                    if ($i -eq 3 -or $i -eq 1 -or $i -eq 2 -or $i -eq 6) {
+                        Write-Host ("  {0,-14} 0x{1:X}" -f $n[$i], $val)
+                    } else {
+                        Write-Host ("  {0,-14} {1}" -f $n[$i], $val)
+                    }
+                }
+                if ([BitConverter]::ToUInt64($out,8) -eq 0) {
+                    Write-Host '  VERDICT: no exit storm seen -- no intercept had to be disarmed'
+                    Write-Host '           (last_disarmed 2 = an ESSENTIAL bit stormed and was left alone)'
+                } else {
+                    Write-Host '  VERDICT: an intercept kept re-firing on one instruction and was'
+                    Write-Host '           disarmed automatically; last_code/last_rip name it'
+                }
+                return
+            }
+            if ($op -eq 8) {
+                $v   = [BitConverter]::ToUInt64($out,0)
+                $prb = [BitConverter]::ToUInt64($out,8)
+                $den = [BitConverter]::ToUInt64($out,16)
+                $mis = [BitConverter]::ToUInt64($out,24)
+                $mx  = [BitConverter]::ToUInt64($out,32)
+                $raw = [BitConverter]::ToUInt64($out,40)
+
+                if ($prb -eq 1) {
+                    Write-Host ("mem-view cid: pid={0} resolvable={1} status=0x{2:X8}" -f $a, $v, $raw)
+                    if ($v -eq 1) {
+                        Write-Host '  the CID table still answers for this pid'
+                    } elseif ($raw -eq 0xC0000022) {
+                        Write-Host '  REFUSED by a protection rule -- the process is PRESENT;'
+                        Write-Host '  this is not evidence of a hide, it is evidence of a gate'
+                    } else {
+                        Write-Host '  absent from the CID table (no such process)'
+                    }
+                    return
+                }
+
+                Write-Host ("mem-view cid sweep: pids 4..{0} probed={1} resolved={2}" -f $mx, $prb, $v)
+                Write-Host ("  denied={0} missing={1}" -f $den, $mis)
+                if ($prb -ge 512) {
+                    Write-Host '  NOTE: the sweep hit its 512-lookup cap; this is a PREFIX of the pid space'
+                }
+                return
+            }
+            if ($op -eq 7) {
+                if ([BitConverter]::ToUInt64($out,0) -eq 0) {
+                    Write-Host ("mem-view diff: could not read both tables for gpa=0x{0:X}" -f $a)
+                    Write-Host '  (the view is not initialised, or the page is not mapped in both)'
+                    return
+                }
+                $mf = [BitConverter]::ToUInt64($out,16)
+                $af = [BitConverter]::ToUInt64($out,24)
+                $mp = [BitConverter]::ToUInt64($out,32)
+                $ap = [BitConverter]::ToUInt64($out,40)
+                $df = [BitConverter]::ToUInt64($out,48)
+                $sl = [BitConverter]::ToInt64($out,56)
+                Write-Host ("mem-view diff: gpa=0x{0:X} slot={1}" -f $a, $sl)
+                Write-Host ("  MAIN : present={0} frame=0x{1:X}" -f $mp, $mf)
+                Write-Host ("  ALT  : present={0} frame=0x{1:X}" -f $ap, $af)
+                if ($df -eq 1) {
+                    Write-Host '  VERDICT: SPLIT - an observer running on ALT sees a different frame'
+                } else {
+                    Write-Host '  VERDICT: IDENTICAL - both tables resolve this page the same way'
+                }
+                return
+            }
             if ($op -eq 6) {
                 Write-Host ("mem-view: cr3=0x{0:X} -> ncr3=0x{1:X}" -f $a, [BitConverter]::ToUInt64($out,0))
             } else {
@@ -5120,24 +5625,22 @@ try {
             #   proc <pid>                      one process by pid
             #   proc offsets                    where the offset table landed
             #   proc sig                        signature-scan counters
-            #   proc threads <pid> [max]        thread list of one process
+            #   proc threads <pid> [max] [system]  thread list of one process;
+            #                                   'system' unlocks pid 0/4 (refused by
+            #                                   default). YGHV_ALLOW_SYSTEM=1 does
+            #                                   the same for EVERY proc command.
             #   proc prot <pid> <hex>           rewrite the protection byte
             #   proc suspend <pid>              freeze every thread
             #   proc resume <pid>               thaw
-            #   proc term <pid> [clearp] [code] terminate; clearp drops protection first
-            #   proc token <src_pid> <dst_pid>  read/copy the primary token
+            #   proc term <pid> [clearp|force|first-fail] [code]   first-fail = test hook: fail attempt 1 on purpose so the FORCE retry can be proven on any safe process (refused on pid 0/4)
+            #                                   terminate; clearp drops protection
+            #                                   first, force clears AND retries once
+            #   proc token <src_pid> [dst_pid]  read the primary token (hand-off
+            #                                   refused since 9.618: it bugcheck 0x18)
             #   proc hide <pid> | proc unhide <pid>
-#   proc disguise <pid> <name>  rename the process image (15 bytes max)
-
-            function New-ProcReq([uint32]$op, [uint32]$pidVal, [uint64]$a0, [uint32]$a1, [uint32]$fl) {
-                $req = New-Object byte[] 56
-                [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
-                [BitConverter]::GetBytes([uint32]$pidVal).CopyTo($req, 4)
-                [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 8)
-                [BitConverter]::GetBytes([uint32]$a1).CopyTo($req, 16)
-                [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 20)
-                return ,$req
-            }
+            #                                   refused since 9.608, now with a reason
+            #   proc notify [max]               recent process create/exit events
+            #   proc disguise <pid> <name>      rename the process image (15 bytes max)
 
             # 9.608: 64-bit fields must be split with MODULO, not -band.
             #
@@ -5152,9 +5655,11 @@ try {
             #
             # Arithmetic modulo 2^32 stays unsigned at every step.
             function Split-ProcQword([uint64]$v) {
-                $lo = [uint32]($v % 4294967296)
-                $hi = [uint32](($v / 4294967296) % 4294967296)
-                return @($lo, $hi)
+                # 9.628 -- delegates to the file-level splitter. The modulo form
+                # that used to live here is exact only while the value fits in a
+                # double's 53 bits, which is "usually" for a pid and "never" for
+                # a number somebody deliberately made large.
+                return @((Get-QwordLo32 $v), (Get-QwordHi32 $v))
             }
             function Show-ProcEntry([byte[]]$buf, [int]$at) {
                 $e0 = [BitConverter]::ToUInt64($buf, $at)
@@ -5181,7 +5686,28 @@ try {
                 $req = New-ProcReq 5 0 0 0 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
                 Write-Host ("proc offsets: derived=0x{0:X} validated=0x{1:X} failures={2} build={3}" -f  [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32))
-                Write-Host ("proc offsets: thread_list_head=0x{0:X} token=0x{1:X} thread_list_entry=0x{2:X}" -f  [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48),  [BitConverter]::ToUInt64($out, 56))
+                # 9.630 -- THIS LINE WAS MISLABELLED, and had been since 9.608e
+                # added the real values to the driver.
+                #
+                # o[5], o[6] and o[7] are the LINKS-PROBE DIAGNOSTICS:
+                #   o[5] = best good nodes walked
+                #   o[6] = best closed (1 if the circle closed)
+                #   o[7] = (reason << 16) | best_off
+                # and the three labels printed over them were thread_list_head,
+                # token and thread_list_entry. Measured on this machine before the
+                # fix: "thread_list_head=0x89 token=0x0 thread_list_entry=0xA0350"
+                # -- 0x89 is a node count, 0x0 is "the circle never closed", and
+                # 0xA0350 is (10 << 16) | 0x350, i.e. reason 10 at offset 0x350.
+                # A reader who trusted the labels would conclude the thread list
+                # head sat at 0x89.
+                #
+                # The derived offsets are o[8]..o[13], and nothing printed them.
+                # This is 9.626's shape again: the driver grew a field, the client
+                # never learned to read it, and the old line kept producing
+                # numbers that looked like answers.
+                Write-Host ("proc offsets: unique_process_id=0x{0:X} active_process_links=0x{1:X} thread_list_head=0x{2:X}" -f [BitConverter]::ToUInt64($out, 64), [BitConverter]::ToUInt64($out, 72), [BitConverter]::ToUInt64($out, 80))
+                Write-Host ("proc offsets: thread_list_entry=0x{0:X} thread_process=0x{1:X} token=0x{2:X}" -f [BitConverter]::ToUInt64($out, 88), [BitConverter]::ToUInt64($out, 96), [BitConverter]::ToUInt64($out, 104))
+                Write-Host ("proc offsets probe: best_good={0} best_closed={1} reason={2} best_off=0x{3:X}" -f [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48), (([BitConverter]::ToUInt64($out, 56) -shr 16) -band 0xFFFF), ([BitConverter]::ToUInt64($out, 56) -band 0xFFFF))
                 return
             }
 
@@ -5193,18 +5719,38 @@ try {
             }
 
             if ($v -eq 'threads') {
-                if ($null -eq $Arg2) { throw 'proc threads: usage: proc threads <pid> [max]' }
+                if ($null -eq $Arg2) { throw 'proc threads: usage: proc threads <pid> [max] [system]' }
                 $tp = [uint32]::Parse($Arg2)
                 $mx = [uint32]240
-                if ($null -ne $Arg3) { $mx = [uint32]::Parse($Arg3) }
-                $req = New-ProcReq 7 $tp $mx 0 0
+                # 9.627 -- 'system' is the client's first door to a flag the
+                # driver has always had. YGHV_PROC_F_ALLOW_SYSTEM is the only
+                # way to ask about pid 0/4, and until now the shipped
+                # client had no syntax for it at all: op7 on the System process
+                # always came back as Win32 0x5, which reads like a broken op
+                # rather than a deliberate refusal. The refusal stays the
+                # default -- typing 'system' is the operator saying which pid
+                # they mean. The bit is 0x100, not 0x1 -- op 4 owns the low bits
+                # (9.629).
+                $fl = [uint32]0
+                foreach ($a in @($Arg3, $Arg4)) {
+                    if ($null -eq $a) { continue }
+                    if ("$a".ToLower() -eq 'system') { $fl = $fl -bor 0x100 } else { $mx = [uint32]::Parse($a) }
+                }
+                $req = New-ProcReq 7 $tp $mx 0 $fl
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
                 $count = [BitConverter]::ToUInt64($out, 8)
                 Write-Host ("proc threads: pid={0} {1} thread(s)" -f $tp, $count)
+                # 9.627 -- the same 0xFFFFFFFF trap as 9.608, in the one place it
+                # survived. 0xFFFFFFFF is Int32 -1 here, so "-band" promotes the
+                # qword to SIGNED int64: a tid|pid pair came back as 41832981474520
+                # and the [uint32] cast threw "value too large or too small for
+                # UInt32". The header line had already printed, so the command
+                # looked like it worked and only the entries were missing -- and
+                # the driver was answering correctly the whole time.
                 for ($i = 0; $i -lt [int]$count; $i++) {
                     $t0 = [BitConverter]::ToUInt64($out, 32 + $i * 16)
                     $t1 = [BitConverter]::ToUInt64($out, 32 + $i * 16 + 8)
-                    Write-Host ("  tid={0,-6} pid={1,-6} freeze={2} state={3}" -f  ([uint32]($t0 -band 0xFFFFFFFF)),  ([uint32](($t0 -shr 32) -band 0xFFFFFFFF)),  ([uint32]($t1 -band 0xFFFFFFFF)),  ([uint32](($t1 -shr 32) -band 0xFFFFFFFF)))
+                    Write-Host ("  tid={0,-6} pid={1,-6} freeze={2} state={3}" -f (Get-QwordLo32 $t0), (Get-QwordHi32 $t0), (Get-QwordLo32 $t1), (Get-QwordHi32 $t1))
                 }
                 return
             }
@@ -5232,28 +5778,90 @@ try {
             }
 
             if ($v -eq 'term') {
-                if ($null -eq $Arg2) { throw 'proc term: usage: proc term <pid> [clearp] [exit_code]' }
+                if ($null -eq $Arg2) { throw 'proc term: usage: proc term <pid> [clearp|force|first-fail] [exit_code]' }
                 $tp = [uint32]::Parse($Arg2)
                 $fl = [uint32]0
                 $ex = [uint32]0
-                if ($null -ne $Arg3) {
-                    if ("$Arg3".ToLower() -eq 'clearp') { $fl = [uint32]1 }
-                    else { $ex = [uint32]::Parse($Arg3) }
+                # 9.620 -- the flags were a single bit and the third word was
+                # read as an exit code or ignored. Both switches are now
+                # accepted in any order, and "force" implies the clear.
+                $sawForce = $false
+                foreach ($a in @($Arg3, $Arg4)) {
+                    if ($null -eq $a) { continue }
+                    switch ("$a".ToLower()) {
+                        'clearp'     { $fl = $fl -bor 1 }
+                        'force'      { $fl = $fl -bor 2; $sawForce = $true }
+                        'first-fail' { $fl = $fl -bor 0x203; $sawForce = $true }
+                        default      { $ex = [uint32]::Parse($a) }
+                    }
                 }
-                if ($null -ne $Arg4) { $ex = [uint32]::Parse($Arg4) }
+                if ($sawForce) { $fl = $fl -bor 1 }
                 $req = New-ProcReq 4 $tp 0 $ex $fl
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc term: pid={0} status=0x{1:X8} cleared={2} old_prot=0x{3:X2} {4}" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }))
+                # 9.620 -- q2 is a bit field now, not a boolean: bit0 cleared,
+                # bit1 a forced retry happened, bit2 the retry won.
+                $tmFlags = [BitConverter]::ToUInt64($out, 16)
+                $tmNote = @()
+                if ($tmFlags -band 1) { $tmNote += 'prot cleared' }
+                if ($tmFlags -band 2) { $tmNote += $(if ($tmFlags -band 4) { 'forced retry won' } else { 'forced retry failed' }) }
+                if ($tmFlags -band 8) { $tmNote += 'attempt 1 simulated to fail' }
+                if ($tmNote.Count -eq 0) { $tmNote += 'no retry' }
+                Write-Host ("proc term: pid={0} status=0x{1:X8} flags=0x{2:X} old_prot=0x{3:X2} {4} [{5}]" -f  $tp, [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16),  [BitConverter]::ToUInt64($out, 24), $(if ([BitConverter]::ToUInt64($out, 0) -ne 0) { 'TERMINATED' } else { 'FAILED' }), ($tmNote -join ', '))
                 return
             }
 
             if ($v -eq 'token') {
-                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'proc token: usage: proc token <src_pid> <dst_pid>' }
+                if ($null -eq $Arg2) { throw 'proc token: usage: proc token <src_pid> [dst_pid]' }
                 $src = [uint32]::Parse($Arg2)
-                $dst = [uint32]::Parse($Arg3)
-                $req = New-ProcReq 8 $src $dst 1 0
+                $dst = [uint32]0
+                if ($null -ne $Arg3) {
+                    $dst = [uint32]::Parse($Arg3)
+                    Write-Host 'note: the token hand-off is refused on purpose since 9.618 (see docs); reading only'
+                }
+                # 9.617 -- the two arguments were swapped.
+                #
+                # The driver reads op 8 as: r.pid = SOURCE, r.arg1 = DESTINATION,
+                # r.arg0 = do_steal. This line sent New-ProcReq 8 $src $dst 1 0,
+                # i.e. arg0 = $dst and arg1 = 1 -- so every call asked to look up
+                # pid 1 as the destination and used the real destination as the
+                # steal flag. Measured through a raw IOCTL: correct order copies
+                # (q3=1), the old order answered 0xC000000B STATUS_INVALID_ADDRESS.
+                #
+                # 9.618 -- THE HAND-OFF IS REFUSED BY DESIGN, SO SAY SO.
+                #
+                # Two host bugchecks 0x18 came out of this op: the dump shows
+                # PspReaper -> SeDeassignPrimaryToken -> ObFastReplaceObject on a
+                # Token object whose PointerCount was -9. EPROCESS.Token is an
+                # EX_FAST_REF, and its nibble is a borrower count that the object
+                # manager never accounted for -- adding to it by hand creates
+                # references that are later released without ever being taken.
+                # yghv_proc_token now reads and refuses; q3 explains which refusal.
+                #
+                # Reading is still worth having, so ask for the read only, and
+                # tell the operator what a second pid means now.
+                $steal = 0
+                if ($dst -ne 0 -and $dst -ne $src) { $steal = 1 }
+                $req = New-ProcReq 8 $src $steal $dst 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc token: src={0} dst={1} raw=0x{2:X} copied={3}" -f  $src, $dst, [BitConverter]::ToUInt64($out, 8),  $(if ([BitConverter]::ToUInt64($out, 16) -ne 0) { 'yes' } else { 'no' }))
+                # 9.617 -- "copied" was read from the wrong qword. o[3] is the
+                # result code, and this line tested o[2] (the masked pointer), so
+                # it printed copied=yes whenever the SOURCE read succeeded.
+                $tokOk = [BitConverter]::ToUInt64($out, 0)
+                $tokRaw = [BitConverter]::ToUInt64($out, 8)
+                $tokCode = [BitConverter]::ToUInt64($out, 24)
+                if ($tokOk -ne 0) {
+                    Write-Host ("proc token: src={0} ok=1 raw=0x{1:X} masked=0x{2:X} (read only)" -f `
+                        $src, $tokRaw, [BitConverter]::ToUInt64($out, 16))
+                    return
+                }
+                $why = switch ($tokCode) {
+                    1 { 'refused: destination slot has live fast-ref borrowers; writing it over-decrements the token and bugchecks 0x18 later' }
+                    2 { 'refused: destination pid cannot be resolved' }
+                    3 { 'refused: destination token slot is not canonical' }
+                    default { ('refused, code ' + $tokCode) }
+                }
+                Write-Host ("proc token: src={0} dst={1} ok=0 status=0x{2:X8} {3}" -f `
+                    $src, $dst, $tokRaw, $why)
                 return
             }
 
@@ -5264,7 +5872,18 @@ try {
                 if ($v -eq 'unhide') { $want = [uint64]0 }
                 $req = New-ProcReq 9 $hp $want 0 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc {0}: pid={1} state={2}" -f $v, $hp, $(if ([BitConverter]::ToUInt64($out, 8) -ne 0) { 'hidden' } else { 'visible' }))
+                # 9.620 -- the refusal used to be one word with no reason. q2 is
+                # the reason, q3 says whether the prerequisite hook is live.
+                $hdOk = [BitConverter]::ToUInt64($out, 0)
+                if ($hdOk -ne 0) {
+                    Write-Host ("proc {0}: pid={1} state={2}" -f $v, $hp, $(if ([BitConverter]::ToUInt64($out, 8) -ne 0) { 'hidden' } else { 'visible' }))
+                    return
+                }
+                $hdWhy = switch ([BitConverter]::ToUInt64($out, 16)) {
+                    1 { 'refused: the kernel offers no process-exit hook that runs before teardown, so an unlinked object cannot be restored in time (reason codes live in yghv_proc.c)' }
+                    default { ('refused, reason ' + [BitConverter]::ToUInt64($out, 16)) }
+                }
+                Write-Host ("proc {0}: pid={1} state=visible status=0x{2:X8} {3}" -f $v, $hp, [BitConverter]::ToUInt64($out, 8), $hdWhy)
                 return
             }
 
@@ -5279,7 +5898,79 @@ try {
             if ($v -eq 'guard-stats') {
                 $req = New-ProcReq 11 0 0 0 0
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-                Write-Host ("proc guard-stats: strips={0} active={1} target=0x{2:X} resolved={3}" -f [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32))
+                # 9.617 -- last_status (o[5]) was dropped, and it is the one field
+                # that explains a failure: active=0 alone reads as "the feature is off"
+                # when the truth is usually "the object manager refused to register"
+                # (0xC0000022). Printed in hex so 0 and 0xC0000022 look different.
+                Write-Host ("proc guard-stats: strips={0} active={1} target=0x{2:X} resolved={3} last_status=0x{4:X8}" -f `
+                    [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), `
+                    [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32), `
+                    [BitConverter]::ToUInt64($out, 40))
+                # 9.620 -- the counters that do not fit in stats without moving
+                # the eight qwords an older client already reads by index. Same
+                # op, arg0 = 1. Printed second so the older fields stay first.
+                $req2 = New-ProcReq 11 0 1 0 0
+                $out2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req2 -OutputLength 4096
+                # o[3] is which registration flavour is live, not a counter: the Ex
+                # variant can veto a create and the basic one can only observe,
+                # and the two mean different things about what this ring is worth.
+                $gsMode = $(if ([BitConverter]::ToUInt64($out2, 24) -eq 1) { 'ex (can veto creates)' } else { 'basic (observe only)' })
+                Write-Host ("proc guard-stats: events={0} forced_wins={1} registration={2} disguised={3}" -f `
+                    [BitConverter]::ToUInt64($out2, 8), [BitConverter]::ToUInt64($out2, 16), $gsMode, `
+                    [BitConverter]::ToUInt64($out2, 40))
+                return
+            }
+            if ($v -eq 'notify') {
+                # 9.620 -- op 15. The driver keeps a ring of the last 32
+                # create/exit events; the kernel offers no 'last N' query, so
+                # the ring is ours and its capacity is the answer's limit.
+                $want = [uint64]0
+                if ($null -ne $Arg2) { $want = [uint64]::Parse($Arg2) }
+                $req = New-ProcReq 15 0 $want 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                $nvOk = [BitConverter]::ToUInt64($out, 0)
+                $nvN = [BitConverter]::ToUInt64($out, 8)
+                $nvEx = [BitConverter]::ToUInt64($out, 16)
+                # 9.626 -- q3 is how many MORE the ring can still answer, not the
+                # raw sequence countdown. The first version printed "#{left} older
+                # event(s)" and said 313 on a 32-slot ring: every one of those was
+                # already overwritten. Bounded by the ring, so a non-zero value is
+                # always backed by records that still carry a stamp.
+                $nvLeft = [BitConverter]::ToUInt64($out, 24)
+                # q2 says WHICH registration flavour is live: the Ex variant can
+                # veto a create, the basic one can only observe. A ring with 0
+                # events and the basic flavour is normal on this machine.
+                $nvMode = $(if ($nvEx -eq 1) { 'ex (can veto creates)' } else { 'basic (observe only)' })
+                if ($nvOk -eq 0) { Write-Host 'proc notify: the driver reports no ring'; return }
+                if ($nvN -eq 0) {
+                    Write-Host ('proc notify: 0 events, registration={0}' -f $nvMode)
+                    return
+                }
+                Write-Host ('proc notify: {0} event(s), newest first, registration={1}' -f $nvN, $nvMode)
+                for ($i = 0; $i -lt $nvN; $i++) {
+                    $off = 32 + $i * 32
+                    $seq = [BitConverter]::ToUInt64($out, $off)
+                    $pp = [BitConverter]::ToUInt64($out, $off + 8)
+                    $kind = [BitConverter]::ToUInt64($out, $off + 16)
+                    # 9.628: the same splitter as everywhere else. The subtract-
+                    # then-divide form here happened to be exact (the low half is
+                    # zeroed before dividing, so the dividend needs at most 32
+                    # significant bits), but "happens to be exact" is how both
+                    # previous versions of this split got shipped.
+                    $np = Get-QwordLo32 $pp
+                    $npp = Get-QwordHi32 $pp
+                    $kn = $(if ($kind -ne 0) { 'create' } else { 'exit' })
+                    Write-Host ('  #{0} {1} pid={2} ppid={3}' -f $seq, $kn, $np, $npp)
+                }
+                if ($nvLeft -ne 0) {
+                    Write-Host ('proc notify: {0} more event(s) can still be asked for' -f $nvLeft)
+                } else {
+                    # 0 means "no more to ask for", which covers both "you have
+                    # seen everything still stamped" and "the rest was overwritten
+                    # while you were reading". The driver cannot tell them apart
+                    # and does not pretend to.
+                    Write-Host 'proc notify: ring exhausted - nothing more to ask for'
+                }
                 return
             }
             if ($v -eq 'disguise') {
@@ -5327,15 +6018,61 @@ try {
             }
         }
         'hide-thread' {
+            # 9.612: print what the driver actually said.
+            #
+            # 9.610 shipped this as "code=<q1>" on failure and a flat
+            # "restored" on success, and the boundary run showed both halves
+            # lying. 0xE002 means "the node is not in the ring" -- which is
+            # correct for a second hide, and ALSO what an unhide of a thread
+            # that was never hidden answers, yet the old text printed
+            # "restored" for that too. The reason code was sitting in q3 the
+            # whole time and nobody read it.
+            #
+            # q3 means a different thing per direction, so it is decoded per
+            # direction:
+            #   hide   q3 = refusal reason (1..7) on failure, else the count of
+            #               slots the exit path has returned so far
+            #   unhide q3 = 1 restored / 2 owner gone, lease released without a
+            #               ring write / 0 this tid was never hidden by us
             if ($null -eq $Arg1) { throw 'hide-thread: usage: hide-thread <tid> [unhide]' }
             $hide = 1
             if ($Arg2 -eq 'unhide') { $hide = 0 }
             $req = New-ProcReq 14 ([uint32]::Parse($Arg1)) $hide 0 0
             $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
-            if ([BitConverter]::ToUInt64($out, 0) -eq 1) {
-                Write-Output ('hide-thread: tid={0} {1}' -f $Arg1, $(if ($hide) {'hidden'} else {'restored'}))
+            $ok = [BitConverter]::ToUInt64($out, 0)
+            $code = [BitConverter]::ToUInt64($out, 8)
+            $tidOut = [BitConverter]::ToUInt64($out, 16)
+            $q3 = [BitConverter]::ToUInt64($out, 24)
+            if ($ok -eq 1) {
+                if ($hide) {
+                    Write-Output ('hide-thread: tid={0} hidden (released so far by the exit path: {1})' -f $tidOut, $q3)
+                } elseif ($q3 -eq 1) {
+                    Write-Output ('hide-thread: tid={0} restored' -f $tidOut)
+                } elseif ($q3 -eq 2) {
+                    # 9.613b: the owner is gone. The slot and the object
+                    # reference are released, but the ring was deliberately not
+                    # written -- there is no live process left to put the node
+                    # back into. Saying "restored" here was the 9.612 lie in a
+                    # second place.
+                    Write-Output ('hide-thread: tid={0} owner is gone (lease released, ring not written)' -f $tidOut)
+                } else {
+                    # q3 was 0: the tid was not in the table, so nothing was
+                    # put back -- the driver only reported what it knows.
+                    Write-Output ('hide-thread: tid={0} was not hidden by us (nothing to restore)' -f $tidOut)
+                }
             } else {
-                throw ('hide-thread failed: code={0}' -f [BitConverter]::ToUInt64($out, 8))
+                $why = switch ($q3) {
+                    1 { 'no exit hook registered' }
+                    2 { 'process/thread offsets not derived' }
+                    3 { 'thread is terminating' }
+                    4 { 'owning process not readable' }
+                    5 { 'hidden-thread table is full (16)' }
+                    6 { 'node is not in the thread list ring' }
+                    7 { 'system process (pid 4) is refused on purpose' }
+                    default { 'no reason reported' }
+                }
+                $ecode = if ($code -eq 0xE002) { 'E_THREAD_GONE' } elseif ($code -eq 0xE001) { 'E_THREAD_HIDE_UNSAFE' } else { ('0x{0:X8}' -f $code) }
+                throw ('hide-thread failed: {0} -- {1} (q3={2})' -f $ecode, $why, $q3)
             }
         }
         'inject' {
@@ -5380,6 +6117,20 @@ try {
                     7  { 'thread not in that process' }
                     8  { 'APC refused' }
                     9  { 'free failed' }
+                    # 9.632 -- the injection-depth codes continue this table
+                    # rather than getting one of their own: the client has one
+                    # translator and one IOCTL, so two tables would be two
+                    # places to say the same thing differently.
+                    11 { 'path empty, too long, or not openable' }
+                    12 { 'image section could not be created' }
+                    13 { 'the view could not be mapped into the target' }
+                    14 { 'the image is not a usable PE (or does not match the file)' }
+                    15 { 'a relocation could not be applied' }
+                    16 { 'an import could not be resolved (see first_missing in the driver log)' }
+                    17 { 'the TLS directory could not be handled' }
+                    18 { 'DllMain did not run or did not return' }
+                    20 { 'file or image above the ceiling' }
+                    21 { 'the target could not be opened with the rights needed' }
                     default { ('code {0}' -f $c) }
                 }
             }
@@ -5492,7 +6243,196 @@ try {
                 return
             }
 
-            throw 'inject: usage: inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]]'
+
+            # ------------------------------------------------------------------
+            # 9.632 -- the six injection-depth operations (op 6..11, same IOCTL).
+            #
+            # These do not use out[0] as an ok flag: out[0] is the mapped base,
+            # so a failure and a success at base 0 would be the same value. The
+            # status lives in slot 13 and every other slot is data, zero meaning
+            # 'this operation did not fill it'. See common/yghv_map.h.
+            #
+            #   inject section <pid> <path>
+            #   inject manual  <pid> <path> [hex_base] [tls] [entry]
+            #   inject reloc   <pid> <hex_base> [hex_preferred]
+            #   inject import  <pid> <hex_base>
+            #   inject tls     <pid> <hex_base> [run]
+            #   inject entry   <pid> <hex_base> [hex_entry_va]
+            #
+            # The path crosses as ASCII bytes after the 40-byte header, because
+            # the driver turns it into a UNICODE_STRING with the ANSI conversion
+            # it already has. A path with non-ASCII characters will not survive
+            # that, so keep the file under an ASCII path.
+            $MAPQ_BASE = 0
+            $MAPQ_SIZE = 8
+            $MAPQ_SECT = 16
+            $MAPQ_ENTRY = 24
+            $MAPQ_RELOK = 32
+            $MAPQ_RELSKIP = 40
+            $MAPQ_IMPOK = 48
+            $MAPQ_IMPBAD = 56
+            $MAPQ_TLSN = 64
+            $MAPQ_TLSRUN = 72
+            $MAPQ_ENTRET = 80
+            $MAPQ_STAGE = 88
+            $MAPQ_USED = 96
+            $MAPQ_STATUS = 104
+            $MAPQ_TLS0 = 128
+
+            function Get-StageName([uint64]$s) {
+                if ($s -eq 0) { return 'none' }
+                $n = @()
+                if ($s -band 0x001) { $n += 'headers' }
+                if ($s -band 0x002) { $n += 'sections' }
+                if ($s -band 0x004) { $n += 'relocs' }
+                if ($s -band 0x008) { $n += 'imports' }
+                if ($s -band 0x010) { $n += 'protect' }
+                if ($s -band 0x020) { $n += 'tls' }
+                if ($s -band 0x040) { $n += 'entry' }
+                return ($n -join '+')
+            }
+
+            function Get-MapFlags([object[]]$words) {
+                $f = [uint32]0
+                foreach ($w in $words) {
+                    if ($null -eq $w) { continue }
+                    switch ("$w".ToLower()) {
+                        'tls'   { $f = [uint32]($f -bor 0x1) }
+                        'entry' { $f = [uint32]($f -bor 0x2) }
+                        'both'  { $f = [uint32]($f -bor 0x3) }
+                    }
+                }
+                return $f
+            }
+
+            function Test-MapOk([string]$Label, [byte[]]$out) {
+                $st = [BitConverter]::ToUInt64($out, $MAPQ_STATUS)
+                if ($st -eq 0) { return $true }
+                $stage = Get-StageName ([BitConverter]::ToUInt64($out, $MAPQ_STAGE))
+                Write-Host ("{0}: FAILED: {1} (reached: {2})" -f $Label, (Get-InjErr $st), $stage)
+                return $false
+            }
+
+            function Send-MapOp([uint32]$op, [uint32]$pidVal, [uint64]$va, [uint64]$a0, [uint64]$a1, [uint32]$fl, [byte[]]$extra) {
+                if ($null -eq $extra) {
+                    $req = New-InjReq $op $pidVal $va $a0 $a1 $fl
+                } else {
+                    $req = New-Object byte[] (40 + $extra.Length)
+                    [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+                    [BitConverter]::GetBytes($pidVal).CopyTo($req, 4)
+                    [BitConverter]::GetBytes([uint64]$va).CopyTo($req, 8)
+                    [BitConverter]::GetBytes([uint64]$a0).CopyTo($req, 16)
+                    [BitConverter]::GetBytes([uint64]$a1).CopyTo($req, 24)
+                    [BitConverter]::GetBytes([uint32]$fl).CopyTo($req, 32)
+                    if ($extra.Length -gt 0) { $extra.CopyTo($req, 40) }
+                }
+                return (Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096)
+            }
+
+            function Get-PathPayload([string]$path) {
+                $b = [Text.Encoding]::ASCII.GetBytes($path)
+                if ($b.Length -eq 0) { throw 'inject: the path is empty' }
+                if ($b.Length -gt 512) { throw 'inject: the path is longer than 512 bytes' }
+                return ,$b
+            }
+
+            if ($v -eq 'section') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject section: usage: inject section <pid> <path>' }
+                $p = [uint32]::Parse($Arg2)
+                $out = Send-MapOp 6 $p 0 0 0 0 (Get-PathPayload $Arg3)
+                if (Test-MapOk 'inject section' $out) {
+                    Write-Host ("inject section: pid={0} base=0x{1:X} size=0x{2:X} sections={3} entry=0x{4:X}" -f
+                        $p, [BitConverter]::ToUInt64($out, $MAPQ_BASE), [BitConverter]::ToUInt64($out, $MAPQ_SIZE),
+                        [BitConverter]::ToUInt64($out, $MAPQ_SECT), [BitConverter]::ToUInt64($out, $MAPQ_ENTRY))
+                    Write-Host 'inject section: the view is mapped but NOT runnable -- imports are still the file''s, TLS did not run, DllMain was not called.'
+                }
+                return
+            }
+
+            if ($v -eq 'manual') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject manual: usage: inject manual <pid> <path> [hex_base] [tls] [entry]' }
+                $p = [uint32]::Parse($Arg2)
+                $wbase = [uint64]0
+                if ($null -ne $Arg4 -and "$Arg4".StartsWith('0x')) { $wbase = [Convert]::ToUInt64($Arg4.Substring(2), 16) }
+                $fl = Get-MapFlags @($Arg4, $Arg5, $Arg6)
+                $out = Send-MapOp 7 $p 0 $wbase 0 $fl (Get-PathPayload $Arg3)
+                if (Test-MapOk 'inject manual' $out) {
+                    Write-Host ("inject manual: pid={0} base=0x{1:X} size=0x{2:X} sections={3} entry=0x{4:X}" -f
+                        $p, [BitConverter]::ToUInt64($out, $MAPQ_BASE), [BitConverter]::ToUInt64($out, $MAPQ_SIZE),
+                        [BitConverter]::ToUInt64($out, $MAPQ_SECT), [BitConverter]::ToUInt64($out, $MAPQ_ENTRY))
+                    Write-Host ("inject manual: relocs ok={0} skipped={1}  imports ok={2} failed={3}  tls={4} started={5}" -f
+                        [BitConverter]::ToUInt64($out, $MAPQ_RELOK), [BitConverter]::ToUInt64($out, $MAPQ_RELSKIP),
+                        [BitConverter]::ToUInt64($out, $MAPQ_IMPOK), [BitConverter]::ToUInt64($out, $MAPQ_IMPBAD),
+                        [BitConverter]::ToUInt64($out, $MAPQ_TLSN), [BitConverter]::ToUInt64($out, $MAPQ_TLSRUN))
+                    Write-Host ("inject manual: entry returned 0x{0:X}" -f [BitConverter]::ToUInt64($out, $MAPQ_ENTRET))
+                    Write-Host "inject manual: that value is RAX as the callee left it. DllMain conventionally answers 1 for TRUE and 0 for FALSE, but nothing enforces it -- a nonzero value that is not 1 means the routine ran and chose another convention, not that the call failed."
+                }
+                return
+            }
+
+            if ($v -eq 'reloc') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject reloc: usage: inject reloc <pid> <hex_base> [hex_preferred]' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $pref = [uint64]0
+                if ($null -ne $Arg4) { $pref = [Convert]::ToUInt64(($Arg4 -replace '^0[xX]', ''), 16) }
+                $out = Send-MapOp 8 $p $bs $pref 0 0 $null
+                if (Test-MapOk 'inject reloc' $out) {
+                    Write-Host ("inject reloc: pid={0} base=0x{1:X} applied={2} skipped={3}" -f $p, $bs,
+                        [BitConverter]::ToUInt64($out, $MAPQ_RELOK), [BitConverter]::ToUInt64($out, $MAPQ_RELSKIP))
+                    if ([BitConverter]::ToUInt64($out, $MAPQ_RELOK) -eq 0) {
+                        Write-Host 'inject reloc: nothing was applied -- the image already sits at its preferred base, or it has no reloc directory.'
+                    }
+                }
+                return
+            }
+
+            if ($v -eq 'import') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject import: usage: inject import <pid> <hex_base>' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $out = Send-MapOp 9 $p $bs 0 0 0 $null
+                if (Test-MapOk 'inject import' $out) {
+                    Write-Host ("inject import: pid={0} base=0x{1:X} resolved={2} failed={3} modules_loaded={4}" -f $p, $bs,
+                        [BitConverter]::ToUInt64($out, $MAPQ_IMPOK), [BitConverter]::ToUInt64($out, $MAPQ_IMPBAD),
+                        [BitConverter]::ToUInt64($out, $MAPQ_TLSN))
+                }
+                return
+            }
+
+            if ($v -eq 'tls') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject tls: usage: inject tls <pid> <hex_base> [run]' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $fl = [uint32]0
+                if ($null -ne $Arg4 -and "$Arg4".ToLower() -eq 'run') { $fl = [uint32]1 }
+                $out = Send-MapOp 10 $p $bs 0 0 $fl $null
+                if (Test-MapOk 'inject tls' $out) {
+                    $n = [int][BitConverter]::ToUInt64($out, $MAPQ_TLSN)
+                    Write-Host ("inject tls: pid={0} base=0x{1:X} callbacks={2} started={3}" -f $p, $bs, $n,
+                        [BitConverter]::ToUInt64($out, $MAPQ_TLSRUN))
+                    for ($i = 0; $i -lt $n -and $i -lt 32; $i++) {
+                        Write-Host ("  tls[{0}] = 0x{1:X}" -f $i, [BitConverter]::ToUInt64($out, ($MAPQ_TLS0 + $i * 8)))
+                    }
+                    if ($fl -eq 0 -and $n -gt 0) { Write-Host 'inject tls: enumerated only -- add "run" to execute them.' }
+                }
+                return
+            }
+
+            if ($v -eq 'entry') {
+                if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject entry: usage: inject entry <pid> <hex_base> [hex_entry_va]' }
+                $p = [uint32]::Parse($Arg2)
+                $bs = [Convert]::ToUInt64(($Arg3 -replace '^0[xX]', ''), 16)
+                $en = [uint64]0
+                if ($null -ne $Arg4) { $en = [Convert]::ToUInt64(($Arg4 -replace '^0[xX]', ''), 16) }
+                $out = Send-MapOp 11 $p $bs $en 0 0 $null
+                if (Test-MapOk 'inject entry' $out) {
+                    Write-Host ("inject entry: pid={0} base=0x{1:X} entry=0x{2:X} ret=0x{3:X}" -f $p, $bs,
+                        [BitConverter]::ToUInt64($out, $MAPQ_ENTRY), [BitConverter]::ToUInt64($out, $MAPQ_ENTRET))
+                }
+                return
+            }
+            throw 'inject: usage: inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]|section <pid> <path>|manual <pid> <path> [base] [tls] [entry]|reloc <pid> <base> [preferred]|import <pid> <base>|tls <pid> <base> [run]|entry <pid> <base> [entry_va]]'
         }
         'pt' {
             # 9.593: page-table analysis. Where 'proc' answers "who is this
@@ -5544,7 +6484,7 @@ try {
                 $raw = [BitConverter]::ToUInt64($out, 8)
                 $dtb = [BitConverter]::ToUInt64($out, 16)
                 $pc = [BitConverter]::ToUInt64($out, 24)
-                Write-Host ("pt: pid={0} raw=0x{1:X16} dtb=0x{2:X12} pcid={3} noflush={4}" -f $p, $raw, $dtb, ($pc -band 0xFFFFFFFF), (($pc -shr 32) -band 0xFFFFFFFF))
+                Write-Host ("pt: pid={0} raw=0x{1:X16} dtb=0x{2:X12} pcid={3} noflush={4}" -f $p, $raw, $dtb, (Get-QwordLo32 $pc), (Get-QwordHi32 $pc))
                 return
             }
 
@@ -5632,12 +6572,23 @@ try {
             # owns the window -- a worker thread has no Win32Thread and the
             # driver reports code 3 instead of guessing.
             function New-WinReq([uint32]$op, [uint64]$hwnd, [uint32]$affinity, [uint32]$flags) {
-                # 24 bytes: op | affinity | hwnd (8) | flags | pad
-                $req = New-Object byte[] 24
+                # 9.617 -- 40 bytes, not 24. The driver's win handler rejects
+                # anything shorter with STATUS_BUFFER_TOO_SMALL, which surfaces
+                # in user mode as Win32 error 0x7A (ERROR_INSUFFICIENT_BUFFER),
+                # and every window command was dead: even the stats read with
+                # no arguments takes this same path.
+                #
+                # The struct is yghv_ioctl_win_req_t (control_ioctl.h:1005):
+                #   op(4) affinity(4) hwnd(8) flags(4) _pad(4) arg0(8) arg1(8)
+                # The old builder stopped after flags, so the two ULONG_PTR
+                # arguments had nowhere to go -- op POST could never have worked.
+                $req = New-Object byte[] 40
                 [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
                 [BitConverter]::GetBytes([uint32]$affinity).CopyTo($req, 4)
                 [BitConverter]::GetBytes([uint64]$hwnd).CopyTo($req, 8)
                 [BitConverter]::GetBytes([uint32]$flags).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint64]0).CopyTo($req, 24)
+                [BitConverter]::GetBytes([uint64]0).CopyTo($req, 32)
                 return ,$req
             }
             function Get-WinErr([uint64]$c) {

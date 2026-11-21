@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include "common/yghv_inject.h"
+#include "common/yghv_map.h"     /* 9.632: ops 6..11, the injection-depth half */
 #include "common/yghv_proc.h"
 #include "common/yghv_nt.h"
 #include "common/control_ioctl.h"
@@ -529,6 +530,51 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
      * buffer, so a memset first would zero the op code and every call would
      * silently become op 0. */
     RtlCopyMemory(&req, in, sizeof(req));
+
+    /*
+     * 9.632 -- ops 6..11 are the injection-depth half (section / manual /
+     * relocs / imports / TLS / entry). They live in yghv_map.c because they
+     * need file I/O, PE parsing and a chosen base, none of which belong in a
+     * file whose whole job is "move these bytes to that address".
+     *
+     * THE MAP OPS ARE FORWARDED BEFORE THE REPLY IS CLEARED, AND THAT ORDER IS
+     * LOAD-BEARING. The request header is 40 bytes and the payload -- the file
+     * path for ops 6 and 7 -- starts at byte 40 of the SAME buffer. Clearing
+     * the 64-byte reply header therefore erases bytes 40..63 of that buffer,
+     * which is the first 24 bytes of every path.
+     *
+     * Measured, twice: `inject section <pid> version.dll` answered "path empty,
+     * too long, or not openable" with the driver freshly deployed. The first
+     * diagnosis was inside yghv_map_dispatch (it cleared the caller's whole
+     * buffer before reading the path) and clearing that up did not help -- the
+     * damage was already done one call earlier, here. Fixing only the inner one
+     * produced the identical error message, which is what made the outer one
+     * visible: the same symptom surviving a fix is evidence about WHERE it is,
+     * not evidence that the fix was wrong.
+     *
+     * So: map ops return before the memset, and yghv_map_dispatch does its own
+     * clearing AFTER it has copied the path out. Two layers, both stated,
+     * because either one alone is a driver that cannot open a file.
+     *
+     * out_len, not the 64-byte floor this function enforces: a map reply is
+     * YGHV_MAP_Q_OUT_USED+1 qwords (112 bytes) and a TLS reply adds up to
+     * YGHV_MAP_MAX_TLS more. yghv_map_dispatch refuses a buffer it cannot fill
+     * completely rather than truncating, so the check it needs is the caller's
+     * real buffer -- which the IOCTL layer passes down as out_len.
+     *
+     * The IOCTL returns STATUS_SUCCESS for a failed map operation too: the map
+     * status is DATA in out[YGHV_MAP_Q_STATUS], not a control-flow signal.
+     * Nothing else fits -- out[0] is the base, so a failure and a success at
+     * base 0 would both read as "0" in the slot the older ops use for ok. */
+    if (req.op >= YGHV_MAP_OP_SECTION) {
+        uint32_t qwords = (uint32_t)(out_len / (ULONG)sizeof(uint64_t));
+        (void)yghv_map_dispatch(req.op, req.pid, (uint64_t)req.va,
+                                (uint64_t)req.arg0, (uint64_t)req.arg1,
+                                req.flags, payload, payload_len, out, qwords);
+        *info = (ULONG)(qwords * sizeof(uint64_t));
+        return STATUS_SUCCESS;
+    }
+
     RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
     *info = YGHV_INJECT_HDR_QWORDS * 8;
 

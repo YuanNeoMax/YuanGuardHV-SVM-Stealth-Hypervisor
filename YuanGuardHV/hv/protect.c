@@ -2931,6 +2931,33 @@ int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry) {
            ? 1 : 0;
 }
 /*
+ * 9.633: the same read, against EITHER table.
+ *
+ * The split view works by making the two tables disagree, and until this
+ * existed the only readable one was MAIN. That made every claim about the alt
+ * view unfalsifiable: yghv_view_add() could report success, the split page
+ * count could be 1, and nothing could say whether ALT had actually been
+ * reprogrammed or whether the call had merely returned 1.
+ *
+ * use_alt selects the table. Returns 1 when the entry was read, 0 otherwise --
+ * calling it with the alt table missing is a refusal, not a zero entry.
+ */
+int yghv_protect_npt_get_entry_ex(uint64_t gpa, int use_alt, uint64_t *entry) {
+    npt_mgr_t *m;
+
+    if (!entry || KeAreAllApcsDisabled())
+        return 0;
+    if (use_alt) {
+        if (!g_npt_alt_ready || !g_npt_alt.pml4_pa)
+            return 0;
+        m = &g_npt_alt;
+    } else {
+        m = &g_npt;
+    }
+    return NT_SUCCESS(npt_get_entry(m, gpa & ~(uint64_t)0xFFFULL, entry))
+           ? 1 : 0;
+}
+/*
  * 9.330: same remap, but the caller supplies the flags.
  *
  * 9.311 hardcoded NPT_4K_PAGE_FLAGS inside yghv_protect_npt_remap() to fix an

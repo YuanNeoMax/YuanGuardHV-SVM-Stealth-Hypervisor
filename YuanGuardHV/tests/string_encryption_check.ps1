@@ -181,8 +181,32 @@ Write-Host ("[string-enc] {0} export name(s) absent from the image in both encod
 #   a) a name spliced into a COPY of the image must be reported, and
 #   b) a header copy with its words changed must disagree with the generator.
 #
+#
+# 9.613d -- THE BASELINE IS MEASURED, NOT ASSUMED.
+#
+# This assertion used to be "the scan over the poisoned image reports exactly one
+# name". That reads as if the image starts empty, and it only ever passed because
+# names[0] happened to be the single import the driver already had: planting the
+# same name changed the count by zero and the number still matched. Adding one
+# more directly-called export (PsGetProcessExitStatus, 9.613c) put a second
+# already-present name in the image and the assertion failed -- with a message
+# blaming the scanner for something the image did.
+#
+# So: measure what the image already reports, plant a name that is NOT in it, and
+# require the count to grow by exactly one. A scanner that cannot see the plant
+# still fails; a scanner that works no longer depends on the driver's import list
+# standing still.
+$baseline = @(Test-Image -Hay $bytes -Names $names)
+$plantName = $null
+foreach ($n in $names) {
+    if (-not ($baseline | Where-Object { $_ -like ($n + ' (*') })) { $plantName = $n; break }
+}
+if (-not $plantName) {
+    throw ("string encryption self-test: every one of the {0} table names already appears in the image, so no plant would be distinguishable from the image itself" -f $names.Count)
+}
+
 $poison = [byte[]]($bytes.Clone())
-$plantNarrow = [System.Text.Encoding]::ASCII.GetBytes($names[0])
+$plantNarrow = [System.Text.Encoding]::ASCII.GetBytes($plantName)
 $planted = $false
 for ($i = 0; $i -lt $poison.Length - $plantNarrow.Length; $i++) {
     # Splice into a run of zeros so the plant cannot be mistaken for real data.
@@ -198,10 +222,13 @@ if (-not $planted) {
     throw "string encryption self-test: could not find a zero run to plant the name in, so the scanner below was never exercised"
 }
 $caught = @(Test-Image -Hay $poison -Names $names)
-if ($caught.Count -ne 1) {
-    throw ("string encryption self-test: a planted name was reported {0} time(s); the scanner cannot see an obvious one" -f $caught.Count)
+if (-not ($caught | Where-Object { $_ -like ($plantName + ' (*') })) {
+    throw ("string encryption self-test: the planted name {0} was NOT reported; the scanner cannot see an obvious one" -f $plantName)
 }
-Write-Host ("[string-enc] self-test: a planted name was caught ({0})" -f ($caught -join "; "))
+if ($caught.Count -ne ($baseline.Count + 1)) {
+    throw ("string encryption self-test: planting one absent name changed the report from {0} to {1}; the scan is not counting names" -f $baseline.Count, $caught.Count)
+}
+Write-Host ("[string-enc] self-test: a planted name was caught ({0}; baseline was {1})" -f $plantName, $baseline.Count)
 
 # (b) A header whose words are all replaced must compare unequal to the generator
 # output. Replacing every word is deliberate: changing one entry risks hitting a

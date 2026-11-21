@@ -1,0 +1,1436 @@
+# YuanGuardHV — 交接主文档（当前窗口）
+
+> **AMD SVM/NPT 裸机管理程序的内核驱动项目。**
+> 本文档从 **9.617** 起接管记录。9.1–9.616 在
+> `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`，**那份是存档，只读不改** ——
+> 9.617–9.619 原本写进了存档，已按「存档不动」的规矩搬回本文件。
+
+---
+
+## 项目背景（2026-11-15 重新定义）
+
+**它最终要成为的东西：一个反作弊调试器。**
+
+一个调试器，本来就是"能看到、能改到"的工具；而一个反作弊，本来就是"别人改不到"的保证。
+这两件事在本项目里不是两套代码，是**同一套内核能力的两端**：
+
+| 方向 | 要什么 | 已有的落点 |
+|---|---|---|
+| **改得动** | 对任意目标进程做完整的读写、注入、执行流接管、状态修改，不受目标自身的保护措施阻挡 | `op1` 查询 / `op2` 保护字节 / `op7` 线程 / `op8` 令牌读 / `op12` 改名 / `op13` 提权；`inject` 六条（分配/写/释放/建线程/APC）；`mem` 引擎（NPT 影子页、重定向读写）；`pt` 页表分析 |
+| **改不动** | 反过来保证"我们护着的那个进程"不会被别的进程改 | `protect` 页写保护全链（arm→NPF→岛内裸判→重武装→看门狗）、`guard` 句柄回调、`op3` 挂起/恢复、`op4` 终止、`op9`/`op14` 隐藏 |
+
+**这两端共用同一个前提：能在别人看不见的地方动内存。** 这也是为什么它是 hypervisor 而不是
+一个普通驱动 —— 保护语义与宿主内核解耦，宿主内核对这套逻辑"看不见"，检测方也从内核里
+看不见。同一份 NPT 影子页（`MEM_ENGINE_PLAN_TIER4`）：游戏自己读走主 NPT 看到真内存，
+校验方读走 alt NPT 看到干净副本 —— 对"改得动"是作弊面，对"改不动"是反作弊面，
+**在实现上是同一个机制的两个方向**。
+
+### 对外口径（这条是硬规则）
+
+**对外只有一半：它是一款反作弊 / 客户端完整性保护产品。**
+
+- **不写**"可自由全面修改其他游戏"这类描述进 `README.md`、`CHANGELOG.md`、
+  GitHub 仓库描述、Release 说明、以及任何会被外部读到的地方。
+- 外部文档只讲：反作弊、防篡改、进程/内存完整性保护、检测与拦截、性能与稳定性。
+- **"调试器"那一半只活在三处**：本文件、`docs/ISSUES.md` 的判据、以及源码本身。
+  源码不会说谎，README 只说它要说的那一半。
+- 对外不承诺绕过任何具体反作弊产品 —— 那是另一半要说的话，不是这一半要说的。
+
+**为什么写在这里而不是 README**：文档要能被人读到才有用，但**能被外部读到**和**能被自己人读到**
+是两个不同的集合。这个文件是内部交接面，README 是对外面。同一条事实在两个面上说不同的话，
+是因为它们回答的是不同的问题（内部："这东西到底能干什么，别自欺";外部："这东西是什么产品"），
+不是因为哪一边在骗人。
+
+---
+
+## 文档导航
+
+| 文档 | 什么时候读 |
+|---|---|
+| **`INDEX.md`** | **★ 文档总入口，新会话先读** |
+| **`RELEASE_0.4.3.md`** | 唯一主文档：能力面 / 架构 / 构建 / 限制 / 下一步 |
+| **`QUICKSTART.md`** | 三分钟上手 / 当前状态 / 坑 |
+| **`ISSUES.md`** | 唯一问题清单 |
+| **`REFERENCE_CRACKERDRV.md`** | 外部样本解剖（可拿 5 条 / 不要拿 6 条） |
+| **本文档** | 9.620 起的逐条变更记录 |
+| `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md` | 9.1–9.616 的历史记录（**只读，102 条**） |
+
+## 编号体系
+
+`9.x` 单调递增，不重复。
+
+| 范围 | 位置 |
+|---|---|
+| `9.1` – `9.616` | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（**已冻结，102 条**） |
+| `9.617` – 当前 | 本文档 |
+
+---
+
+## 记录索引（9.639 重新测量，22 条）
+
+> 本文档自己的目录。行数是该记录占的篇幅。
+
+| 记录 | 行数 |
+|---|---|
+| 9.617 四个真缺陷：两个 op 被前置守卫拒掉、一个 qword 读错、一个结构短 16 字节 | 32 |
+| 9.618 ★★★★★ 两次 0x18 蓝屏的真因：token 转交拿伪造的引用去换真对象 —— 已整条删除 | 65 |
+| 9.619 "第三次蓝屏"其实是 shutdown.exe —— 判据要看 1074，不要看启动时间变了 | 27 |
+| 9.620 三条控制面能力落盘：op15 进程事件环 / op4 FORCE 重试 / op9 把拒绝说明白 | 72 |
+| 9.621 项目定位重写：它是反作弊调试器，对外只说反作弊那一半 | 19 |
+| 9.622 活动记录搬到根目录之后：自检脚本里两处硬编码失效 | 47 |
+| 9.623 对外口径落到 README：标题、定位、文档索引 | 31 |
+| 9.624 自检的尾巴定位器：文件末尾没有换行时它会以「植入失败」的样子失败 | 34 |
+| 9.625 op15 的 q3 原来恒为 0：注释承诺了一个从来没有的计数 | 44 |
+| 9.626 上机：守卫又拦了一个不读 pid 的 op，q3 报了一个环里不存在的数，stats2 没人读 | 91 |
+| 9.627 客户端三处：0xFFFFFFFF 陷阱活了第二次、stats2 参数填错位置、ALLOW_SYSTEM 没有语法入口 | 99 |
+| 9.628 上一次的修法本身也是错的：模 2^32 看着精确，除法把它推给了 double | 63 |
+| 9.629 一个「全局」标志位不能坐在任何 op 的私有位上：ALLOW_SYSTEM 与 CLEAR_PROT 撞了同一位 | 75 |
+| 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打 | 48 |
+| 9.631 FORCE 重试缺一个「第一次真失败」的可控目标 —— 给它一个钩子，并让重试真的能翻盘 | 27 |
+| 9.632 注入深度六条一次落地：Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain（含上机实测与六个真缺陷） | 137 |
+| 9.633 视图过滤先要有判据：一个能读 ALT 表的探针，和它立刻抓住的三个陷阱 | 110 |
+| 9.634 CID 表：六轮布局猜测全部报废，最后换了一个不读内存的问题 | 108 |
+| 9.635 271 可行性判定：QSI 缓冲是调用方分配的，按进程过滤才是唯一形态 | 31 |
+| 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗 | 54 |
+| 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了 | 57 |
+| 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数 | 42 |
+
+---
+
+#### 9.617 四个真缺陷：两个 op 被前置守卫拒掉、一个 qword 读错、一个结构短 16 字节
+
+**做什么**：用户问"当前功能是否全部正常"。为了能回答这句话，把 86 条客户端命令逐条跑，
+七个 BAD 里剔掉四个我自己参数写错的，剩下**四个是驱动的真缺陷**。
+
+| # | 现象 | 位置 | 真因 |
+|---|---|---|---|
+| 1 | `proc guard-stats` 恒报 Win32 0x5 | `hv/yghv_proc.c:2452` | 前置守卫只看 `r.pid`。GUARD_STATS 根本不读这个字段，客户端送 0，守卫把 0 读成"要动系统进程" |
+| 2 | `proc token` 打印 `copied=yes` 但没拷贝 | `tools/yghv_ctl.ps1` | 驱动布局 o[0]=ok o[1]=raw o[2]=masked o[3]=copied，客户端用 `ToUInt64($out,16)` 判 copied，读的是 o[2]（指针） |
+| 3 | `proc token <src> <dst>` 恒 0xC000000B | `tools/yghv_ctl.ps1` | `New-ProcReq 8 $src $dst 1 0` → arg0=$dst、arg1=1；驱动要 arg0=do_steal、arg1=destination |
+| 4 | **所有 `win` 命令（含无参 stats）全死** | `tools/yghv_ctl.ps1` | `New-WinReq` 只造 24 字节，`yghv_ioctl_win_req_t` 是 40 字节（op4 affinity4 hwnd8 flags4 pad4 arg0 8 arg1 8）。驱动 `in_len < sizeof` 直接 STATUS_BUFFER_TOO_SMALL |
+
+第 1 条值得单独讲。守卫的用意是对的 —— pid 4 和 pid 0 被写坏，坏的是整台机器而不是一个进程。
+但它把"我只有一个 pid 字段"当成了"每一页都有 pid 字段"：
+
+```
+if ((r.pid == 4 || r.pid == 0) &&
+    !(r.flags & YGHV_PROC_F_ALLOW_SYSTEM) && r.op != SNAPSHOT/OFFSETS/SIG)
+    return STATUS_ACCESS_DENIED;
+```
+
+TOKEN 的 r.pid 是**源**（读），写目标是 r.arg1。**拒绝读 pid 4 的 token 而放行写 pid 4 的 token，
+正好是反的。** 修法是把 TOKEN 和 GUARD_STATS 加进豁免表，再把 pid 4/0 的判断搬进 TOKEN 自己的
+handler —— 那里两个 pid 都看得见。
+
+第 4 条是这一轮最贵的一个：**整个 win 面（4 个 op）一条命令都没通过**，而失败信息
+（0x7A ERROR_INSUFFICIENT_BUFFER）看起来像"驱动不认识这个 op"，实际是客户端连一个完整的请求
+结构都没造出来。
+
+**验证**：`win: sets=1 gets=0 refused=1 verify_fail=0 no_gui=0 init_ok=0`；
+`proc guard-stats: ... last_status=0x00000000`；裸 IOCTL token 正序成功、旧序 0xC000000B。
+
+#### 9.618 两次 0x18 蓝屏的真因：token 转交这条路径拿伪造的引用去换真对象 —— 已整条删除
+
+**这一段是本文档到目前为止最重要的一条，请从头读完。**
+
+用户 11:32 和 11:34 两次蓝屏，看起来像"加载驱动就蓝屏"。把 `C:\Windows\MEMORY.DMP`
+用 kd 打开后，证据指向完全不同的地方：
+
+```
+REFERENCE_BY_POINTER (18)
+Arg2 ffff800329ec47d0   Arg3 5   Arg4 fffffffffffffff7
+
+nt!KeBugCheckEx
+nt!ObFastReplaceObject
+nt!SeDeassignPrimaryToken
+nt!PspProcessDelete
+nt!ObpRemoveObjectRoutine
+nt!ObfDereferenceObjectWithTag
+nt!PspThreadDelete
+nt!PspReaper
+
+!object ffff800329ec47d0  ->  Type: Token
+HandleCount: 0   PointerCount: 18446744073709551607      <- 这不是大数，是 -9
+!token  ffff800329ec47d0  ->  TokenFlags: 0x2000 (Token NOT in use)
+```
+
+三件事比这些数字本身更重要。
+
+**一，栈里没有我们一帧。** 崩溃发生在 `PspReaper` 回收进程的时候。伤害是几分钟前造成的，
+只在进程死亡时才浮出来。这解释了为什么两次都被误读成"加载期蓝屏"——**它在时间上和加载相邻，
+在因果上和加载无关。**
+
+**二，对象是 Token，计数是负九。** 一个 token 被同一登录会话的所有进程共享，所以这九次多余的
+减不是九个进程干的，是**九次声称拿到了、而对象管理器从来不知道的引用**被归还。
+
+**三，字段是 EX_FAST_REF，那个 nibble 不是引用计数。** `ObFastReferenceObject` 只加 nibble，
+对象本身的 PointerCount 在前 0xE 个借用者身上**一动也不动**——因为那个字段自己只持有
+**一个** PointerCount，不管 nibble 写着几。所以手工加 nibble 就是凭空造出借用者；
+等 nibble 下次掉到 0，`ObFastReplaceObject` 会把这些借用者一个个归还，
+这就是过度减少的来历。
+
+本机实测 nibble 值：普通进程上是 `0xC` 和 `0xF`。**几乎从不是 0** —— 所以"nibble 为 0 才写"
+是个永不触发的守卫；而"强行把 nibble 清成 0 好抢占槽位"会让每一个活着的借用者下溢，
+只是换了一条更短的路走到同一个 bugcheck。
+
+**结论：这不是"手滑写错一个 store"，是这条路本身不成立。** 任何正确的写入都需要一个
+对象管理器认可的引用，而唯一能放这个引用的地方，正是借用者以后会去减的那个 nibble。
+**用内核原始写入把 token 转交给另一个进程，在这个 OS 上无法做成安全的。**
+
+所以 9.618 的处理是：**保留读，删掉写。**
+
+- `hv/yghv_proc.c` 的 `yghv_proc_token` 不再有那个 `newraw = masked | ((raw+1)&0xF)` 的 store。
+  带 do_steal 时返回 `out[0]=0`、`out[1]=YGHV_PROC_E_TOKEN_UNSAFE`（新错误码 5）、
+  `out[3]` 给具体理由：1 = 目标槽位有活借用者（正常情形，两次 0x18 都是这个），
+  2 = 目标 pid 解不出，3 = 目标槽位不 canonical。IOCTL 本身仍然成功 —— **拒绝是一个答案，
+  不是传输失败**。
+- `tools/yghv_ctl.ps1` 的 `proc token` 改成 `proc token <src>` 读、`proc token <src> <dst>`
+  明确告诉你为什么拒绝，并把 `copied=yes/no` 换成 `read only` / `refused: <理由>`。
+
+**新镜像** `3B93456B62F5EFFFFACD4834A314B713242F792CC85A37473C9CD4EA69F37A64`（254,848 字节），
+ALL SOURCE CHECKS PASS + ALL MAP CHECKS PASS，已签名。**截至写这一条，它还没有上机。**
+
+**一条教训值得单独留档**：`g_yghv_off.token` 的派生本身是对的 —— `!analyze` 从符号表读出的
+`nt!_EPROCESS Token` 就是 `+0x4b8`，和 `yghv_probe_token` 用 `PsReferencePrimaryToken`
+反查出来的完全一致。**偏移没算错，用错的是用法。**
+
+#### 9.619 "第三次蓝屏"其实是 shutdown.exe —— 判据要看 1074，不要看启动时间变了
+
+11:51 我以 `probe` 为注释跑过一次 `shutdown.exe`（那是当时为了别的目的做的重启验证，不是蓝屏），
+11:52 SYSTEM 又发起一次。12:06:56 的启动是这两次关机带来的，**不是第三次蓝屏**。
+
+判据在这里：
+
+```
+[11:51:12] 1074 User32  C:\Windows\system32\shutdown.exe ... Comment: probe
+[11:52:34] 1074 User32  C:\Windows\system32\shutdown.exe ... NT AUTHORITY\SYSTEM
+[12:06:56] 12 Kernel-General  操作系统已在系统时间 ... 启动
+```
+
+`MEMORY.DMP` 的最后写入时间还是 `11:34:23`，`Minidump` 目录里最新的一份还是
+`11-15 11:34:40 111526-9250-01.dmp`。**转储没新增，就没有新的 bugcheck。**
+
+蓝屏次数要按 `Id=1001` 数，不要按"启动时间变了"数：
+
+| 时间 | 代码 | 是什么 |
+|---|---|---|
+| 11-14 22:36:03 | 0x139 | 线程链表摘链自链接 |
+| 11-15 01:21:05 | 0xCE | 通知回调未注销，卸载后 PspExitThread 调已释放代码 |
+| 11-15 07:22:18 | 0x34 | CcGetVirtualAddress 断言 |
+| **11-15 11:32:33** | **0x18** | **token 转交，Arg4=-4** |
+| **11-15 11:34:40** | **0x18** | **token 转交，Arg4=-9** |
+| 11-15 11:51 / 11:52 | — | shutdown.exe，**不是 bugcheck** |
+
+#### 9.620 三条控制面能力落盘：op15 进程事件环 / op4 FORCE 重试 / op9 把拒绝说明白
+
+**一、op15 进程创建/退出事件环（新增）。**
+
+内核报告进程的创建与销毁，但**不提供"给我最近 N 条"**。想要看见启动过程只有两条路：
+轮询进程表（比进程启动更快，做不到），或者装一个例程。所以装例程，并把最近的事件存进
+一个 32 槽的环，让用户态按自己的节奏取。
+
+- `hv/common/control_ioctl.h` 新增 `YGHV_PROC_OP_NOTIFY 15` 与
+  `YGHV_PROC_NOTIFY_QWORDS 4`（一条记录 4 个 qword，32 条 = 1 KiB，落在客户端
+  已经在要的 4096 字节里）。
+- 记录布局：`[0]` seq，`[1]` pid | (ppid << 32)，`[2]` create，`[3]` 保留。
+- **顺序靠 seq，不靠数组位置**：写入时先在锁内 `seq = ++g_proc_notify_seq`，
+  最后才写 `slot->seq`；读取时从最新往回，逐条校验 `slot->seq == seq`，
+  **不等就停**，而不是把旧事件当成新事件报出去。被套圈（读得太慢）时会少报，
+  不会编造顺序。
+- **两条注册路径，为什么都要有**：Ex 变体才有 `CreateInfo != NULL` 的"进程还不存在
+  就能否决"能力，并直接给 `ParentProcessId` 与映像名；但**本机实测 Ex 注册被拒**，
+  `0xC0000022 STATUS_ACCESS_DENIED` —— 与 `op10` 的 Ob 回调同一个状态、同一类原因
+  （非微软签名的驱动）。所以先试 Ex，失败回落基础变体，答案里的 `out[2]` 说明
+  到底哪一条在用。
+- 注销在 `yghv_proc_cleanup` 里 `yghv_obguard_disable()` 之后立刻做，注释写明理由：
+  例程的地址随镜像消失，**这正是 0xCE 的教训**。
+- 客户端：`proc notify [max]`，按 seq 由新到旧打印 `#seq create pid=.. ppid=..`，
+  并在 0 事件时说明当前是 ex 还是 basic 注册 —— "0 条"和"根本没装上"是两个答案。
+
+**二、op4 终止：FORCE 重试（新增 `YGHV_PROC_TERM_FORCE 0x2u`）。**
+
+先查了能站的地方：实测 `ntoskrnl.exe` 3070 个导出，
+`ZwTerminateProcess` / `ZwOpenProcess` / `ZwOpenThread` 在，
+**`ZwTerminateThread` / `NtTerminateThread` / `PspTerminateThreadByPointer` /
+`PsTerminateProcess` 都不在**。也就是说没有"attach 之后调一个函数就能强杀"这条路：
+`KeStackAttachProcess` 只换地址空间，**不给终止权**。attach-and-kill 表面上依赖的是
+上下文，实际依赖的是**清 `EPROCESS.Protection` 这个普通内存写**，而那个写不需要上下文。
+
+所以 FORCE 做成它字面意思：**自动清保护 + 重试恰好一次**，两次结果都如实报出。
+`out[2]` 从布尔改成位域：`bit0` 清过保护、`bit1` 发生过重试、`bit2` 重试赢了。
+客户端 `proc term <pid> [clearp|force] [code]` 两个开关任意顺序，`force` 隐含 clearp。
+
+**三、op9 进程摘链：仍然拒绝，但现在说得清为什么。**
+
+三条被实测封死的路写进注释：`PsSetCreateProcessNotifyRoutine` 在摘链**之后**才触发，
+回调来不及放回；没有 `PspExitProcess` 钩子、没有导出的 `PsIsProcessTerminating`；
+被摘链的 `EPROCESS` 对 `PspCidTable` 不可见、但 `PspExitProcess` 仍然会遍历它
+（三次 `0x139` 就是这里）。
+
+op15 的 Ex 钩子是让这条路**有可能**变安全的前提，但"装了钩子"和"证明了钩子赢得竞态"
+是两句话，只测了前者 —— 所以摘链仍未实现。函数体改成如实二分：
+`unhide` 返回 ok（进程一直是可见的），`hide` 返回 `STATUS_NOT_IMPLEMENTED` +
+`out[2]=1`（理由码：没有 pre-teardown 钩子）+ `out[3]`（前提是否在位）。
+
+**op15 答案里 q3 的含义（同日修正）**：drain 返回 `out[1]` 条记录后，`out[3]` 是
+**倒计时还剩几个事件**，不是"自上次以来丢了几个"。0 表示环形里的全都给了；非 0 表示
+调用方落后了这么多，应当再问一次。原来的注释写的是 dropped，而代码从来没统计过丢弃 ——
+只有注释错，不是实现错，但注释错会让下一个人以为有一条他没写的计数。客户端据此打一行
+`proc notify: N older event(s) were not returned - ask again`。
+客户端按理由码翻译，不再只打印一个 `state=visible`。
+
+**四、顺手修掉的两个真问题。**
+
+- `yghv_thread_detach_locked` 把 `PLIST_ENTRY *` 传给 `uint64_t *` 的双关
+  （clang-cl 在 1831/1832 两行各报一条 `-Wincompatible-pointer-types`）。改成读进
+  `uint64_t` 再转型，警告消失。**大小相同不等于类型正确** —— 这种双关只在有人改字段那天才炸。
+- `docs_check` 的 `bin ==` 行要求只有 hash，加了括号解释会报
+  "states no image hash on its bin == line"。
+
+**五、检查器一件没动，全部仍然 PASS。** `struct_layout_check` 报
+"op codes: 16 unique values"（`0..15`），`string_encryption_check` 报
+"generated table matches the generator"、"5 name(s) exempt as direct imports" ——
+**直接调用 `PsSetCreateProcessNotifyRoutineEx` 是被字符串门自动豁免的**，
+写成宽字符串字面量才会 FAIL。
+
+#### 9.621 项目定位重写：它是反作弊调试器，对外只说反作弊那一半
+
+**改了什么**：把项目背景从"进程保护"重写成它真正要成为的东西 ——
+**一个反作弊调试器**：既能对任意目标进程做完整的读写/注入/接管，又承担反作弊，
+阻止别的进程改动它护着的进程。两端共用同一个机制（NPT 影子页 + 岛内核判），
+只是方向相反。完整的表在本文档开头的「项目背景」一节。
+
+**新增的硬规则（也是这一条存在的理由）**：对外只宣传反作弊那一半。
+`README.md` / `CHANGELOG.md` / GitHub 仓库描述 / Release 说明 —— 这些地方
+**不出现"可自由修改其他游戏"的描述**；"调试器"那一半只活在本文件、`ISSUES.md` 的判据、
+和源码里。
+
+**为什么这条要单独记一条**：这类决定失效的方式不是被推翻，而是**被忘掉**。
+下一个人在 README 里写一句"顺便还能改游戏内存"，它不是错误，它只是把外部口径改掉了 ——
+而文档里没有任何检查器会发现。所以它必须有一条记录号，能被索引到。
+
+**没有动的地方**：`archive/v0.4.2/` 那份衔接文档一个字都没改 —— 它是 9.1–9.616 的存档，
+里面写的是当时的认知，**修改存档等于伪造历史**。新的认知写在新文件里。
+
+#### 9.622 活动记录搬到根目录之后：自检脚本里两处硬编码失效
+
+**为什么会有这一条**：9.617 起活动记录搬到了 `docs/YUANMOD_HANDOFF_CURRENT.md`
+（`archive/v0.4.2/` 那份冻结在 9.616、共 102 条）。这是**文档位置**的改动，
+但 `docs_check_selftest.ps1` 里有两处**把旧记录号写死**的变异，它们随位置一起失效了。
+
+**失效方式，值得记下来**：
+
+- 变异 1（索引行数）抓的是 `9\.[56][0-9]{2}` 的索引行 —— 新日志只有 9.62x，
+  **一条都匹配不上**，直接 `throw`。
+- 变异 2（清空记录体）写死 `#### 9.554` / `#### 9.555` —— 这两个号只在存档里，
+  新日志里 `IndexOf` 返回 -1，同样 `throw`。
+
+两次都是 `selftest: cannot locate ...`。**而这和"某个检查器睡着了"报出来的东西长得一模一样**：
+整份自检退出码 1，`run_source_checks.ps1` 只写一句
+`[FAIL] docs_check_selftest.ps1 exited 1` + `1 source check(s) failed`。差一点就把
+"变异脚本抓不到文本"误判成"docs_check 坏了" —— 这正好是这个文件第 28–35 行那段注释
+自己描述过的一类错，只不过这次是**它自己**犯的。
+
+**改法（都改成派生，不再写死）**：
+
+- 索引行的正则去掉数字范围限制：`'\|\s*(9\.[0-9]{3}[^|]*)\|\s*([0-9]+)\s*\|'`，
+  自然就是"表格里第一行 9.xxx"，日志走到 9.7xx / 9.8xx 也不会失效。
+- 清空记录改成取**前两条**记录头：`[regex]::Matches($t, '(?m)^####\s+(9\.[0-9]{3})')`，
+  `$recHeads[0].Index` / `$recHeads[1].Index`，要求 `Count -ge 2`，否则明确报"需要两条记录头"。
+
+**同时修掉的一批过期数字**（都是"文档写了但没人比"的那一类）：
+
+- `docs/QUICKSTART.md` 状态表：驱动行从 `RUNNING / HypervisorPresent=True` 改成
+  `STOPPED（1077）/ False` —— 驱动从 11:34 那次 0x18 之后就没再启动过，
+  而文档一直写着 RUNNING；构建产物 `3B93456B62F5EFFF (254,848)` →
+  `5967EC6A7DE6A94E (256,384)`（9.620 的构建）；工作树说明补到 9.617–9.621。
+- `docs/INDEX.md` 当前状态段整块重写：14:20 实测、`bin == 5967ec6a7de6a94e`、
+  能力面改成 `op0`–`op15` 全部可达（op9 明确拒绝、op15 新增）。
+
+**验证（实测）**：
+
+- `tests/docs_check.ps1` → `[PASS] docs: 60 md files, 33 links, 2 records,
+  index rows agree, highest number 9.621, archive counts agree`
+- `tests/docs_check_selftest.ps1` → **13 个植入缺陷全被抓 + 3 个对照保持沉默**
+  （含"未改动的副本通过"基线）。
+
+**教训**：把一个检查器从 A 文档挪到 B 文档，检查器本身不会报错 —— 它会**安静地继续检查 A**，
+或者像这里一样**根本抓不到要变异的文本**。位置变更必须连同"谁在按位置找它"一起改。
+
+---
+
+#### 9.623 对外口径落到 README：标题、定位、文档索引
+
+**做什么**：9.621 定了规矩 —— 对外只宣传反作弊那一半。但规矩写在交接文档里，
+**README 一个字都没动**，它开头还在说"隐形 Hypervisor —— 把进程保护逻辑下沉到虚拟化层"。
+一个只读 README 的人看到的和这条规矩是相反的。
+
+**改了三处**：
+
+1. 标题下的副标题：`AMD-V (SVM/NPT) 隐形 Hypervisor` → `**客户端完整性保护 / 反作弊内核组件**`。
+2. 新增一段「**它是什么**」：护着的进程别的进程改不动 —— 内存写被 NPT 拦截并回滚、
+   句柄被回调降权、线程与进程的终止被拦住、代码页与数据页的完整性由 hypervisor 侧裁决
+   而非宿主内核；宿主内核对这套逻辑"看不见"，**因此连以管理员权限运行的工具
+   同样被拦在同一个裁决点上**。
+3. 文档索引：「根目录 4 份」→「根目录 6 份」，补 `docs/YUANMOD_HANDOFF_CURRENT.md` 一行，
+   archive 那行标上 `9.1–9.616`。
+
+**刻意没改的两处**（都是"不承诺"，不是作弊面向）：
+
+- 已知限制第 7 条末尾的「不承诺绕过任何具体反作弊产品。」
+- 合规声明里的「与反作弊系统对抗可能违反游戏/平台服务条款。」
+
+**这一条真正记的是分工**：`README` / `CHANGELOG` / GitHub 描述 / Release 说明
+只有反作弊那一半；"既能改也能拦"的完整表述只在本文档。`CHANGELOG.md` 查过，
+全篇没有"游戏 / 作弊 / 外挂 / 封号"字样，不需要改。
+
+**构建确认**：改完文档后整链重跑 —— `Build SUCCESS` + `ALL SOURCE CHECKS PASS`
+（`scripts=20 passes=46 selftests=21`）+ `ALL MAP CHECKS PASS`，签名成功。
+镜像哈希 **5967EC6A7DE6A94E0577EFF29778630BA747F39E0DBD69C2494A574CCC9C313A**，
+256,384 字节，与改文档前**逐位相同**（`/Brepro` 的确定性构建）——
+文档改动不进镜像，这是应该的。
+
+#### 9.624 自检的尾巴定位器：文件末尾没有换行时它会以"植入失败"的样子失败
+
+**症状**：`run_source_checks.ps1` 报 `[FAIL] docs_check_selftest.ps1 exited 1`，
+自检自己在第 8 个变异（stale status block）抛
+`selftest: cannot locate the final section of the handoff`。而**单独跑一遍同一个自检是绿的** ——
+差别只在跑它的环境：`run_source_checks.ps1` 在循环开始前设 `YGHV_BUILD_IN_PROGRESS=1`，
+并且**逐个脚本**决定是否设 `YGHV_DEFER_DOC_COUNTS`（`tests/run_source_checks.ps1:167-171`）。
+
+**真因**：定位器是
+
+```powershell
+'(?s)\n## [^\n]*\n(?:(?!\n## )[^\n]*\n)*\z'
+```
+
+它要求**每一行**（包括最后一行）都以换行结尾。那份交接文档的最后一个字节是 ``` 而不是 `\n`
+（重写文件时丢了尾换行），于是整段匹配失败 —— 但失败的样子和"文档尾部段落被改坏"一模一样。
+
+**这和 9.622 是同一种病，只是换了一个器官**：9.622 是"变异脚本抓不到要变的文本"，
+这一条是"变异脚本找不到要变的位置"。两者都以 `selftest: cannot locate ...` 收场，
+而那正是自检**自己**设计用来报告"检查器睡着了"的措辞。
+
+**修法**：不在文件末尾补一个新行，而是让定位器不关心尾换行 ——
+
+```powershell
+'(?s)\n## [^\n]*(?:\n(?!## )[^\n]*)*\z'
+```
+
+每行之间匹配 `\n`，最后一段可以是"没有换行就结束"。**证明方式**：把活动文档的最后一个字节
+`truncate` 掉（最后 8 字节变成 `2e36 3233 0a60 6060`，即 ```` 收尾、无 `\n`），
+重跑自检 —— 仍然 13 抓 3 沉默；恢复后也绿。
+
+**顺带修正的一处口径**：活动文档末尾补上了 `\n`。但补 `\n` 不是修复，
+补 `\n` 只是让症状躲起来；修的是定位器。
+
+#### 9.625 op15 的 q3 原来恒为 0：注释承诺了一个从来没有的计数
+
+**症状**：`yghv_proc_notify_drain` 的注释写着 `out[3] = events dropped since the last drain`，
+而 1381–1435 行里 `out[3]` 在开头被置 0，之后**再没被写过**。所以这个字段永远是 0，
+客户端把它当"没丢过"读，实际上它什么都没说。
+
+**为什么这不是"少写一行"**：ring 是 32 槽、没有 per-caller 游标（驱动不跟踪句柄，
+`OpenProcess` 两次拿到的是同一个对象）。一次 drain 只能给"最新的 N 条"，
+调用方**没有任何办法知道自己是否落后**。于是"ring 满了以后悄悄覆盖"在用户态看起来
+和"一切正常"完全一样 —— 这类缺陷不会报错，只会让人得出错误结论。
+
+**修法**：`out[3]` 报的是**倒计时还剩多少**。`seq` 从 `g_proc_notify_seq` 开始逐条递减，
+循环结束时 `seq` 就是"older events beyond the ones returned"的条数；0 表示环形里的全给了。
+
+```c
+seq = g_proc_notify_seq;
+while (have < maxrecs && seq > 0) {
+    yghv_proc_ring_t *slot = &g_proc_ring[(ULONG)(seq % YGHV_PROC_RING_SLOTS)];
+    if (slot->seq != seq) break;      /* lapped: refuse to invent an order */
+    ...
+    seq--;
+}
+...
+out[3] = seq;    /* what is left of the countdown, not what was dropped */
+```
+
+客户端配套：非 0 时打一行
+`proc notify: N older event(s) were not returned - ask again` —— 让"再看一次"变成
+调用方的决定，而不是它不知道有这件事。
+
+**同一轮里对齐的两处口径**（都是文档端，不是代码端）：
+
+- `RELEASE_0.4.3.md` 的「进程控制（IOCTL 0x838，15 op）」→ **16 op**；
+  架构表「15 op 分发」→ 16 op；P1-4 行同步。`ISSUES.md` 的 P1-4 同样改成
+  **16 个 op / 15 可用 + 1 拒绝**，并明写「op15 只有静态检查证据，尚未上机」——
+  这一条不能因为"代码写完了"就混进"已上机"。
+- `op4` 的 flags 与 q2 三位（bit0 清了保护 / bit1 发生了重试 / bit2 重试成功）
+  也一起写进能力表：客户端的 `proc term` 已经按位解释了，文档不写就会再次对不上。
+
+**构建**：`Build SUCCESS` + `ALL SOURCE CHECKS PASS` + `ALL MAP CHECKS PASS`，签名成功。
+镜像 **A56AA5AB758250BB56E1B26FE87C07087D10870EBC7751D0D3DC3BBA037D09D9**，256,384 字节。
+与 9.624 的 `5967EC6A…` **不同** —— 这一轮的改动进了镜像，而 9.623/9.624 只有文档，
+所以那两次逐位相同。两次对比正好互为对照：`/Brepro` 只对"字节相同"说"相同"。
+
+#### 9.626 上机：op15 的第一个调用被守卫拒了，q3 报了一个环里不存在的数
+
+**这一条是 9.625 之后真正上机的第一轮。** 镜像 `020224DD4F28C1B4…` 部署到
+`C:\yghv_pa.sys`，`sc start yghvpa` → STATE=4 RUNNING，boot 仍是 12:06:56，没有新 bugcheck。
+
+**第一个发现：守卫又把一个不读 pid 的 op 拦了。** 客户端 `proc notify` 首跑报
+`DeviceIoControl 0x594720E0 failed, Win32 error 0x00000005`。原因是客户端送 `pid=0`，
+而 `yghv_proc.c:2452` 那段前置守卫是"pid 4 或 pid 0 一律拒，除非带 ALLOW_SYSTEM"，
+**op15 从头到尾没读过 `r.pid`**。这是同一行里被修过的第三个 op（前两个是 GUARD_STATS 和
+TOKEN）。**模式已经很清楚：守卫拿 pid 判断"这是不是系统进程"，而越来越多的 op 根本不把
+pid 当主体** —— 每加一个这样的 op，就多一次"功能写好了但根本叫不到"。
+
+改法：豁免表加 `r.op != YGHV_PROC_OP_NOTIFY`，并在注释里点名这是第三次。
+
+**第二个发现：q3 的数字比环还大。** 9.625 把 `out[3]` 从"恒 0"改成"seq 倒计时还剩多少"，
+代码是对的、语义是错的：环只有 **32 槽**，实测在只有 3 条新事件时 q3 报 **313**、6 条时报
+**319**。那些"更老的事件"早被覆盖了，驱动却在承诺可以去取。
+
+```c
+if (lapped || have >= YGHV_PROC_RING_SLOTS) { out[3] = 0; }
+else { uint64_t left = seq;
+       if (left > (uint64_t)(YGHV_PROC_RING_SLOTS - have)) left = (uint64_t)(YGHV_PROC_RING_SLOTS - have);
+       out[3] = left; }
+```
+
+修后实测：`want=2` → q3=**0x1E(30)**；`want=40` → **records=0x20(32)**、q3=**0**、
+`info=1056`（=32+32×32，把整个环倒出来）。
+
+**第三个发现（这一轮最值钱的一条）：op2 改的那个保护字节，是真的闸门。**
+在 **services.exe（真实 PPL，Level=0x61）** 上实测：
+
+```
+baseline : Level=0x61  OpenProcess(PROCESS_TERMINATE)=DENIED 0x5
+op2 clear: old=0x61 verify=0x0
+cleared  : Level=0x00  OpenProcess(PROCESS_TERMINATE)=GRANTED
+op2 back : verify=0x61
+restored : Level=0x61  OpenProcess(PROCESS_TERMINATE)=DENIED 0x5
+```
+
+这是一条**干净、可逆、双向都有证据**的结论：它的证明不是"op 返回了 1"，而是
+**用户态 OpenProcess 从 DENIED 变成 GRANTED 再变回 DENIED**。读回走
+`NtQueryInformationProcess(class 61)`，与驱动写的是同一个字节、走的是不同的路。
+
+**这条实验推翻了一个很自然的直觉**：给普通进程（不是 PPL 出身的）写 `0x62`，
+class 61 确实读回 `Level=0x62`，但**用户态照样 OpenProcess(PROCESS_TERMINATE) 成功**。
+也就是说 **这个字节本身不是权限，签发者身份才是** —— PPL 的访问检查认的是"谁把它标成
+受保护的"，不是"这个字节等于几"。所以 op2 能做的准确描述是
+**"把一个已经是 PPL 的进程降级"**，而不是"把一个普通进程提升成 PPL"。
+能力表按这个写，不按参数名写。
+
+**op4 FORCE 的实测边界**（同一轮）：对不存在的 pid 会走重试（q2=0x2，最终 0xC000000B）；
+对活着的普通目标第一次就成功（q2=0x0，没重试）；给目标先写 prot=0xFF 再 force，只亮 bit0
+（"byte cleared"）—— 因为**保护字节不是它自己进程的终止闸门**（见上一条）。
+q2 的三位如实反映了发生过的事，**没有把"我以为会发生"写进去**。
+
+**op15 落到的真实数据**（basic 变体；Ex 变体在本机被 0xC0000022 拒，回落路径实测成立）：
+
+```
+#56 exit   pid=13780 ppid=9564      #53 create pid=13780 ppid=9564
+#55 exit   pid=3268  ppid=13780     #52 exit   pid=10120 ppid=10352
+#54 create pid=3268  ppid=13780     #51 exit   pid=6488  ppid=10352
+```
+
+父子关系与真实 cmd.exe 一致，create/exit 成对且顺序正确。
+
+**第四个发现：9.620 加的五个计数器，客户端一个都没读。**
+`yghv_proc_stats2`（events / forced_wins / notify_ex / notify_ready / disguises）
+挂在 op11 的 `arg0 == 1` 后面，是为了不挪动 `yghv_proc_stats` 已发布的八个 qword。
+它编译进去了、也上机了，但 `proc guard-stats` 从头到尾只发过一次 `arg0 = 0` ——
+**用户能看到的"驱动活着"和"驱动干了什么"是两件事，而第二件没有任何入口**。
+补上第二次调用后实测：
+
+```
+proc guard-stats: strips=0 active=0 target=0x0 resolved=1 last_status=0x00000000
+proc guard-stats: events=1577 forced_wins=0 registration=basic (observe only) disguised=0
+```
+
+`events=1577` 与 `proc notify` 的 `#1577` 是同一个序列号，两条命令互相印证。
+`registration=basic` 不是个计数器 —— 它说的是"这个环只能看，不能拦"，
+写成数字（0/1）会让人以为是个可累加的统计量。
+
+**这一条的形状值得记下来**：`arg0` 分支、`out[5]`、`stats2` 这类"为了不破坏兼容性
+而另开一个入口"的设计，**本身是对的**，但它有一个副作用 ——
+**新入口没人调的时候，它等于不存在**，而编译器和检查器都不会说什么。
+静态检查全绿、驱动日志正常、op 返回成功，三者同时成立，功能依然可以是"看不见的"。
+
+
+**构建**：Build SUCCESS + ALL SOURCE CHECKS PASS + ALL MAP CHECKS PASS，签名成功。
+镜像 **020224DD4F28C1B42DA37C2BDFB5264B55A06EA87494B6CD7C464490225D37E7**，256,384 字节。
+
+
+#### 9.627 客户端里同一个 0xFFFFFFFF 陷阱活了第二次：tid 打印不出来，而头行已经先打了
+
+**发现方式**：9.626 的 op7 复验里，`proc threads <pid> 6` 输出
+
+```
+proc threads: pid=11388 6 thread(s)
+D:\yuanguard\YuanGuardHV\tools\yghv_ctl.ps1 : Cannot convert value "41832981474520"
+to type "System.UInt32". Error: "Value was either too large or too small for a UInt32."
+```
+
+头行说"6 个线程"，六条明细一条没出。**驱动侧是对的**，op7 返回 count=6、
+每个 16 字节的 tid|pid 与 freeze|state 都对；错在客户端怎么把 qword 劈成两半。
+
+**根因**：`0xFFFFFFFF` 在 PowerShell 里是 **Int32 类型的 -1**。对它做
+`$t0 -band 0xFFFFFFFF`，整个表达式会被提升成**有符号 int64**，
+于是 tid|pid 打包值 `0x4000000948C` 变成 `41832981474520`，
+紧跟的 `[uint32]` 转型立刻抛错。因为异常发生在组装 `-f` 参数的时候，
+**整条 for 循环在第一条就死了**，而头行早已 Write-Host 出去 ——
+看上去像"命令成功但没数据"。
+
+**这不是新 bug，是同一个 bug 的第二次出现。** 9.608 已经在
+`Split-ProcQword`（`tools/yghv_ctl.ps1:5657`）里用"模 2^32"修过一次，
+注释写得很清楚；但那个函数是**函数内的嵌套作用域**，
+`proc threads` 和 `pt cr3` 两个分支根本拿不到它，于是各自复制了旧写法。
+
+**修法**：把劈 qword 提成文件级两个纯函数，三处调用点全部换掉。
+
+```powershell
+function Get-QwordLo32([uint64]$v) { return [uint32]($v % 4294967296) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v / 4294967296) % 4294967296) }
+```
+
+替换点（都不再出现 `-band 0xFFFFFFFF`）：
+
+> 下面三行的行号是 **9.627 当时的**，此后客户端又增删过内容，它们已不再指向同一行。
+> 用 `[HIST]` 标出来而不是把它们改成今天的数字：这条记录说的是「那一次改了哪三处」，
+> 改成今天的行号会让它描述一个没有发生过的历史。要读现在的实现，按函数名找 `Get-QwordLo32`。
+
+| 位置 | 原来的写法 | 现在 |
+| --- | --- | --- |
+| `tools/yghv_ctl.ps1:5237` proc threads 明细行 [HIST] | 四个 `-band` / `-shr 32` | `Get-QwordLo32/Get-QwordHi32` |
+| `tools/yghv_ctl.ps1:5762` pt cr3 的 pcid/noflush [HIST] | 同上 | 同上 |
+| `tools/yghv_ctl.ps1:3959` mem 引擎 last-add kinds/mode [HIST] | 同上 | 同上 |
+
+**修后实测**（设备 `\\.\YuanGuardHV_914a3eda`，驱动 RUNNING）：
+
+```
+proc threads: pid=11388 6 thread(s)
+  tid=14160  pid=11388  freeze=0 state=0
+  tid=12748  pid=11388  freeze=0 state=0
+  tid=2352   pid=11388  freeze=0 state=0
+  tid=7504   pid=11388  freeze=0 state=0
+  tid=1636   pid=11388  freeze=0 state=0
+  tid=5200   pid=11388  freeze=0 state=0
+pt: pid=11388 raw=0x00000003143D4000 dtb=0x0003143D4000 pcid=0 noflush=0
+```
+
+六条明细与 notepad 的真实线程数一致，`pt cr3` 也不再抛错。
+
+**同一个编号里第二件小事：stats2 的参数位置。**
+`New-ProcReq` 的签名是 `(op, pidVal, a0, a1, fl)` ——
+`arg0` 是**第三个**参数，不是第五个。9.626 我第一次写成
+`New-ProcReq 11 0 0 0 1`（把 `1` 填进了 `flags`），拿到的还是老 stats，
+而且**它照样返回成功**，看不出任何异常。正确的是 `New-ProcReq 11 0 1 0 0`。
+
+**两条教训合起来说**：
+- **默认参数位置是隐式的，而隐式的东西不会报错，只会给出另一个答案。**
+- **函数内的修补只覆盖那个函数。** 9.608 的修法当年是绿的，检查器也是绿的，
+  因为检查器查的是"有没有出现 `-band 0xFFFFFFFF`"，而不是"劈 qword 的地方是否都用同一个函数"。
+
+**镜像未变**：这批是客户端与文档改动，`bin` 与 `C:\yghv_pa.sys` 仍同为
+`020224DD4F28C1B4...`（256,384 字节，14:58）—— 客户端不在驱动里。
+
+**同一编号里第三件事：`ALLOW_SYSTEM` 这个开关，客户端从来没有语法能打开它。**
+`YuanGuardHV/hv/common/control_ioctl.h:923` 定义了
+`#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */`，
+驱动里三处守卫（`yghv_proc.c:1006` 的 term、`:2457` 的前置表、`:2610` 的 token）
+都认它，**但从来到这里的所有客户端命令都没有一个参数能把它置位** ——
+于是 `proc threads 4` 永远回 Win32 `0x5`，
+看起来像"op7 坏了"，实际是"这条命令没有说清它问的是哪个 pid"。
+
+修法：`proc threads <pid> [max] [system]`，第三个/第四个位置的 `"system"` 置 bit0。
+实测（设备 `\\.\YuanGuardHV_914a3eda`）：
+
+```
+=== pid 4 WITH the system flag ===
+proc threads: pid=4 6 thread(s)
+  tid=12     pid=4      freeze=0 state=0
+  tid=16     pid=4      freeze=0 state=0
+  ...
+=== pid 4 WITHOUT it (must still refuse) ===
+refused: DeviceIoControl 0x594720E0 failed, Win32 error 0x00000005
+```
+
+**默认仍然是拒绝**：`"system"` 是操作者明确说出"我指的是 System"，
+不是一个能随手打开的开关。这一条与 9.626 的守卫豁免不冲突 ——
+豁免的是"这个 op 根本不读 pid"，这里是"这个 op 读 pid 而且读的就是 4"。
+
+
+#### 9.628 上一次的修法本身也是错的：模 2^32 看着精确，除法把它推给了 double
+
+写 9.627 时我把"劈 qword"统一成两个文件级函数，用的是 9.608 留下的写法：
+
+```powershell
+function Get-QwordLo32([uint64]$v) { return [uint32]($v % 4294967296) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v / 4294967296) % 4294967296) }
+```
+
+上机跑通了：`proc threads 4 4 system` 打出 tid=12/16/20/24，`pt 4` 打出
+`raw=0x00000000001AD000`，`proc notify` 打出成对的 create/exit。
+**然后我拿边界值测了一下，它错了。**
+
+```
+v=0xFFFFFFFFFFFFFFFF  lo=0xFFFFFFFF hi=0x00000000   <- 应为 0xFFFFFFFF
+v=0x00000002FFFFFFFF  lo=0xFFFFFFFF hi=0x00000003   <- 应为 0x00000002
+v=0x000004000000948C  lo=0x0000948C hi=0x00000400   <- 对
+```
+
+**根因**：`$v / 4294967296` 看起来是整数除法，实际上 PowerShell
+把操作数**提升成 DOUBLE** 再除。double 只有 53 位尾数，
+`0xFFFFFFFFFFFFFFFF` 需要 64 位，低位的有效数字在除法那一步就被丢掉了，
+再取模得到的"高 32 位"自然不对。**低位取模是对的（模运算不经过除法），高位是错的。**
+
+**这就是这个 bug 之所以能活下来的原因**：pid 从来不会大到需要第 53 位以上，
+所以日常使用的每一个值都落在精确区内；错的只有"有人故意喂一个大数"，
+而没人会故意喂大数，直到有人写边界测试。
+
+**修法**：移位，全程 `"[uint64] 字面量 + -shr"`，不出现除号也不出现无类型字面量。
+
+```powershell
+function Get-QwordLo32([uint64]$v) { return [uint32]($v -band ([uint64]4294967295)) }
+function Get-QwordHi32([uint64]$v) { return [uint32](($v -shr 32) -band ([uint64]4294967295)) }
+```
+
+边界重测（5 例，含全 1、零、以及 0xFFFFFFFF 在低位的那例）：
+
+```
+pid 5 / state 7           lo=0x00000005 hi=0x00000007  OK
+tid 0x948C / pid 0x400    lo=0x0000948C hi=0x00000400  OK
+all ones                  lo=0xFFFFFFFF hi=0xFFFFFFFF  OK
+zero                      lo=0x00000000 hi=0x00000000  OK
+0xFFFFFFFF low            lo=0xFFFFFFFF hi=0x00000002  OK
+bad=0
+```
+
+同时把两处遗留的统一到这个函数：`Split-ProcQword`（`tools/yghv_ctl.ps1:5197` 附近，
+原来自己算一遍）与 `proc notify` 的 pid/ppid 拆分（`tools/yghv_ctl.ps1:5477`，
+原来用"先取模再相减再除"——那个写法碰巧是精确的，因为被除数低位已清零，
+但"碰巧精确"正是前两版劈 qword 被发布的同一个理由）。
+
+**三条教训按时间排在一起看，是同一句话：**
+1. 9.608：`-band 0xFFFFFFFF` 提升成有符号 int64 → 负数 → 转型抛错。
+2. 9.627：同一个写法在两个分支里各复制了一份，改一处不算改。
+3. 9.628：换成模运算看着像修好了，除法把它悄悄降级成 double。
+
+**正确性不能靠"我跑过的那些值都对"来证明。** 这三版在发布时都是绿的，
+静态检查全过，上机也都有输出；差别只在于**有没有拿一个会被截断的值去试**。
+
+**镜像未变**：仍是 `020224DD4F28C1B4...`（256,384 字节，14:58），
+这三条全在客户端与文档里。
+
+
+#### 9.629 一个"全局"标志位不能坐在任何 op 的私有位上
+
+9.627 给 `proc threads` 加了 `"system"` 关键字，9.629 想把它提到一个统一入口，
+于是准备在 `New-ProcReq` 里判环境变量、统一置位。写下去之前查了一眼这个字段还有谁在用：
+
+```c
+/* flags for op 4 */
+#define YGHV_PROC_TERM_CLEAR_PROT 0x1u
+#define YGHV_PROC_TERM_FORCE      0x2u
+/* flags field for any op */
+#define YGHV_PROC_F_ALLOW_SYSTEM  0x1u  /* pid 4 / pid 0 refused without it */
+```
+
+**`ALLOW_SYSTEM` 是 `0x1u`，`CLEAR_PROT` 也是 `0x1u`。** 同一个 32 位字里的同一位。
+驱动侧 `yghv_proc.c:1006` 读的是
+`if (!(flags & YGHV_PROC_F_ALLOW_SYSTEM))`，`:1013` 读的是
+`if ((flags & (YGHV_PROC_TERM_CLEAR_PROT | YGHV_PROC_TERM_FORCE)))` —— **两条判断看的是同一批位。**
+
+后果不是"偶尔出错"，是**语义串联**：
+
+- `YGHV_ALLOW_SYSTEM=1` 之后，每一条 `proc term` 都自动带了 `clearp` ——
+  哪怕操作者根本没说要清保护字节。**这是会在别人机器上悄悄改状态的那种错。**
+- 反过来，`proc term 1234 clearp` 在 pid 4 上也会自动通过系统进程守卫。
+
+之所以一直到今天才被发现，是因为守卫本身先拒了 pid 4（所以串联的两个方向都需要
+"先打开 ALLOW_SYSTEM"才看得见），而 `proc threads` 那条关键字是 op7 专用的 ——
+op7 根本不读 flags 的其它位，所以它"能用"纯属运气。
+
+**修法**：全局位挪到所有 op 私有位之上。
+
+```c
+#define YGHV_PROC_F_ALLOW_SYSTEM  0x100u  /* pid 4 / pid 0 refused without it */
+```
+
+客户端两处同步：`tools/yghv_ctl.ps1:1197` 的 `New-ProcReq` 统一入口
+（`if ($env:YGHV_ALLOW_SYSTEM -eq '1') { $fl = $fl -bor 0x100 }`），
+与 `tools/yghv_ctl.ps1:5190` 附近 `proc threads` 的 `"system"` 关键字。
+**默认仍是拒绝** —— 环境变量与关键字都要求操作者主动说出"我指的是 pid 0 或 4"。
+
+**这一条的形状**：注释写着 "flags field for any op" 的那一行，
+坐在一段标题为 "flags for op 4" 的定义正下方，**隔了两条 op 4 的宏**。
+读代码时它是"另一个命名空间"，编进二进制时它是**同一位**。
+`0x1u` 这种字面量不会告诉你它已经被别人占了 ——
+只有把同一字段的所有宏排在一起看才会。
+
+未按位分开的后果不会在编译期出现，也不会在"打开 ALLOW_SYSTEM 后 `proc guard 4` 能用"这种观察里出现 ——
+**它只在"打开了 ALLOW_SYSTEM，然后终止了另一个进程"时出现。**
+
+### 上机实测（9.629 镜像 `4BF7EA99756232F5`，设备 `\\.\YuanGuardHV_aa4e1e05`）
+
+驱动重建后部署、STATE=4 RUNNING、boot 时间未变（2026-11-15 12:06:56）。
+
+| 调用 | 环境 | 结果 |
+|---|---|---|
+| `proc guard 4` | 未开 | **Win32 0x5** —— 默认拒绝保持 |
+| `proc threads 4 2` | 未开 | **Win32 0x5** —— 同上 |
+| `proc guard 4` | `YGHV_ALLOW_SYSTEM=1` | `enabled=yes` |
+| `proc token 4` | 同上 | `src=4 ok=1 raw=0xFFFF9B0187A06066 masked=...6060 (read only)` |
+| `proc threads 4 3` | 同上 | tid=12/16/20 |
+| `proc 4` | 同上 | `image='System' prot=0x72 signer=7 flags=0xC` |
+| `proc threads 4 3 system` | **未开** | tid=12/16/20 —— 关键字这条路仍独立可用 |
+
+**关键的一条（就是撞位会造成的那个错）**：`YGHV_ALLOW_SYSTEM=1` 的状态下终止一个普通进程：
+
+```
+proc term: pid=5960 status=0x00000000 cleared=0 old_prot=0x00 TERMINATED [no retry]
+alive after term = False
+```
+
+**`cleared=0`** —— 保护字节一个都没动。若 `ALLOW_SYSTEM` 仍旧坐在 `0x1` 上，
+这一行会是 `cleared=1`，也就是"我只是想看一眼 System 进程的线程，顺手清掉了别人的保护字节"。
+
+---
+
+
+#### 9.630 客户端把「探针诊断」标成了「推导结果」，而真正的推导结果一个都没打
+
+上机跑全量客户端时 `proc offsets` 打出两行：
+
+```
+proc offsets: derived=0x3FBF validated=0x28 failures=0 build=19045
+proc offsets: thread_list_head=0x89 token=0x0 thread_list_entry=0xA0350
+```
+
+**第二行三个数一个都不是它说的那个东西。** 驱动 `yghv_proc.c:2515` 起的
+`YGHV_PROC_OP_OFFSETS` 分支里，`o[5]`/`o[6]`/`o[7]` 是
+**联合搜索探针的诊断量**：
+
+```c
+o[5] = stats[4];                    /* probe best good   */
+o[6] = stats[5];                    /* probe best closed */
+o[7] = ((stats[7] & 0xFFFFULL) << 16) | (stats[6] & 0xFFFFULL);  /* reason | best_off */
+```
+
+而客户端（`tools/yghv_ctl.ps1:5249`）把这三个标成了
+`thread_list_head` / `token` / `thread_list_entry`。所以：
+
+- `0x89` 不是 `thread_list_head`，是 **"一共走过 137 个节点"**（探针 best_good）；
+- `0x0` 不是 `token`，是 **"这个圈没闭合"**（best_closed）；
+- `0xA0350` 不是 `thread_list_entry`，是 **reason 10 配上被接受偏移 0x350**。
+
+**真正的推导结果在 `o[8]`..`o[13]`，客户端从来没读过。** 修后实测：
+
+```
+proc offsets: unique_process_id=0x440 active_process_links=0x350 thread_list_head=0x5E0
+proc offsets: thread_list_entry=0x4E8 thread_process=0x220 token=0x4B8
+proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
+```
+
+与公开调试器数值的对照：`thread_list_head=0x5E0` 精确、`unique_process_id=0x440` 精确、
+`thread_process=0x220` 精确、`token=0x4B8` 精确；
+`active_process_links=0x350`（公开值 0x448）、`thread_list_entry=0x4E8`（公开值 0x4F0）有偏移，
+这两个是 9.608 已登记在案的已知差异，不是本次引入。
+
+**这一条的形状和 9.626 是同一条**：驱动长了一个字段，客户端没学会读，
+**旧的那一行继续产出看起来像答案的数字。** 区别在于 9.626 是"少打一行"，
+这次是**把三个诊断量贴在三个不相关的名字下面** —— 后者更坏，因为读的人不会觉得缺了什么。
+
+**顺手确认的边界**：`escalate 4` 在 `YGHV_ALLOW_SYSTEM=1` 下返回
+`pid=4 privileges enabled=0 total=1004`（pid 4 的令牌没有可启用的特权，如实报零），
+不设时仍 `Win32 0x5` —— 默认拒绝在 `escalate` 这条路上也成立。
+
+
+#### 9.631 FORCE 重试缺一个「第一次真失败」的可控目标 —— 给它一个钩子，并让重试真的能翻盘
+
+**做什么**：9.620 加的 `proc term force` 是「第一次失败就清保护字节再试一次」。但它一直没法被证明 —— 普通进程第一次就成功，写假保护字节也触发不了（保护字节不是闸门、签发者才是，见 9.629）。于是「重试赢了」这条路径没有可达输入，永远是死代码。
+
+**两处修复**：
+
+1. **给重试一个可控的「第一次真失败」目标**。新增 `YGHV_PROC_TERM_FORCE_FIRST_FAIL`（0x200，测试钩子）：故意让第一次尝试失败且不碰任何东西，然后走真正的重试。任何安全进程因此都能成为「证明重试能赢」的目标。钩子对 pid 0/4 一律拒绝（重试是真终止，那是这台机器唯一丢不起的进程），不带 FORCE 时忽略（没有重试可喂）。q2 位域的 bit3 报告「失败是模拟的」，绝不冒充真实竞态。
+
+2. **让重试真的能翻盘**。9.620 的重试只重新打开、不清保护字节 —— 而重试存在的全部理由恰恰是「别的线程在第一次清除后又把字节武装回来」。那种竞态下重试撞的是同一堵墙。现在重试先重清一次（和预清同一个写入），`old_byte` 保留原值，失败回写路径不受影响。
+
+**上机实测**（镜像 4FFAB43A，设备 YuanGuardHV_b58e2c20，4 例全通过）：
+
+| # | 目标 | 命令 | 结果 |
+|---|---|---|---|
+| 1 | 安全进程 | `proc term <pid> first-fail` | `flags=0xE`（retried+won+sim）`TERMINATED [forced retry won, attempt 1 simulated to fail]`，`alive after term = False` |
+| 2 | 安全进程 | `proc term <pid> force` | `flags=0x0` `TERMINATED [no retry]`（第一次就赢，不动重试） |
+| 3 | 不存在 pid | `proc term 999999 force` | `flags=0x2`（只 retried）`status=0xC000000B FAILED [forced retry failed]` |
+| 4 | pid 4 | `proc term 4 first-fail` | `Win32 0x5` 拒绝（前置守卫拦住，不碰 System） |
+
+第 1 行是这块缺口的正面证据：**重试真的赢了并杀掉了进程**，且 `flags=0xE` 如实带上「模拟失败」位。第 2 行证明第一次就赢时不动重试。第 3 行证明重试触发但没赢时如实报 FAILED。第 4 行证明钩子在系统进程上被拦。
+
+**顺手修的标签**：客户端 `proc term` 原来把整个 q2 位域印成 `cleared=14`（14 是 2+4+8，不是「cleared」布尔），改成 `flags=0x{2:X}` 并保留括号解码。
+
+**客户端**：`proc term <pid> [clearp|force|first-fail] [code]`，`first-fail` 置 `0x203`（FIRST_FAIL+FORCE+CLEAR_PROT）。
+
+**位置**：`hv/common/control_ioctl.h`（0x200 标志）、`hv/yghv_proc.c` 的 `yghv_proc_term`（sim_fail 分支 + 重试重清 + q2 bit3）、`tools/yghv_ctl.ps1` 的 term 分支。
+
+#### 9.632 注入深度六条一次落地：Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain
+
+**做什么**：PLAN 的 23–28 六条一直停在 ⬜。它们不是六个独立功能，是**同一件事的六个阶段** —— 
+把「往目标进程写一段字节」升级成「在目标进程里落地一个真实模块并让它跑起来」。写字节已经能做到（op1），
+但写进去的字节如果是一个 PE 映像，它不知道自己被搬到哪、它的导入指向谁、它的 TLS 回调谁调 —— 
+所以六条缺一不可，少一条都只是把一个坏掉的模块放进内存。
+
+**代码落成两半，分界是一句话**：`yghv_pe.c` 管「这些字节是什么意思」，`yghv_map.c` 管「放在哪、按什么顺序」。
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `hv/yghv_pe.c` | 928 | 解析 / 重定位 / 填充导入 / 取 TLS 回调 / 查模块 / 解析导出 |
+| `hv/common/yghv_pe.h` | 193 | 上面那些的契约与错误码（0–10） |
+| `hv/yghv_map.c` | 1433 | 六个映射级操作 + 远程调用桩 + 文件读入 + 落盘顺序 |
+| `hv/common/yghv_map.h` | 224 | 六条声明、错误码（11–21）、阶段位、回复槽位 |
+
+**一个 extractor，两个 reader**。Manual Map 要先把文件读进非分页池按「文件布局」解析，再从目标进程按「已映射布局」
+回读校验。两条路径都要解析 DOS/PE/可选头/数据目录/节表，各写一遍必然漂移（PE32 与 PE32+ 的 ImageBase 差 4 字节、
+`NumberOfRvaAndSizes` 差 0x10 —— 漂移一次就是读到别处的字段，而且看起来完全正常）。所以字段提取抽成纯函数
+`static int pe_extract(const uint8_t *blk, uint32_t blk_len, yghv_pe_image_t *out)`：零 I/O，输入是字节，输出是结构。
+`yghv_pe_parse`（从进程读）与 `yghv_pe_parse_buffer`（从缓冲读）都只是它的搬运工。
+
+**顺序不是风格，是约束**。六步的正确顺序 headers → sections → relocs → imports → protect → TLS → entry，每一处相邻关系都有理由：
+
+| 相邻 | 为什么必须是这个顺序 |
+|---|---|
+| relocs **在** imports 之前 | 导入往 IAT 里写绝对地址。若先把映像搬到别处再填导入，填进去的是「按首选基址算的地址」，一搬就全错 |
+| imports **在** protect 之后才有意义 | 不，是 protect 必须在 imports 之后：填导入要**写** IAT，而 IAT 通常坐在 `.rdata`/`.text` 里，先降权会把这次写挡在门外 |
+| TLS **在** protect 之后 | 回调跑的是最终页。在临时权限下调起来的回调，和它之后要用的页权限不是同一套 |
+| entry **最后** | DllMain 会跑整个模块的初始化，前面任何一步没完成它都会失败在一个与真正原因无关的地方 |
+
+这条顺序写进了 `yghv_map_manual` 的代码顺序，也写进了 `out[YGHV_MAP_Q_STAGE]`：每完成一步置一个位
+（HEADERS 0x001 / SECTIONS 0x002 / RELOCS 0x004 / IMPORTS 0x008 / PROTECT 0x010 / TLS 0x020 / ENTRY 0x040）。
+**失败时这个位是唯一能说明「走到哪一步倒下的」东西** —— 六个操作返回的是同一套错误码，`E_IMPORT` 说不出是缺 kernel32 还是缺一个第三方 DLL。
+
+**没有新增一个 IOCTL 函数号**。六条全部挂在已有的 `0x839`（INJECT）上，作为 op 6–11。理由是一条检查器：
+`tests/ioctl_parity.ps1` 要求 C 头 / PowerShell / Java 三方函数号完全一致，而 Java 客户端不打算展开注入子命令。
+加一个函数号就是三处同改、且第三处永远没有调用者 —— 那不是更强的隔离，是三份要同步的真相。
+`tests/command_parity.ps1` 只比**顶层**命令名，所以给 PS 的 `inject` 加六个子命令不影响 Java。
+
+**`out[0]` 不再是成功标志**。op0–op5 用 `out[0]==1` 表成功，这六条不行 —— 它们的 `out[0]` 是**映射基址**，
+而基址为 0 的成功与失败在同一个槽位上无法区分。所以状态码单独占一个槽（`Q_STATUS 13`），
+并保留 `Q_OUT_USED`（用了几个槽）给自适应读取的客户端。截断的回复比没有回复更坏：
+`yghv_map_dispatch` 在 `out_qwords < Q_OUT_USED+1` 时**直接拒绝**而不是截断 —— 一个没有 stage 的 base 是一个会说谎的答案。
+
+**DllMain 怎么被调用**：内核不能调用户态函数，所以走一条 62 字节的 x64 桩（`map_build_stub`）：
+`mov rax,entry` / `mov rcx,hinst` / `mov edx,reason` / `xor r8d,r8d` / `sub rsp,0x28` / `call rax` /
+`mov r11,mailbox` / `mov [r11+8],rax` / `mov qword [r11],1` / `add rsp,0x28` / `ret`。
+桩放在一页 `PAGE_EXECUTE_READWRITE` 里，mailbox 是另一页 `PAGE_READWRITE`，用 `yghv_inj_thread` 起线程，
+驱动侧每 5ms 读一次 done 槽，读到 1 再读 `+8` 的返回值。**`done` 在返回值之后写**是协议本身，反过来轮询者会读到旧的 0。
+**上限 3000ms**：DllMain 等一个被挂起线程持有的锁是永远不会返回的，没有上限就是驱动挂在那里。
+**超时时两页故意不释放**并把地址回给调用方 —— 在线程还在执行的页上 free 是延迟引爆的 bug，不是省一页内存。
+
+**缺依赖怎么办：报名字，然后失败**。驱动里没有 LoadLibrary，所以 `yghv_pe_fill_imports` 缺模块时先查目标自己的模块列表
+（PEB → Ldr → InLoadOrderModuleList），查不到才回调 `map_load_module` —— 而那个回调**借目标自己的 `LoadLibraryW`**：
+先用 `yghv_pe_find_module` 找 kernel32（找不到退 kernelbase）、`yghv_pe_resolve_export("LoadLibraryW")`，把宽字符串写进目标，起线程，
+**然后等目标模块列表里出现这个名字**而不是等线程结束（列表出现即导出可用，早于 DllMain 完成）。
+两级都失败就填 `stats->first_missing` 并 fail closed。**不给它一条递归 image-map 的路**：
+递归映射依赖会产生第二层同样无法解析的图，而递归失败的报错会指着一个与真正缺失无关的地方。
+
+**op23 成功 ≠ 可运行**。`yghv_map_section` 只做 `ZwCreateSection(SEC_IMAGE)` + `ZwMapViewOfSection`，
+不修 IAT、不跑 TLS、不调 DllMain —— 它交付的是「映像已经在正确基址上、页权限是映像自己要的」，
+这正是 op25/26/27/28 存在的原因，也是它们能各自单独上机取证的原因。
+
+**`.reloc` 段保留映像自己要求的只读权限**而不是改成 NOACCESS：同一张已映射的映像上要能重跑 op25，
+把一个段锁死会让第二次取证变成第一次的遗留状态问题。
+
+**上机前先说清楚现在到哪了**：代码全部落盘，构建通过，**镜像尚未部署**。
+
+| 项 | 值 |
+|---|---|
+| 新镜像 | `47B24449B889D876DA46C0BB4DF798EB319400DFF25790871A640274C7529D86`，**281,472 字节** |
+| 旧镜像（9.631，已部署） | `4FFAB43A1862F7794C400C5CA73C22BDC4C0C36F24DCED998A9E7096383E1783`，256,384 字节 |
+| 增量 | **+25,088 字节**（两份新源码的代码与常量） |
+| 静态检查 | 20 脚本 / 46 条 PASS / 21 条自检，全绿；map 检查（`page_layout` / `string_encryption`）PASS |
+
+**客户端**：`inject` 从五条变十一条 —— `section <pid> <path>` / `manual <pid> <path> [base] [tls] [entry]` /
+`reloc <pid> <base> [preferred]` / `import <pid> <base>` / `tls <pid> <base> [run]` / `entry <pid> <base> [entry_va]`。
+`Get-InjErr` 补了 11–21 十条翻译，`Get-StageName` 把阶段位翻成可读的落点。
+
+**这一段踩到的三个坑（都记下来，因为都会再踩）**：
+
+1. **`cmd //c build.bat` 在 MSYS bash 里什么都不做** —— 它只回一行 `Microsoft Windows [Version ...]` 加一个提示符，
+   退出码 0。看起来像「构建成功」，实际一个字节都没编译。必须 `MSYS2_ARG_CONV_EXCL='*' cmd.exe /c build.bat`。
+2. **不带 206 开关的构建在链接期炸 36 个符号**：`control_device.obj : error LNK2019: 无法解析的外部符号 yghv_s206_cpuid_view_for_trace`。
+   因为 `build.bat:133` 是 `if not "%YGHV_BAREMETAL_STEP%"=="206" goto :no206`，开关不在时 `svm_simplevm206.obj` 根本不参与链接，
+   而 `control_device.c` 无条件引用那 36 个函数。三条环境变量是**构建前提**，不是可选项。
+3. **`PROCESS_VM_OPERATION` / `PROCESS_CREATE_THREAD` 不在内核头里**：`hv/yghv_map.c(238,12): error: use of undeclared identifier`。
+   这几个是 winnt.h 的常量，驱动不 include winnt.h —— 与 `yghv_inject.c:85` 是同一个坑，第二次踩。现在五个都补了 `#ifndef`。
+
+**位置**：`hv/yghv_pe.c`、`hv/common/yghv_pe.h`、`hv/yghv_map.c`、`hv/common/yghv_map.h`（四份新文件）；
+`hv/yghv_inject.c`（include + `req.op >= YGHV_MAP_OP_SECTION` 转 `yghv_map_dispatch`，用 IOCTL 的真实 `out_len` 而不是 64 字节地板）；
+`build.bat`（源清单与 obj 清单各加一处）；`tools/yghv_ctl.ps1`（六个子命令 + 错误码 + usage）。
+
+**下一步（需要 operator 确认才动机器）**：部署新镜像 → `sc start yghvpa` → 逐 op 取证 —— 
+op23 拿一个真实 DLL 映射并核对基址与节数，op7 手动映射同一个 DLL 后比对回读的 `size_of_image`/`section_count`/`entry_rva`，
+op8 在一个 moved 映像上验重定位条数，op9 验导入全部落位（缺一个就应当报 `first_missing`），
+op10 枚举 TLS 回调，op11 调 DllMain 并读回返回值。六条里 op23/24 是「布局」，op25–28 是「让它能跑」，取证也要分开报。
+
+### 上机实测（9.632，镜像 984FD5E3，设备 YuanGuardHV_394fd5bc）
+
+驱动部署后 sc start yghvpa 得到 STATE=4 RUNNING，boot 未变，无新 bugcheck。六条里四条拿到正面证据，两条的结论本身需要更正。
+
+| # | 调用 | 结果 |
+|---|---|---|
+| op6 Section | inject section 3748 version.dll | base=0x180000000 size=0xA000 sections=6 entry=0x180001390 —— 首选基址精确命中，节数与 entry RVA 与文件一致 |
+| op7 Manual | inject manual 3748 msimg32.dll | base=0x13DC1D30000 size=0x7000 sections=6 entry=0x13DC1D31170；relocs ok=9 skipped=1 imports ok=23 failed=0 |
+| op8 Reloc（独立） | inject reloc 3748 0x13DC1D30000 | applied=9 skipped=1 —— 与 op7 内嵌完全一致，可单独复现 |
+| op9 Import（独立） | inject import 3748 0x13DC1D30000 | resolved=23 failed=0 modules_loaded=0 —— 同上 |
+| op10 TLS | inject tls 3748 0x13DC1D30000 | callbacks=0 started=0 —— 这个 0 是正确答案：msimg32 的 TLS 目录 RVA 实测为 0x0 |
+| op11 Entry | inject entry 3748 (base) (entry) | ret=0x7FFBED146B01 —— 不是 1，也不是 0，见下 |
+
+**op10 的 0 必须先被证明是对的，否则它就是「没装上也报 0」。** 用 PE 头直接核对：msimg32 的数据目录第 9 项（TLS）RVA 与 Size 都是 0x0。所以「0 个回调」和「有目录但回调为空」在这里能区分开 —— 前者是事实，后者才是缺陷。**一个恒为 0 的计数和一个诚实的 0 长得一模一样**，这就是为什么它必须被独立核对。
+
+**op11 的返回值要先排除「写错了地方」，再谈它是什么意思。** 0x7FFBED146B01 在第一轮被当成可疑值，理由是「DllMain 应该返回 1」。做了三次排查：
+
+1. **换入口点。** 用 entry 与 entry+1 两个不同入口调用，返回值完全相同 —— 两个不同函数不可能共享一个返回值，所以要么它来自别处，要么两次都真的执行了。
+2. **验证 mailbox 协议本身。** 在 map_wait_mailbox 里把 done、ret、mailbox_va 三个值写进 progress.log，实测 done=0x1、mailbox va=0x13DC1FA0000、ret=0x7FFBED146B01。**done 是 1，说明 stub 的写入协议跑通了**；ret 是 stub 从 RAX 搬过来的，不是驱动读错了偏移。
+3. **改 stub 的寄存器策略。** 第一版把 mailbox 地址存在 r11 里、调用后重载 —— 但 r11 是易失寄存器，call 之后它属于被调用者。改成存在 stub 自己的栈帧 [rsp+0x30]（在 32 字节 shadow space 之上），字节从 62 增加到 72。**改完返回值没变，这才证明它不是寄存器被破坏。**
+
+结论：**RAX 就是这个值，它是 msimg32 的 DllMain 在 DLL_PROCESS_ATTACH 下的真实返回。** 低字节 0x01 是 BOOL 的 TRUE，高位是它自己带出来的东西 —— 一个既定约定但不是「必须返回 1」的返回。**约定不是约束**：文档说返回 TRUE 表示成功，没有任何机制强制它是 1，而把「不是 1」报成失败会让一个真的跑完了的调用看起来没跑。客户端措辞因此改成「这是 RAX 原值」而不是「DllMain FALSE is 0」。
+
+**这一轮修掉的六个真缺陷，全部是上机才暴露的**（构建全绿、静态检查全过，一个都发现不了）：
+
+| # | 症状 | 真因 |
+|---|---|---|
+| 1 | inject section 报 path empty | yghv_map_dispatch 在拷路径**之前**就 RtlZeroMemory 了整个 out 缓冲，而 payload 就在同一块缓冲的 +40 处 |
+| 2 | 同上，修了 1 依旧报错 | yghv_inject_dispatch 在转发前先清了 64 字节回复头，而 payload 从 +40 开始 —— **损伤发生在更上一层**。同一症状在修完内层后原样复现，是「问题在别处」的证据，不是「修法不对」的证据 |
+| 3 | 文件打不开，0xC0000033 | 内核的 ZwCreateFile 要的是 NT 对象名，C: 盘路径不是。而且**前缀是一个反斜杠加 ??，不是两个** —— 两个会走进 UNC 形式，?? 被当成服务器名 |
+| 4 | 缺 api-ms-win-core-* 模块 | API Set 不是模块，PEB 里永远没有实体。按名去查必然失败，要按 api-ms-win- 前缀识别并转到 kernelbase / kernel32 |
+| 5 | 导出明明在却「找不到」 | 名字读取一次读 256 字节，**跨页就会整块失败**，然后被 continue 静默跳过。kernelbase 1914 个导出全部被跳过，看起来就像「没有这个导出」 |
+| 6 | LoadLibraryW 在索引 1000 却报不存在 | 那个表项是 **forwarder**（指向 NTDLL 里的实现），第一版当成错误直接返回 0。转发器是结果，不是失败 |
+
+第 3 条值得单独记：两个反斜杠的 UNC 形式与一个反斜杠的本地设备别名只差一个字符，而前者会把 ?? 当成服务器名。**让这条被抓住的不是阅读代码，是把拼好的字符串打进日志** —— 在此之前日志只能分别说「路径到了，31 字节」和「打开失败，0xC0000033」，而真正的名字活在两句话之间的空隙里。
+
+**方法论**：六次构建、六次部署，每一次都只改一处、只验证一个症状。**没有一次是靠读代码断言「应该好了」** —— 每次都重新部署、重新调用、重新读 progress.log。
+
+#### 9.633 视图过滤先要有判据：一个能读 ALT 表的探针，和它立刻抓住的三个陷阱
+
+**为什么先做这个而不是直接写 271–274**：PLAN 把 271–274 标成 op9/op11 摘链判死后的「正解」，
+但那四条全部依赖同一个前提 —— **按「谁在读」切换视图**。这个前提从来没被证明过，
+而项目已经为「没证明就动手」付过五次摘链的代价。所以这一轮只做三件事：证明前提、留下能重复证明的工具、
+把边界写成判据。**271–274 的代码一行没写**，这是有意的。
+
+**一、缺的那件观测**
+
+`yghv_view_add` 一直返回 1，`pages` 一直会涨。但**没有任何东西能读出 ALT 表里到底写了什么** ——
+`yghv_protect_npt_get_entry` 只读 MAIN。于是「split 成功」这句话的实际含义是
+「那个函数返回了 1」，而不是「两张表对同一页给出了不同答案」。这两件事差得很远。
+
+补了三处：
+
+| 位置 | 新增 | 它回答什么 |
+|---|---|---|
+| `hv/protect.c` | `yghv_protect_npt_get_entry_ex(gpa, use_alt, &entry)` | 同一页在**指定表**里的条目 |
+| `hv/mem_view.c` | `yghv_view_diff(gpa, out8)` | 两张表的 frame / present / **是否分歧** / 占用槽位 |
+| `hv/control_device.c` + `tools/yghv_ctl.ps1` | `IOCTL_YGHV_VIEW` op 7 → `mem-view diff` | 打印两边并对分歧下判词 |
+
+`use_alt` 那条读 ALT 时**会先检查 `g_npt_alt_ready`**，表没建就返回 0 而不是返回一个零条目 ——
+「表不存在」和「表说这页是 0」是两个答案，混在一起就会让人以为读到了一个真实的空映射。
+
+**二、判据跑出来的结果**
+
+```
+=== 基线（没 split）===
+mem-view diff: gpa=0xC2EE4000 slot=-1
+  MAIN : present=1 frame=0xC2E00000
+  ALT  : present=1 frame=0xC2E00000
+  VERDICT: IDENTICAL
+
+=== split 之后 ===
+mem-view diff: gpa=0xC2EE4000 slot=0
+  MAIN : present=1 frame=0xC2EE4000
+  ALT  : present=1 frame=0xC3191000
+  VERDICT: SPLIT
+```
+
+**基线那一行抓到两个没人写到过的事实：**
+
+1. **`0xC2EE4000` 原本解析成 `0xC2E00000`** —— 它当时是 2MB 大页里的一个 4K 偏移。所以 `split`
+   不只是「改指向」，它**顺带做了一次 2MB→4KB 拆分**。之前所有关于 split 的描述都把它当成纯重定向，
+   这会让人在判断「拆页有没有副作用」时漏掉一半。
+2. **split 之后 MAIN 也变了**（`0xC2E00000` → `0xC2EE4000`）。MAIN 本该只是「保持真实」，
+   但同一个物理页在**两种表粒度下是两个不同的数**：大页语境下是大页基址，拆页后是精确 4K 帧。
+   拿这两个数比较会得出「MAIN 被改了」的错误结论。
+
+**三、选择机制的三条交叉证据**
+
+只证明「两表不同」还不够 —— 那只说明表被改了，不说明**运行时真的在用**。三条独立证据：
+
+| 证据 | 观测 |
+|---|---|
+| 表真的分歧 | `diff` 报 `SPLIT`，MAIN/ALT frame 不同 |
+| 选择真按 CR3 发生 | observer `0x8EBC4000` → `0xC2F8C000`（= alt 基址）；普通 `0x12340000` → `0xC2CAE000`（= main 基址） |
+| 运行时真的在用 | `to_alt` 从 0 涨到 17→37，`to_main` 百万级，`failures=0` |
+
+第二条是决定性的：**同一个 `pick` 调用，两个 CR3 拿到两个不同的表基址**。这是「按谁在读切换」的
+直接证据，不是「函数返回成功」那种间接推断。
+
+**四、顺手修掉的客户端缺陷：十六进制字面量家族的第四次**
+
+`mem-view observer 0x8EBC4000` 报 `A parameter cannot be found that matches parameter name 1900265472`。
+真因是 `0x8EBC4000` = 2394701824 超过 `Int32.MaxValue`，PowerShell 把十六进制字面量存成 **`Int32 -1900265472`**；
+传进子进程时它以 `-` 开头，于是被当成**参数名**。
+
+这和 9.627/9.628 是同一族，**但位置不同**：
+
+| 编号 | 出问题的位置 |
+|---|---|
+| 9.608 | `-band 0xFFFFFFFF` 提升成有符号 int64 |
+| 9.627 | 同一写法在两个分支各复制一份 |
+| 9.628 | 换成模运算，除法把它降级成 double |
+| **9.633** | **字面量本身**在赋值时就已经变成负数，还没到任何运算 |
+
+客户端的处理是**拒绝并说明**，不是静默加回 2^32：
+
+```
+mem-view: a got a NEGATIVE number (-1900265472). A PowerShell hex literal
+above 0x7FFFFFFF is stored as Int32 and loses its sign; pass it as a
+quoted string instead.
+```
+
+**为什么不能静默修正**：`-1900265472 + 2^32` 看起来「修好了」，但下一个调用者送来 `-1` 时它会被解释成
+`0xFFFFFFFF` —— 一个合法的、有意义的、完全错误的 CR3。**把非法输入翻译成一个像样的值，比报错更危险。**
+
+修的时候**又踩了一次同一族的变体**：`ConvertFrom-ViewHex` 第一个版本判 `$null`，但缺席参数 stringify 之后是**空串**，
+`.Substring(2)` 直接越界。注释里留了一句：**量出来的空串，不要从 null case 推断**。
+
+**五、这一轮确立的边界（写进判据，不是写进注释）**
+
+现有视图选择是 **per-CORE，不是 per-access**。`mem_view.h` 第 34–38 行自己写了：目标和观察者若在同一核
+同一时间片，**最后一次 VMRUN 决定谁看到什么**。
+
+对 271–274 的直接后果：
+
+- **能做**：「观察者进程整体看不到目标」—— 检测器在自己的进程里枚举，全程走 ALT。
+- **做不到**：「同一进程里，这次枚举被过滤、下次读内存看到真值」。
+
+第二件事不是实现难度问题，是机制问题：`NtQuerySystemInformation` 的输出缓冲区由内核**当场分配**，
+物理页每次不同，无法预先 decoy；要过滤就别无选择地要在枚举发生的那一刻介入 —— 那是 hook，
+不是视图过滤，也正是本项目判死过的那条路。**所以 271 的正确形态是「按进程过滤」，不是「按调用过滤」。**
+
+**位置**：`hv/protect.c`（`yghv_protect_npt_get_entry_ex`）、`hv/common/protect.h`（声明）、
+`hv/mem_view.c`（`yghv_view_diff`）、`hv/control_device.c`（op 7）、`tools/yghv_ctl.ps1`（`mem-view diff` + 负数拒绝）。
+
+**上机**：镜像 `9C441375`，设备 `YuanGuardHV_32cc7db1`，`sys-health degraded=0`，实验后 `pages=0 observers=0` 已复原。
+
+#### 9.634 CID 表：六轮布局猜测全部报废，最后换了一个不读内存的问题
+
+**背景**：271–274 是 op9/op11 摘链判死后的正解。273 要的是「PspCidTable 视图过滤」，
+而第一步必然是能读到那张表。这一条记录的是**六轮尝试全部失败，以及失败之后换掉的那个问题**。
+
+**一、六轮，每轮都有确定发现，每轮都不是正解**
+
+| 轮 | 假设 | 实测 | 结论 |
+|---|---|---|---|
+| 1 | `find_unique` 找唯一 `48 8B 0D` | 3812 个站点 | **模式不唯一，这个方法一次都跑不通** |
+| 2 | 用 shape 校验筛候选 | 87 个通过 | shape 太宽松，随机数据大面积通过 |
+| 3 | 加「能枚举出已知进程」 | 0 个 | 真表没通过 shape，说明 shape 反了 |
+| 4 | `TableCode` 在 `+0x00` | 仍 0 个 | **改错了方向** |
+| 5 | 对齐放宽到 8 字节 | 仍 0 个 | 单改对齐不够 |
+| 6 | 查参考：`+0x08` 才对 | 仍 0 个 | 偏移对了，解码还是错的 |
+
+**第 4 轮是最坏的一次**：我从 dump 里看到「`+0x00` 是内核指针、`+0x08` 是 0」，
+就断定 `TableCode` 在 `+0x00` —— 而参考布局后来证明 `+0x00` 是 `NextHandleNeedingPool`(4) +
+`ExtraInfoPages`(4) 两个 **32 位计数**拼成的 8 字节，我把它读成了一个 64 位指针。
+**我把一个正确的偏移改成了一个错误的偏移，理由是一段被我误读的 dump。**
+
+**二、参考资料给出的权威布局（Vergilius Project，x64 Win10 1909+）**
+
+```
+_HANDLE_TABLE                                                  //0x80 bytes
+    ULONG       NextHandleNeedingPool;                          //0x00
+    LONG        ExtraInfoPages;                                 //0x04
+    ULONGLONG   TableCode;                                      //0x08  <-- 这里
+    PEPROCESS   QuotaProcess;                                   //0x10
+    LIST_ENTRY  HandleTableList;                                //0x18
+    ULONG       UniqueProcessId;                                //0x28
+    ULONG       Flags;                                          //0x2c
+```
+
+以及 `HANDLE_TABLE_ENTRY` 的对象指针是**位域**，不是掩码：
+
+```
+Unlocked:1 | RefCnt:16 | Attributes:3 | ObjectPointerBits:44   // 指针从 bit 20 起
+```
+
+我原来用 `0xFFFFFFFFFFFFFFF8` 掩掉低 3 位 —— 那会把 `RefCnt` 和 `Attributes` 当成地址的一部分，
+**每个对象指针都偏移 20 位**，然后被 canonical 检查静默丢弃。表本身是健康的，解码是坏的，
+而症状看起来像「模式找错了」。
+
+**三、为什么最后没有继续调布局**
+
+发现一个更根本的问题：**我一直在回答一个不是 273 真正要问的问题。**
+
+273 要的不是「PspCidTable 在哪个地址」，而是：
+
+> **这个 pid 还能不能通过 CID 表被解析出来？**
+
+而这个问题的答案**已经有导出函数给了**：`PsLookupProcessByProcessId()` 取一个 pid 返回 EPROCESS，
+它查的唯一结构就是 CID 表。**解析得到 = 表里有；解析不到 = 表里没有。** 无模式、无布局、无猜测，
+而且它返回的就是检测方自己会拿到的那个答案。
+
+所以探针从「走表」改成了「按 pid 问」。这不是抄近路，是换了一件更合适的仪器：
+
+| 对比 | 走表 | 问导出函数 |
+|---|---|---|
+| 会不会读错结构 | 会（六轮都在读错） | 不读结构 |
+| 失败形态 | 解码出的位域，看起来像个数 | 有文档的 NTSTATUS |
+| 与检测方一致性 | 自己实现的一套 | 同一个 API |
+
+**旧实现整条删除，没有保留成第二条路径**：两个「CID 表说什么」的实现就是两份要保持一致的答案，
+而基于模式的那一份已经证明它可以非常有信心地给出错误结果。
+
+**四、为什么必须把状态码一起返回**
+
+「解析不到」有两个成因，在这里意思完全相反：
+
+| 状态 | 含义 |
+|---|---|
+| `0xC000000B`（no such process） | 真的不在表里 —— **这才是「藏成功了」的样子** |
+| `0xC0000022`（access denied） | 被保护规则拦了，进程**明明白白在那儿**，调用方什么都没问到 |
+
+把两者都压成 0，会让「被保护拒绝」读成「藏成功」—— 这正是这个树反复付学费的那类判断错误。
+
+**五、上机实测（镜像 `F0E0714F`，设备 `YuanGuardHV_7dee2b10`）**
+
+| 用例 | 结果 |
+|---|---|
+| `mem-view cid 4`（System） | `resolvable=1 status=0x00000000` |
+| `mem-view cid 13904`（活的 notepad） | `resolvable=1 status=0x00000000` |
+| `mem-view cid 0xF0000`（不存在） | `resolvable=0 status=0xC000000B` |
+| `mem-view cid 0 4096`（扫描） | `probed=512 resolved=12 denied=0 missing=500` |
+
+**六、这一路修掉的三个客户端/分发缺陷（都是「看起来对的错」）**
+
+| # | 症状 | 真因 |
+|---|---|---|
+| 1 | `pid=4 resolvable=0 status=0x00000000` —— 状态是成功，判定却是 0 | 分发末尾 `if (op != 6 && op != 7) out[0] = ok?1:0;` 把 op 8 的答案**覆盖掉了**。一个永远报「不在」的探针，会被读成「藏成功」 |
+| 2 | `cid 13904` 被查成 `80132` | `ConvertFrom-ViewHex` 对所有输入强制 16 进制。**裸数字是十进制，只有 `0x` 才是十六进制** —— CR3 几乎总写成 `0x…`，pid 几乎不写 |
+| 3 | `cid` 缺参时 `.Substring(2)` 越界 | 缺席参数 stringify 后是**空串**不是 `$null`。注释里留了「量出来的空串，不要从 null case 推断」 |
+
+**七、这一条真正的结论**
+
+六轮失败买到的不是「PspCidTable 在 `+0x08`」这个事实，而是**判断「该不该继续调这个布局」的能力**。
+前五轮我每次都相信「再改一个字段就到了」，而每次的读数都同样合理 —— 这正是判据失效的典型形态：
+**错误的结构在错误的位置上读出来的数，和一个正确的数长得一模一样。**
+
+停下来的触发条件不是「烦了」，是参考布局和我解码方式之间的矛盾已经无法用调整参数弥合：
+偏移、对齐、解码三处都错过，而每一处单独错都能产出合理读数。
+
+**位置**：`hv/yghv_cid.c` + `hv/common/yghv_cid.h`（新，pid 探针）、`hv/control_device.c`
+（`IOCTL_YGHV_VIEW` op 8 + `out[0]` 豁免）、`tools/yghv_ctl.ps1`（`mem-view cid` + 十进制/十六进制区分）、
+`build.bat`（源与 obj 各加一处）。`sys-health degraded=0`，无新 bugcheck。
+
+#### 9.635 271 可行性判定：QSI 缓冲是调用方分配的，按进程过滤才是唯一形态
+
+**做什么**：9.633/9.634 把判据探针做完了，这一条不再写代码，只回答 271 该不该开工、以什么形态开工。
+
+**一、直接实测的事实**
+
+| 事实 | 实测 | 来源 |
+|---|---|---|
+| `SystemProcessInformation` 单次输出 | 305,840 字节 / 135 条目 | `NtQuerySystemInformation(5)` 两步调用 |
+| 缓冲区归属 | **调用方分配**（用户态 `AllocHGlobal`）| 两次调用返回 STATUS_INFO_LENGTH_MISMATCH 再取长度 |
+| 内核页映射形态 | 大页（`npt-view 0x1000000` → `large=1`，frame=自身）| 驱动实测 |
+| 视图切换粒度 | per-CR3、per-CORE | 9.633 三条交叉证据 |
+
+**二、判定**
+
+QSI 的输出缓冲是**调用方在用户态分配的**，物理页每次调用都不同。这直接排除了「预先放一份 decoy 页、让观察者读到干净副本」的做法 —— 没有一张可以预先布置的页。
+
+要在枚举发生那一刻介入，只有两条路：hook 系统调用，或改枚举数据源。前者是本项目已判死过的路线（改代码字节），后者才是视图过滤这个大类真正能做的事。
+
+而数据源是 `ActiveProcessLinks` —— 遍历发生在内核里、用的是内核地址，不受当前进程 CR3 影响。所以「观察者进程调用 QSI 时看到不同结果」这件事，per-CR3 视图**做不到**：遍历是在内核上下文发生的，切换的是用户进程的 CR3，两者不在一个上下文里。
+
+**结论**：271 的「按调用过滤」形态在现在的机制下不成立。9.633 那条判据已经写死了这一点 —— 271 只有「按进程过滤」形态，即让整个观察者进程看不到目标，而不是让某一次枚举被过滤。而这要求对**内核枚举路径**下手，不是对用户态输出缓冲下手。
+
+**三、下一步的诚实表述**
+
+271–274 的判据已经就位（`mem-view diff` 验两表分歧、`mem-view cid` 验 pid 可见性），但**判据就位不等于功能可做**。在内核枚举路径上做 per-CR3 过滤，需要先回答一个还没答过的问题：内核地址遍历不受用户 CR3 影响，那么「观察者」身份如何传递到内核枚举代码？
+
+这个问题不解决，写下去的每一行都是猜。所以 271–274 维持 ⬜，标注「判据就位、机制前提待证」，不强行开工。
+
+**这一条的价值**是把一个「看起来马上能做」的 P0 项，收敛成一个明确的前提问题：per-CR3 视图只能改**用户态按 CR3 取到的页**，改不了**内核遍历枚举数据源的结果**。承认这一点比硬写六条过滤代码更省时间。
+
+#### 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗
+
+**做什么**：9.636 的探针在机器上跑了三轮，读数全部指向「pick 选不到 ALT」，但同时留下了三次非预期关机（两次 `0x1C7 STORE_DATA_STRUCTURE_CORRUPTION`、一次 `0x101 CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED`）。这一条不追功能，只把三条能把内核页改坏的路径堵上，并给 #VMEXIT 加一个会自己收手的看门狗。
+
+**一、adump 里读到的事实**
+
+| 事件 | bugcheck | 关键参数 | 栈顶 |
+|---|---|---|---|
+| 11-21 19:56 | `0x1C7` | Arg1=0（chunk heap 缓冲 hash 不符），Arg4=PFN 0x59097 | `SmHpBufferProtectEx` → `StDmPageAdd` → `SmStWorker` |
+| 11-21 20:59 | `0x101` | P3=PRCB `fffff8077eec7180`，P4=0 ⇒ CPU0 | `nt!KiSystemCall64+3` |
+| 11-22 00:05 | `0x1C7` | Arg1=0，Arg4=PFN 0x1fa7e3（PA 8.49 GB）| 同第一条，PROCESS_NAME: MemCompression |
+
+`0x1C7` 的判读是确定的：内存压缩的 chunk 缓冲**事后**校验发现内容被别人改过，校验是后台异步的，所以崩溃时刻不等于肇事时刻。能改到别的组件私有的页，只有两种手法 —— 直接按物理地址写，或让某张页表叶指向别人的帧。本驱动两样都做过。
+
+**二、三条能改到别人页的路径**
+
+1. `mem_view` 的 `yghv_view_add(gpa, real_spa, decoy_spa)` 对 `decoy_spa` **没有任何归属检查**：调用方给任意物理地址，驱动就把它映射进一张 NPT 视图。9.633/9.634 的判据探针正是拿内核页当 gpa 用的。
+2. `mem_bp` 的影子帧来自 `ExAllocatePoolWithTag(NonPagedPool, 0x1000, 'BPSH')`：非页对齐、非物理连续，而且**释放时不还原 NPT 叶** —— 叶还指着那块池页，页已经被还回分配器、可能被 store 拿去用，于是「活跃的视图写」直接落到别人的缓冲上。这条与 `0x1C7` 的形态完全吻合。
+3. 观察者只记 CR3、不记进程，进程退出后槽位还在。9.636 实测到 `to_alt` 对一个**已经退出的进程**继续涨到 2400 —— 这个 CR3 会被下一个进程重用，视图就换到了不该换的对象上。
+
+**三、四处改动**
+
+| 改动 | 位置 | 机制 |
+|---|---|---|
+| P0-a 帧归属白名单 | `hv/mem_view.c` `yghv_view_own_frame` / `disown_frame` / `is_owned`（24 槽，页精确 4 KB）| `yghv_view_add` 在 IRQL 守卫之后加闸：decoy 不是本驱动自己登记的帧就 `g_view_fail++` 并返回 0；`yghv_view_allow_foreign(1)` 才放行（默认关）|
+| P0-b 观察者绑 pid | `yghv_view_add_observer_pid` / `yghv_view_pid_exit` / `yghv_view_observer_at` + `hv/yghv_proc.c` 进程退出通知 | 槽位结构从 `uint64_t cr3` 改成 `{cr3, pid, dead}`；**先置 dead 再清 cr3**，pick 的匹配循环跳过 dead 槽；进程退出时由 notify 摘除该 pid 的全部槽 |
+| P0-c decoy 帧改连续内存 | `hv/mem_bp.c` 影子帧、`hv/yghv_vprobe.c` 两帧 | `MmAllocateContiguousMemory(0x1000, {0xFFFFFFFF})` 取页对齐单页并登记归属；释放路径改为**先把 NPT 叶还原 identity**、再 disown、再 `MmFreeContiguousMemory`（原来的顺序是反的）|
+| P1 exit 风暴看门狗 | `hv/svm_simplevm206.cpp` `S206StormWatch` / `S206StormDisarmCore` | 同一核上同一 `(ExitCode, RIP)` 连击到 200000 次就清掉该核对应的拦截位，机制退化为原生行为而不是把机器挂死；CPUID/MSR/RDTSC/RDPMC/IOIO/HLT/PAUSE/INVD/INVLPG/INVLPGA/IRET/VMMCALL 与 CR 写、非 #DB 异常在表内，VMRUN/VMLOAD/VMSAVE/SHUTDOWN/中断注入位/#DB 一律不碰 |
+
+判据从三个新子 op 读，不再需要重新构建探针：
+
+```
+mem-view own <hex_spa>      登记一帧（a=0），回 ok/owned/foreign_allowed/refusals
+mem-view disown <hex_spa>   解除登记（a=1）
+mem-view allow <0|1>        打开/关闭外来 decoy 闸门（a=2）
+mem-view observers [slot]   逐槽读 cr3/pid/dead（无参=走完 8 槽）
+mem-view storm              exit 风暴看门狗的 8 个计数
+```
+
+**四、这一条没有证明的东西**
+
+- 探针读数**没有变好**：9.636 已经测出 pick 的输入是过期 CR3（`Padding1` 不随上下文更新），这一条只修了「改坏别人的页」，没有修「选不到 ALT」。机制前提仍是 P0 ① 的未答问题。
+- 看门狗**没有在现场触发过一次**：`disarms=0` 只能说明「这一段运行里没有出现同一指令的无限重入」，不能说明 `0x101` 的成因就是它。
+- 白名单把 `mem-view split` 的用户态用法**收紧了**：以前可以映射任意 decoy，现在必须先 `own`（或 `allow 1`）。这是有意的，属于能力面变更，写进 ISSUES。
+
+**五、构建与检查（机械测量）**
+
+- `tests/run_source_checks.ps1`：`scripts=20 passes=46 selftests=21`；`docs_check` 通过（19 条记录，最高 9.635 —— 这一条写进去后变 20）。
+- `build.bat`（`YGHV_BAREMETAL_STEP=206` / `YGHV_206B_COEXIST=1` / `YGHV_206B_GNPT=1`）：Build SUCCESS，签名成功，`ALL MAP CHECKS PASS`，page-layout PASS。
+- 新镜像 `bin/yuanguard_hv.sys` = **293,760 字节**，SHA256 **3cabfea7a6276078765119c401bf4f213030ef3c37e10831afbe4454a1aabe1e**。
+- 部署副本 `C:\yghv_pa.sys` 仍是 9.636 的 `e0ba143b…0ce4`；宿主 00:07 重启后驱动 `yghvpa` 处于 `STOPPED`（`WIN32_EXIT_CODE=1077`），即当前没有 hypervisor 在跑。**换镜像需要显式确认后再做。**
+
+**位置**：`hv/mem_view.c`、`hv/common/mem_view.h`、`hv/mem_bp.c`、`hv/yghv_proc.c`、`hv/yghv_vprobe.c`、`hv/common/yghv_vprobe.h`、`hv/svm_simplevm206.cpp`、`hv/control_device.c`（`IOCTL_YGHV_VIEW` op 10/11/12 + `out[0]` 豁免）、`hv/main.c`（卸载顺序）、`build.bat`、`tools/yghv_ctl.ps1`。
+
+#### 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了
+
+**做什么**：9.637 部署后两次 `sc start` 都在 `s206b entry rc=0` 之后**一秒内**把整机冻死（2/2），且没有 bugcheck、没有新 dump。这一条把死因收口到 9.637 唯一进入 #VMEXIT 热路径的改动，并把它改成默认关闭、只清性能位。
+
+**一、现场：没有 dump 这件事本身就是判据**
+
+| 观测 | 读数 |
+|---|---|
+| 驱动日志最后一行 | `s206b entry rc=0`（此后无任何行） |
+| 最新 minidump | `112226-5953-01.dmp`，2026-11-22 00:06 —— 没有新的 |
+| `MEMORY.DMP` mtime | 00:06:05，同样停在旧事件 |
+| 页面文件 / C: 剩余 | 16,384 MB / 20,347,981,824 字节 —— 不是写不下 |
+| 事件日志 | 只有 6008（上次关机是意外的），无 1001、无 1074 |
+| 复现性 | 两次 `sc start` 都挂；9.636 同机同 VMCB 连跑数小时无事 |
+
+dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（exit 处理函数内部，GIF=0、IRQL HIGH 下的二次错），或者 **guest 已经不跑了而 host 还活着** —— Windows 自己是 guest，它不跑就没人写 dump。两条都指向同一个入口：进过 #VMEXIT 之后 guest 再也回不来。
+
+**二、9.637 在热路径上只加了一样东西**
+
+`git show HEAD` 复核 9.637 版 `svm_simplevm206.cpp` 的 `g_S206StormBits`：`CPUID(M1:18)`、`MSR(M1:28)`、`VMMCALL(M2:1)`、`IRET(M1:20)` 与性能位**并列**，没有任何豁免；`S206StormWatch` 在每次 exit 顶部无条件执行；阈值 200000。
+
+这四个位被清掉的后果都不是「退化为原生行为」：`VMMCALL` 是 guest stub 唯一的回程（本文件注释原话：the guest stub needs VMMCALL to ever return），`CPUID` 是握手，`MSR_PROT` 是权限图，`IRET` 是中断投递。而百万 exit/秒的量级下，同一 `(code, RIP)` 连击 20 万次不到一秒 —— 与「加载后一秒内」的现场吻合。
+
+**三、三处改动**
+
+| # | 改动 | 位置 | 判据 |
+|---|---|---|---|
+| 1 | 默认关闭 | `svm_simplevm206.cpp`：`g_S206StormArmed = 0`；`S206StormWatch` 首行 `if (!g_S206StormArmed) return;` | armed=0 时 exit 路径与 9.637 之前逐字节一致；只有 `mem-view storm-arm on` 才启用 |
+| 2 | essential 位只记录、绝不清位 | 表加第 4 字段 `essential`；CPUID/MSR/VMMCALL/IRET 标 1；`S206StormDisarmCore` 返回 2 且不动 VMCB；`SVM_EXIT_CR3_WRITE` 同样返回 2（`Padding1` 与 alt 视图都靠 CR3 写 exit 维护） | `mem-view storm` 的 `last_disarmed=2` 与 `essential_storms` 计数 |
+| 3 | 热路径不调 ntoskrnl | 槽位 = `(VpData >> 12) & 63`，槽内保存 VpData 指针本身，指针不符即视为新核重置；去掉 `KeGetCurrentProcessorNumber()` | 同结构、无锁、无调用 |
+
+新增 `IOCTL_YGHV_VIEW` op 13（`a=1` arm、`a=2` disarm、其它只读；`out[0]=armed`、`out[1]=essential_seen`、`out[2]=fires`），豁免名单同步到 `op != 13`；客户端 `mem-view storm-arm <on|off>`。
+
+**四、新判据：`mem-view vprobe source <slot>`（op 9 action 6）**
+
+9.637 把 pick 的输入从 `StateSaveArea.Cr3` 换成 `HostStackLayout.Padding1`，依据是 9.250 的注释；但 9.636 的实测是 **3,130,392 次 pick、to_alt 0**，而同一个 CR3 用 `mem-view pick` 直接问却能选中 ALT。这说明「表切换」和「观察者匹配」都是好的，**喂进去的值**不是。
+
+这一条不再靠推断：新增只读 action 6，在 IOCTL 上下文里取 `__readcr3()`，再把各 live VPD 的 `Padding1` / `StateSaveArea.Cr3` 一起报出来，并统计「有多少 live VPD 的两个字段分别等于调用方 CR3」。判定是一句话：
+
+- 两个字段**都不等于**任何在跑的 CR3 ⇒ pick 的输入是过期值，换字段无用，要有活来源；
+- `Padding1` 命中 ⇒ 输入是活的，选不中 ALT 的责任在观察者 CR3（对已退出进程仍会匹配，见第六节）。
+
+**五、构建与检查（机械测量）**
+
+- `tests/run_source_checks.ps1`：`scripts=20 passes=46 selftests=21`；客户端 `yghv_ctl.ps1` AST PARSE OK。
+- `build.bat`（`YGHV_BAREMETAL_STEP=206` / `YGHV_206B_COEXIST=1` / `YGHV_206B_GNPT=1`）：Build SUCCESS，签名成功，`ALL MAP CHECKS PASS`，page-layout PASS。
+- 新镜像 `bin/yuanguard_hv.sys` = **294,784 字节**，SHA256 **cb57e5566b54e25cef4cb7f0037dc5f5f14b5953cde506104dababbfa3b2ffcf**。
+- 部署副本 `C:\yghv_pa.sys` 仍是 9.637 的 `3cabfea7…abe1e`（293,760 字节）；`yghvpa` 为 `STOPPED`（`WIN32_EXIT_CODE=1077`），**当前没有 hypervisor 在跑**。换镜像要显式确认。
+
+**六、这一条没有证明的东西**
+
+- 「9.638 不再挂死」**没有上机**：目前只有静态保证 —— 9.637 那处改动已不在热路径上（armed=0 时一个分支直接返回）。部署会改机器状态，等确认。
+- 死因没有 dump 栈支撑：没有 dump，就只能是「唯一新增热路径改动 + 表内容 + 无 dump 的形态」这条推断链。`essential_storms` 是否真的非零，只能在 9.638 上 arm 之后才测得到。
+- 观察者槽位（9.636 的 `to_alt` 对已退出进程继续涨到 2400）：9.637 已把 `vprobe obs-on` 改成 `yghv_view_add_observer_pid(cr3, PsGetCurrentProcessId())`，并在每次 obs-on 时用 `vp_cr3()` 刷新过期登记（`yghv_vprobe.c:271-287`）。**这条同样没有上机** —— 9.637 一启动就冻机，「退出即摘槽」目前只是代码事实，不是实测事实。
+
+**位置**：`hv/svm_simplevm206.cpp`（看门狗重写 + `yghv_s206_vpd_cr3_sources` 访问器）、`hv/yghv_vprobe.c` + `hv/common/yghv_vprobe.h`（action 6）、`hv/control_device.c`（op 13 + `out[0]` 豁免）、`tools/yghv_ctl.ps1`（`storm-arm`、`vprobe source`）。
+
+#### 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数
+
+**做什么**：9.636 的 abtest 在 s2 上要**同时**满足两件事才能看到 decoy —— pick 选中 ALT，并且换表对 guest 可见。读到 REAL 时这两件事分不开，而它们的修法相反（改 pick 的输入 / 解可见性）。这一条加一条旁路：prepare 阶段可以被命令直接指定用哪张表，pick 完全不参与。
+
+**一、s2 REAL 为什么有两种含义**
+
+- pick 在 prepare 末尾执行，每次 exit 都重选（`svm_simplevm206.cpp` 的 view 块），所以 s2 之前那次 CPUID 一定触发过一次选择 —— 若仍 REAL，可能只是输入不对（`Padding1` 是不是活值）。
+- 同一 VA 在 s0 已经读过，NPT 翻译进了 TLB；`TlbControl=1` 在 Zen3 上对**权限翻转**无效（9.297/9.298），对**换表**是否有效没有单独测过。于是「表换了但读命中旧翻译」同样给出 REAL。
+- 9.636 的手工对照只证明「同一个 CR3 手问 pick 会答 ALT」—— 那是选择函数，不是可见性。两条都指向同一件事：s2 REAL 无法定性。
+
+**二、三处改动（默认行为逐字节不变）**
+
+| # | 位置 | 内容 |
+|---|---|---|
+| 1 | `hv/common/yghv_vprobe.h` | `ACT_FORCE=7`、`F_FORCE`(bit17)、`F_FORCE_HIT`(bit18)，导出 `g_vp_force_view`（-1 释放 / 0 MAIN / 1 ALT）与 `g_vp_force_hits` |
+| 2 | `hv/svm_simplevm206.cpp` prepare 的 view 块 | pick 之后读一次 `g_vp_force_view`，`>=0` 时用 `yghv_protect_fake_alt_pa()` / `main_pa()` 覆盖 `viewNcr3` 并计数；之后仍走原有的 NCr3 比较 + `TlbControl=1` + `VmcbClean=0` |
+| 3 | `hv/yghv_vprobe.c` | `vp_abtest(int forced, ...)`：forced 时不登记观察者，s1 前置 force=alt、s4 置回 -1、收尾无条件释放；新增 `vp_force()`（b=1 alt / 2 main / 其它释放），dispatch 用 `b != 0` 选 forced |
+
+客户端：`mem-view vprobe abtest force`、`mem-view vprobe force alt|main|off`；abtest 打印新增 bit17/18，两条新 VERDICT 直接写明该往哪里修。
+
+**三、判据：一次 run 定性**
+
+| 读数 | 结论 |
+|---|---|
+| `honoured` + `s2 DECOY` | 换表与可见性都正常 ⇒ 271 卡住的只是 pick 的输入（该输入是否活值由 `mem-view vprobe source` 单独判） |
+| `honoured` 有、`s2` 仍 REAL | 换表对 guest 不可见 ⇒ 修 pick 无用，271 的机制前提要换方向（回到 9.297 的 TLB 主线） |
+| 没有 `honoured` | prepare 没跑到（驱动没启 / 没 setup）⇒ 这次读数无效，不要据此下结论 |
+
+**四、构建与检查（机械测量）**
+
+- `tests/run_source_checks.ps1`：`scripts=20 passes=46 selftests=21`。过程中真实抓到一处文档缺陷：9.608 记录里指向 `Split-ProcQword` 的客户端行号（原写 5184）在客户端位移后落到空行，改成实测的 `:5657`（见本文件 582 行）。
+- `build.bat`：Build SUCCESS、签名成功、`ALL MAP CHECKS PASS`、page-layout PASS。
+- 镜像 **294,784 字节**，SHA256 **019e331b294f2b89eb6642f309c8ea0aec386c59aa6fbaa7d593e3579cac97ae**。
+
+**五、这一条没有证明的**
+
+- **未上机**：9.638 是否解决冻机仍未验证，而 9.639 的读数只能在启动成功的驱动上取。
+- 强制是**全局**的（所有核跑同一张表），不是 per-core。实验期无害（ALT 除探针页外是 identity 克隆），但它不是给 271 用的形态。
+- 若 `honoured` 出现而 s2 仍 REAL，还需要一层「绕开 TLB」的实验；那一步没有别的选择，只能回到 9.297 的结论重新设计。
+
+**位置**：`hv/common/yghv_vprobe.h`、`hv/yghv_vprobe.c`、`hv/svm_simplevm206.cpp`（prepare view 块）、`tools/yghv_ctl.ps1`。
+
+## 本次会话结束时状态
+
+> 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
+> **必须等于全文最高记录号**，落后一条就报错。
+
+```
+驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
+虚拟化        : HypervisorPresent = True（12 逻辑核）
+镜像          : 见 INDEX.md 的 bin == 行（9.639 构建，已签名，019E331B；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）
+设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
+boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
+蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
+                 0x18 的写路径已删，之后两次加载均无异常
+控制面        : op0–op15 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
+                视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
+                op9 摘链为明确拒绝（带理由码），
+                op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
+                pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
+静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
+文档检查      : docs_check PASS（22 条记录）
+最新编号      : 9.639
+```
+

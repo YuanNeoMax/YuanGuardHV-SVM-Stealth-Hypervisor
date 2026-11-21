@@ -1,0 +1,439 @@
+# YuanGuardHV 主计划表（418 条功能路线图）
+
+> 编制依据：D:/Users/Administrator/Desktop/target.txt（418 条 / 44 大类 + 3 总则）结合 YuanGuardHV 当前实情（9.631，2026-11-15）。
+> 对外口径只讲反作弊；「反作弊调试器」内部双面定位见 docs/YUANMOD_HANDOFF_CURRENT.md。本文只写计划，不写入 archive。
+
+## 〇、总则（三条，硬约束，全文遵守）
+
+1. **效果最佳化** —— 不因为复杂就舍弃效果。效果最好的优先实现，效果不好的优先淘汰；不考虑简单与否。
+2. **优先本地提交** —— 不推送远端 GitHub；推送 GitHub 必须每次单独得到明确许可。
+3. **卡住不放弃** —— 某问题连续 2–3 次重启仍不能解决 → 搜参考资料 / 参考项目 → 实在不行暂标「跳过」但登记待回，等其他解决后再回来。
+
+## 一、实情基线（YuanGuardHV @ 9.631）
+
+- **定位**：AMD-V (SVM/NPT) 隐形 hypervisor。对外 = 客户端完整性保护 / 反作弊内核组件（README、CHANGELOG、GitHub 描述、Release 只讲这一半）；对内 = 反作弊调试器（既能自由修改其他游戏/进程，又能防其他进程修改）。两端共用同一套 NPT 影子页 + 岛内核判。
+- **构建**：YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1；镜像 4FFAB43A… 256,384 字节；设备名动态随机 8-hex 后缀（YuanGuardHV_xxxxxxxx）。
+- **静态门**：20 源级脚本 / 46 PASS / 21 自检，全绿。
+- **已上机能力面**：进程控制 16 op、注入 6 op、页表 5 op、窗口 4 op、CPUID 门铃 8 op、内存引擎（物理映射 / 影子页 IO / NPT 重定向 + 按 PID 六类读写）、驱动基础设施全链。
+
+### 已判死 / 已收回（换路线，不再硬试）
+
+| 项 | 判死原因（实测） | 换成 |
+|---|---|---|
+| 线程链表摘链隐藏（旧五形态） | 一活 ETHREAD 不能离开进程线程链表，PspExitThread 要 join 兄弟线程，不崩但走不完 | 第六形态 InsertHeadList（9.610–9.616，可逆） |
+| 进程隐藏 op9（摘链） | 同上 | 默认拒绝，改走 NtQuerySystemInformation 视图过滤（二 271） |
+| 令牌 do_steal 转交 | 0x18：伪造引用换真对象；EX_FAST_REF 的 nibble 不是引用计数 | 只读（9.618 删写路径） |
+| mem-bp 的 DR 形态 | dr7 cores=0：SvDrApplyOnCore 在 host 上下文走 CPUID_FAKE_VPD，只在 guest 应答 | NPF / INT3 两形态（六 85/86） |
+| 给普通进程写 0x62 冒充 PPL | 字节本身不是权限，签发者身份才是 | 只做「真 PPL 降级」（op2，实测 services.exe 真闸门） |
+
+## 二、418 条功能路线图（按 44 大类逐条）
+
+状态：✅ 已建成并上机 ｜ 🟡 骨架 / 部分 ｜ 🔴 已判死（换路线）｜ ⬜ 计划中（未做）
+优先级：P0 效果最佳且顺手 ｜ P1 核心 ｜ P2 增强 ｜ P3 长期专项
+
+### 一、进程控制（1–16）— 14✅ 1🟡 1🔴 · P0
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 1 | 进程快照 | ✅ | op0 SNAPSHOT |
+| 2 | 进程查询 | ✅ | op1 QUERY |
+| 3 | PP/PPL 保护级别修改 | ✅ | op2；实测真闸门（services.exe Level 0x61 清 0 后 OpenProcess 从 DENIED 变 GRANTED） |
+| 4 | 暂停进程 | ✅ | op3 |
+| 5 | 恢复进程 | ✅ | op3 |
+| 6 | 强制结束进程 | ✅ | op4；flags bit0 清保护字节 / bit1 自动重试 / bit3 first-fail 测试钩子（9.631） |
+| 7 | 偏移表诊断 | ✅ | op5；本机 thread_list_head 0x5E0、unique_process_id 0x440 等与公开调试器一致 |
+| 8 | 特征码诊断 | ✅ | op6 |
+| 9 | 线程枚举 | ✅ | op7；实测 29 线程 |
+| 10 | 令牌偷取 | 🟡 | op8 只读 ✅；do_steal 转交已判死（9.618）——只保留读 |
+| 11 | 进程隐藏 | 🔴 | op9 默认拒绝；摘链判死 → 走 NPT 视图过滤（二 271） |
+| 12 | 句柄降权 | ✅ | op10 GUARD（ObRegisterCallbacks） |
+| 13 | 句柄降权诊断 | ✅ | op11 GUARD_STATS（含 stats2） |
+| 14 | 伪装进程映像名 | ✅ | op12 |
+| 15 | 令牌提权 | ✅ | op13 ESCALATE |
+| 16 | 线程隐藏 | ✅ | op14；第六形态 InsertHeadList 真摘链、可逆，上机 hide→18 / unhide→19 / kill 后 alive False |
+
+### 二、注入原语（17–38）— 10✅ 2🟡 10⬜ · P0（23–38 是改得动的核心深度；23–28 于 9.632 落地并上机取证）
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 17 | 分配内存 | ✅ | inject op0 ALLOC |
+| 18 | 写内存 | ✅ | inject op1 WRITE |
+| 19 | 释放内存 | ✅ | inject op2 FREE |
+| 20 | 创建线程 | 🟡 | inject op3；骨架在，落地执行待上机证 |
+| 21 | APC 排队 | 🟡 | inject op4；骨架在 |
+| 22 | 注入统计 | ✅ | inject op5 STATS |
+| 23 | Section 映射注入 | ✅ | inject op6 `section`；`ZwCreateSection(SEC_IMAGE)` + `ZwMapViewOfSection`，先按首选基址、占用才空地址重试，映射后回读头校验。**只映射不修 IAT、不跑 TLS、不调 DllMain**，所以 op6 成功 ≠ 可运行 |
+| 24 | Manual Map 注入 | ✅ | inject op7 `manual`；读文件→按文件布局解析→按目标回读校验三项→重定位→填导入→按节降权。布局失败释放，TLS/entry 失败保留镜像并报 stage 位 |
+| 25 | 重定位修复 | ✅ | inject op8 `reloc`；只吃 DIR64 与 ABSOLUTE，PE32 直接拒；delta==0 报「无需重定位」而不是 0 条 |
+| 26 | IAT 填充 | ✅ | inject op9 `import`；OriginalFirstThunk 优先，序号导入走低 16 位；缺模块报 `first_missing` 名并 fail closed（不递归映射依赖） |
+| 27 | TLS 回调执行 | ✅ | inject op10 `tls`；默认只枚举（地址回到 `Q_TLS_FIRST` 起的槽位），带 `run` 才逐个走桩调用。上机实测 msimg32 报 0 回调，与它 TLS 目录 RVA=0 一致 —— 0 是正确读数 |
+| 28 | DllMain 调用 | ✅ | inject op11 `entry`；72 字节 x64 桩设 (hinst, DLL_PROCESS_ATTACH, NULL)，mailbox 地址存**栈帧**而非易失寄存器，RAX 写进 `[mailbox+8]`、done 最后写；驱动侧 5ms 轮询、上限 3s，超时那两页不释放。实测 msimg32 返回 `0x7FFBED146B01` —— 是 DllMain 的真实返回值，不是 1 不等于失败 |
+| 29 | Thread Hijack（改 RIP） | ⬜ | P1 |
+| 30 | Suspend/Resume 改 CONTEXT | ⬜ | P1 |
+| 31 | Early Bird APC | ⬜ | P1 |
+| 32 | Process Hollowing | ⬜ | P1 |
+| 33 | Process Doppelgänging | ⬜ | P2 |
+| 34 | Process Herpaderping | ⬜ | P2 |
+| 35 | 远程 DLL 注入 | ⬜ | P1 |
+| 36 | shellcode 注入 | ⬜ | P1 |
+| 37 | ETW 抑制（patch EtwEventWrite） | ⬜ | P2 |
+| 38 | ETW 抑制（patch NtTraceEvent） | ⬜ | P2 |
+
+### 三、页表分析（39–53）— 5✅ 10⬜ · P1
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 39 | CR3 解码 | ✅ | pt op0；实测 raw 0x385309000 dtb 一致 |
+| 40 | 页表树遍历 | ✅ | pt tree |
+| 41 | 范围映射 | ✅ | pt map |
+| 42 | 页清单 | ✅ | pt pages |
+| 43 | 页表统计 | ✅ | pt stats |
+| 44 | 物理页反查 VA+进程 | ⬜ | P1 |
+| 45 | PTE 位扫描（NX/COW/Global/Dirty/Accessed/PK） | ⬜ | P1 |
+| 46 | PML4 自映射检测 | ⬜ | P1 |
+| 47 | 影子页逐字节 diff | ⬜ | P1（内存引擎已用影子页，diff 是增强） |
+| 48 | 2MB→4KB 动态 split | ⬜ | P2 |
+| 49 | split 产物合并回 2MB | ⬜ | P2 |
+| 50 | ASID 分配/回收 | ⬜ | P2 |
+| 51 | INVLPGA 按 ASID 精确失效 | ⬜ | P2 |
+| 52 | INVLPGA ASID 参数记录 | ⬜ | P3 |
+| 53 | INVLPG 单页失效记录 | ⬜ | P3 |
+
+### 四、窗口防截图（54–65）— 3✅ 1🟡 8⬜ · P2
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 54 | 设置 DisplayAffinity | ✅ | win op0 SET |
+| 55 | 查询 DisplayAffinity | ✅ | win op1 GET |
+| 56 | 防截图统计 | ✅ | win op2 STATS |
+| 57 | 窗口消息注入 | 🟡 | win op3 POST；骨架在 |
+| 58 | WDA_EXCLUDEFROMCAPTURE | ⬜ | P2 |
+| 59 | NtUserSetWindowDisplayAffinity 直接系统调用 | ⬜ | P2 |
+| 60 | DWMWA_EXCLUDED_FROM_PEEK | ⬜ | P2 |
+| 61 | DWMWA_CLOAK | ⬜ | P3 |
+| 62 | DWM thumbnail 排除 | ⬜ | P3 |
+| 63 | 逐 HMONITOR 设置 | ⬜ | P3 |
+| 64 | GetWindowDC+BitBlt 路径检测 | ⬜ | P2 |
+| 65 | PrintWindow 路径检测 | ⬜ | P2 |
+
+### 五、无痕通信（66–81）— 8✅ 8⬜ · P2
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 66 | CPUID 门铃 PING | ✅ | CPUID 门铃 |
+| 67 | CPUID 门铃 HEALTH | ✅ |  |
+| 68 | CPUID 门铃 READ | ✅ |  |
+| 69 | CPUID 门铃 STATS | ✅ |  |
+| 70 | CPUID 门铃 MEM_READ | ✅ |  |
+| 71 | CPUID 门铃 MEM_WRITE | ✅ |  |
+| 72 | CPUID 门铃 PHYS_READ | ✅ |  |
+| 73 | CPUID 门铃 PHYS_WRITE | ✅ |  |
+| 74 | 共享内存+命名事件信道 | ⬜ | P2 |
+| 75 | ALPC 端口信道 | ⬜ | P2 |
+| 76 | WNF 状态信道 | ⬜ | P3 |
+| 77 | MSR 信道 | ⬜ | P3 |
+| 78 | x2APIC ICR 信道 | ⬜ | P3 |
+| 79 | PTE 信道 | ⬜ | P3 |
+| 80 | 保留端口 IN/OUT 信道 | ⬜ | P3 |
+| 81 | 多信道分片+冗余 | ⬜ | P3 |
+
+### 六、内存引擎（82–94）— 10✅ 2🟡 1🔴 · P0
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 82 | 物理地址映射读写 | ✅ | mem 引擎 |
+| 83 | 影子页 IO 窗口 | ✅ |  |
+| 84 | 页表重定向无痕 | ✅ |  |
+| 85 | NPF 异常拦截无痕 | 🟡 | mem-bp npf 形态；骨架在，待上机证 |
+| 86 | INT3 异常拦截无痕 | 🟡 | mem-bp int3 形态；骨架在 |
+| 87 | DR 异常拦截无痕 | 🔴 | 判死（dr7 cores=0）→ 只走 85/86 |
+| 88 | 时间校验 | ✅ |  |
+| 89 | 按 PID 读写字节 | ✅ |  |
+| 90 | 按 PID 读写整数 | ✅ |  |
+| 91 | 按 PID 读写浮点 | ✅ |  |
+| 92 | 按 PID 读写双浮点 | ✅ |  |
+| 93 | 按 PID 读写字节集 | ✅ |  |
+| 94 | 按 PID 读写文本 | ✅ |  |
+
+### 七、驱动基础设施（95–105）— 11✅ · P0（全建成）
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 95 | 原生结构体定义（yghv_nt.h） | ✅ |  |
+| 96 | 偏移表+访问器 | ✅ |  |
+| 97 | 编译期字符串加密 | ✅ | yghv_str.h + gen_strtab.py |
+| 98 | 未导出函数特征码定位 | ✅ | yghv_sig.c |
+| 99 | 按名解析任意模块导出 | ✅ | yghv_sig_export_of |
+| 100 | 全局系统偏移自动派生 | ✅ | yghv_offsets.c |
+| 101 | 全局系统偏移验证 | ✅ |  |
+| 102 | 动态设备名（随机 8 位 hex） | ✅ |  |
+| 103 | IOCTL 分发（60 case） | ✅ |  |
+| 104 | 驱动卸载与痕迹清除 | ✅ | 含 notify_off 注销 |
+| 105 | 进程清理 | ✅ |  |
+
+### 八、进程管控（106–116）— 1✅ 3🟡 7⬜ · P1
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 106 | 模块隐藏（InLoad 链表摘除） | ⬜ | P2（注意：摘链类易重蹈线程隐藏坑，走视图过滤优先） |
+| 107 | 模块隐藏（InMemory 链表摘除） | ⬜ | P2 |
+| 108 | 模块隐藏（InInitialization 链表摘除） | ⬜ | P2 |
+| 109 | OB 回调从枚举链表摘除 | ⬜ | P2 |
+| 110 | 回调去签名化 | ⬜ | P2 |
+| 111 | 句柄操作拦截（ObRegisterCallbacks） | ✅ | op10 GUARD |
+| 112 | 句柄权限剥离（PROCESS_VM_READ） | 🟡 | GUARD 机制在，逐权限细化待做 |
+| 113 | 句柄权限剥离（PROCESS_VM_WRITE） | 🟡 | 同上 |
+| 114 | 句柄权限剥离（PROCESS_TERMINATE） | 🟡 | 同上 |
+| 115 | 进程句柄表枚举 | ⬜ | P1 |
+| 116 | 未链接进程检测 | ⬜ | P1（反 DKOM，防改动） |
+
+### 九、线程与执行流（117–120）— 1🟡 3⬜ · P2
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 117 | KPRCB 隐藏线程检测 | ⬜ | P2 |
+| 118 | PspCidTable 隐藏线程检测 | ⬜ | P2 |
+| 119 | 附加线程检测 | ⬜ | P2 |
+| 120 | 线程创建回调扫描 DR0–DR3 | 🟡 | op15 事件环 + 线程回调已注册；DR 扫描待做 |
+
+### 十、内核完整性（121–137）— 17⬜ · P1（防改动核心）
+
+
+全部计划中（防其他模块篡改的核心面）。121 SSDT 校验 ⬜ · 122 Shadow SSDT 校验 ⬜ · 123 NtGdi 函数指针校验 ⬜ · 124 NtUser 函数指针校验 ⬜ · 125 Wow64SystemServiceCall 校验 ⬜ · 126 KiFastCallEntry 字节校验 ⬜ · 127 KiSystemCall64 字节校验 ⬜ · 128 INT 2E 路径校验 ⬜ · 129 IDT 关键向量校验 ⬜ · 130 IDT 0xE 缺页异常校验 ⬜ · 131 MajorFunction 派发表校验 ⬜ · 132 游戏 .text 段 CRC ⬜ · 133 系统模块 .text 完整性 ⬜ · 134 驱动自身 .text 自校验 ⬜ · 135 测试签名状态检测 ⬜ · 136 g_CiOptions 校验 ⬜ · 137 驱动签名链校验 ⬜
+
+### 十一、回调与监控（138–147）— 2✅ 8⬜ · P1
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 138 | 进程创建回调 | ✅ | op15 basic notify（PsSetCreateProcessNotifyRoutine，Ex 被 0xC0000022 拒后回落） |
+| 139 | 线程创建回调 | ✅ | PsSetCreateThreadNotifyRoutine（yghv_proc_thread_notify） |
+| 140 | 映像加载回调 | ⬜ | P1（PsSetLoadImageNotifyRoutine） |
+| 141 | 注册表回调 | ⬜ | P2 |
+| 142 | ETW-TI 订阅 | ⬜ | P2 |
+| 143 | ETW 函数指针篡改检测 | ⬜ | P1（防改动） |
+| 144 | PspLoadImageNotifyRoutine 数组校验 | ⬜ | P1 |
+| 145 | PspCreateProcessNotifyRoutine 数组校验 | ⬜ | P1 |
+| 146 | PspCreateThreadNotifyRoutine 数组校验 | ⬜ | P1 |
+| 147 | 回调数组反摘除检测 | ⬜ | P1（防改动核心） |
+
+### 十二、文件与网络（148–169）— 22⬜ · P3
+
+
+全部计划中。MiniFilter 面（148–160）：148 PreOperation 回调 ⬜ · 149 游戏文件写入拦截 ⬜ · 150 反作弊文件写入拦截 ⬜ · 151 驱动文件写入拦截 ⬜ · 152 节区创建拦截 ⬜ · 153 IRP_MJ_CREATE 处理 ⬜ · 154 FILE_OPEN_REPARSE_POINT 处理 ⬜ · 155 重解析点检测 ⬜ · 156 文件锁检测 ⬜ · 157 FltCreateCommunicationPort ⬜ · 158 InstanceSetup 回调 ⬜ · 159 InstanceTeardown 回调 ⬜ · 160 SectionObjectPointer 监控 ⬜。网络面（161–169）：161 WFP ALE_AUTH_CONNECT_V4 ⬜ · 162 WFP STREAM_V4 ⬜ · 163 WFP DATAGRAM_DATA_V4 ⬜ · 164 WFP INBOUND_TRANSPORT_V4 ⬜ · 165 WFP OUTBOUND_TRANSPORT_V4 ⬜ · 166 NDIS 协议驱动注册 ⬜ · 167 TDI 过滤 ⬜ · 168 SIO_RCVALL 检测 ⬜ · 169 出站连接与内存扫描关联 ⬜
+
+### 十三、反调试与反虚拟化（170–180）— 11⬜ · P2
+
+
+全部计划中。170 KdDebuggerEnabled 轮询 ⬜ · 171 KdPitchDebugger 轮询 ⬜ · 172 CPUID 0x40000000+ 检测 ⬜ · 173 CR4.VMXE 检测 ⬜ · 174 RDMSR 行为检测 ⬜ · 175 EPTP 劫持检测 ⬜ · 176 EPT/NPT 拆分视图检测 ⬜ · 177 TSC_OFFSET 不一致检测 ⬜ · 178 CR4.PKE 异常启用检测 ⬜ · 179 DR0–DR7 硬件断点检测 ⬜ · 180 多核 TSC 同步校验 ⬜
+
+### 十四、SVM VMCB 控制面（181–217）— 37 · 🟡 核心拦截在 Sv206，细粒度控制面 ⬜ · P1
+
+
+Sv206 VMRUN 循环已配 NPF/缺页/异常等核心拦截（🟡）；下述细粒度控制项为计划中（⬜）：181 intercept_cr_read · 182 intercept_cr_write · 183 intercept_dr_read · 184 intercept_dr_write · 185 intercept_msr · 186 intercept_rdtsc · 187 intercept_rdtscp · 188 intercept_nmi · 189 intercept_smi · 190 intercept_intn · 191 intercept_icebp · 192 intercept_pause · 193 intercept_monitor · 194 intercept_mwait · 195 intercept_xsetbv · 196 intercept_vmload · 197 intercept_vmmsave · 198 intercept_shutdown · 199 intercept_ioio · 200 intercept_hlt · 201 intercept_invlpg · 202 intercept_invlpga · 203 intercept_task_switch · 204 intercept_vmrun · 205 intercept_skinit · 206 intercept_iret · 207 intercept_wbinvd · 208 Pause Filter Count MSR · 209 Pause Filter Threshold MSR · 210 Clean Bits 按字段 · 211 nested_ctl · 212 lbr_ctl · 213 IOIO_PROT 位图 · 214 GIF/STGI/CLGI · 215 SKINIT 拦截 · 216 STGI 拦截 · 217 CLGI 拦截（均 ⬜）
+
+### 十五、MSRPM / IOIO（218–228）— 11 · 🟡/⬜ · P1
+
+
+218 MSRPM 逐位拦截粒度 ⬜ · 219 EFER 0xC0000080 拦截 ⬜ · 220 FS/GS/KernelGSBase 拦截 ⬜ · 221 TSC 0x10 拦截 ⬜ · 222 合成 MSR 0x40000000+ 返回 #GP ⬜ · 223 保留端口 IN/OUT 拦截 ⬜ · 224 PCI 配置空间 0xCF8/0xCFC 拦截 ⬜ · 225 PAT MSR 0x277 拦截 ⬜ · 226 MTRR MSR 拦截 ⬜ · 227 TSC_ADJUST MSR 0x3B 拦截 ⬜ · 228 x2APIC MSR 0x800–0x8FF 拦截 ⬜
+
+### 十六、CPUID 伪装（229–237）— 9⬜ · P2
+
+
+229 裸机 CPUID 全叶子缓存 ⬜ · 230 0x40000000–0x400000FF 伪装 ⬜ · 231 0x8000000A SVM features 伪装 ⬜ · 232 0x8000001F SEV/SNP 伪装 ⬜ · 233 0x80000008 NC 位宽伪装 ⬜ · 234 0x1:ECX[31] Hypervisor present 伪装 ⬜ · 235 0x7:EBX[5] Pku 伪装 ⬜ · 236 0x7:ECX[3] PKU 伪装 ⬜ · 237 门铃叶子与伪装矩阵分离 ⬜（注：现有 CPUID 是门铃通信，非伪装，见五）
+
+### 十七、私有 Host 状态（238–251）— 14 · 🟡/⬜ · P1
+
+
+238 私有 Host CR3 ⬜ · 239 私有 Host IDT ⬜ · 240 私有 Host GDT ⬜ · 241 私有 Host TSS ⬜ · 242 每核独立 host save area 🟡 · 243 NMI 投递到私有 IDT ⬜ · 244 VM-exit 保存 DR0–DR7 ⬜ · 245 VM-exit 保存 CR8 ⬜ · 246 VM-entry 恢复 DR0–DR7 ⬜ · 247 VM-entry 恢复 CR8 ⬜ · 248 DR4/DR5 别名处理 ⬜ · 249 硬件断点匹配合并到 #DB ⬜ · 250 TSC_OFFSET 零漂移维护 ⬜ · 251 RDTSCP TSC_AUX 虚拟化 ⬜
+
+### 十八、NPT 保护（252–265）— 14 · 🟡 NPT 基础在 · P1
+
+
+NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：252 NPT execute-only ⬜ · 253 NPT read-only ⬜ · 254 NPT 页表页 host 只读 ⬜ · 255 VMCB 页 host 只读 ⬜ · 256 Host save area 页 host 只读 ⬜ · 257 MSRPM 页 host 只读 ⬜ · 258 VMCB 页 NPT non-present ⬜ · 259 MSRPM 页 NPT non-present ⬜ · 260 Host Save Area NPT non-present ⬜ · 261 Hypervisor 代码段 NPT 隐藏 ⬜ · 262 Hypervisor 数据段 NPT 隐藏 ⬜ · 263 Hypervisor BSS NPT 隐藏 ⬜ · 264 Hypervisor 内存区 NPT 全拦截 ⬜ · 265 保留 PE 头以便 NPT 隐藏 ⬜
+
+### 十九、PK 层（266–270）— 5⬜ · P3
+
+
+266 PK 模拟 Execute-Only 页 ⬜ · 267 PK 保护隐蔽 Hook 点 ⬜ · 268 PK 防内存扫描 ⬜ · 269 PKRU VM-exit/entry 保存恢复 ⬜ · 270 CR4.PKE 影子 ⬜
+
+### 二十、进程/线程隐藏（NPT 视图）（271–279）— 9⬜ · P0（判据已就位 9.633/9.634；9.635 判「机制前提待证」：内核枚举遍历不受用户 CR3 影响，per-CR3 视图改不了内核枚举结果。9.636 实测 3,130,392 次 pick、`to_alt=0`，而同一 CR3 手问能选中 ALT ⇒ 表切换与匹配正常、喂进去的 CR3 不对；9.638 加 `mem-view vprobe source` 直接量这件事）
+
+
+271 NtQuerySystemInformation 进程视图过滤 ⬜ · 272 KPRCB 线程列表视图过滤 ⬜ · 273 PspCidTable 视图过滤 ⬜ · 274 TLIST 枚举视图过滤 ⬜ · 275 DKOM 同步 PspCidTable ⬜ · 276 DKOM 同步 UniqueProcessId ⬜ · 277 DKOM 同步句柄表 ⬜ · 278 DKOM 同步 PEB->Ldr ⬜ · 279 摘链操作 NPT 保护 ⬜
+
+### 二一、系统调用与入口（280–285）— 6⬜ · P2
+
+
+280 NtProtectVirtualMemory RWX 拦截 ⬜ · 281 NtFlushInstructionCache 拦截 ⬜ · 282 NtLockVirtualMemory 拦截 ⬜ · 283 NtUnlockVirtualMemory 拦截 ⬜ · 284 NtAllocateVirtualMemory MEM_TOP_DOWN 拦截 ⬜ · 285 NtFreeVirtualMemory 拦截 ⬜
+
+### 二二、对象管理器（286–290）— 5⬜ · P2
+
+
+286 ObReferenceObjectByHandle GrantedAccess 拦截 ⬜ · 287 对象目录树枚举 ⬜ · 288 对象类型枚举 ⬜ · 289 SECURITY_DESCRIPTOR 读写 ⬜ · 290 OBJECT_HEADER 篡改检测 ⬜
+
+### 二三、令牌与权限（291–296）— 🟡 令牌读/提权已具 · P1
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 291 | TOKEN->Privileges Present 位读写 | 🟡 | op13 ESCALATE 已能启用特权；Present 位细粒度读写待做 |
+| 292 | TOKEN->Privileges Enabled 位读写 | 🟡 | 同上 |
+| 293 | TOKEN->IntegrityLevel 设置 | ⬜ | P1 |
+| 294 | TOKEN->SessionId 修改 | ⬜ | P2 |
+| 295 | 进程令牌特权枚举 | 🟡 | escalate 已报 privileges；独立枚举待做 |
+| 296 | TOKEN->TokenType 检测 | ⬜ | P2 |
+
+### 二四、进程保护字段（297–299）— 🟡 · P1
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 297 | EPROCESS->Protection.Level 读写 | ✅ | op2 已做（实测真闸门） |
+| 298 | EPROCESS->Protection.Type 读写 | 🟡 | 同字节高位；待细分 |
+| 299 | EPROCESS->Protection.Signer 读写 | 🟡 | 同上 |
+
+### 二五、PEB/LDR（300–307）— 🟡 伪装相关 · P2
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 300 | InLoadOrderModuleList 遍历 | ⬜ | P2 |
+| 301 | InMemoryOrderModuleList 遍历 | ⬜ | P2 |
+| 302 | InInitializationOrderModuleList 遍历 | ⬜ | P2 |
+| 303 | ImagePathName 篡改 | 🟡 | op12 disguise 有重叠；待对齐 |
+| 304 | CommandLine 篡改 | ⬜ | P2 |
+| 305 | PEB->Heap 篡改检测 | ⬜ | P2 |
+| 306 | PEB->BeingDebugged 检测 | ⬜ | P2 |
+| 307 | PEB->NtGlobalFlag 检测 | ⬜ | P2 |
+
+### 二六、VAD（308–315）— 8⬜ · P2
+
+
+308 VadRoot 红黑树遍历 ⬜ · 309 VadFlags.Protection 读取 ⬜ · 310 VadFlags.PrivateMemory 读取 ⬜ · 311 FileObject 读取 ⬜ · 312 无 FileObject 私有可执行 VAD 检测 ⬜ · 313 VadSparse 异常检测 ⬜ · 314 VadImageMap 异常检测 ⬜ · 315 有状态 VAD 扫描器 ⬜
+
+### 二七、系统信息查询拦截（316–327）— 12⬜ · P1（反枚举核心）
+
+
+316 SystemProcessInformation 拦截 ⬜ · 317 SystemModuleInformation 拦截 ⬜ · 318 SystemHandleInformation 拦截 ⬜ · 319 SystemThreadInformation 拦截 ⬜ · 320 ProcessDebugPort 拦截 ⬜ · 321 ProcessDebugObjectHandle 拦截 ⬜ · 322 ProcessDebugFlags 拦截 ⬜ · 323 ProcessMitigationPolicy 查询拦截 ⬜ · 324 ProcessMitigationPolicy 设置拦截 ⬜ · 325 ProcessExecuteFlags 设置拦截 ⬜ · 326 ThreadHideFromDebugger 查询拦截 ⬜ · 327 ThreadHideFromDebugger 设置拦截 ⬜
+
+### 二八、输入设备（328–333）— 6⬜ · P3
+
+
+328 键盘类过滤驱动 ⬜ · 329 鼠标类过滤驱动 ⬜ · 330 HID 设备过滤 ⬜ · 331 RawInput 输入监控 ⬜ · 332 i8042prt hook 检测 ⬜ · 333 kbdclass hook 检测 ⬜
+
+### 二九、GPU/显示（334–337）— 4⬜ · P3
+
+
+334 DxgkDdiPresent 拦截 ⬜ · 335 D3DKMTPresent 拦截 ⬜ · 336 显存写入监控 ⬜ · 337 窗口合成路径监控 ⬜
+
+### 三十、USB/设备（338–341）— 4⬜ · P3
+
+
+338 IoRegisterPlugPlayNotification ⬜ · 339 USB 设备过滤驱动 ⬜ · 340 PCI 设备枚举监控 ⬜ · 341 IoGetDeviceProperty 拦截 ⬜
+
+### 三一、注册表细粒度（342–349）— 8⬜ · P2
+
+
+342 RegNtPreCreateKeyEx ⬜ · 343 RegNtPreOpenKeyEx ⬜ · 344 RegNtPreDeleteKey ⬜ · 345 RegNtPreSetValueKey ⬜ · 346 RegNtPreDeleteValueKey ⬜ · 347 RegNtPreRenameKey ⬜ · 348 RegNtPreEnumerateKey ⬜ · 349 hive 文件直接操作 ⬜
+
+### 三二、线程池/定时器（350–355）— 6⬜ · P3
+
+
+350 KeSetTimer 拦截 ⬜ · 351 KeSetTimerEx 拦截 ⬜ · 352 DPC 定时器监控 ⬜ · 353 TpAllocWork 检测 ⬜ · 354 TpPostWork 检测 ⬜ · 355 线程池工作项枚举 ⬜
+
+### 三三、异常与调试（356–359）— 4⬜ · P2
+
+
+356 KiDispatchException 拦截 ⬜ · 357 异常处理链遍历 ⬜ · 358 DbgkpQueueMessage 拦截 ⬜ · 359 DebugObject 操作 ⬜
+
+### 三四、电源管理（360–363）— 4⬜ · P3
+
+
+360 PoRegisterPowerSettingCallback ⬜ · 361 休眠回调 ⬜ · 362 唤醒回调 ⬜ · 363 PoSetSystemState 拦截 ⬜
+
+### 三五、缓存与内存类型（364–367）— 4⬜ · P3
+
+
+364 WBINVD 拦截 ⬜ · 365 INVD 拦截 ⬜ · 366 CLFLUSH 拦截 ⬜ · 367 CLFLUSHOPT 拦截 ⬜
+
+### 三六、加密指令（368–370）— 3⬜ · P3
+
+
+368 RDRAND 拦截 ⬜ · 369 RDSEED 拦截 ⬜ · 370 AES-NI MSR 拦截 ⬜
+
+### 三七、硬件特性状态（371–380）— 10⬜ · P2
+
+
+371 XSAVE/XRSTOR 完整保存恢复 ⬜ · 372 AVX-512 状态管理 ⬜ · 373 AMX 状态管理 ⬜ · 374 XCR0 拦截+影子 ⬜ · 375 XGETBV 返回裸机一致值 ⬜ · 376 CET IA32_S_CET 拦截 ⬜ · 377 CET IA32_U_CET 拦截 ⬜ · 378 Shadow Stack 检测 ⬜ · 379 SGX MSR 拦截 ⬜ · 380 SEV 控制 MSR 拦截 ⬜
+
+### 三八、内存取证（381–387）— 7⬜ · P2
+
+
+381 池标签快速扫描 ⬜ · 382 PTE/PFN 数据库分析 ⬜ · 383 实时线程创建监控 ⬜ · 384 实时内存哈希（Image-backed）⬜ · 385 无 PE 头手动映射区域检测 ⬜ · 386 TOCTOU 缓解（瞬时捕获）⬜ · 387 模块 stomping 检测 ⬜
+
+### 三九、嵌套虚拟化（388–392）— 5⬜ · P3
+
+
+388 Guest VMRUN 拦截 ⬜ · 389 Guest VMLOAD 拦截 ⬜ · 390 Guest VMSAVE 拦截 ⬜ · 391 L1 之下 Hypervisor 检测 ⬜ · 392 L2 观测 L1 行为 ⬜
+
+### 四十、APIC/中断（393–396）— 4⬜ · P2
+
+
+393 AVIC 启用 ⬜ · 394 IPI 过滤 ⬜ · 395 IPI 记录（发送者/目标/向量）⬜ · 396 x2APIC MSR 定向拦截 ⬜
+
+### 四一、性能监控（397–401）— 5⬜ · P3
+
+
+397 PMU 计数器虚拟化 ⬜ · 398 RDPMC 拦截 ⬜ · 399 WRMSR 性能计数器 MSR 拦截 ⬜ · 400 LBR 虚拟化 ⬜ · 401 LBR VM-exit 保存恢复 ⬜
+
+### 四二、DMA/IOMMU（402–408）— 7⬜ · P3
+
+
+402 IOMMU device table 读取 ⬜ · 403 interrupt remapping table 读取 ⬜ · 404 DMA 允许设备枚举 ⬜ · 405 DMA 目标页重复 NPF ⬜ · 406 PCIe ACS 拓扑枚举 ⬜ · 407 IOMMU fault 日志读取 ⬜ · 408 可疑 DMA 设备关联 ⬜
+
+### 四三、自保护（409–413）— 🟡 · P1
+
+| # | 功能 | 状态 | 说明 / 下一步 |
+|---|---|---|---|
+| 409 | 驱动↔用户态↔游戏三方心跳 nonce | ⬜ | P1（防改动） |
+| 410 | 驱动 .text CRC 发服务端比对 | ⬜ | P1 |
+| 411 | VMCB 页 host 只读 | ⬜ | 见十八 255 |
+| 412 | Host save area host 只读 | ⬜ | 见十八 256 |
+| 413 | NPT 页表页 host 只读 | ⬜ | 见十八 254 |
+
+### 四四、其他（414–418）— 5⬜ · P3
+
+
+414 MONITOR/MWAIT 地址范围记录 ⬜ · 415 PAUSE 循环计数与阈值告警 ⬜ · 416 进程策略缓解设置 ⬜ · 417 NtCreatePartition ⬜ · 418 NtManagePartition ⬜
+
+## 三、分阶段下一步（按效果优先，遵守总则）
+
+**使命映射**：「改得动其他游戏」= 一/二/三/六（进程·注入·页表·内存引擎）；「防其他进程改」= 十/十一/十八/二十/二七/四三（完整性·回调反摘除·NPT 保护·视图隐藏·反枚举·自保护）。两端共用 NPT。
+
+**近期（P0 —— 补「改得动」的深度，效果最高）**
+1. ~~注入深度落地（二 23–28）~~ **✅ 9.632 完成并上机取证（镜像 984FD5E3 / 284,032 字节，设备 YuanGuardHV_394fd5bc）。** op6 base=0x180000000/6 节/entry 精确；op7 base=0x13DC1D30000、relocs 9+1、imports 23+0；op8/op9 独立复现同值；op10 报 0 且与 TLS 目录 RVA=0 一致；op11 返回真实 RAX。**上机过程中修掉六个只有实机能暴露的缺陷**（两处 METHOD_BUFFERED 缓冲被自己清零、NT 对象路径前缀、API Set、跨页读名字、forwarder 被当失败），详见交接文档 9.632。
+2. NPT 视图进程/线程隐藏（二十 271–274）：op9/11 摘链判死后，走 NtQuerySystemInformation + KPRCB/TLIST 视图过滤，是「防枚举」的正解。**当前进度**：探针 `mem-view vprobe setup/abtest/obs-on/obs-off/teardown/source` 已全在驱动里（op 9 action 0–6）；9.636 的 abtest 六步全部落在 MAIN 表（`s2` 没读到 decoy），但同一 CR3 手问能选中 ALT —— 未答问题收窄成一句「pick 的输入是不是过期值」，`source` 就是判它的。**9.639 再加一条旁路**：`mem-view vprobe abtest force` 让 prepare 直接按命令选表、pick 完全不参与 —— `honoured`+`s2 DECOY` 说明换表与可见性都正常、问题只在 pick 输入；`honoured` 有而 `s2` 仍 REAL 说明换表对 guest 不可见（NPT TLB），修 pick 无用、要回 9.297 的 TLB 主线。
+3. 内存引擎异常形态上机证（六 85/86）：把 NPF / INT3 两形态做到实测可证（DR 已判死，不再试）。
+
+**当前阻塞（2026-11-22）**：9.637 部署后两次 `sc start` 都秒级整机冻死且无 dump；9.638 已把 exit 风暴看门狗默认关闭、`CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 标为 essential（只计数不清位）。代码已构建（294,784 字节 / `cb57e556…`）但**未部署** —— 部署属状态变更，要 operator 明确同意。未部署期间上面第 2、3 项都跑不了（探针和 NPF/INT3 都在驱动里）。
+
+**中期（P1 —— 补「防改动」第一道 + hypervisor 核心）**
+4. 内核完整性（十 121–137）：SSDT / IDT / MajorFunction / .text CRC —— 防其他模块篡改。
+5. 回调反摘除 + 数组校验（十一 143–147）：防摘链，与现有进程/线程回调配套。
+6. 系统信息查询拦截（二七 316–327）：反调试 / 反枚举。
+7. 令牌权限细粒度（二三 291–296）+ 进程保护字段细分（二四 298–299）。
+8. NPT 保护 + 自保护心跳（十八 252–265、四三 409–410）：hypervisor 自身防扫描。
+
+**远期（P2/P3 —— hypervisor 深水区 + 专项）**
+9. CPUID 伪装（十六）、私有 Host 状态（十七）、SVM VMCB 控制面（十四）、MSRPM（十五）：效果高但复杂 —— 按总则 1 不因复杂舍弃效果，按总则 3 卡住 2–3 次重启就搜参考（REFERENCE_CRACKERDRV.md 已是一份）→ 暂标跳过登记，等其他解决后回来。
+10. 文件/网络（十二）、输入/GPU/USB（二八/二九/三十）、注册表（三一）、DMA/IOMMU（四二）、嵌套虚拟化（三九）等专项。
+
+**执行纪律（贯穿）**
+- 效果不好的优先淘汰，效果最好的优先做，不看简单与否（总则 1）。
+- 卡住 2–3 次重启 → 搜参考项目 → 暂标跳过但登记待回，绝不放弃（总则 3）。
+- 优先本地提交；推送 GitHub 每次单独要许可（总则 2）。
+- 摘链类改动（模块/回调隐藏）优先走「视图过滤」而非「改链表」，避开线程隐藏踩过的坑。
+
+## 四、当前阻塞 / 待办
+
+- **推送 GitHub（待解）**：git config http.proxy=http://127.0.0.1:7890，但该代理当前未监听；github.com 直连被墙（DNS 57.155.223.240 超时）。需你开启代理（Clash/V2Ray 监听 7890）后我再推。当前 main 领先 origin/main 5 个提交：8763864 / 8b062b4 / f92801c / 121fe84 / 4271b7e。
+- **分析驱动内核源码 zip**（C:/Users/Administrator/Downloads/驱动内核源码..zip，m02339 提出、m02340 暂缓）：待你发话再动。
+- **.probe/ 已清理**：原 814 文件 / 176M（264 个一次性 ps1、CrackerDrv/SakDriver 参考源码、23 个 .sys 含 4 个驱动备份）已整体删除。原始 `驱动内核源码..zip`（38M）仍在 Downloads，可从它重新解压参考材料；驱动备份的旧镜像可由 git 历史重建。
+

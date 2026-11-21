@@ -12,6 +12,7 @@
 #include "mem_coop.h"     /* Phase 7: guard cooperation */
 #include "mem_island.h"   /* Phase 6: island (direct-map) access */
 #include "mem_view.h"     /* Tier 4.1/4.3: split view + aliasing */
+#include "yghv_cid.h"     /* 9.634: the CID table as an independent enumeration */
 #include "mem_watch.h"    /* Tier 4.6: NPF watchpoints */
 #include "mem_time.h"     /* Tier 4.2: O(1) snapshot/rollback */
 #include "mem_cache.h"    /* Tier 4.7: cache behaviour control */
@@ -2637,9 +2638,202 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             case 4: ok = yghv_view_add_observer((uint64_t)a); break;
             case 5: ok = yghv_view_remove_observer((uint64_t)a); break;
             case 6: out[0] = yghv_view_pick_ncr3((uint64_t)a); ok = 1; break;
+            /*
+             * 9.633 op 7: DIFF ONE GPA BETWEEN THE TWO TABLES.
+             *
+             * Every question about the split view -- is a page really split, do
+             * the two tables disagree, does the observer therefore see the decoy
+             * -- was previously answerable only by reading two structures by hand
+             * and reasoning about what a VMRUN would have chosen. This returns the
+             * disagreement itself:
+             *
+             *   out[0] ok    out[1] gpa    out[2] main frame
+             *   out[3] alt frame    out[4] main present  out[5] alt present
+             *   out[6] 1 when the two frames differ    out[7] owning slot or -1
+             *
+             * A frame of 0 with present 0 means "this table does not map it at
+             * all", which is a different answer from "maps it elsewhere" and must
+             * not be conflated with one.
+             */
+            case 7: {
+                extern int yghv_view_diff(uint64_t gpa, uint64_t *out8);
+                ok = yghv_view_diff((uint64_t)a, out);
+                break;
+            }
+            /*
+             * 9.634 op 8: THE CID TABLE, AS AN INDEPENDENT ENUMERATION.
+             *
+             * Riding on the existing VIEW function number instead of taking a new
+             * one, because ioctl_parity requires C, PowerShell and Java to agree on
+             * the function-number set -- a new number means editing three files for
+             * a probe that has exactly one caller.
+             *
+             * What it answers: "does the handle table still contain this process",
+             * which is the question 271 has to be judged against. A process hidden
+             * from NtQuerySystemInformation but still resolvable by pid is hidden
+             * only from programs that do not know how to look.
+             *
+             * a = caller buffer (unused here), b = max ids. Returns the count in
+             * out[0] and the stats in out[1..6].
+             */
+            case 8: {
+                /*
+                 * 9.634: THE CID QUESTION, ANSWERED BY THE EXPORTED LOOKUP.
+                 *
+                 * a = a single pid to test (0 = sweep instead), b = sweep ceiling.
+                 *
+                 *   out[0] resolved / single-pid verdict
+                 *   out[1] probed          out[2] denied
+                 *   out[3] missing         out[4] max pid
+                 *   out[5] raw NTSTATUS for the single-pid case
+                 *
+                 * A pid that does not resolve has two causes that mean opposite
+                 * things -- genuinely absent (what a hide looks like) versus refused
+                 * by a protection rule (the process is present and the caller learned
+                 * nothing). out[2] and out[5] keep them apart.
+                 */
+                if ((ULONG_PTR)a == 0) {
+                    yghv_cid_stats_t st;
+                    uint32_t n = yghv_cid_sweep((uint32_t)b, &st);
+                    out[0] = (UINT64)n;
+                    out[1] = (UINT64)st.probed;
+                    out[2] = (UINT64)st.denied;
+                    out[3] = (UINT64)st.missing;
+                    out[4] = (UINT64)st.max_pid;
+                    out[5] = 0;
+                } else {
+                    long vst = 0;
+                    int ok = yghv_cid_pid_resolvable((uint32_t)a, &vst);
+                    out[0] = (UINT64)(ok ? 1 : 0);
+                    out[1] = 1;
+                    out[2] = 0;
+                    out[3] = (UINT64)(ok ? 0 : 1);
+                    out[4] = (UINT64)a;
+                    out[5] = (UINT64)(uint32_t)vst;
+                }
+                info = 8 * sizeof(UINT64);
+                status = STATUS_SUCCESS;
+                break;
+            }
+            /*
+             * 9.636 op 9: THE VIEW-SELECTION PROBE.
+             *
+             * Answers, in one IOCTL, whether a per-CR3 NPT choice actually
+             * changes what a KERNEL-MODE read sees -- the premise every 271-274
+             * claim rests on. a = action (see common/yghv_vprobe.h), b/c spare.
+             * The probe fills all eight qwords itself, so 9 joins the exemption
+             * list below for the same reason 6, 7 and 8 are on it.
+             */
+            case 9: {
+                extern int yghv_vprobe_op(uint32_t action, uint64_t a,
+                                          uint64_t b, uint64_t *out);
+                ok = yghv_vprobe_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);
+                break;
+            }
+            /*
+             * 9.637 op 10: FRAME OWNERSHIP, FROM THE OUTSIDE.
+             *
+             *   a = 0: own   the frame in b (register it as ours)
+             *   a = 1: disown the frame in b
+             *   a = 2: foreign decoys allowed when b != 0
+             *
+             * Why this is an op at all: the view layer now refuses a decoy frame
+             * it did not allocate, and the manual "split this page onto that
+             * frame" path is a documented capability. The exception has to be
+             * something a caller SAYS, not something the driver assumes -- and it
+             * has to be countable, which is why the refusal counter exists.
+             *
+             * out[0] ok, out[1] owned frames now, out[2] foreign allowed,
+             * out[3] refusals so far. 10 is on the exemption list because it
+             * reports out[1..3] itself.
+             */
+            case 10: {
+                uint32_t sub = (uint32_t)a;
+                if (sub == 0)
+                    ok = yghv_view_own_frame((uint64_t)b, 'USRM');
+                else if (sub == 1)
+                    ok = yghv_view_disown_frame((uint64_t)b);
+                else if (sub == 2) {
+                    yghv_view_allow_foreign((uint64_t)b ? 1 : 0);
+                    ok = 1;
+                } else
+                    ok = 0;
+                out[0] = (UINT64)(ok ? 1 : 0);
+                out[1] = yghv_view_owned_count();
+                out[2] = (UINT64)yghv_view_foreign_allowed();
+                out[3] = yghv_view_refusals();
+                break;
+            }
+            /*
+             * 9.637 op 11: WHO IS AN OBSERVER, AND IS IT ALIVE.
+             *
+             * a = slot index (0..7). out[0] cr3, out[1] owning pid, out[2] dead
+             * flag, out[3] owned-frame count. A slot whose process exited must
+             * read dead=1 (or cr3=0) -- that is the P0-b verdict, readable
+             * without a probe run.
+             */
+            case 11: {
+                uint64_t cr3 = 0, pid = 0, dead = 0;
+                ok = yghv_view_observer_at((int)(int32_t)a, &cr3, &pid, &dead);
+                out[0] = cr3;
+                out[1] = pid;
+                out[2] = dead;
+                out[3] = yghv_view_owned_count();
+                break;
+            }
+            /*
+             * 9.637 op 12: THE EXIT-STORM WATCHDOG, AS NUMBERS.
+             *
+             * The watchdog lives in the #VMEXIT path (svm_simplevm206.cpp) and
+             * cannot log from there: yghv_trace performs blocking I/O and is
+             * PASSIVE-only. So it records, and this op reads the record.
+             *
+             *   out[0] firings   out[1] disarmed cores
+             *   out[2] last exit code   out[3] last RIP   out[4] streak
+             *   out[5] core      out[6] same-RIP best streak
+             */
+            case 12: {
+                extern void yghv_s206_storm_stats(UINT64 *out16);
+                yghv_s206_storm_stats(out);
+                ok = 1;
+                break;
+            }
+            /*
+             * 9.638 op 13: ARM / DISARM THE STORM WATCHDOG, AND READ WHETHER IT
+             * IS ON. 9.637 armed it at every exit by construction and the boot
+             * path paid for it; the watchdog is now inert until this op turns it
+             * on, which is the whole point of the split.
+             *
+             *   a = 1 arm, a = 2 disarm, anything else just report
+             *   out[0] armed   out[1] essential storms seen   out[2] firings
+             */
+            case 13: {
+                extern int yghv_s206_storm_state(UINT64 *armed, UINT64 *essential, UINT64 *fires);
+                extern int yghv_s206_storm_arm(UINT64 on);
+                if (a == 1)
+                    (void)yghv_s206_storm_arm(1);
+                else if (a == 2)
+                    (void)yghv_s206_storm_arm(0);
+                ok = yghv_s206_storm_state(&out[0], &out[1], &out[2]);
+                break;
+            }
             default: ok = 0; break;
             }
-            if (op != 6)
+            /*
+             * 9.634: op 8 belongs in this list for the same reason as 6 and 7 --
+             * it fills out[0] itself.
+             *
+             * Measured: the first run of the pid probe answered "pid=4
+             * resolvable=0 status=0x00000000". The status was SUCCESS and the
+             * verdict was 0, which cannot both be true. The cause was this line
+             * overwriting the answer with the dispatch's own ok flag (0 for every
+             * op that does not set it), so a successful lookup was reported as a
+             * refusal -- and a refusal is exactly what a successful hide looks
+             * like. A probe that always says "absent" would have been read as
+             * "hiding works".
+             */
+            if (op != 6 && op != 7 && op != 8 && op != 9 &&
+                op != 10 && op != 11 && op != 12 && op != 13)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;

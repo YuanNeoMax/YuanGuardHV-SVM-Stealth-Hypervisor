@@ -28,6 +28,14 @@ extern npt_mgr_t g_npt;
 extern int yghv_guard_is_hidden(uint64_t gpa);
 
 /*
+ * 9.637 (P0-c): the view module's frame registry, declared the same way and for
+ * the same reason. The shadow frame an INT3 breakpoint splits its page onto must
+ * be a frame the view layer knows we own -- see the note at the allocation site.
+ */
+extern int yghv_view_own_frame(uint64_t spa, uint32_t tag);
+extern int yghv_view_disown_frame(uint64_t spa);
+
+/*
  * 9.588 (P1-1): the hardware half of DR mode lives in svm_simplevm206.cpp.
  *
  * DR mode needs three things this file cannot do on its own: a writer for the
@@ -841,7 +849,28 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
              */
             g_shadow_pa[i] = 0;
             {
-                void *sh = ExAllocatePoolWithTag(NonPagedPool, 0x1000, 'BPSH');
+                /*
+                 * 9.637 (P0-c): A CONTIGUOUS, REGISTERED, PAGE-ALIGNED FRAME.
+                 *
+                 * Two changes from 9.373, both from the 0x1C7 evidence:
+                 *
+                 * (a) MmAllocateContiguousMemory instead of a NonPagedPool block.
+                 *     Pool memory is not page-aligned and not physically
+                 *     contiguous, so the "frame" this page claimed to be was
+                 *     neither -- MmGetPhysicalAddress on it names the first byte's
+                 *     page, and the copy spans a page boundary. An NPT leaf points
+                 *     at a FRAME, so the allocation has to be one.
+                 *
+                 * (b) It is registered with the view module as OURS. A decoy frame
+                 *     that the view layer does not know about is exactly what
+                 *     0x1C7 punishes: the guest's ALT leaf keeps pointing at a
+                 *     frame nobody owns any more, the store reuses it, and the
+                 *     store's own hash check fails later.
+                 */
+                PHYSICAL_ADDRESS maxPa;
+                void *sh;
+                maxPa.QuadPart = 0xFFFFFFFFull;
+                sh = MmAllocateContiguousMemory((SIZE_T)0x1000, maxPa);
                 if (!sh) {
                     InterlockedIncrement64(&g_bp_fail_patch);
                     InterlockedExchange(&g_bp[i].active, 0);
@@ -850,7 +879,7 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
                 }
                 RtlZeroMemory(sh, 0x1000);
                 if (!yghv_pa_read(page, sh, 0x1000)) {
-                    ExFreePoolWithTag(sh, 'BPSH');
+                    MmFreeContiguousMemory(sh);
                     InterlockedIncrement64(&g_bp_fail_patch);
                     InterlockedExchange(&g_bp[i].active, 0);
                     InterlockedDecrement(&g_bp_count);
@@ -862,8 +891,19 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
                  * shadow the 0xCC instead. */
                 ((uint8_t *)sh)[off] = orig;
                 g_shadow_pa[i] = MmGetPhysicalAddress(sh).QuadPart;
-                if (!g_shadow_pa[i]) {
-                    ExFreePoolWithTag(sh, 'BPSH');
+                if (!g_shadow_pa[i] || (g_shadow_pa[i] & 0xFFF)) {
+                    MmFreeContiguousMemory(sh);
+                    g_shadow_pa[i] = 0;
+                    InterlockedIncrement64(&g_bp_fail_patch);
+                    InterlockedExchange(&g_bp[i].active, 0);
+                    InterlockedDecrement(&g_bp_count);
+                    return -10;
+                }
+                if (!yghv_view_own_frame(g_shadow_pa[i], 'BPSH')) {
+                    /* Registry full: refuse the breakpoint rather than split a
+                     * page onto a frame the view layer cannot vouch for. */
+                    MmFreeContiguousMemory(sh);
+                    g_shadow_pa[i] = 0;
                     InterlockedIncrement64(&g_bp_fail_patch);
                     InterlockedExchange(&g_bp[i].active, 0);
                     InterlockedDecrement(&g_bp_count);
@@ -1111,7 +1151,23 @@ int yghv_bp_remove(uint64_t gpa, uint64_t rip) {
          * path that knows the slot is finished.
          */
         if (g_bp_shadow_va[slot]) {
-            ExFreePoolWithTag(g_bp_shadow_va[slot], 'BPSH');
+            /*
+             * 9.637 (P0-c): POINT THE LEAF AT THE REAL PAGE BEFORE FREEING.
+             *
+             * The #BP path leaves the NPT leaf on the shadow frame until a #DB
+             * turns it back (yghv_bp_shadow_switch(..., 0)). Removing a
+             * breakpoint while it is in the shadow state -- or when the #DB never
+             * arrived -- freed the frame with a LIVE LEAF still naming it, and
+             * the next allocation of that frame handed the store's own data to
+             * the guest. That is the 0x1C7 mechanism, exactly.
+             *
+             * So: leaf back to identity first, then release, then forget.
+             */
+            uint64_t page = g_bp[slot].gpa & ~(uint64_t)0xFFFULL;
+            if (page)
+                (void)npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS);
+            (void)yghv_view_disown_frame(g_shadow_pa[slot]);
+            MmFreeContiguousMemory(g_bp_shadow_va[slot]);
             g_bp_shadow_va[slot] = NULL;
             g_shadow_pa[slot] = 0;
         }

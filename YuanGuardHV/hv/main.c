@@ -4953,6 +4953,18 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
 
     yghv_proc_cleanup();
 
+    /*
+     * 9.636: the view-selection probe owns two contiguous frames and one split
+     * NPT leaf. It must go BEFORE yghv_protect_cleanup() below, which tears the
+     * ALT table out from under it: yghv_view_remove() would then fail, the
+     * teardown would refuse to free (see vp_teardown's note), and the leak
+     * would outlive the driver. Unregister the observer, unsplit, free.
+     */
+    {
+        extern void yghv_vprobe_unload(void);
+        yghv_vprobe_unload();
+    }
+
     yghv_ut_snapshot_pre_unload(
             (UINT64)resident_threads_at_entry,
             (UINT64)yghv_s206_power_cb_for_trace(),
@@ -4965,6 +4977,23 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     /* 9.258: unregister the target-exit watchdog BEFORE any teardown so no
      * callback fires into a half-dismantled protect engine. */
     (void)PsSetCreateProcessNotifyRoutine(yghv_s206_process_notify, TRUE);
+    /*
+     * 9.608b -- THE THREAD NOTIFY MUST BE UNREGISTERED HERE, AND I FORGOT.
+     *
+     * PsSetCreateThreadNotifyRoutine installs a callback the kernel calls from
+     * PspExitThread. Registering it without a matching remove means the callback
+     * still fires after the driver image is gone. Measured:
+     *
+     *     0xCE DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS
+     *     <Unloaded_yghv_pa.sys>+0x28360
+     *     nt!PspCallThreadNotifyRoutines
+     *     nt!PspExitThread
+     *
+     * Any thread exiting after unload dereferenced freed code. The remove call
+     * is the whole fix, and it has to happen BEFORE the image can go away --
+     * alongside the process notify, for the same reason.
+     */
+    yghv_proc_thread_notify_off();
     yghv_ut_mark(YGHV_UT_NOTIFY_OFF);
     /* 9.246: devirtualize all cores (upstream CPUID-backdoor loop) + unregister
      * the vendored power callback BEFORE any yghv teardown frees the NPT the
