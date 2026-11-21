@@ -33,6 +33,16 @@
 #define VP_DECOY_MAGIC  YGHV_VPROBE_DECOY_MAGIC
 #define VP_WRITE_MAGIC  YGHV_VPROBE_WRITE_MAGIC
 
+/*
+ * 9.639: the forced-table flag the prepare path reads every exit.
+ *
+ * Kept out of g_vp on purpose: the island reads this on the exit path and g_vp
+ * is the page that also holds the frame addresses the experiment is about.
+ * One read of a plain global costs less than a cross-page dependency here.
+ */
+volatile LONG   g_vp_force_view = -1;
+volatile LONG64 g_vp_force_hits;
+
 typedef struct {
     volatile LONG up;
     volatile LONG ab_runs;
@@ -306,7 +316,8 @@ static int vp_obs(int on, uint64_t *out) {
     return ok;
 }
 
-static int vp_abtest(uint64_t *out) {
+static int vp_abtest(int forced, uint64_t *out) {
+    LONG64 force_hits_before = (LONG64)InterlockedCompareExchange64((volatile LONG64 *)&g_vp_force_hits, 0, 0);
     uint64_t flags = 0;
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0;
     uint64_t frame = 0;
@@ -371,21 +382,28 @@ static int vp_abtest(uint64_t *out) {
     /* s0: no observer, fresh exit, read. Must be the real frame. */
     (void)yghv_view_remove_observer(VP.obs_cr3);
     InterlockedExchange(&VP.obs_on, 0);
+    InterlockedExchange((volatile LONG *)&g_vp_force_view, -1);   /* 9.639 */
     vp_exit_trigger();
     v0 = p[0];
 
     /* s1: observer registered NOW, no exit. This run was selected before the
      * registration existed, so it must STILL see the real frame: proof that the
      * decision is taken at VMRUN and not per access. */
-    {
+    if (forced) {
+        /* 9.639: no observer at all -- the prepare path is told which table to
+         * run on. s1 must still be REAL because this run was already picked. */
+        InterlockedExchange((volatile LONG *)&g_vp_force_view, 1);
+        flags |= YGHV_VPROBE_F_FORCE;
+        InterlockedExchange(&VP.obs_on, 1);
+    } else {
         /* 9.637: keep the registration verdict. A refused add explains "s2 REAL"
          * without any need to blame the pick. */
         int reg = yghv_view_add_observer_pid(VP.obs_cr3,
                                              (uint64_t)(ULONG_PTR)PsGetCurrentProcessId());
         if (reg)
             flags |= YGHV_VPROBE_F_OBS_REG | YGHV_VPROBE_F_OBS_PID;
+        InterlockedExchange(&VP.obs_on, 1);
     }
-    InterlockedExchange(&VP.obs_on, 1);
     KeMemoryBarrier();
     v1 = p[0];
 
@@ -400,7 +418,10 @@ static int vp_abtest(uint64_t *out) {
     v3 = p[1];
 
     /* s4: observer off, no exit -> still decoy: the switch waits for a VMRUN. */
-    (void)yghv_view_remove_observer(VP.obs_cr3);
+    if (forced)
+        InterlockedExchange((volatile LONG *)&g_vp_force_view, -1);
+    else
+        (void)yghv_view_remove_observer(VP.obs_cr3);
     InterlockedExchange(&VP.obs_on, 0);
     KeMemoryBarrier();
     v4 = p[0];
@@ -429,6 +450,12 @@ static int vp_abtest(uint64_t *out) {
         flags |= YGHV_VPROBE_F_DECOY_FRAME;
     if (yghv_pa_read_u64(VP.real_pa + 8, &frame) && frame == VP_REAL_MAGIC + 1)
         flags |= YGHV_VPROBE_F_REAL_INTACT;
+
+    InterlockedExchange((volatile LONG *)&g_vp_force_view, -1);   /* 9.639 */
+    if (forced &&
+        (LONG64)InterlockedCompareExchange64((volatile LONG64 *)&g_vp_force_hits, 0, 0) !=
+            force_hits_before)
+        flags |= YGHV_VPROBE_F_FORCE_HIT;
 
     yghv_view_stats_get(&s1);
     VP.atl_delta  = s1.switches_to_alt  - s0.switches_to_alt;
@@ -546,17 +573,38 @@ static int vp_source(uint32_t idx, uint64_t *out) {
     return 1;
 }
 
+/*
+ * 9.639: set or release the forced table (see yghv_vprobe.h ACT_FORCE).
+ * The selector rides in b, like SOURCE's index, because a is the action.
+ */
+static int vp_force(uint64_t sel, uint64_t *out) {
+    LONG v = (sel == 1) ? 1 : ((sel == 2) ? 0 : -1);
+
+    InterlockedExchange((volatile LONG *)&g_vp_force_view, v);
+
+    if (out) {
+        out[0] = 1;
+        out[1] = (uint64_t)(LONG64)InterlockedCompareExchange(
+                     (volatile LONG *)&g_vp_force_view, 0, 0);
+        out[2] = (uint64_t)InterlockedCompareExchange64(
+                     (volatile LONG64 *)&g_vp_force_hits, 0, 0);
+    }
+    return 1;
+}
+
 int yghv_vprobe_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out) {
 
     switch (action) {
     case YGHV_VPROBE_ACT_SETUP:    return vp_setup(out);
-    case YGHV_VPROBE_ACT_ABTEST:   return vp_abtest(out);
+    /* 9.639: b != 0 runs the sequence with the table forced, not observed. */
+    case YGHV_VPROBE_ACT_ABTEST:   return vp_abtest((int)(b != 0), out);
     case YGHV_VPROBE_ACT_OBS_ON:   return vp_obs(1, out);
     case YGHV_VPROBE_ACT_OBS_OFF:  return vp_obs(0, out);
     case YGHV_VPROBE_ACT_TEARDOWN: return vp_teardown(out);
     case YGHV_VPROBE_ACT_STATUS:   return vp_status(out);
     /* 9.638: the slot index rides in b, because a already carries the action. */
     case YGHV_VPROBE_ACT_SOURCE:   return vp_source((uint32_t)(b < VP_MAX_VPD ? b : 0), out);
+    case YGHV_VPROBE_ACT_FORCE:    return vp_force(b, out);
     default:
         (void)a;
         return 0;

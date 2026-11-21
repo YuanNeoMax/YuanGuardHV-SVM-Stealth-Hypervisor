@@ -80,6 +80,26 @@
  */
 #define YGHV_VPROBE_ACT_SOURCE    6
 
+/*
+ * 9.639: FORCE THE TABLE, so "the pick never chose ALT" and "ALT is never
+ * visible" stop being the same reading.
+ *
+ * 9.636's abtest asked both questions at once: s2 only sees the decoy if the
+ * pick selects ALT, so a REAL there could mean the pick input is wrong OR the
+ * table switch is not visible. The two have opposite fixes. This action sets a
+ * flag the prepare path honours INSTEAD of the pick, so the same six-step
+ * sequence can be run with the table chosen unconditionally:
+ *
+ *   mem-view vprobe abtest force   -> s0/s1 REAL, s2/s4 DECOY, s5 REAL
+ *
+ * and the reading becomes a single statement:
+ *   s2 DECOY  -> table switch + TLB behaviour are fine; the pick input is the bug
+ *   s2 REAL   -> the switch itself is not visible; the pick is irrelevant
+ *
+ *   a = 1 force ALT, 2 force MAIN, 0 release. out[1] = current, out[2] = hits.
+ */
+#define YGHV_VPROBE_ACT_FORCE     7
+
 /* abtest verdict bits, reported in out[1]. */
 #define YGHV_VPROBE_F_SETUP       (1ULL << 0)
 #define YGHV_VPROBE_F_PINNED      (1ULL << 1)
@@ -109,6 +129,13 @@
 #define YGHV_VPROBE_F_SRC_PAD_EQ_ST  (1ULL << 14)  /* Padding1 == StateSaveArea.Cr3 */
 #define YGHV_VPROBE_F_SRC_PAD_SELF   (1ULL << 15)  /* Padding1 matches __readcr3() */
 #define YGHV_VPROBE_F_SRC_ST_SELF    (1ULL << 16)  /* StateSaveArea.Cr3 does */
+/* 9.639: this abtest run forced the table instead of registering an observer. */
+#define YGHV_VPROBE_F_FORCE       (1ULL << 17)
+#define YGHV_VPROBE_F_FORCE_HIT   (1ULL << 18)  /* the prepare path actually honoured it */
+
+/* -1 released, 0 force MAIN, 1 force ALT; read by the prepare path every exit. */
+extern volatile LONG   g_vp_force_view;
+extern volatile LONG64 g_vp_force_hits;
 
 /* Frame markers. The client compares against these instead of hard-coding. */
 #define YGHV_VPROBE_REAL_MAGIC   0x5245414C5F4D4147ULL  /* "REAL_MAG" */

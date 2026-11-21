@@ -5808,6 +5808,33 @@ tsc_policy_done:;
         UINT64 curCr3 = VpData->GuestVmcb.StateSaveArea.Cr3;
 #endif
         UINT64 viewNcr3 = yghv_view_pick_ncr3(curCr3);
+        /*
+         * 9.639: FORCED TABLE.
+         *
+         * Everything above this line produced a REAL reading on 9.636 while a
+         * manually registered observer demonstrably mapped to ALT, which leaves
+         * two explanations with opposite fixes: the pick compares the wrong CR3,
+         * or the table switch never becomes visible. Forcing the table here
+         * removes the pick from the chain, so one run of "abtest force" decides
+         * between them (see common/yghv_vprobe.h, ACT_FORCE).
+         *
+         * Read, never written, on this path: released with -1 and incremented
+         * only when the request actually names a live table.
+         */
+        {
+            extern volatile LONG   g_vp_force_view;
+            extern volatile LONG64 g_vp_force_hits;
+            LONG forced = *(volatile LONG *)&g_vp_force_view;
+
+            if (forced >= 0) {
+                UINT64 wantPa = forced ? yghv_protect_fake_alt_pa()
+                                       : yghv_protect_fake_main_pa();
+                if (wantPa) {
+                    viewNcr3 = wantPa;
+                    InterlockedIncrement64((volatile LONG64 *)&g_vp_force_hits);
+                }
+            }
+        }
         if (viewNcr3 != 0 &&
             VpData->GuestVmcb.ControlArea.NCr3 != viewNcr3)
         {

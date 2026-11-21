@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.638 重新测量，21 条）
+## 记录索引（9.639 重新测量，22 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -93,6 +93,7 @@
 | 9.635 271 可行性判定：QSI 缓冲是调用方分配的，按进程过滤才是唯一形态 | 31 |
 | 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗 | 54 |
 | 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了 | 57 |
+| 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数 | 42 |
 
 ---
 
@@ -579,7 +580,7 @@ to type "System.UInt32". Error: "Value was either too large or too small for a U
 看上去像"命令成功但没数据"。
 
 **这不是新 bug，是同一个 bug 的第二次出现。** 9.608 已经在
-`Split-ProcQword`（`tools/yghv_ctl.ps1:5184`）里用"模 2^32"修过一次，
+`Split-ProcQword`（`tools/yghv_ctl.ps1:5657`）里用"模 2^32"修过一次，
 注释写得很清楚；但那个函数是**函数内的嵌套作用域**，
 `proc threads` 和 `pt cr3` 两个分支根本拿不到它，于是各自复制了旧写法。
 
@@ -1367,6 +1368,48 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 
 **位置**：`hv/svm_simplevm206.cpp`（看门狗重写 + `yghv_s206_vpd_cr3_sources` 访问器）、`hv/yghv_vprobe.c` + `hv/common/yghv_vprobe.h`（action 6）、`hv/control_device.c`（op 13 + `out[0]` 豁免）、`tools/yghv_ctl.ps1`（`storm-arm`、`vprobe source`）。
 
+#### 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数
+
+**做什么**：9.636 的 abtest 在 s2 上要**同时**满足两件事才能看到 decoy —— pick 选中 ALT，并且换表对 guest 可见。读到 REAL 时这两件事分不开，而它们的修法相反（改 pick 的输入 / 解可见性）。这一条加一条旁路：prepare 阶段可以被命令直接指定用哪张表，pick 完全不参与。
+
+**一、s2 REAL 为什么有两种含义**
+
+- pick 在 prepare 末尾执行，每次 exit 都重选（`svm_simplevm206.cpp` 的 view 块），所以 s2 之前那次 CPUID 一定触发过一次选择 —— 若仍 REAL，可能只是输入不对（`Padding1` 是不是活值）。
+- 同一 VA 在 s0 已经读过，NPT 翻译进了 TLB；`TlbControl=1` 在 Zen3 上对**权限翻转**无效（9.297/9.298），对**换表**是否有效没有单独测过。于是「表换了但读命中旧翻译」同样给出 REAL。
+- 9.636 的手工对照只证明「同一个 CR3 手问 pick 会答 ALT」—— 那是选择函数，不是可见性。两条都指向同一件事：s2 REAL 无法定性。
+
+**二、三处改动（默认行为逐字节不变）**
+
+| # | 位置 | 内容 |
+|---|---|---|
+| 1 | `hv/common/yghv_vprobe.h` | `ACT_FORCE=7`、`F_FORCE`(bit17)、`F_FORCE_HIT`(bit18)，导出 `g_vp_force_view`（-1 释放 / 0 MAIN / 1 ALT）与 `g_vp_force_hits` |
+| 2 | `hv/svm_simplevm206.cpp` prepare 的 view 块 | pick 之后读一次 `g_vp_force_view`，`>=0` 时用 `yghv_protect_fake_alt_pa()` / `main_pa()` 覆盖 `viewNcr3` 并计数；之后仍走原有的 NCr3 比较 + `TlbControl=1` + `VmcbClean=0` |
+| 3 | `hv/yghv_vprobe.c` | `vp_abtest(int forced, ...)`：forced 时不登记观察者，s1 前置 force=alt、s4 置回 -1、收尾无条件释放；新增 `vp_force()`（b=1 alt / 2 main / 其它释放），dispatch 用 `b != 0` 选 forced |
+
+客户端：`mem-view vprobe abtest force`、`mem-view vprobe force alt|main|off`；abtest 打印新增 bit17/18，两条新 VERDICT 直接写明该往哪里修。
+
+**三、判据：一次 run 定性**
+
+| 读数 | 结论 |
+|---|---|
+| `honoured` + `s2 DECOY` | 换表与可见性都正常 ⇒ 271 卡住的只是 pick 的输入（该输入是否活值由 `mem-view vprobe source` 单独判） |
+| `honoured` 有、`s2` 仍 REAL | 换表对 guest 不可见 ⇒ 修 pick 无用，271 的机制前提要换方向（回到 9.297 的 TLB 主线） |
+| 没有 `honoured` | prepare 没跑到（驱动没启 / 没 setup）⇒ 这次读数无效，不要据此下结论 |
+
+**四、构建与检查（机械测量）**
+
+- `tests/run_source_checks.ps1`：`scripts=20 passes=46 selftests=21`。过程中真实抓到一处文档缺陷：9.608 记录里指向 `Split-ProcQword` 的客户端行号（原写 5184）在客户端位移后落到空行，改成实测的 `:5657`（见本文件 582 行）。
+- `build.bat`：Build SUCCESS、签名成功、`ALL MAP CHECKS PASS`、page-layout PASS。
+- 镜像 **294,784 字节**，SHA256 **019e331b294f2b89eb6642f309c8ea0aec386c59aa6fbaa7d593e3579cac97ae**。
+
+**五、这一条没有证明的**
+
+- **未上机**：9.638 是否解决冻机仍未验证，而 9.639 的读数只能在启动成功的驱动上取。
+- 强制是**全局**的（所有核跑同一张表），不是 per-core。实验期无害（ALT 除探针页外是 identity 克隆），但它不是给 271 用的形态。
+- 若 `honoured` 出现而 s2 仍 REAL，还需要一层「绕开 TLB」的实验；那一步没有别的选择，只能回到 9.297 的结论重新设计。
+
+**位置**：`hv/common/yghv_vprobe.h`、`hv/yghv_vprobe.c`、`hv/svm_simplevm206.cpp`（prepare view 块）、`tools/yghv_ctl.ps1`。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1375,7 +1418,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 ```
 驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.638 构建，已签名，CB57E556；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.639 构建，已签名，019E331B；未部署）
 部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
@@ -1387,7 +1430,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（21 条记录）
-最新编号      : 9.638
+文档检查      : docs_check PASS（22 条记录）
+最新编号      : 9.639
 ```
 

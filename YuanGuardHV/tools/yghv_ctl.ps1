@@ -4281,7 +4281,7 @@ try {
             #   mem-view observer <hex_cr3>
             #   mem-view unobserver <hex_cr3>
             #   mem-view pick <hex_cr3>                    which NPT that CR3 gets
-            #   mem-view vprobe [status|setup|abtest|obs-on|obs-off|teardown|source <n>]
+            #   mem-view vprobe [status|setup|abtest [force]|obs-on|obs-off|teardown|source <n>|force <alt|main|off>]
             #                                              9.636 selection probe
             #   mem-view own <hex_spa>                    9.637 register a decoy frame
             #   mem-view disown <hex_spa>                 9.637 release that claim
@@ -4386,13 +4386,30 @@ try {
                 }
                 $c2 = [uint64]0
             } elseif ($op -eq 9) {
-                $actNames = @{ 'setup'=0; 'abtest'=1; 'obs-on'=2; 'obs-off'=3; 'teardown'=4; 'status'=5; 'source'=6 }
+                $actNames = @{ 'setup'=0; 'abtest'=1; 'obs-on'=2; 'obs-off'=3; 'teardown'=4; 'status'=5; 'source'=6; 'force'=7 }
                 # A missing argument arrives as an EMPTY STRING in this client, not as
                 # $null, so both have to mean "status" -- otherwise a bare
                 # "mem-view vprobe" would silently run setup and allocate frames.
                 $actName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($actNames.ContainsKey($actName)) { $a = [uint64]$actNames[$actName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
+                #
+                # 9.639: the SECOND word is a mode, not a number, for two actions
+                # ('abtest force' and 'force alt|main|off'). It has to be caught
+                # here because the generic Arg3 conversion below would throw on a
+                # word, and the selector rides in b.
+                #
+                $modeWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
+                $modeSet  = $false
+                if ($modeWord.Length -gt 0) {
+                    $isForceAct = ($actName -eq 'force')
+                    $isForcedAb = ($actName -eq 'abtest' -and $modeWord -eq 'force')
+                    if ($isForceAct -or $isForcedAb) {
+                        $w = $(if ($isForceAct) { $modeWord } else { 'alt' })
+                        $b = $(if ($w -eq 'alt' -or $w -eq '1') { [uint64]1 } elseif ($w -eq 'main' -or $w -eq '0') { [uint64]2 } else { [uint64]0 })
+                        $modeSet = $true
+                    }
+                }
             } elseif ($op -eq 13) {
                 # 9.638: the argument is the STATE, not an address.
                 $onName = $(if ($null -eq $Arg2) { '' } else { "$Arg2".Trim().ToLower() })
@@ -4409,7 +4426,7 @@ try {
             }
             # op 10 derived b from the NAME ('own'/'disown'/'allow' is the second
             # word, Arg2), so re-parsing Arg3 here would overwrite it with 0.
-            if ($op -ne 10) {
+            if ($op -ne 10 -and -not $modeSet) {
                 $b  = ConvertFrom-ViewNum $Arg3 'b'
                 $c2 = ConvertFrom-ViewNum $Arg4 'c'
             }
@@ -4496,7 +4513,9 @@ try {
                         @( 9, 'real frame untouched'),
                         @(10, 'the two NPT leaves disagree'),
                         @(11, 'observer slot accepted (fresh registration)'),
-                        @(12, 'observer slot carries this pid')
+                        @(12, 'observer slot carries this pid'),
+                        @(17, 'forced run (table chosen without the pick)'),
+                        @(18, 'the prepare path honoured the force')
                     )
                     Write-Host 'mem-view vprobe abtest:'
                     foreach ($fb in $flagBits) {
@@ -4507,7 +4526,14 @@ try {
                     }
                     Write-Host ("  s0=0x{0:X}  s1=0x{1:X}  s2=0x{2:X}" -f $r2, $r3, $r4)
                     Write-Host ("  s3=0x{0:X}  s4=0x{1:X}  s5=0x{2:X}" -f $r5, $r6, $r7)
-                    if (($r1 -band 16) -ne 0) {
+                    if ((($r1 -band 16) -ne 0) -and (($r1 -band 0x20000) -ne 0)) {
+                        Write-Host '  VERDICT: FORCED table reached the read -- the table switch itself'
+                        Write-Host '           works; what failed on the observed run is the PICK INPUT.'
+                    } elseif ((($r1 -band 16) -eq 0) -and (($r1 -band 0x20000) -ne 0)) {
+                        Write-Host '  VERDICT: the table was forced and the read still saw REAL.'
+                        Write-Host '           The switch is not visible to the guest (TLB or NCr3), so the'
+                        Write-Host '           pick input is irrelevant until that is solved.'
+                    } elseif (($r1 -band 16) -ne 0) {
                         Write-Host '  VERDICT: the per-CR3 view DOES reach a kernel-mode read;'
                         Write-Host '           271-274 premise stands (decoy content, writable, reversible)'
                     } else {
@@ -4551,6 +4577,17 @@ try {
                         Write-Host '  VERDICT: Padding1 matches a running core -- the pick input is live;'
                         Write-Host '           a missed alt selection is the observer CR3, not the input.'
                     }
+                    return
+                }
+
+                if ($act -eq 7) {
+                    # 9.639: force the NPT base the next VMRUN uses, bypassing the
+                    # pick. -1 released, 0 MAIN, 1 ALT; out[2] counts how often the
+                    # prepare path actually honoured it.
+                    $cur = [int64]$r1
+                    $word = $(if ($cur -eq 1) { 'ALT' } elseif ($cur -eq 0) { 'MAIN' } else { 'released' })
+                    Write-Host ("mem-view vprobe force: now={0} hits={1}" -f $word, $r2)
+                    Write-Host '  (read a probe page from another process now: ALT shows the decoy frame)'
                     return
                 }
 
