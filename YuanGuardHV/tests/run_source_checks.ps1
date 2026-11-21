@@ -96,6 +96,15 @@ $scripts = @(
     # unless it carries YGHV-PAYLOAD-SAFE and says why. Verified to FAIL against
     # the pre-9.643 source (two findings) and to pass after the staging fix.
     'payload_after_clear_check.ps1',
+    # 9.648: the view dispatch ends with one line -- 'if (op != ...) out[0] = ok' --
+    # and every op that fills the reply itself has to be named in it. That list was
+    # forgotten once per generation of the view probe (op 8 in 9.634, op 9 in 9.636,
+    # ops 10/11/12 in 9.637, op 13 in 9.638), and each time the failure was silent
+    # in the worst direction: a successful lookup answered "refused", and a refusal
+    # is exactly what a successful hide looks like. The set of case labels >= 6 and
+    # the set of exempt numbers must now be equal -- missing = overwritten reply,
+    # stale = the guard quietly off for a future op that reuses the number.
+    'view_op_exempt_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

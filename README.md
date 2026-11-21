@@ -140,7 +140,7 @@ YuanGuardHV/
 │   ├── yghv_guard.c          隐藏表完整性（SHA-256）
 │   ├── yghv_sentry.c         攻击面清单与 escape 记录
 │   └── common/               头文件（48 个）
-├── tests/  检查器（24 个脚本 + 2 个运行器）
+├── tests/  检查器（25 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   └── yghv_client/          Java 客户端（18 条命令）
@@ -262,7 +262,7 @@ build.bat
 
 流程（`build.bat`）：
 
-1. 先运行 `tests\run_source_checks.ps1`（**22 个脚本 / 57 条 PASS**，含 30 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
+1. 先运行 `tests\run_source_checks.ps1`（**23 个脚本 / 63 条 PASS**，含 35 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
 2. clang-cl 编译 `hv\*.c` / `hv\*.cpp` + `svm_trampoline.S`；
 3. MSVC link 链接为 `bin\yuanguard_hv.sys`，**同时产出 `bin\yuanguard_hv.map`**；
 4. 运行 `tests\run_map_checks.ps1`（页布局检查，必须链接后跑）；
@@ -364,7 +364,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $ctl mem-read <pid> <hex_va>
 
 ## 测试
 
-### 构建期检查器（`tests\`，24 个脚本 + 2 个运行器）
+### 构建期检查器（`tests\`，25 个脚本 + 2 个运行器）
 
 | 脚本 | 检查什么 |
 |---|---|
@@ -375,6 +375,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $ctl mem-read <pid> <hex_va>
 | `exit_rip_contract.ps1` | 38 个 `#VMEXIT` case 的 RIP 契约（ADVANCE / INJECT / HOLD 三类断言）|
 | `ioctl_buffer_size.ps1` | 客户端缓冲覆盖它读的每个偏移 |
 | `count_as_extent.ps1` | 未压缩的表不许用「活计数」当扫描上界 |
+| `intercept_clear_check.ps1` | 拦截位不许把机制位当性能位清掉（CPUID / MSR / VMMCALL / IRET / CR3 写 / #BP 必须留豁免标记）|
+| `payload_after_clear_check.ps1` | 先清回复头、后读请求载荷（两者共用一块 `METHOD_BUFFERED` 缓冲）|
+| `view_op_exempt_check.ps1` | 视图调度里「case 标签 ≥ 6 的集合」必须等于「`if (op != ...)` 的集合」（缺=回复被覆盖，多=陈旧豁免）|
 | `ioctl_output_bounds.ps1` | 每个写回复缓冲的 handler 先测 `out_len` |
 | `service_name_check.ps1` | 每个 `sc` 调用必须用变量作服务名，不许写字面量 |
 | `client_undefined_vars.ps1` | 客户端读到的每个变量名都被赋过值 |

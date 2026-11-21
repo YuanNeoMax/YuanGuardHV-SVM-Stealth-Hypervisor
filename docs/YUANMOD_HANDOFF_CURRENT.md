@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.647 重新测量，30 条）
+## 记录索引（9.648 重新测量，31 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -98,10 +98,11 @@
 | 9.641 部署一次就把六条判据一起取回来：探针运行手册 | 34 |
 | 9.642 机制位被当性能位清掉，这件事现在有门禁了 | 54 |
 | 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来 | 56 |
-| 9.644 门禁说它豁免了哈希校验，因为「构建后有第二遍」—— 那一遍不存在 | 34 |
+| 9.644 门禁说它豁免了哈希校验，因为「构建后有第二遍」—— 那一遍不存在 | 37 |
 | 9.645 注入 29/30/31 一次落地：改 RIP、改 CONTEXT、Early Bird —— 内核里根本没有 suspend thread | 88 |
 | 9.646 一次部署要取回的注入面证据：四个判据、一个 `jmp $` 页面，和「还原失败就不许释放」 | 59 |
 | 9.647 mem-bp 的 NPF/INT3 从来没有「调用者」的证据：命中计数 + 环记录 + 叶翻转，三段一起看 | 50 |
+| 9.648 视图调度末尾那一行豁免漏一次就答反一次：case 标签集合与豁免集合必须相等 | 47 |
 
 ---
 
@@ -1618,7 +1619,10 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 **三、证伪（不是「改完看起来绿了」）**
 
 1. 改前：每次套件输出都有 `[SKIP] docs: image hash deferred to the post-build pass`。
-2. 改后：同一套件 `ALL SOURCE CHECKS PASS`，**SKIP 行消失**（说明比对真的执行了）。
+2. 改后：同一套件 `ALL SOURCE CHECKS PASS`，**第二遍不再打印 SKIP**（说明比对真的在那一遍执行了）。
+   **勘误（9.648 实测）**：循环内那一遍仍会打印一次 `[SKIP] docs: image hash deferred to the post-build pass` ——
+   那是 9.608 的设计（循环跑在编译之前，那时产物可能还是上一代的），不是残留；被判的是第二遍，
+   日志里 `[RUN] docs_check.ps1 (second pass: ...)` 之后没有 SKIP 行，哈希比对就在那里。
 3. 把 `docs/INDEX.md` 的 `bin ==` 临时改成 `deadbeefdeadbeef`，再跑整套：第二遍 `docs_check` 红，输出 `[FAIL] docs_check.ps1 exited 1 on the second pass`、`1 source check(s) failed`。改回 `1151100ffa49cc6f` 后恢复全绿。
 
 第 3 步是关键：**一个只会说 OK 的门禁等于没有门禁**，9.643 的 payload 检查器也是用同一手法证伪的（对 `git show HEAD` 的旧源码必须报错）。
@@ -1828,6 +1832,53 @@ NPT 叶在 shadow 帧与真帧之间翻过 —— 没有翻，说明 #BP 被反�
 
 **位置**：`YuanGuardHV/tools/yghv_probe_membp.ps1`（新增，npf/int3 两段取证手册）。
 
+#### 9.648 视图调度末尾那一行豁免漏一次就答反一次，现在两个集合必须相等
+
+**为什么单开一条**：`IOCTL_YGHV_VIEW` 的调度末尾有一行「兜底」—— 凡是不自己填回复的 op，都把 `out[0]` 换成调度器的 ok 标志
+（成功 1、失败 0）。op 6 以上的每一号都自己填回复，所以每一号都必须被点名豁免。这个名单被忘了**四次**，一次一代探针：
+
+| 记录 | 新增的 op | 当时的现象 |
+|---|---|---|
+| 9.634 | 8（pid 解析） | 成功的查找答 `resolvable=0`，而「拒绝」正是隐藏成功的形状 |
+| 9.636 | 9（vprobe） | 探针自己的判据字节被抹成 0 |
+| 9.637 | 10 / 11 / 12 | 帧归属、观察者列表、风暴计数三处一起被抹 |
+| 9.638 | 13（storm-arm） | 同上 |
+
+同一个槽位错了四次，而且每次都是**静默、且错在「把成功报成拒绝」这个方向**，所以它值得一道门禁而不是第五次的记忆。
+
+**规则**
+
+设 L = 该 `switch (op)` 里 `case <数字>:` 且编号 ≥ 6 的集合，E = 紧随其后的 `if (op != ...)` 里的编号集合，要求 **L == E**：
+
+- L 有而 E 没有 → 回复被覆盖（9.634 的形状）；
+- E 有而 L 没有 → 陈旧豁免，将来某个 op 复用该编号时这道门**静默失效**；
+- 0–5 不受约束：那几个 op 本来就是靠 ok 上报的。
+
+边界写在脚本注释里：只看 `case <数字>:`，计算标签与宏看不见；case 体内再嵌一层 switch 会把内层标签也算进来（今天没有，自检也抓不到）。
+
+**自检五个用例**（每个都真跑过）
+
+| 用例 | 期望 |
+|---|---|
+| 缺 op 8（9.634 形状） | 抓到 |
+| 全部列出 | 静默 |
+| 陈旧豁免 op 9 | 抓到 |
+| 完全没有 `if (op != ...)` | 抓到 |
+| 只有 op 0–5、没有豁免 | 静默 |
+
+第五条是自检逼出来的第一版缺陷：**旧代源码里根本没有 reply op，此时「没有豁免」是正确形状**，而第一版照样报错。判据必须在「没有可管对象」时闭嘴，否则它会训练人忽略它（9.607 那类教训的另一面）。
+
+**证伪**：把 `control_device.c` 的 `op != 13` 临时删掉 → `[FAIL] control_device.c: op 13 fills the reply itself but is missing from the exemption list`；恢复 → `[PASS] view op exemption: 8 reply-filling op(s) (op 6, op 7, op 8, op 9, op 10, op 11, op 12, op 13) all listed`。**只会说 OK 的门禁等于没有门禁**，所以这一条也必须被证伪一次（9.643 的 payload 门禁是同一手法）。
+
+**接入与计数**：`tests/run_source_checks.ps1` 的清单里插在 `payload_after_clear_check.ps1` 与 `docs_check.ps1` 之间。
+实测 `scripts=23 passes=63 selftests=35`（原 22 / 57 / 30；新增 1 脚本 + 6 条 PASS，其中 5 条是自检）。计数变了，四处文档跟着改（都是实测值）：
+README 的运行顺序与检查器表、`docs/INDEX.md`、`docs/PLAN.md`、`docs/QUICKSTART.md`；`tests/` 的份数 24 → 25 是 `docs_check` 第 9 项机械核对的那两个数之一。
+
+**这一条没有管的**：`control_device.c` 里另有三处同形状的末行（缓存、观察者、link-hide 那几段），它们的写法是「默认覆盖、少数例外」，
+方向与 VIEW 相反，历史上没出过事；而 VIEW 是会持续加 op 的那一处，风险面不同。这是一个取舍，不是遗漏 —— 将来那三处要是也长到七八个 op，同一个检查器搬过去即可。
+
+**位置**：`YuanGuardHV/tests/view_op_exempt_check.ps1`（新增）、`YuanGuardHV/tests/run_source_checks.ps1`（清单）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1836,8 +1887,8 @@ NPT 叶在 shadow 帧与真帧之间翻过 —— 没有翻，说明 #BP 被反�
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646/9.647 只加取证手册未重建；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.647 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646–9.648 只加取证手册与检查器、未重建；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.648 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1847,8 +1898,8 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 22 脚本 / 57 条 PASS（含 30 条自检）
-文档检查      : docs_check PASS（30 条记录）
-最新编号      : 9.647
+静态检查      : 23 脚本 / 63 条 PASS（含 35 条自检）
+文档检查      : docs_check PASS（31 条记录）
+最新编号      : 9.648
 ```
 
