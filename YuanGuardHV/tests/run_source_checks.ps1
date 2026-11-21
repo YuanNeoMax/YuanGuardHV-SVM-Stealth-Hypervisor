@@ -21,6 +21,14 @@ $scripts = @(
     # and PsSuspend/PsResumeProcess, all four of which need PASSIVE_LEVEL, from a path
     # that is PASSIVE today and nothing in the tree said so.
     'passive_api_check.ps1',
+    # 9.650: the third direction of the same question. irql_contract asks 'is this
+    # helper safe on a VMEXIT path?', passive_api asks 'is this blocking API only
+    # reached from PASSIVE?', and this one asks 'does this body WRITE memory, which
+    # needs the memory manager?'. The CPUID doorbell answered guest write requests
+    # with yghv_pa_write_u64 from inside the exit -- MDL + MmMapLockedPagesSpecifyCache
+    # at DISPATCH with GIF=0, which 9.373 measured as 0x139 at 20 Hz. The channel
+    # file's own header called it island-safe, which is why nothing looked wrong.
+    'island_write_check.ps1',
     # 9.469: every #VMEXIT case in SvHandleVmExit must satisfy its RIP contract.
     # VMMCALL violated it for a long time and nothing noticed, because the
     # violation has no failure mode - the machine boots, runs, unloads cleanly,

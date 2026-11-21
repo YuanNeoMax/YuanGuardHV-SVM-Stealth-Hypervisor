@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.649 重新测量，32 条）
+## 记录索引（9.650 重新测量，33 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -103,7 +103,8 @@
 | 9.646 一次部署要取回的注入面证据：四个判据、一个 `jmp $` 页面，和「还原失败就不许释放」 | 59 |
 | 9.647 mem-bp 的 NPF/INT3 从来没有「调用者」的证据：命中计数 + 环记录 + 叶翻转，三段一起看 | 50 |
 | 9.648 视图调度末尾那一行豁免漏一次就答反一次：case 标签集合与豁免集合必须相等 | 47 |
-| 9.649 需要 PASSIVE 的内核 API 不能出现在 VMEXIT 路径上：9.645 那三个原语今天合规，但没有东西保证明天的第 10 个 | 83 |
+| 9.649 需要 PASSIVE 的内核 API 不能出现在 VMEXIT 路径上：9.645 那三个原语今天合规，但没有东西保证明天的第 10 个 | 87 |
+| 9.650 CPUID 门铃在 #VMEXIT 里做物理写：exit 只排队，写交给 PASSIVE 线程 —— 顺带修掉三个门禁大小写不敏感的根集合 | 98 |
 
 ---
 
@@ -1942,6 +1943,11 @@ passive_api: 1 problem(s) -- a PASSIVE-only API on a VMEXIT path is a bugcheck w
        (225 function(s) in the island set, 566 from the PASSIVE roots)
 ```
 
+> **9.650 勘误**：上面这个 225 是 `-match '^Sv'` 在**大小写不敏感**下测出来的 —— 它把整个 `svm_*` 家族
+> （62 个名字）也算成了 VMEXIT 根。改成 `-cmatch` 之后 VMEXIT 根是 18 个，同一棵树（9.650 代码）上
+> island 是 118 个函数、PASSIVE 根可达 570 个。9.649 的结论不受影响：9 个调用点仍然全部合规，
+> 检查的方向也没变。三个门禁已一起改成 `-cmatch`（细节见 9.650）。
+
 9 个调用点里，`yghv_inj_ctx_core` 占 4（get/suspend/set/resume），`yghv_inj_early` 与 9.645 的暂停助手各占其余。
 **这 9 个调用点今天全部合规**，门禁的意义在于它们不能再悄悄多出第 10 个。
 
@@ -1962,6 +1968,103 @@ passive_api: 1 problem(s) -- a PASSIVE-only API on a VMEXIT path is a bugcheck w
 
 **位置**：`YuanGuardHV/tests/passive_api_check.ps1`（新增）、`YuanGuardHV/tests/run_source_checks.ps1`（清单）。
 
+#### 9.650 CPUID 门铃在 #VMEXIT 里做物理写：那一条调用本身就是 0x139 的来源
+
+**这条不是「注释写错了」**
+
+`hv/yghv_channel.c` 的两个写 op（`MEM_WRITE` / `PHYS_WRITE`）在门铃里直接调
+`yghv_pa_write_u64` → `yghv_pa_write`，后者逐页手工构造 MDL、再 `MmMapLockedPagesSpecifyCache`
+映射、写完 `MmUnmapLockedPages`。门铃只在 CPUID exit 里被调用（`SvHandleCpuid`），
+也就是 DISPATCH + GIF=0 的上下文 —— 内存管理器的那三个调用在这个上下文里没有一个是合法的。
+
+树里早就有同一件事的实测记录：`hv/common/mem_bp.h` 与 `hv/mem_bp.c` 记着 9.373 的经过 ——
+同一个 `yghv_pa_write` 在 `#BP` exit 里被调用，**一次能活，20 Hz 重复就 0x139
+`MISSING_GSFRAME_STACKPTR` 重启**。9.373 的修法是影子帧 + 只翻 NPT 叶，规矩写成「island 内不碰内存管理」。
+门铃的两个写 op 是同一条越界，区别只是触发频率：它由 guest 何时发请求决定，而不是由某个循环决定。
+文件头原来的注释把「物理读写都能在 island 里做」写成了理由，所以九年里没人回头看这一行 ——
+**一条写错的注释会把门禁的判据一起写错**。
+
+**修法：exit 只排队，写由 PASSIVE 线程做**
+
+| 位置 | 之前 | 现在 |
+|---|---|---|
+| exit（`ch_enqueue`） | 直接写帧 | 写 32 槽环的一项、`KeSetEvent`、返回序号；没有排空线程时回 FAULT 并计数 |
+| PASSIVE（`yghv_channel_drain`） | 不存在 | 单飞（`g_ch_draining`）扫 32 槽，`done==0` 的执行 `yghv_pa_write_u64`，成功置 1、失败置 2 |
+| 线程（`ch_drain_thread`） | 不存在 | `DriverEntry` 里 `PsCreateSystemThread`；`KeWaitForSingleObject` → `KeResetEvent` → drain |
+| 卸载（`yghv_channel_stop`） | 不存在 | 置 stop + `KeSetEvent` + 等对象（先 `ObReferenceObjectByHandle` 再等 object，不等裸 handle）+ 关句柄，最后在 PASSIVE 再 drain 一次，把还排着的写掉而不是丢掉 |
+| 收集（`YGHV_CH_OP_REPLY` = 8） | 不存在 | guest 拿写返回的序号问结果：`OK` 已写 / `PENDING` 还排着 / `FAULT` 该序号不在环里 |
+
+三条取舍，都是「宁可少承诺」：
+
+1. **没有排空线程就回 FAULT，不回 PENDING**。许一个没人兑现的承诺比拒绝更糟 —— guest 会永远等一个不会完成的写，
+   而 PENDING 在协议里意味着「再来问一次就会好」。
+2. **环覆盖要计数**。32 槽不够时会盖掉一个还没排空的请求，`queue_wrap` 如实加一，不假装没发生。
+3. **exit 路径现在只剩 interlocked 与 `KeSetEvent`**。后者在 DISPATCH 合法；没有分配、没有等待、没有映射。
+
+**新门禁：`tests/island_write_check.ps1`**
+
+规则：`yghv_pa_write` / `yghv_pa_write_u64` / `MmMapLockedPagesSpecifyCache` / `MmProbeAndLockPages` /
+`IoAllocateMdl` / `ZwCreateFile` / `ZwClose` / `ZwOpenProcess` 的调用者，不得出现在 island（`Sv*` 可达闭包）里；
+island 少于 3 个函数直接 throw（不许因为看不见而变绿）。自检 5 个用例全部符合预期：
+
+| 用例 | 期望 | 结果 |
+|---|---|---|
+| 9.595 形状（doorbell 直写） | 抓到 | 抓到，消息指名 `yghv_channel_doorbell` |
+| PASSIVE helper 代劳 | 静默 | 静默 |
+| 从 VMEXIT 根两跳 | 抓到 | 抓到 |
+| 只读（`MmCopyMemory`） | 静默 | 静默 |
+| API 名只出现在注释里 | 静默 | 静默 |
+
+**证伪（对真树，而不是「看起来绿了」）**：把 `MEM_WRITE` 那一行改回 `yghv_pa_write_u64` 直写，检查器报出三处
+（第一处是根因，另两处是它的后果 —— 一旦可达，写助手自己也成了 island 函数）：
+
+`@
+[FAIL] yghv_channel_doorbell calls yghv_pa_write_u64, which goes through the memory manager, but yghv_channel_doorbell
+       is reachable from a VMEXIT root (an exit runs at DISPATCH with GIF=0; 9.373 measured 0x139 at 20 Hz for exactly this call)
+[FAIL] yghv_pa_write calls MmMapLockedPagesSpecifyCache, ... but yghv_pa_write is reachable from a VMEXIT root
+[FAIL] yghv_pa_write_u64 calls yghv_pa_write, ... but yghv_pa_write_u64 is reachable from a VMEXIT root
+island_write: 3 problem(s) -- a memory-manager write on a VMEXIT path is the 9.373 reboot
+`@
+
+改回排队写法后：
+
+`@
+[PASS] island write: 190 write-API call site(s) inspected, none reachable from a VMEXIT root
+       (118 function(s) in the island set; reads are allowed, they are MmCopyMemory)
+`@
+
+**顺带修的：三个门禁的根集合是大小写不敏感的**
+
+PowerShell 的 `-match` 默认**大小写不敏感**，所以 `$_ -match '^Sv'` 把整个 `svm_*` 家族（62 个名字）也算成了 VMEXIT 根。
+新门禁第一次跑就因此报了一条假 FAIL：`svm_core_wait_all_stopped` 调 `ZwClose` —— 它是 PASSIVE 的收尾助手，
+只是名字以 `svm_` 开头。实测：`-match` 得 62 个根、BFS 到它的链路只有它自己；`-cmatch` 得 18 个根，从 18 个根不可达。
+同一处缺陷在既有两个门禁里也在（`tests/irql_contract_check.ps1` 与 `tests/passive_api_check.ps1` 的根集合），
+三处一起改成 `-cmatch`。方向上是「更严」而不是放水（island 变大=管得更多），但集合含义错了：
+**9.649 记录里那个「island 225 个函数」就是在这个错误根集合下测的**，正确的大小写敏感集合是 118 个函数（18 个 VMEXIT 根）。
+
+**构建与检查（实测）**
+
+- 镜像 **298,880 字节**，SHA256 `c7c27c0b417ecf3912de7ebc42edb946caeb146657dfd5d24e5e5db5aa912491`（未部署）。
+- `run_source_checks`：`scripts=25 passes=75 selftests=45`（原 24 / 69 / 40；新增 1 脚本 + 6 条 PASS，其中 5 条自检）。
+- `docs_check`：33 条记录，最高 9.650。
+- 构建期间改文档会让 `docs_check` 在同一轮里读到半状态：这次就踩了一次（README 的检查器份数 26→27 在 `docs_check` 已经跑过之后才改，整套在 `Static checks failed` 处中止），重跑一遍才拿到镜像。
+
+**这一条没有证明的**
+
+- **排队路径从未上机**。`9.638` 之后所有镜像都未部署（`yghvpa` 仍 STOPPED / 1077），所以「exit 只排队 + PASSIVE 排空」这件事
+  今天只有静态依据：门禁证明的是「没有内存管理器调用出现在 island 里」，不是「写真的落到了正确的帧上」。
+- **`MISSING_GSFRAME_STACKPTR` 是 9.373 在 `#BP` exit 里量的**，不是在本门铃里量的。本门铃频率更低（由 guest 触发），
+  所以「它以前到底崩过没有」无法从事故记录里回答 —— 这一条修的是同一条规矩，不是一次已复现的崩溃。
+- **REPLY 的语义没有 guest 端使用者**。客户端里没有 `MEM_WRITE` / `PHYS_WRITE` 命令（只有 `guest-cpuid` 打印寄存器），
+  所以「先拿序号再问结果」这条协议今天没有调用者，第一次用它的代码会是它真正的第一个测试。
+- **卸载路径的竞态只做了推理**：stop 置位后线程可能正卡在 drain 里，靠 `KeWaitForSingleObject` 等它结束；
+  这条路径没有在真机上跑过一次卸载。
+
+**位置**：`YuanGuardHV/hv/yghv_channel.c`（排队 + drain + REPLY）、`YuanGuardHV/hv/common/yghv_channel.h`（op 号、环深、原型）、
+`YuanGuardHV/hv/main.c`（init / stop 的调用点）、`YuanGuardHV/tests/island_write_check.ps1`（新增）、
+`YuanGuardHV/tests/run_source_checks.ps1`（清单）、两个既有门禁的根集合。
+
+
 
 ## 本次会话结束时状态
 
@@ -1971,8 +2074,8 @@ passive_api: 1 problem(s) -- a PASSIVE-only API on a VMEXIT path is a bugcheck w
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646–9.649 只加取证手册与检查器、未重建；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.649 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.650 构建，298,880 字节，已签名，C7C27C0B；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.650 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1982,8 +2085,8 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 24 脚本 / 69 条 PASS（含 40 条自检）
-文档检查      : docs_check PASS（32 条记录）
-最新编号      : 9.649
+静态检查      : 25 脚本 / 75 条 PASS（含 45 条自检）
+文档检查      : docs_check PASS（33 条记录）
+最新编号      : 9.650
 ```
 

@@ -102,7 +102,11 @@ Write-Host ("[irql] functions parsed: {0}" -f $definedIn.Count)
 # ---------------------------------------------------------------------------
 # 1. VMEXIT roots, discovered rather than listed.
 # ---------------------------------------------------------------------------
-$roots = @($definedIn.Keys | Where-Object { $_ -match '^Sv' })
+# 9.650: -cmatch, not -match. PowerShell's -match is case-INSENSITIVE, so '^Sv' also
+# selected every svm_* helper (62 roots instead of 18): the island was larger than
+# the set of things a VMEXIT can actually reach, which is stricter than intended but
+# not what this check means to police.
+$roots = @($definedIn.Keys | Where-Object { $_ -cmatch '^Sv' })
 
 if ($roots.Count -lt 3) {
     throw ("IRQL contract FAIL: only {0} Sv* VMEXIT root(s) found. The reachability " -f $roots.Count) +

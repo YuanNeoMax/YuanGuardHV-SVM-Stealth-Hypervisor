@@ -99,10 +99,13 @@ function Get-Closure([hashtable]$defs, [string[]]$roots) {
 function Get-Findings([hashtable]$defs) {
     $found = New-Object 'System.Collections.Generic.List[string]'
 
-    $svRoots = @($defs.Keys | Where-Object { $_ -match '^Sv' })
+    # 9.650: -cmatch, not -match. PowerShell's -match is case-INSENSITIVE, so '^Sv'
+    # also selected every svm_* helper (62 roots instead of 18) and inflated the
+    # island with passive teardown code. The root set is the Sv* handlers.
+    $svRoots = @($defs.Keys | Where-Object { $_ -cmatch '^Sv' })
     $island = Get-Closure $defs $svRoots
 
-    $passiveRoots = @($defs.Keys | Where-Object { $_ -match '^(DriverEntry|DriverUnload|SvDriverUnload|yghv_control_dispatch_)' })
+    $passiveRoots = @($defs.Keys | Where-Object { $_ -cmatch '^(DriverEntry|DriverUnload|SvDriverUnload|yghv_control_dispatch_)' })
     $passiveReach = Get-Closure $defs $passiveRoots
 
     $sites = 0
