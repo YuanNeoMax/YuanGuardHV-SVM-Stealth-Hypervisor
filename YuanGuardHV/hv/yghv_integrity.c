@@ -425,7 +425,18 @@ static struct {
 
 static UCHAR g_integ_nfy_buf[0x1000];
 
-static int integ_scan_notify(uint64_t *out)
+/*
+ * One pass over the pages, three callback addresses tested per qword.
+ *
+ * 9.664 adds the load-image callback (roadmap 140/144): it is registered the
+ * same way and un-linked the same way, so it is found by the same search. The
+ * three results are counted in one pass because the cost is the page reads,
+ * not the comparisons.
+ */
+static int integ_notify_pass(uint32_t *ex_hits, uint64_t *ex_first,
+                             uint32_t *th_hits, uint64_t *th_first,
+                             uint32_t *im_hits, uint64_t *im_first,
+                             uint32_t *pages_out, uint32_t *partial_out)
 {
     YGHV_SIG_MODULE mod;
     uint32_t pages = 0;
@@ -434,17 +445,13 @@ static int integ_scan_notify(uint64_t *out)
     uint32_t j;
     uint64_t ex_cb = yghv_proc_notify_ex_addr();
     uint64_t th_cb = yghv_proc_notify_thread_addr();
-    uint32_t ex_hits = 0;
-    uint32_t th_hits = 0;
-    uint64_t ex_first = 0;
-    uint64_t th_first = 0;
-    uint64_t flags = 0;
+    uint64_t im_cb = yghv_proc_notify_image_addr();
 
-    RtlZeroMemory(out, 8 * sizeof(uint64_t));
-    out[1] = ex_cb;
-    out[4] = th_cb;
-
-    if (ex_cb == 0 && th_cb == 0)
+    *ex_hits = 0; *ex_first = 0;
+    *th_hits = 0; *th_first = 0;
+    *im_hits = 0; *im_first = 0;
+    *pages_out = 0; *partial_out = 0;
+    if (ex_cb == 0 && th_cb == 0 && im_cb == 0)
         return 0;
     if (!integ_target(YGHV_INTEG_WHICH_KERNEL, &mod))
         return 0;
@@ -454,27 +461,50 @@ static int integ_scan_notify(uint64_t *out)
 
     for (i = 0; i < pages; i++) {
         uint64_t *q = (uint64_t *)g_integ_nfy_buf;
-        uint32_t n;
 
         if (!yghv_safe_read((const void *)(ULONG_PTR)g_integ_nfy.addr[i],
                             g_integ_nfy_buf, 0x1000))
             continue;
-        for (j = 0, n = 0; j < 0x1000 / 8; j++, n++) {
-            uint64_t v = q[n] & ~1ULL;
+        for (j = 0; j < 0x1000 / 8; j++) {
+            uint64_t v = q[j] & ~1ULL;
 
             if (v == 0)
                 continue;
             if (ex_cb != 0 && v == ex_cb) {
-                ex_hits++;
-                if (ex_first == 0)
-                    ex_first = g_integ_nfy.addr[i] + j * 8;
+                (*ex_hits)++;
+                if (*ex_first == 0)
+                    *ex_first = g_integ_nfy.addr[i] + j * 8;
             } else if (th_cb != 0 && v == th_cb) {
-                th_hits++;
-                if (th_first == 0)
-                    th_first = g_integ_nfy.addr[i] + j * 8;
+                (*th_hits)++;
+                if (*th_first == 0)
+                    *th_first = g_integ_nfy.addr[i] + j * 8;
+            } else if (im_cb != 0 && v == im_cb) {
+                (*im_hits)++;
+                if (*im_first == 0)
+                    *im_first = g_integ_nfy.addr[i] + j * 8;
             }
         }
     }
+
+    *pages_out = pages;
+    *partial_out = partial;
+    g_integ_nfy.ran = 1;
+    return 1;
+}
+
+static int integ_scan_notify(uint64_t *out)
+{
+    uint32_t ex_hits = 0, th_hits = 0, im_hits = 0;
+    uint32_t pages = 0, partial = 0;
+    uint64_t ex_first = 0, th_first = 0, im_first = 0;
+    uint64_t flags = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = yghv_proc_notify_ex_addr();
+    out[4] = yghv_proc_notify_thread_addr();
+    if (!integ_notify_pass(&ex_hits, &ex_first, &th_hits, &th_first,
+                           &im_hits, &im_first, &pages, &partial))
+        return 0;
 
     out[0] = 1;
     out[2] = ex_hits;
@@ -485,11 +515,47 @@ static int integ_scan_notify(uint64_t *out)
         flags |= YGHV_INTEG_F_NFY_PROC;
     if (th_hits > 0)
         flags |= YGHV_INTEG_F_NFY_THREAD;
+    if (im_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_IMAGE;
     if (partial)
         flags |= YGHV_INTEG_F_NFY_PARTIAL;
-    LOG_INFO("integrity: notify scan pages=%u proc_hits=%u thread_hits=%u",
-             pages, ex_hits, th_hits);
+    LOG_INFO("integrity: notify scan pages=%u proc_hits=%u thread_hits=%u image_hits=%u",
+             pages, ex_hits, th_hits, im_hits);
     out[7] = flags;
+    return 1;
+}
+
+/*
+ * 9.664 (roadmap 144): the load-image array gets its own entry point rather
+ * than a fifth use of the eight reply slots. The proc/thread layout above is
+ * already published (client + docs) and stretching it would make one call
+ * answer two questions -- which is how the argument shift in 9.657 happened.
+ */
+static int integ_scan_notify_image(uint64_t *out)
+{
+    uint32_t ex_hits = 0, th_hits = 0, im_hits = 0;
+    uint32_t pages = 0, partial = 0;
+    uint64_t ex_first = 0, th_first = 0, im_first = 0;
+    uint64_t flags = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = yghv_proc_notify_image_addr();
+    if (out[1] == 0)
+        return 0;
+    if (!integ_notify_pass(&ex_hits, &ex_first, &th_hits, &th_first,
+                           &im_hits, &im_first, &pages, &partial))
+        return 0;
+
+    out[0] = 1;
+    out[2] = im_hits;
+    out[3] = im_first;
+    out[4] = pages;
+    if (im_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_IMAGE;
+    if (partial)
+        flags |= YGHV_INTEG_F_NFY_PARTIAL;
+    LOG_INFO("integrity: image notify scan pages=%u hits=%u", pages, im_hits);
+    out[5] = flags;
     return 1;
 }
 
@@ -1750,6 +1816,14 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_scan_selfprot(a, out);
     case YGHV_INTEG_ACT_NOTIFY:
         return integ_scan_notify(out);
+    /*
+     * 9.664: the load-image registration. Separate action rather than a mode
+     * of NOTIFY, because NOTIFY's eight reply slots are already published and
+     * adding a fifth use would make one call answer two questions -- the shape
+     * of mistake that cost 9.657 a debugging round.
+     */
+    case YGHV_INTEG_ACT_NFYIMAGE:
+        return integ_scan_notify_image(out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

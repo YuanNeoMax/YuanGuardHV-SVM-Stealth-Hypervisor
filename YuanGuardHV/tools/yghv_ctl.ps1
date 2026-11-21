@@ -4295,6 +4295,7 @@ try {
             #   mem-view integrity sysmsr [capture|check]  9.661 CSTAR/STAR/SFMASK
             #   mem-view integrity selfprot [capture|check] 9.662 our own dispatch table
             #   mem-view integrity notify                  9.663 is our callback still registered
+            #   mem-view integrity nfyimage                9.664 and the load-image one
             #   mem-view integrity syscall [capture|check]
             #   mem-view integrity image <pid> [capture|check]
             #                                              9.653 kernel tables; 'sys'
@@ -4439,7 +4440,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8; 'selfprot'=9; 'notify'=10 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8; 'selfprot'=9; 'notify'=10; 'nfyimage'=11 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4873,6 +4874,7 @@ try {
                         @{ bit = 40; name = 'NFY_PROC       the process callback is still in kernel data' },
                         @{ bit = 41; name = 'NFY_THREAD     the thread callback is still in kernel data' },
                         @{ bit = 42; name = 'NFY_PARTIAL    the scan stopped at its 4096-page cap' }
+                        @{ bit = 43; name = 'NFY_IMAGE      the load-image callback is still in kernel data (9.664)' }
                     )
                     foreach ($one in $f) {
                         $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
@@ -5001,6 +5003,32 @@ try {
                         4 { Write-Host '  VERDICT: no baseline yet -- run "image <pid> capture" first.' }
                         5 { Write-Host '  VERDICT: the baseline belongs to another process or the image moved; comparison would be noise. Re-capture.' }
                         default { Write-Host '  VERDICT: reported only, nothing captured or compared.' }
+                    }
+                    return
+                }
+                if ($a -eq 11) {
+                    #
+                    # 9.664: the load-image registration, found the same way as
+                    # the other two. It gets its own action rather than a mode of
+                    # op 10 so that the published eight-slot layout of op 10 stays
+                    # exactly as it was.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (nfyimage): nothing was scanned -- the load-image callback is not registered,'
+                        Write-Host '  or there is no kernel image to search. The driver logs the registration failure at load.'
+                        return
+                    }
+                    $if2 = [uint64]$x5
+                    Write-Host ("mem-view integrity (nfyimage): pages scanned {0}{1}" -f [uint64]$x4, $(if (($if2 -band [uint64](1 -shl 42)) -ne 0) { '  (CAPPED at 4096 -- a zero below proves less)' } else { '' }))
+                    Write-Host ("  image callback 0x{0:X16}  slots holding it: {1}" -f [uint64]$x1, [uint64]$x2)
+                    if (([uint64]$x2) -gt 0) { Write-Host ("    first at 0x{0:X16}" -f [uint64]$x3) }
+                    if (($if2 -band [uint64](1 -shl 43)) -ne 0) {
+                        Write-Host '  VERDICT: the load-image registration is still referenced in kernel data on this boot.'
+                        Write-Host '           A hit is a reference; the array slot itself has no symbol.'
+                    } else {
+                        Write-Host '  the load-image callback is referenced nowhere in the scanned kernel data:'
+                        Write-Host '  that is what an un-linked registration looks like -- the slot zeroed, no API called,'
+                        Write-Host '  nothing reported an error.'
                     }
                     return
                 }

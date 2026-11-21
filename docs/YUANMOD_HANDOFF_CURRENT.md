@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.663 重新测量，46 条）
+## 记录索引（9.664 重新测量，47 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -118,6 +118,7 @@
 | 9.661 系统调用这条指令还骑在另外三个 MSR 上：CSTAR / STAR / SFMASK，判据分为实测与 documented 值两类 | 40 |
 | 9.662 我们自己的派发表还是我们自己的吗：指针相等，「在镜像内」看不见的钩子它看得见 | 30 |
 | 9.663 把我们的注册从内核数组里找出来：没有符号可读，就搜那个值 —— 命中为零才是结论，命中一处只算被引用 | 49 |
+| 9.664 映像加载回调：先让那条注册存在，再问它还在不在 —— 三个回调一趟页读 | 60 |
 
 ---
 
@@ -829,7 +830,7 @@ proc offsets: derived=0x3FBF validated=0x28 failures=0 build=19045
 proc offsets: thread_list_head=0x89 token=0x0 thread_list_entry=0xA0350
 ```
 
-**第二行三个数一个都不是它说的那个东西。** 驱动 `yghv_proc.c:2515` 起的
+**第二行三个数一个都不是它说的那个东西。** 驱动 `yghv_proc.c:2621` 起的
 `YGHV_PROC_OP_OFFSETS` 分支里，`o[5]`/`o[6]`/`o[7]` 是
 **联合搜索探针的诊断量**：
 
@@ -2597,6 +2598,66 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 
 **写的时候抓到一处自己的手误**：`out[7]` 被写了两遍 —— 先 `flags | (partial ? 1<<40 : 0)`，末尾又统一赋 `flags`，前一行等于把 partial 位丢掉。只留最后一行。这一族问题（同一个回复槽写两次、后写覆盖前写）和 9.634 的 `out[0]` 被 `ok` 覆盖是同一个形状。
 
+#### 9.664 映像加载回调：先让那条注册存在，再问它还在不在
+
+路线图 140（映像加载回调）在十一节里还是空的，而 144（`PspLoadImageNotifyRoutine` 数组校验）必须先有那条注册才谈得上校验 —— 两件事是一件事。9.663 的值搜索（在内核可写数据里找我们的回调地址）原样复用。
+
+##### 一、回调本身：计数，不解析
+
+`hv/yghv_proc.c` 新增 `static VOID yghv_proc_image_notify(PUNICODE_STRING FullImageName, HANDLE ProcessId, PIMAGE_INFO ImageInfo)`，只做四件事：`g_image_events` 自增、记 `ProcessId`、记 `ImageBase`、记 `ImageSize`。
+
+有意不碰 `FullImageName`：那个串由调用方上下文提供，在每一条映像加载路径上都走一遍解析，等于让每一次加载都可能踩到一次 fault。回调的「可证」来自计数（`yghv_proc_image_stats` 返回 1 = 钩子已装），策略层以后再来读它。
+
+注册在 `yghv_proc_init` 里，失败打 `proc: image notify FAILED - integrity notify image will report 0`；`yghv_proc_thread_notify_off` 的**第一件事**就是 `PsRemoveLoadImageNotifyRoutine` 并清 `g_image_notify_on` —— 回调活得比驱动久就是 0xCE，这条顺序不能靠记性。
+
+##### 二、扫描器：一趟页读，三个回调
+
+9.663 的 `integ_scan_notify` 拆成两层：
+
+```c
+static int integ_notify_pass(uint32_t *ex_hits, uint64_t *ex_first,
+                             uint32_t *th_hits, uint64_t *th_first,
+                             uint32_t *im_hits, uint64_t *im_first,
+                             uint32_t *pages_out, uint32_t *partial_out);
+```
+
+成本是页读（4096 页 × 4 KB = 16 MB 上限），不是比较，所以三个地址在同一趟里比完。`integ_scan_notify` 的 8 槽出参布局**一位没动**，`integ_scan_notify_image` 是新的入口（动作 11）：
+
+| 槽 | NOTIFY（op16 a=10，9.663 原样） | NFYIMAGE（op16 a=11，9.664） |
+| --- | --- | --- |
+| [0] | 1 测了 / 0 没东西可找 | 1 测了 / 0 回调根本没注册 |
+| [1] | 进程回调地址 | 映像回调地址 |
+| [2] | 持有它的槽数 | 持有它的槽数 |
+| [3] | 首个这样的地址 | 首个这样的地址 |
+| [4] | 线程回调地址 | 扫过的页数 |
+| [5] | 持有它的槽数 | flags |
+| [6] | 扫过的页数 | — |
+| [7] | flags | — |
+
+为什么不把第五个用途塞进 `NOTIFY` 的八个槽：那八个槽已经被客户端和文档公布，加一个用途等于让一次调用回答两个问题 —— 9.657 修参数错位时踩的就是这个形状。新动作的代价是一个 `case`，省下的是别人读错的机会。
+
+标志位 `YGHV_INTEG_F_NFY_IMAGE (1ULL << 43)`；`NOTIFY` 自己也在 flags 里置它（同一趟扫描顺手就知道映像回调在不在）。
+
+##### 三、判据界线（和 9.663 完全一致，不因为多了一条注册就放宽）
+
+- 命中 0 = 结论：那个回调在内核可写数据里一个引用都没有了（注册被摘的样子）。
+- 命中 >0 只算「仍被内核数据引用」：池块、缓存、别处的副本都可能持有同一地址。
+- `NFY_PARTIAL`（撞上 4096 页上限）时，命中 0 的证明力下降，要连着一起读。
+
+##### 四、客户端
+
+`mem-view integrity nfyimage`（`$integNames` 加 `'nfyimage'=11`），status 位表补 bit43。解码块只打印页数、地址、命中数与两类 VERDICT；`[0] != 1` 时直接说「回调没注册，或没有内核镜像可搜，注册失败的样子在驱动加载日志里」。
+
+##### 五、构建与检查
+
+镜像 315,264 字节，SHA256 `0A5870231FAF3A8724F611534123DBAB6D7D01C32721F2BA1F0F68C8C092BD87`；`tests/check_stats.txt` = `scripts=26 passes=77 selftests=46`（本轮没有新增检查器，计数不变）。
+
+##### 六、未证
+
+1. `PsSetLoadImageNotifyRoutine` 在这台机器上到底成功没有 —— 要读部署日志里那条 `proc: image notify reg rc`。
+2. 扫描器对第三个地址的命中情况没在真机跑过；`NFY_IMAGE` 只代表引用存在，不代表数组槽还在。
+3. `g_image_notify_on` 与真正「已注册」之间只差一次返回值判断，`PsSetLoadImageNotifyRoutine` 没有句柄可留，摘除失败也没法知道。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2605,8 +2666,8 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.663 构建，314,240 字节，已签名，2BA356DD；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.663 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.664 构建，315,264 字节，已签名，0A587023；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.664 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2624,10 +2685,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.659 起 op9 的强制表/按 slot 读 source 才真的接上参数（此前读恒 0，见 tests/shifted_arg_check.ps1）；
                 9.660 起风暴看门狗也不清 CR4 写拦截（PCIDE 的 mov cr4/cr3/cr4 必须整段在模拟里）；
                 9.661 起 op16 能读 CSTAR/STAR/SFMASK；9.662 起能按指针比对自家派发表（selfprot）；
-                9.663 起能搜内核可写数据里还存不存在我们的两个 notify 回调（notify）
+                9.663 起能搜内核可写数据里还存不存在我们的两个 notify 回调（notify）；
+                9.664 起第三个回调（映像加载）也注册、也能搜（nfyimage，动作 11 单独开槽）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检）
-文档检查      : docs_check PASS（46 条记录）
-最新编号      : 9.663
+文档检查      : docs_check PASS（47 条记录）
+最新编号      : 9.664
 ```
 

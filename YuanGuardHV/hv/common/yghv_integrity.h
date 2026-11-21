@@ -60,6 +60,7 @@
 #define YGHV_INTEG_ACT_SYSMSR    8   /* 9.661: CSTAR / STAR / SFMASK */
 #define YGHV_INTEG_ACT_SELFPROT  9   /* 9.662: are our own entry points still ours */
 #define YGHV_INTEG_ACT_NOTIFY   10   /* 9.663: is our notify registration still there */
+#define YGHV_INTEG_ACT_NFYIMAGE 11   /* 9.664: and the load-image one */
 
 /*
  * ARGUMENT MAPPING (9.657, learned the hard way).
@@ -124,6 +125,8 @@
 #define YGHV_INTEG_F_NFY_PROC         (1ULL << 40) /* the process callback is still referenced */
 #define YGHV_INTEG_F_NFY_THREAD       (1ULL << 41) /* the thread callback is still referenced */
 #define YGHV_INTEG_F_NFY_PARTIAL      (1ULL << 42) /* the scan stopped at its page cap */
+/* 9.664: the load-image callback, same value search, its own entry point. */
+#define YGHV_INTEG_F_NFY_IMAGE        (1ULL << 43) /* the load-image callback is still referenced */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -190,6 +193,11 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             hold it (0 = the registration was un-linked)   [3] the first such
  *             address   [4] the thread callback   [5] how many slots hold it
  *             [6] pages scanned   [7] flags (bit40/41 = found, bit42 = capped)
+ *   NFYIMAGE  [0] 1 measured / 0 not (the callback was never registered)
+ *             [1] the load-image callback address   [2] how many kernel-data
+ *             slots hold it (0 = the registration was un-linked)
+ *             [3] the first such address   [4] pages scanned   [5] flags
+ *             (bit43 = found, bit42 = capped)
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled
