@@ -1165,8 +1165,17 @@ static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
         /* 9.638: CR3 belongs to the mechanism, not to performance. Padding1 is
          * only maintained while the CR3 write exits, and the exit is also where
          * the alt view is abandoned; clearing this bit would silently freeze the
-         * guest CR3 the view pick reads. */
-        if (code == SVM_EXIT_CR3_WRITE)
+         * guest CR3 the view pick reads.
+         *
+         * 9.660: CR4 is the same story and was left out. Prepare arms 0x0018 --
+         * CR3 AND CR4 -- because KiSwapContext does mov cr4 / mov cr3 / mov cr4
+         * for PCIDE and that dance "must run entirely in-emulation" (see the
+         * case label at VMEXIT_CR4_WRITE). With the CR4 bit cleared, the first
+         * and third writes of that dance execute natively while the middle one
+         * is still emulated with an INVLPGA and an NCr3 switch -- half a context
+         * switch in hardware and half in our code. Same class as 9.637: a
+         * mechanism bit mistaken for a performance bit. Recorded, never cleared. */
+        if (code == SVM_EXIT_CR3_WRITE || code == SVM_EXIT_CR4_WRITE)
             return 2;
         UINT32 bit = (UINT32)(code - SVM_EXIT_CR0_WRITE);
         VpData->GuestVmcb.ControlArea.InterceptCrWrite &= ~(1u << bit);

@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.659 重新测量，42 条）
+## 记录索引（9.660 重新测量，43 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -114,6 +114,7 @@
 | 9.657 别人的可执行页：任何进程的 EXECUTE 段逐页哈希，顺手抓到 op16 参数错位（sys/syscall 一直在测自己） | 48 |
 | 9.658 一次部署，把所有判据都在脚本里等着：运行手册补上 9.649–9.657 的十一条读数 | 15 |
 | 9.659 vprobe 的第二个参数从来没人填：同一个错位第三次，而那句"a already carries the action"就是 bug 写下来的样子 | 48 |
+| 9.660 CR4 写也是一条机制位：9.638 只豁免了 CR3，而 prepare arm 的是 0x0018 | 32 |
 
 ---
 
@@ -1439,8 +1440,8 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 | 事实 | 位置 |
 |---|---|
 | 异常分支只跳 `bit == 1`，其余一律 `InterceptException &= ~(1u << bit)` | `hv/svm_simplevm206.cpp` 的 `S206StormDisarmCore` 异常分支 |
-| #BP 是策略位：prepare 默认清、按 `g_BpInt3Intercept` 打开 | `hv/svm_simplevm206.cpp:6127`（`&= ~(1u << 3)`）、`:6160`（`|= (1u << 3)`） |
-| 运行期策略开关同样只动 bit 3 | `hv/svm_simplevm206.cpp:6994` / `:6996` |
+| #BP 是策略位：prepare 默认清、按 `g_BpInt3Intercept` 打开 | `hv/svm_simplevm206.cpp` 的 prepare 段：`InterceptException &= ~((UINT32)(1u << 3))` 与随后的 `if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0)) InterceptException \|= (1u << 3)`（9.640 记的时候在 6127/6160，行号随之后每次插行都会漂，故按代码形态引用） |
+| 运行期策略开关同样只动 bit 3 | `hv/svm_simplevm206.cpp` 的 mem-bp arm 段：先 `\|= (1u << 3)`，disarm 时同址 `&= ~((UINT32)(1u << 3))`（9.640 记的时候在 6994/6996） |
 | mem_bp 的 INT3 依赖该位（`g_BpInt3Intercept` 关闭时 0xCC 无人接管） | `hv/mem_bp.c` 的 INT3 路径 |
 
 **二、改动（一处，落在异常分支）**
@@ -2442,6 +2443,38 @@ case 9: ok = yghv_vprobe_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);
 - 门禁只认 `control_device.c` 里 `(uint32_t)a` 这一种调用形态。若以后有别的派发器用 `(uint32_t)cmd` 之类的名字传第一参数，这道门禁看不见它 —— 它是"这一族错误的记忆"，不是一般性的类型检查。
 - 只覆盖 `hv/*.c`（顶层），`hv/common/` 下若有同类派发器不会被扫。
 
+#### 9.660 CR4 写也是一条机制位：9.638 只豁免了 CR3
+
+**怎么发现的**：9.659 修完参数错位之后，顺手把 `S206StormDisarmCore` 的每一条分支按"这个位被清掉会不会让机制断掉"重读一遍。异常分支（#DB / #BP）与 Misc 表（`essential` 标记）都已经有人管过，只有 CR 写 分支是"除了 CR3 之外一律清"：
+
+```
+if (code == SVM_EXIT_CR3_WRITE) return 2;   /* 9.638 只写了这一条 */
+UINT32 bit = (UINT32)(code - SVM_EXIT_CR0_WRITE);
+VpData->GuestVmcb.ControlArea.InterceptCrWrite &= ~(1u << bit);
+```
+
+prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 + bit4**，也就是 CR3 **和 CR4**。所以风暴看着一个 `0x0014`（CR4 写）反复同一个 RIP，就会把 CR4 的拦截位清掉。
+
+**为什么 CR4 不能清**：同一处 `case VMEXIT_CR4_WRITE` 的注释写着，`KiSwapContext` 的 PCIDE 序列是 `mov cr4 / mov cr3 / mov cr4`，这条序列"必须整个在模拟里跑"。CR4 位被清掉之后，序列的第一与第三次写会在硬件里直接执行，中间那次仍然由我们模拟（带 `INVLPGA` 与 `NCr3` 切表）—— 一次上下文切换一半在硬件、一半在我们的代码里。这和 9.637 是同一类：**机制位被当成性能位清掉**，只是这次不是 guest 回不来，而是地址空间切换被劈成两半。
+
+**改动**：那一行变成 `if (code == SVM_EXIT_CR3_WRITE || code == SVM_EXIT_CR4_WRITE) return 2;`，注释改写（保留 9.638 原话，追加 9.660 的 PCIDE 理由）。行为上与 CR3 一致：**记录，从不清位**。
+
+**门禁同步**：`tests/intercept_clear_check.ps1` 的 `$stormGuards` 从四条变五条，新增 `SVM_EXIT_CR4_WRITE` —— 也就是说，"风暴函数里必须还看得见这条豁免"从今往后是机械判据。自检同步加一例 `storm-nocr4.c`（把 CR4 那行从夹具里删掉，必须被抓）。跑出来：
+
+```
+[PASS] self-test: storm-nocr4.c was caught (... no longer guards the CR4-write case ...)
+[PASS] intercept clears: 14 clear site(s), every one performance-only, policy-marked, or inside the guarded storm path
+```
+
+**顺带核过的两条（都不需要改）**：CR0 与 CR8 写从未被 arm（`0x0018` 只有 bit3/bit4），清一个没置位的位是无害的，因此那两个分支保留原样；异常分支里除 #DB(1)、#BP(3) 之外的向量我们都没有 arm，同理。
+
+**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **309,120 字节，SHA256 `b9a6950a3e3ac7ba94ed50b7845dbdf40f93708f42f715bd41b36795fd434a8d`**（未部署）。检查 `scripts=26 passes=77 selftests=46`（门禁多了一条自检用例，故自检 45 → 46、PASS 76 → 77）。三次构建才成功，两次都是文档滞后而不是代码：① 9.640 的记录把 `#BP` 的四处清零点写成 `svm_simplevm206.cpp:6127/6160/6994/6996`，我这次在同一个文件里插了九行，`source_citation_check` 立刻报 6994 是空行 —— 改法是**按代码形态引用而不是按行号**（插行必然漂，写行号就是埋一个假陈述）；② README/QUICKSTART 写着 76 PASS，而新门禁让实测变成 77，构建第二遍 docs_check 抓到了。
+
+**未证**
+
+- 风暴触发路径本身还没在真机上看过：`armed=0` 时 `S206StormWatch` 首行返回，而 9.637 就是在这个函数上冻机的。这条记录只保证"即使 arm 了、即使连击到了阈值，CR4 也不会被清"。
+- "CR4 被清会真的把 PCIDE 序列劈成两半"是从 `0x0018` 与那段注释推出来的，不是实测 —— 实测手段是 arm 之后压 PCIDE 密集负载（线程频繁切换），看是否出现 0x101/0x1C7 或 guest 侧异常。这台机器上还没做。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2450,8 +2483,8 @@ case 9: ok = yghv_vprobe_op((uint32_t)a, (uint64_t)b, (uint64_t)c, out);
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.659 构建，309,120 字节，已签名，CBC8EF5D；未部署）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.659 均未上机
+镜像          : 见 INDEX.md 的 bin == 行（9.660 构建，309,120 字节，已签名，B9A6950A；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.660 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -2466,10 +2499,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.656 加 `integrity syscall [capture|check]`（LSTAR 与 IDT 0x2E 门，读的是 CPU 正在用的入口）；
                 9.657 加 `integrity image <pid> [capture|check]`（任何进程的 EXECUTE 段逐页哈希）；
                 9.658 起部署手册 `tools/yghv_probe9640.ps1` 一次取回 9.649–9.657 的全部读数（11 条）；
-                9.659 起 op9 的强制表/按 slot 读 source 才真的接上参数（此前读恒 0，见 tests/shifted_arg_check.ps1）
+                9.659 起 op9 的强制表/按 slot 读 source 才真的接上参数（此前读恒 0，见 tests/shifted_arg_check.ps1）；
+                9.660 起风暴看门狗也不清 CR4 写拦截（PCIDE 的 mov cr4/cr3/cr4 必须整段在模拟里）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 26 脚本 / 76 条 PASS（含 45 条自检）
-文档检查      : docs_check PASS（42 条记录）
-最新编号      : 9.659
+静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检）
+文档检查      : docs_check PASS（43 条记录）
+最新编号      : 9.660
 ```
 

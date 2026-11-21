@@ -20,8 +20,9 @@ $ErrorActionPreference = 'Stop'
 #   every 'Intercept* &= ~' must be one of:
 #     a. a performance mask (SVM_INTERCEPT_MISC1_RDTSC / MISC2_RDTSCP), or
 #     b. carrying the marker YGHV-POLICY-CLEAR (a deliberate policy site), or
-#     c. inside S206StormDisarmCore, whose body must ALSO still carry all four
-#        essential guards: the essential list, the CR3-write case, #DB and #BP.
+#     c. inside S206StormDisarmCore, whose body must ALSO still carry all five
+#        essential guards: the essential list, the CR3-write case, the CR4-write
+#        case (9.660 -- the PCIDE dance), #DB and #BP.
 #
 # A new clearing site therefore has to be justified in one word. That is the
 # cheapest thing that would have caught 9.637 before it reached the machine.
@@ -36,6 +37,7 @@ $stormFn = 'S206StormDisarmCore'
 $stormGuards = @(
     @('essential',        'the essential list (mechanism bits are never cleared)'),
     @('SVM_EXIT_CR3_WRITE','the CR3-write case (Padding1 and the alt view depend on it)'),
+    @('SVM_EXIT_CR4_WRITE','the CR4-write case (9.660: the PCIDE dance must stay in emulation)'),
     @('bit == 1',         'the #DB guard (the single-step policy owns it)'),
     @('bit == 3',         'the #BP guard (the INT3 policy owns it)')
 )
@@ -115,11 +117,18 @@ $stormBody = @(
     '        return 1;',
     '    }',
     '    if (code == SVM_EXIT_CR3_WRITE) return 2;',
+    '    if (code == SVM_EXIT_CR4_WRITE) return 2;',
     '    if (g_S206StormBits[i].essential) return 2;',
     '}')
 $stormNoBp = @($stormBody)
 for ($i = 0; $i -lt $stormNoBp.Count; $i++) {
     if ($stormNoBp[$i] -match 'bit == 3') { $stormNoBp[$i] = '        /* the #BP guard was deleted */' }
+}
+# 9.660: the same fixture with the CR4 exemption removed -- this is the state the
+# tree was actually in before 9.660, so the case has to be caught.
+$stormNoCr4 = @($stormBody)
+for ($i = 0; $i -lt $stormNoCr4.Count; $i++) {
+    if ($stormNoCr4[$i] -match 'SVM_EXIT_CR4_WRITE') { $stormNoCr4[$i] = '        /* the CR4 guard was deleted */' }
 }
 
 $cases = @(
@@ -127,7 +136,8 @@ $cases = @(
     @{ Name = 'perf-clear.c'; Text = ('void f(void) {' + [char]10 + '    vp->GuestVmcb.ControlArea.InterceptMisc1 &= ~((UINT32)SVM_INTERCEPT_MISC1_RDTSC);' + [char]10 + '}'); Expect = 'silent' },
     @{ Name = 'marked.c';     Text = ('void f(void) {' + [char]10 + '    /* YGHV-POLICY-CLEAR: the INT3 policy was switched off */' + [char]10 + '    vp->GuestVmcb.ControlArea.InterceptException &= ~(1u << 3);' + [char]10 + '}'); Expect = 'silent' },
     @{ Name = 'storm.c';      Text = ($stormBody -join [char]10); Expect = 'silent' },
-    @{ Name = 'storm-nobp.c'; Text = ($stormNoBp -join [char]10); Expect = 'caught' }
+    @{ Name = 'storm-nobp.c'; Text = ($stormNoBp -join [char]10); Expect = 'caught' },
+    @{ Name = 'storm-nocr4.c'; Text = ($stormNoCr4 -join [char]10); Expect = 'caught' }
 )
 
 foreach ($c in $cases) {
