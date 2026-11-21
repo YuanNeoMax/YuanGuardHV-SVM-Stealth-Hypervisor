@@ -46,13 +46,13 @@
 ## 当前状态（2026-11-21 17:46 实测）
 
 - **版本**：v0.4.3 ｜ **最新编号**：9.643
-- **镜像**：bin == 55f26bd6bb8a6943
+- **镜像**：bin == 1151100ffa49cc6f
 
-  > `bin\yuanguard_hv.sys` 是 **9.640 构建**（294,784 字节，已签名 —— 9.641/9.642 只加运行手册与检查脚本、未重建，含 P0 反蓝屏加固 + exit 风暴看门狗默认关闭（CPUID/MSR/VMMCALL/IRET/CR3 写/#BP 六个机制位只记录不清位）+ 强制表判据：帧归属白名单 /
-  > 观察者绑 pid / decoy 帧改连续内存 / exit 风暴看门狗）。**尚未部署**：C:\yghv_pa.sys 仍是 9.636 的
-  > `e0ba143b…0ce4`，宿主 00:07 重启后 `yghvpa` 为 STOPPED。9.632 的注入深度 op6–op11：
-  > Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain）。**已部署并实测**：`C:\yghv_pa.sys`
-  > 与 bin 逐字节相同，驱动 `yghvpa` RUNNING，HypervisorPresent = True。六条里四条拿到正面
+  > `bin\yuanguard_hv.sys` 是 **9.643 构建**（294,784 字节，已签名 —— 含 P0 反蓝屏加固 + exit 风暴看门狗默认关闭（CPUID/MSR/VMMCALL/IRET/CR3 写/#BP 六个机制位只记录不清位）+ 强制表判据：帧归属白名单 /
+  > 观察者绑 pid / decoy 帧改连续内存 / exit 风暴看门狗）。**尚未部署**：C:\yghv_pa.sys 仍是 9.637 的
+  > `3cabfea7…abe1e`（两次启动一秒内冻死、无 dump），`yghvpa` 自那时起一直 STOPPED（`WIN32_EXIT_CODE=1077`），9.638–9.643 全部未上机。9.632 的注入深度 op6–op11：
+  > Section 映射 / Manual Map / 重定位 / IAT / TLS / DllMain）。**那一次是最后一次真机取证**：当时的
+  > `C:\yghv_pa.sys` 与 bin 逐字节相同、`yghvpa` RUNNING、HypervisorPresent = True。六条里四条拿到正面
   > 证据、两条结论需更正，实况见 [YUANMOD_HANDOFF_CURRENT.md](YUANMOD_HANDOFF_CURRENT.md) 的 9.632。
   > 发布用镜像是 **v0.4.3 tag 的** `f3b88948`（从 tag `bc2b417` 重新构建），见
   > [RELEASE_0.4.3.md](RELEASE_0.4.3.md)。

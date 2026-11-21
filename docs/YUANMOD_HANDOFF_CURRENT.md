@@ -97,7 +97,7 @@
 | 9.640 看门狗还会清掉 #BP：INT3 策略的位被当成性能位 | 35 |
 | 9.641 部署一次就把六条判据一起取回来：探针运行手册 | 34 |
 | 9.642 机制位被当性能位清掉，这件事现在有门禁了 | 54 |
-| 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来 | 54 |
+| 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来 | 56 |
 
 ---
 
@@ -1581,6 +1581,8 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **五、接入与计数（实测）**
 
+构建：`YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1` 下 `Build SUCCESS`、签名成功、`ALL MAP CHECKS PASS`；镜像 **294,784 字节 / SHA256 `1151100ffa49cc6fe647299b4f1329fc46036147dc09f82f3d37e185751cdfb1`**（未部署）。
+
 `tests/run_source_checks.ps1` 在 `intercept_clear_check.ps1` 与 `docs_check.ps1` 之间插入本检查器。实测 `scripts=22 passes=57 selftests=30`（原 21/52/26，新增 1 脚本 + 5 条 PASS，其中 4 条自检）。四处文档同步（`README.md:143` 检查器 23 → 24 个脚本 + 2 个运行器；`README.md:265`、`docs/QUICKSTART.md:63`、`docs/PLAN.md:16`、`docs/INDEX.md:59` → 22 / 57 / 30）。
 
 **六、这一条没有证明的**
@@ -1599,8 +1601,8 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.640 构建，已签名，55F26BD6；未部署；9.641/9.642 只加脚本与注释，未重建）
-部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）
+镜像          : 见 INDEX.md 的 bin == 行（9.643 构建，294,784 字节，已签名，1151100F；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.643 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
