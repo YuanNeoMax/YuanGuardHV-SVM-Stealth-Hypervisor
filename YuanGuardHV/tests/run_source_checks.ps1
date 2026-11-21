@@ -70,6 +70,21 @@ $scripts = @(
     # stack; the stub's own comment claims it never touches the stack, and nothing
     # enforced that sentence until now. Static, self-tested, offline.
     'stub_stack_contract.ps1',
+    # 9.642: a MECHANISM intercept bit cleared as if it were a performance bit has
+    # no error code and no visible failure mode -- the guest simply never comes
+    # back. Measured twice in one session: 9.637's exit-storm watchdog cleared
+    # VMMCALL (the guest stub needs it to return at all) and the machine froze
+    # within a second of the hypervisor's first entry, twice, with no dump; 9.640
+    # found the same table about to clear #BP, which the INT3 policy owns. Both
+    # were ONE LINE inside a list that looks uniform, which is why reading the
+    # table did not catch either. This checker requires every
+    # 'Intercept* &= ~' to be a known RDTSC-style mask, policy-marked with
+    # YGHV-POLICY-CLEAR, or inside S206StormDisarmCore -- and that function must
+    # still carry all four of its guards (essential list, the CR3-write case, the
+    # #DB and the #BP exemptions), because a guard deleted by a later edit is the
+    # same accident with the check still installed. Self-tested with five planted
+    # cases, one of them a storm body with the #BP guard removed.
+    'intercept_clear_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

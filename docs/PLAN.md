@@ -13,7 +13,7 @@
 
 - **定位**：AMD-V (SVM/NPT) 隐形 hypervisor。对外 = 客户端完整性保护 / 反作弊内核组件（README、CHANGELOG、GitHub 描述、Release 只讲这一半）；对内 = 反作弊调试器（既能自由修改其他游戏/进程，又能防其他进程修改）。两端共用同一套 NPT 影子页 + 岛内核判。
 - **构建**：YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1；镜像 4FFAB43A… 256,384 字节；设备名动态随机 8-hex 后缀（YuanGuardHV_xxxxxxxx）。
-- **静态门**：20 源级脚本 / 46 PASS / 21 自检，全绿。
+- **静态门**：21 源级脚本 / 52 PASS / 26 自检，全绿。
 - **已上机能力面**：进程控制 16 op、注入 6 op、页表 5 op、窗口 4 op、CPUID 门铃 8 op、内存引擎（物理映射 / 影子页 IO / NPT 重定向 + 按 PID 六类读写）、驱动基础设施全链。
 
 ### 已判死 / 已收回（换路线，不再硬试）

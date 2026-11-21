@@ -6124,6 +6124,8 @@ SvPrepareForVirtualization (
      * So prepare owns bit 3 the same way it owns the TSC bits: cleared here, and
      * re-armed only by yghv_s206_bp_int3_apply_all() when the policy asks.
      */
+    /* YGHV-POLICY-CLEAR: #BP is a policy bit, not a performance bit -- the INT3
+     * policy (g_BpInt3Intercept) owns this line and re-arms it on request. */
     VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
 
     VpData->GuestVmcb.ControlArea.InterceptException |= (1u << 1);
@@ -6993,6 +6995,8 @@ SvTscApplyOnCore (
         if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0))
             vpData->GuestVmcb.ControlArea.InterceptException |= (1u << 3);
         else
+            /* YGHV-POLICY-CLEAR: the policy walk turning #BP off on request -- the
+             * bit belongs to g_BpInt3Intercept, never to the RDTSC-style masks. */
             vpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
         vpData->GuestVmcb.ControlArea.VmcbClean = 0;
         goto Exit;

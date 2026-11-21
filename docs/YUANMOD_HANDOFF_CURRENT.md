@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.640 重新测量，23 条）
+## 记录索引（9.642 重新测量，25 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -95,6 +95,8 @@
 | 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了 | 57 |
 | 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数 | 42 |
 | 9.640 看门狗还会清掉 #BP：INT3 策略的位被当成性能位 | 35 |
+| 9.641 部署一次就把六条判据一起取回来：探针运行手册 | 34 |
+| 9.642 机制位被当性能位清掉，这件事现在有门禁了 | 54 |
 
 ---
 
@@ -1446,6 +1448,94 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **位置**：`hv/svm_simplevm206.cpp`（`S206StormDisarmCore` 异常分支）。
 
+#### 9.641 部署一次就把六条判据一起取回来：探针运行手册
+
+**做什么**：9.638 / 9.639 / 9.640 三份镜像都卡在同一个动作上 —— 部署。而 9.637 那次部署两次都在一秒内把整机冻死，所以「启动之后手敲六条命令」这件事本身就是风险：任何一步漏掉，整机重启的代价就得白付一次。这一条把顺序固化成脚本，不新增驱动代码，镜像仍是 9.640 的 `55f26bd6…`。
+
+**一、脚本做什么（`tools/yghv_probe9640.ps1`）**
+
+| 阶段 | 动作 | 判据 |
+|---|---|---|
+| state | 读镜像与 `C:\yghv_pa.sys` 的 SHA256、服务状态 | 只读；`-NoStart` 到此为止 |
+| deploy | 哈希不同且给了 `-Deploy` 才复制；服务不是 `Stopped` 直接抛错（脚本**从不停**正在跑的 hypervisor） | 复制后重算哈希，不等即抛 |
+| start | `sc.exe start` → 等 2 秒 → 读服务状态与日志长度 | 没到 `Running` 就打印日志长度差并停下，不再往下发命令 |
+| device | 从 `C:\Windows\yghv_progress.log` 最后一个 `dev: link name` 块里取 `YuanGuardHV_[0-9a-f]{8}` | 取不到即抛（不猜默认设备名） |
+| evidence | 依次 `vprobe setup` → `abtest force` → `status` → `source 0` → `abtest` → `status` → `observers` → `storm` | 每条命令原文回显，便于事后对照 |
+| teardown | 仅在 `-Teardown` 时跑 `vprobe teardown` | 默认保留探针帧 |
+
+**二、末尾的三行判据（脚本原样打印）**
+
+- `forced` = `forced run` 与 `the prepare path honoured the force` 同时成立 ⇒ 强制表这条路在跑；
+- `decoy` = `s2 DECOY (kernel read reached ALT)` 成立 ⇒ 换表对内核读**可见**；
+- `source` = `live VPDs matching cr3_now: padding1=<n>` 且 n > 0 ⇒ pick 的输入是活值。
+
+组合结论：`forced+decoy` ⇒ per-CR3 视图可用，271 只差 pick 输入；`forced` 有而 `decoy` 无 ⇒ 换表对 guest 不可见（回到 9.297 的 TLB 主线），修 pick 无用；`forced` 不出现 ⇒ prepare 没跑到，这次读数作废。
+
+**三、现状读数（只读，实测）**
+
+`-NoStart` 跑过一次：镜像 `55f26bd6bb8a69437cd5a871f5f66355a0115bdc1e6395d803366fd0f573fbb0`，`C:\yghv_pa.sys` 仍是 9.637 的 `3cabfea7…abe1e`，`yghvpa = Stopped`。也就是说：**脚本就位、判据就位，缺的只有 operator 那一次同意**。
+
+**四、这一条没有证明的**
+
+- 脚本本身**没在真机上跑完整流程**（只跑了 `-NoStart` 分支）：deploy/start/evidence 三段都还没被执行过，第一次执行仍可能撞上未知的形态（例如服务启动慢于 2 秒时提前判定失败）。
+- 脚本不会在冻机时留下任何记录之外的东西：如果 9.640 仍然冻机，唯一线索还是日志尾行。
+
+**位置**：`tools/yghv_probe9640.ps1`（新增，161 行）。
+
+#### 9.642 机制位被当性能位清掉，这件事现在有门禁了
+
+**做什么**：9.637 与 9.640 是同一个事故的两半 —— **一行** `Intercept* &= ~(bit)` 待在一张长得完全均匀的表里，而那张表的前面几项确实是性能位。9.637 把 `VMMCALL` 清了（guest stub 靠它才有回程），hypervisor 第一次 entry 之后一秒内整机冻死，2/2 复现、无 dump；9.640 发现同一张表正准备清 `#BP`（INT3 策略位）。两次都读不出来的原因不是不仔细，是**这一行和邻居没有形状差异**。所以这一条不修任何一处，改的是「以后怎么被看见」。
+
+**一、规则（`tests/intercept_clear_check.ps1`）**
+
+每一处 `Intercept(Misc1|Misc2|Exception|CrWrite) &= ~` 必须落进下列三条之一，否则 FAIL：
+
+| 分支 | 判据 | 为什么它够 |
+|---|---|---|
+| 性能掩码 | 同一行出现 `SVM_INTERCEPT_MISC1_RDTSC` 或 `SVM_INTERCEPT_MISC2_RDTSCP` | 这两个位只影响计时精度，清掉最坏是"变慢" |
+| 显式标记 | 同行或前 3 行出现 `YGHV-POLICY-CLEAR` | 策略位必须当场写下"谁拥有它"，写不出理由就是没想清 |
+| 看门狗内部 | 位于 `S206StormDisarmCore` 函数体内 | 该函数**本身**另有守卫检查（见第二条） |
+
+**二、守卫是"定义文件的性质"，不是"每个文件都要有"**
+
+`S206StormDisarmCore` 必须同时仍带四个子串：`essential`（机制位只记录不清）、`SVM_EXIT_CR3_WRITE`（CR3 写直接返回不清）、`bit == 1`（#DB 归单步策略）、`bit == 3`（#BP 归 INT3 策略）。四个缺一个就 FAIL —— 因为"守卫被后来的编辑删掉"和"守卫从来没写"是同一个结果，而这时门禁本身还在，看起来一切正常。
+
+**三、自检（5 个用例，全部植入真实缺陷）**
+
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| `bare-clear.c` 裸清 | caught | caught |
+| `perf-clear.c` RDTSC 掩码 | 静默 | 静默 |
+| `marked.c` 带 `YGHV-POLICY-CLEAR` | 静默 | 静默 |
+| `storm.c` 完整守卫 | 静默 | 静默 |
+| `storm-nobp.c` 删掉 `bit == 3` | caught | caught |
+
+**四、树扫描实测：14 处清零点，全部有归属**
+
+首轮把两处**合法**的策略位当场抓了出来 —— `hv/svm_simplevm206.cpp:6127`（prepare 默认关 #BP，理由见上方注释：VMCB 位跨驱动重载存活，不写不等于关）与 `:6996`（运行期 `0xFFFFFFFE` 按 `g_BpInt3Intercept` 开关）。两处补上 `YGHV-POLICY-CLEAR` 及理由后复跑：
+
+```
+[PASS] intercept clears: 14 clear site(s), every one performance-only, policy-marked, or inside the guarded storm path
+```
+
+**五、接入静态门 + 计数同步（实测）**
+
+`tests/run_source_checks.ps1` 的 `$scripts` 在 `docs_check.ps1` 之前插入本检查器，实测 `scripts=21 passes=52 selftests=26`（原 20/46/21，新增 1 脚本 + 6 条 PASS，其中 5 条是自检）。计数一变，四处文档跟着改（都是实测值，不是推算）：
+
+- `README.md:143` 检查器 22 → **23 个脚本 + 2 个运行器**
+- `README.md:265`、`docs/QUICKSTART.md:63` 20 个脚本 / 46 条 PASS / 21 条自检 → **21 / 52 / 26**
+- `docs/PLAN.md:16`、`docs/INDEX.md:59` 同步为 21 / 52 / 26
+
+`docs_check.ps1` 复跑：`61 md files, 35 links, 24 records, index rows agree, highest number 9.641`（写入本条后应报 25 条 / 9.642）。
+
+**六、这一条没有证明的**
+
+- 门禁只判**形状**，不判语义：给一处真错位补个 `YGHV-POLICY-CLEAR` 就能过。它挡的是"没想过就清"，不是"想过但想错了"。
+- 只覆盖 `Intercept*` 的 `&= ~`。直接赋值（`ControlArea.InterceptMisc1 = x`）与异常向量表里的其余位（#UD/#GP/#NP…）仍是盲区；9.640 已记下这一点。
+- 镜像**没有重建**：本条只加注释与检查脚本，行为零变化，`bin` 仍是 9.640 的 `55f26bd6…`。
+
+**位置**：`tests/intercept_clear_check.ps1`（新增）；`hv/svm_simplevm206.cpp`（两处注释）；`tests/run_source_checks.ps1`（`$scripts` 一项）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1454,7 +1544,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.640 构建，已签名，55F26BD6；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.640 构建，已签名，55F26BD6；未部署；9.641/9.642 只加脚本与注释，未重建）
 部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
@@ -1465,8 +1555,8 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op9 摘链为明确拒绝（带理由码），
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（23 条记录）
-最新编号      : 9.640
+静态检查      : 21 脚本 / 52 条 PASS（含 26 条自检）
+文档检查      : docs_check PASS（25 条记录）
+最新编号      : 9.642
 ```
 
