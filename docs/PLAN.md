@@ -256,7 +256,7 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 
 266 PK 模拟 Execute-Only 页 ⬜ · 267 PK 保护隐蔽 Hook 点 ⬜ · 268 PK 防内存扫描 ⬜ · 269 PKRU VM-exit/entry 保存恢复 ⬜ · 270 CR4.PKE 影子 ⬜
 
-### 二十、进程/线程隐藏（NPT 视图）（271–279）— 9⬜ · P0（判据已就位 9.633/9.634，机制前提待证 9.635：内核枚举遍历不受用户 CR3 影响，per-CR3 视图改不了内核枚举结果）
+### 二十、进程/线程隐藏（NPT 视图）（271–279）— 9⬜ · P0（判据已就位 9.633/9.634；9.635 判「机制前提待证」：内核枚举遍历不受用户 CR3 影响，per-CR3 视图改不了内核枚举结果。9.636 实测 3,130,392 次 pick、`to_alt=0`，而同一 CR3 手问能选中 ALT ⇒ 表切换与匹配正常、喂进去的 CR3 不对；9.638 加 `mem-view vprobe source` 直接量这件事）
 
 
 271 NtQuerySystemInformation 进程视图过滤 ⬜ · 272 KPRCB 线程列表视图过滤 ⬜ · 273 PspCidTable 视图过滤 ⬜ · 274 TLIST 枚举视图过滤 ⬜ · 275 DKOM 同步 PspCidTable ⬜ · 276 DKOM 同步 UniqueProcessId ⬜ · 277 DKOM 同步句柄表 ⬜ · 278 DKOM 同步 PEB->Ldr ⬜ · 279 摘链操作 NPT 保护 ⬜
@@ -409,8 +409,10 @@ NPT 引擎已在（影子页/重定向）。下述防护项计划中（⬜）：
 
 **近期（P0 —— 补「改得动」的深度，效果最高）**
 1. ~~注入深度落地（二 23–28）~~ **✅ 9.632 完成并上机取证（镜像 984FD5E3 / 284,032 字节，设备 YuanGuardHV_394fd5bc）。** op6 base=0x180000000/6 节/entry 精确；op7 base=0x13DC1D30000、relocs 9+1、imports 23+0；op8/op9 独立复现同值；op10 报 0 且与 TLS 目录 RVA=0 一致；op11 返回真实 RAX。**上机过程中修掉六个只有实机能暴露的缺陷**（两处 METHOD_BUFFERED 缓冲被自己清零、NT 对象路径前缀、API Set、跨页读名字、forwarder 被当失败），详见交接文档 9.632。
-2. NPT 视图进程/线程隐藏（二十 271–274）：op9/11 摘链判死后，走 NtQuerySystemInformation + KPRCB/TLIST 视图过滤，是「防枚举」的正解。
+2. NPT 视图进程/线程隐藏（二十 271–274）：op9/11 摘链判死后，走 NtQuerySystemInformation + KPRCB/TLIST 视图过滤，是「防枚举」的正解。**当前进度**：探针 `mem-view vprobe setup/abtest/obs-on/obs-off/teardown/source` 已全在驱动里（op 9 action 0–6）；9.636 的 abtest 六步全部落在 MAIN 表（`s2` 没读到 decoy），但同一 CR3 手问能选中 ALT —— 未答问题收窄成一句「pick 的输入是不是过期值」，`source` 就是判它的。
 3. 内存引擎异常形态上机证（六 85/86）：把 NPF / INT3 两形态做到实测可证（DR 已判死，不再试）。
+
+**当前阻塞（2026-11-22）**：9.637 部署后两次 `sc start` 都秒级整机冻死且无 dump；9.638 已把 exit 风暴看门狗默认关闭、`CPUID`/`MSR_PROT`/`VMMCALL`/`IRET` 标为 essential（只计数不清位）。代码已构建（294,784 字节 / `cb57e556…`）但**未部署** —— 部署属状态变更，要 operator 明确同意。未部署期间上面第 2、3 项都跑不了（探针和 NPF/INT3 都在驱动里）。
 
 **中期（P1 —— 补「防改动」第一道 + hypervisor 核心）**
 4. 内核完整性（十 121–137）：SSDT / IDT / MajorFunction / .text CRC —— 防其他模块篡改。

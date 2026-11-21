@@ -468,8 +468,85 @@ static int vp_status(uint64_t *out) {
     return 1;
 }
 
+/*
+ * 9.638: WHERE THE PICK'S CR3 COMES FROM -- read-only, one IOCTL, no experiment.
+ *
+ * MEASURED on 9.636/9.637 (same box, same VMCB): 3,130,392 picks, observers=0,
+ * to_alt=0; and with the observer registered by "mem-view pick 0x12345000" the
+ * same pick answered ALT immediately. So the table switch works and the observer
+ * table works; what never happens is a match against the value the pick is
+ * given. That value is VpData->HostStackLayout.Padding1 since 9.637.
+ *
+ * This action prints Padding1 and StateSaveArea.Cr3 for one live VPD next to
+ * __readcr3() taken in the caller's context. If neither matches the caller's
+ * CR3, the pick input is stale whichever field it reads, and the fix is a live
+ * source (the CR3 the CPU is about to run with), not a different field.
+ *
+ * out[0] = CR3 now (caller context)   out[1] = Padding1 of the slot
+ * out[2] = StateSaveArea.Cr3          out[3] = live VPD count
+ * out[4] = live VPDs whose Padding1 matches   out[5] = ... whose StateSave does
+ * out[6] = VPD pointer                out[7] = flags (YGHV_VPROBE_F_SRC_*)
+ */
+#define VP_CR3_MASK 0x000FFFFFFFFFF000ULL
+#define VP_MAX_VPD  64
+
+static uint64_t vp_read_cr3(void) {
+    uint64_t v = 0;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(v));
+    return v;
+}
+
+static int vp_source(uint32_t idx, uint64_t *out) {
+    extern int yghv_s206_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *padding1,
+                                        UINT64 *state_cr3);
+    uint64_t cr3_now, vpd = 0, pad = 0, st = 0;
+    uint64_t pad_hits = 0, st_hits = 0, flags = 0;
+    uint32_t i, live = 0;
+
+    if (!out)
+        return 0;
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+
+    cr3_now = vp_read_cr3();
+
+    for (i = 0; i < VP_MAX_VPD; i++) {
+        uint64_t v = 0, p = 0, s = 0;
+        if (!yghv_s206_vpd_cr3_sources(i, &v, &p, &s))
+            continue;
+        live++;
+        if ((p & VP_CR3_MASK) == (cr3_now & VP_CR3_MASK))
+            pad_hits++;
+        if ((s & VP_CR3_MASK) == (cr3_now & VP_CR3_MASK))
+            st_hits++;
+        if (i == idx) {
+            vpd = v;
+            pad = p;
+            st  = s;
+            flags |= YGHV_VPROBE_F_SRC_LIVE;
+        }
+    }
+
+    if (flags & YGHV_VPROBE_F_SRC_LIVE) {
+        if ((pad & VP_CR3_MASK) == (st & VP_CR3_MASK))
+            flags |= YGHV_VPROBE_F_SRC_PAD_EQ_ST;
+        if ((pad & VP_CR3_MASK) == (cr3_now & VP_CR3_MASK))
+            flags |= YGHV_VPROBE_F_SRC_PAD_SELF;
+        if ((st & VP_CR3_MASK) == (cr3_now & VP_CR3_MASK))
+            flags |= YGHV_VPROBE_F_SRC_ST_SELF;
+    }
+
+    out[0] = cr3_now;
+    out[1] = pad;
+    out[2] = st;
+    out[3] = (uint64_t)live;
+    out[4] = pad_hits;
+    out[5] = st_hits;
+    out[6] = vpd;
+    out[7] = flags;
+    return 1;
+}
+
 int yghv_vprobe_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out) {
-    (void)b;
 
     switch (action) {
     case YGHV_VPROBE_ACT_SETUP:    return vp_setup(out);
@@ -478,6 +555,8 @@ int yghv_vprobe_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out) {
     case YGHV_VPROBE_ACT_OBS_OFF:  return vp_obs(0, out);
     case YGHV_VPROBE_ACT_TEARDOWN: return vp_teardown(out);
     case YGHV_VPROBE_ACT_STATUS:   return vp_status(out);
+    /* 9.638: the slot index rides in b, because a already carries the action. */
+    case YGHV_VPROBE_ACT_SOURCE:   return vp_source((uint32_t)(b < VP_MAX_VPD ? b : 0), out);
     default:
         (void)a;
         return 0;

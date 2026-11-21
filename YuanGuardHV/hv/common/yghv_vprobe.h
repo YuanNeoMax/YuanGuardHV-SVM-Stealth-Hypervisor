@@ -62,6 +62,23 @@
 #define YGHV_VPROBE_ACT_OBS_OFF   3
 #define YGHV_VPROBE_ACT_TEARDOWN  4
 #define YGHV_VPROBE_ACT_STATUS    5
+/*
+ * 9.638: WHERE THE PICK'S CR3 ACTUALLY COMES FROM.
+ *
+ * 9.637 moved the pick input from StateSaveArea.Cr3 to HostStackLayout.Padding1
+ * on the strength of the 9.250 comment, and then measured 3.13 million picks
+ * with NOT ONE alt selection while the observer CR3 was demonstrably registered
+ * (mem-view pick with the same value answered alt). A registered observer that
+ * is never matched means the value the pick compares is not the CR3 of the
+ * process actually running -- i.e. neither field is being maintained the way
+ * the comment says.
+ *
+ * This action answers that with one IOCTL, no experiment and no reboot:
+ *   a = live-VPD index (0..63), out reports that core's Padding1 and
+ *   StateSaveArea.Cr3 next to __readcr3() taken in the caller's context, plus
+ *   how many live VPDs match the caller's CR3 in either field.
+ */
+#define YGHV_VPROBE_ACT_SOURCE    6
 
 /* abtest verdict bits, reported in out[1]. */
 #define YGHV_VPROBE_F_SETUP       (1ULL << 0)
@@ -87,6 +104,11 @@
  */
 #define YGHV_VPROBE_F_OBS_REG     (1ULL << 11)
 #define YGHV_VPROBE_F_OBS_PID     (1ULL << 12)
+/* 9.638 source action: what the slot says about the CR3 the pick would use. */
+#define YGHV_VPROBE_F_SRC_LIVE       (1ULL << 13)  /* the requested index has a VPD */
+#define YGHV_VPROBE_F_SRC_PAD_EQ_ST  (1ULL << 14)  /* Padding1 == StateSaveArea.Cr3 */
+#define YGHV_VPROBE_F_SRC_PAD_SELF   (1ULL << 15)  /* Padding1 matches __readcr3() */
+#define YGHV_VPROBE_F_SRC_ST_SELF    (1ULL << 16)  /* StateSaveArea.Cr3 does */
 
 /* Frame markers. The client compares against these instead of hard-coding. */
 #define YGHV_VPROBE_REAL_MAGIC   0x5245414C5F4D4147ULL  /* "REAL_MAG" */

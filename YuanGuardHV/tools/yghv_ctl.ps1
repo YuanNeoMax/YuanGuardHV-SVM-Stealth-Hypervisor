@@ -4281,13 +4281,14 @@ try {
             #   mem-view observer <hex_cr3>
             #   mem-view unobserver <hex_cr3>
             #   mem-view pick <hex_cr3>                    which NPT that CR3 gets
-            #   mem-view vprobe [status|setup|abtest|obs-on|obs-off|teardown]
+            #   mem-view vprobe [status|setup|abtest|obs-on|obs-off|teardown|source <n>]
             #                                              9.636 selection probe
             #   mem-view own <hex_spa>                    9.637 register a decoy frame
             #   mem-view disown <hex_spa>                 9.637 release that claim
             #   mem-view allow <0|1>                       9.637 permit foreign decoys
             #   mem-view observers [0..7]                  9.637 slot: cr3, pid, dead
             #   mem-view storm                             9.637 exit-storm watchdog
+            #   mem-view storm-arm <on|off>                9.638 arm/disarm it
             if ($null -eq $Arg1) {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
@@ -4316,7 +4317,8 @@ try {
                 'allow'       { $op = 10 }
                 'observers'   { $op = 11 }
                 'storm'       { $op = 12 }
-                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm' }
+                'storm-arm'   { $op = 13 }
+                default       { throw 'mem-view: use init|stop|split|unsplit|observer|unobserver|pick|diff|cid|vprobe|own|disown|allow|observers|storm|storm-arm' }
             }
             #
             # 9.633: THE HEX ARGUMENTS ARRIVE AS DECIMAL SOMETIMES, AND THAT IS
@@ -4384,13 +4386,19 @@ try {
                 }
                 $c2 = [uint64]0
             } elseif ($op -eq 9) {
-                $actNames = @{ 'setup'=0; 'abtest'=1; 'obs-on'=2; 'obs-off'=3; 'teardown'=4; 'status'=5 }
+                $actNames = @{ 'setup'=0; 'abtest'=1; 'obs-on'=2; 'obs-off'=3; 'teardown'=4; 'status'=5; 'source'=6 }
                 # A missing argument arrives as an EMPTY STRING in this client, not as
                 # $null, so both have to mean "status" -- otherwise a bare
                 # "mem-view vprobe" would silently run setup and allocate frames.
                 $actName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($actNames.ContainsKey($actName)) { $a = [uint64]$actNames[$actName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
+            } elseif ($op -eq 13) {
+                # 9.638: the argument is the STATE, not an address.
+                $onName = $(if ($null -eq $Arg2) { '' } else { "$Arg2".Trim().ToLower() })
+                if ($onName -eq 'on' -or $onName -eq '1' -or $onName -eq 'arm') { $a = [uint64]1 }
+                elseif ($onName -eq 'off' -or $onName -eq '0' -or $onName -eq 'disarm') { $a = [uint64]2 }
+                else { $a = [uint64]0 }
             } elseif ($op -eq 11) {
                 # No argument means "walk all slots" -- 9.637: a dead observer is
                 # invisible in the stats (obs_count already went down), so the
@@ -4518,6 +4526,34 @@ try {
                     return
                 }
 
+                if ($act -eq 6) {
+                    # 9.638: WHERE THE PICK'S CR3 COMES FROM. out[0] is the caller's
+                    # own CR3 here (not an ok flag); the live bit says the slot
+                    # exists, and the rest is comparison, not a verdict by itself.
+                    $cr3Now = $r0
+                    $live   = $r3
+                    $padHit = $r4
+                    $stHit  = $r5
+                    Write-Host ("mem-view vprobe source: slot={0} cr3_now=0x{1:X}" -f $b, $cr3Now)
+                    Write-Host ("  live_vpds={0} vpd=0x{1:X}" -f $live, $r6)
+                    if (($r7 -band 0x2000) -ne 0) {
+                        Write-Host ("  Padding1      = 0x{0:X}" -f $r1)
+                        Write-Host ("  StateSaveArea = 0x{0:X}" -f $r2)
+                        Write-Host ("  pad == state  : {0}" -f $(if (($r7 -band 0x4000) -ne 0) { 'yes' } else { 'NO' }))
+                    } else {
+                        Write-Host ("  slot {0} has no live VPD" -f $b)
+                    }
+                    Write-Host ("  live VPDs matching cr3_now: padding1={0} state={1}" -f $padHit, $stHit)
+                    if ($live -gt 0 -and $padHit -eq 0 -and $stHit -eq 0) {
+                        Write-Host '  VERDICT: NEITHER field tracks the caller CR3 -- the pick input is'
+                        Write-Host '           stale whichever field it reads; it needs a live source.'
+                    } elseif ($padHit -gt 0) {
+                        Write-Host '  VERDICT: Padding1 matches a running core -- the pick input is live;'
+                        Write-Host '           a missed alt selection is the observer CR3, not the input.'
+                    }
+                    return
+                }
+
                 Write-Host ("mem-view vprobe: action {0} -> {1}" -f $act, $(if ($r0 -ne 0) { 'OK' } else { 'FAILED' }))
                 return
             }
@@ -4598,6 +4634,19 @@ try {
             # non-zero means some intercept was fighting the guest, and the
             # recorded code/RIP says which one.
             #
+            if ($op -eq 13) {
+                $armed = [BitConverter]::ToUInt64($out,0)
+                $ess   = [BitConverter]::ToUInt64($out,8)
+                $fr    = [BitConverter]::ToUInt64($out,16)
+                Write-Host ("mem-view storm-arm: armed={0} essential_storms={1} firings={2}" -f $armed,$ess,$fr)
+                if ($armed -eq 0) {
+                    Write-Host '  the watchdog is OFF: the exit path is byte-for-byte the pre-9.637 one'
+                } else {
+                    Write-Host '  the watchdog is ON: 200000 repeats of one (code,RIP) will disarm a'
+                    Write-Host '  performance-only intercept; essential bits are recorded, never cleared'
+                }
+                return
+            }
             if ($op -eq 12) {
                 $n = @('fires','disarms','last_code','last_rip','last_streak','last_core','last_disarmed','limit')
                 Write-Host 'mem-view storm:'
@@ -4611,6 +4660,7 @@ try {
                 }
                 if ([BitConverter]::ToUInt64($out,8) -eq 0) {
                     Write-Host '  VERDICT: no exit storm seen -- no intercept had to be disarmed'
+                    Write-Host '           (last_disarmed 2 = an ESSENTIAL bit stormed and was left alone)'
                 } else {
                     Write-Host '  VERDICT: an intercept kept re-firing on one instruction and was'
                     Write-Host '           disarmed automatically; last_code/last_rip name it'

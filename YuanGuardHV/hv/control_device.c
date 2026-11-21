@@ -2798,6 +2798,25 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 ok = 1;
                 break;
             }
+            /*
+             * 9.638 op 13: ARM / DISARM THE STORM WATCHDOG, AND READ WHETHER IT
+             * IS ON. 9.637 armed it at every exit by construction and the boot
+             * path paid for it; the watchdog is now inert until this op turns it
+             * on, which is the whole point of the split.
+             *
+             *   a = 1 arm, a = 2 disarm, anything else just report
+             *   out[0] armed   out[1] essential storms seen   out[2] firings
+             */
+            case 13: {
+                extern int yghv_s206_storm_state(UINT64 *armed, UINT64 *essential, UINT64 *fires);
+                extern int yghv_s206_storm_arm(UINT64 on);
+                if (a == 1)
+                    (void)yghv_s206_storm_arm(1);
+                else if (a == 2)
+                    (void)yghv_s206_storm_arm(0);
+                ok = yghv_s206_storm_state(&out[0], &out[1], &out[2]);
+                break;
+            }
             default: ok = 0; break;
             }
             /*
@@ -2814,7 +2833,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * "hiding works".
              */
             if (op != 6 && op != 7 && op != 8 && op != 9 &&
-                op != 10 && op != 11 && op != 12)
+                op != 10 && op != 11 && op != 12 && op != 13)
                 out[0] = (UINT64)(ok ? 1 : 0);
             info = 8 * sizeof(UINT64);
             status = STATUS_SUCCESS;

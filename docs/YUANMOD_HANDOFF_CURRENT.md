@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.637 重新测量，20 条）
+## 记录索引（9.638 重新测量，21 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -92,6 +92,7 @@
 | 9.634 CID 表：六轮布局猜测全部报废，最后换了一个不读内存的问题 | 108 |
 | 9.635 271 可行性判定：QSI 缓冲是调用方分配的，按进程过滤才是唯一形态 | 31 |
 | 9.637 P0 反蓝屏加固：帧归属白名单、观察者绑 pid、decoy 帧改连续内存、exit 风暴看门狗 | 54 |
+| 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了 | 57 |
 
 ---
 
@@ -1309,6 +1310,63 @@ mem-view storm              exit 风暴看门狗的 8 个计数
 
 **位置**：`hv/mem_view.c`、`hv/common/mem_view.h`、`hv/mem_bp.c`、`hv/yghv_proc.c`、`hv/yghv_vprobe.c`、`hv/common/yghv_vprobe.h`、`hv/svm_simplevm206.cpp`、`hv/control_device.c`（`IOCTL_YGHV_VIEW` op 10/11/12 + `out[0]` 豁免）、`hv/main.c`（卸载顺序）、`build.bat`、`tools/yghv_ctl.ps1`。
 
+#### 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了
+
+**做什么**：9.637 部署后两次 `sc start` 都在 `s206b entry rc=0` 之后**一秒内**把整机冻死（2/2），且没有 bugcheck、没有新 dump。这一条把死因收口到 9.637 唯一进入 #VMEXIT 热路径的改动，并把它改成默认关闭、只清性能位。
+
+**一、现场：没有 dump 这件事本身就是判据**
+
+| 观测 | 读数 |
+|---|---|
+| 驱动日志最后一行 | `s206b entry rc=0`（此后无任何行） |
+| 最新 minidump | `112226-5953-01.dmp`，2026-11-22 00:06 —— 没有新的 |
+| `MEMORY.DMP` mtime | 00:06:05，同样停在旧事件 |
+| 页面文件 / C: 剩余 | 16,384 MB / 20,347,981,824 字节 —— 不是写不下 |
+| 事件日志 | 只有 6008（上次关机是意外的），无 1001、无 1074 |
+| 复现性 | 两次 `sc start` 都挂；9.636 同机同 VMCB 连跑数小时无事 |
+
+dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（exit 处理函数内部，GIF=0、IRQL HIGH 下的二次错），或者 **guest 已经不跑了而 host 还活着** —— Windows 自己是 guest，它不跑就没人写 dump。两条都指向同一个入口：进过 #VMEXIT 之后 guest 再也回不来。
+
+**二、9.637 在热路径上只加了一样东西**
+
+`git show HEAD` 复核 9.637 版 `svm_simplevm206.cpp` 的 `g_S206StormBits`：`CPUID(M1:18)`、`MSR(M1:28)`、`VMMCALL(M2:1)`、`IRET(M1:20)` 与性能位**并列**，没有任何豁免；`S206StormWatch` 在每次 exit 顶部无条件执行；阈值 200000。
+
+这四个位被清掉的后果都不是「退化为原生行为」：`VMMCALL` 是 guest stub 唯一的回程（本文件注释原话：the guest stub needs VMMCALL to ever return），`CPUID` 是握手，`MSR_PROT` 是权限图，`IRET` 是中断投递。而百万 exit/秒的量级下，同一 `(code, RIP)` 连击 20 万次不到一秒 —— 与「加载后一秒内」的现场吻合。
+
+**三、三处改动**
+
+| # | 改动 | 位置 | 判据 |
+|---|---|---|---|
+| 1 | 默认关闭 | `svm_simplevm206.cpp`：`g_S206StormArmed = 0`；`S206StormWatch` 首行 `if (!g_S206StormArmed) return;` | armed=0 时 exit 路径与 9.637 之前逐字节一致；只有 `mem-view storm-arm on` 才启用 |
+| 2 | essential 位只记录、绝不清位 | 表加第 4 字段 `essential`；CPUID/MSR/VMMCALL/IRET 标 1；`S206StormDisarmCore` 返回 2 且不动 VMCB；`SVM_EXIT_CR3_WRITE` 同样返回 2（`Padding1` 与 alt 视图都靠 CR3 写 exit 维护） | `mem-view storm` 的 `last_disarmed=2` 与 `essential_storms` 计数 |
+| 3 | 热路径不调 ntoskrnl | 槽位 = `(VpData >> 12) & 63`，槽内保存 VpData 指针本身，指针不符即视为新核重置；去掉 `KeGetCurrentProcessorNumber()` | 同结构、无锁、无调用 |
+
+新增 `IOCTL_YGHV_VIEW` op 13（`a=1` arm、`a=2` disarm、其它只读；`out[0]=armed`、`out[1]=essential_seen`、`out[2]=fires`），豁免名单同步到 `op != 13`；客户端 `mem-view storm-arm <on|off>`。
+
+**四、新判据：`mem-view vprobe source <slot>`（op 9 action 6）**
+
+9.637 把 pick 的输入从 `StateSaveArea.Cr3` 换成 `HostStackLayout.Padding1`，依据是 9.250 的注释；但 9.636 的实测是 **3,130,392 次 pick、to_alt 0**，而同一个 CR3 用 `mem-view pick` 直接问却能选中 ALT。这说明「表切换」和「观察者匹配」都是好的，**喂进去的值**不是。
+
+这一条不再靠推断：新增只读 action 6，在 IOCTL 上下文里取 `__readcr3()`，再把各 live VPD 的 `Padding1` / `StateSaveArea.Cr3` 一起报出来，并统计「有多少 live VPD 的两个字段分别等于调用方 CR3」。判定是一句话：
+
+- 两个字段**都不等于**任何在跑的 CR3 ⇒ pick 的输入是过期值，换字段无用，要有活来源；
+- `Padding1` 命中 ⇒ 输入是活的，选不中 ALT 的责任在观察者 CR3（对已退出进程仍会匹配，见第六节）。
+
+**五、构建与检查（机械测量）**
+
+- `tests/run_source_checks.ps1`：`scripts=20 passes=46 selftests=21`；客户端 `yghv_ctl.ps1` AST PARSE OK。
+- `build.bat`（`YGHV_BAREMETAL_STEP=206` / `YGHV_206B_COEXIST=1` / `YGHV_206B_GNPT=1`）：Build SUCCESS，签名成功，`ALL MAP CHECKS PASS`，page-layout PASS。
+- 新镜像 `bin/yuanguard_hv.sys` = **294,784 字节**，SHA256 **cb57e5566b54e25cef4cb7f0037dc5f5f14b5953cde506104dababbfa3b2ffcf**。
+- 部署副本 `C:\yghv_pa.sys` 仍是 9.637 的 `3cabfea7…abe1e`（293,760 字节）；`yghvpa` 为 `STOPPED`（`WIN32_EXIT_CODE=1077`），**当前没有 hypervisor 在跑**。换镜像要显式确认。
+
+**六、这一条没有证明的东西**
+
+- 「9.638 不再挂死」**没有上机**：目前只有静态保证 —— 9.637 那处改动已不在热路径上（armed=0 时一个分支直接返回）。部署会改机器状态，等确认。
+- 死因没有 dump 栈支撑：没有 dump，就只能是「唯一新增热路径改动 + 表内容 + 无 dump 的形态」这条推断链。`essential_storms` 是否真的非零，只能在 9.638 上 arm 之后才测得到。
+- 观察者槽位（9.636 的 `to_alt` 对已退出进程继续涨到 2400）：9.637 已把 `vprobe obs-on` 改成 `yghv_view_add_observer_pid(cr3, PsGetCurrentProcessId())`，并在每次 obs-on 时用 `vp_cr3()` 刷新过期登记（`yghv_vprobe.c:271-287`）。**这条同样没有上机** —— 9.637 一启动就冻机，「退出即摘槽」目前只是代码事实，不是实测事实。
+
+**位置**：`hv/svm_simplevm206.cpp`（看门狗重写 + `yghv_s206_vpd_cr3_sources` 访问器）、`hv/yghv_vprobe.c` + `hv/common/yghv_vprobe.h`（action 6）、`hv/control_device.c`（op 13 + `out[0]` 豁免）、`tools/yghv_ctl.ps1`（`storm-arm`、`vprobe source`）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1317,8 +1375,8 @@ mem-view storm              exit 风暴看门狗的 8 个计数
 ```
 驱动          : RUNNING（yghvpa，STATE=4，WIN32_EXIT_CODE=0）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.637 构建，已签名，3CABFEA7；未部署）
-部署          : C:\yghv_pa.sys == 9.636 的 e0ba143b…0ce4；宿主 00:07 重启后 yghvpa STOPPED（1077）
+镜像          : 见 INDEX.md 的 bin == 行（9.638 构建，已签名，CB57E556；未部署）
+部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
@@ -1329,7 +1387,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 20 脚本 / 46 条 PASS（含 21 条自检）
-文档检查      : docs_check PASS（19 条记录）
-最新编号      : 9.637
+文档检查      : docs_check PASS（21 条记录）
+最新编号      : 9.638
 ```
 
