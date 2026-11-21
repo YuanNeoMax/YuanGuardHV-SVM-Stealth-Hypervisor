@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.645 重新测量，28 条）
+## 记录索引（9.646 重新测量，29 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -100,6 +100,7 @@
 | 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来 | 56 |
 | 9.644 门禁说它豁免了哈希校验，因为「构建后有第二遍」—— 那一遍不存在 | 34 |
 | 9.645 注入 29/30/31 一次落地：改 RIP、改 CONTEXT、Early Bird —— 内核里根本没有 suspend thread | 88 |
+| 9.646 一次部署要取回的注入面证据：四个判据、一个 `jmp $` 页面，和「还原失败就不许释放」 | 59 |
 
 ---
 
@@ -1717,6 +1718,65 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 `YuanGuardHV/hv/common/control_ioctl.h`（op 12–14、`YGHV_INJ_XT_*` 两个位、第二视图结构）、
 `YuanGuardHV/tools/yghv_ctl.ps1`（`inject ctx|hijack|early` 与输出解码）。
 
+#### 9.646 一次部署要取回的注入面证据：四个判据、一个 `jmp $` 页面，和「还原失败就不许释放」
+
+**一、为什么要有这个脚本**
+
+现在积着三类**从来没在机器上跑过**的代码，而每一次部署的代价都是一次重启（9.637 那两次是秒级冻机）：
+
+| 没跑过的东西 | 它可能怎么错 |
+|---|---|
+| `inject write`（9.643 修完） | 少 24 字节这件事一直存在，修法本身一次都没被验证；如果读回还差，说明修在别处 |
+| `inject ctx` / `hijack` / `early`（9.645） | `PsGetContextThread` 对**已冻结**线程是否稳定、`CONTEXT_CONTROL|CONTEXT_INTEGER` 够不够，全是静态推断 |
+| 三条原语的解冻路径 | 冻住不解 = 目标进程永久挂死，而驱动没有 unfreeze op，控制面救不回来 |
+
+手敲四个阶段、每次重启后敲一遍，正是「漏一步、白付一次重启」的形态。所以固化成
+`tools/yghv_probe9645.ps1`：**它不启动驱动**（服务必须已经 Running，也就是 operator 已经同意过这次加载），
+它只做取证，末尾打四行 PASS/FAIL。
+
+**二、四个阶段**
+
+| 阶段 | 做什么 | 判据 |
+|---|---|---|
+| `[write]` | `inject alloc` 一页（`PAGE_EXECUTE_READWRITE`=0x40）→ 写 64 字节（值从 0x10 起逐字节递增，**前 24 字节全部非零**）→ `mem-read ... hex 64` 逐字节比对 | 64 字节全部回来，含前 24 字节；任何一格不符就把它印出来（最多 8 格） |
+| `[ctx]` | `inject ctx <pid> <tid> 0`（`new_rip=0` ⇒ 只读路径） | 出现 `process frozen around the swap`、无 `READBACK MISMATCH`、目标进程仍活着 |
+| `[hijack]` | 在分配页的 +0x20 处写 `EB FE`（`jmp $`）→ 把该线程 RIP 指向它 → 再指回原 RIP | 两次回读都 `readback matched`，且 `-> 0x` 后的地址分别等于 `jmp $` 页与原始 RIP |
+| `[early]` | 同页地址当 APC routine，`inject early`（RESUME 位强制） | 出现 `APC inserted` + `process resumed` + `RIP did not move` |
+
+**三、三条安全设计，都是为了不让取证本身变成事故**
+
+1. **重定向目标是 `EB FE`，不是随便一个缓冲区。** 把 RIP 指到不是代码的内存，是把测试变成崩溃；
+   `jmp $` 是一条无操作数、无栈使用的指令，线程原地自旋，直到同一个原语把它指回去。
+   执行的东西全部是计划内的。
+2. **还原失败就不释放。** `finally` 里先看 `[hijack]` 的结论：只有 PASS 或 SKIPPED 才 `inject free`。
+   还原没成功时线程可能还站在那一页上，释放它就是把目标进程变成 use-after-free —— 宁可泄漏一页。
+3. **每个客户端调用是独立进程。** 客户端抛异常不会带走运行手册，而它在抛之前印的那几行正是判据要读的文本
+   （例如 `NO (get/set thread context refused)`）。
+
+**四、它是判据，不是自动重试器**
+
+四行 FAIL 各自指向不同结论，脚本在末尾直接写出来：`write` FAIL ⇒ 9.643 在这个镜像里没生效，或 `mem-read` 走了另一个引擎；
+`ctx` FAIL ⇒ 取/设上下文被拒或回读不符；`hijack` FAIL ⇒ 上下文写入到不了被冻结的线程（是冻结语义问题，不是写入问题）；
+`early` FAIL ⇒ APC 被拒，或线程在本该冻住的时候跑了。**同一个 FAIL 再跑一遍不会变成 PASS**，只会再花一次重启的运气。
+
+**五、和 9.641 那份手册的关系**
+
+两份是**互补**的，不合并：`yghv_probe9640.ps1` 取 271 前提的六条判据（vprobe setup/abtest/source/status/observers/storm），
+`yghv_probe9645.ps1` 取注入面的四条。它们共享同一套纪律：先读 `state`、绝不自己停别人正在跑的 hypervisor、
+设备名只从日志最后一个 `dev: link name` 块里读（取不到就抛，不猜默认值）。
+
+**六、这一条没有证明的**
+
+- **只跑过 `-NoStart`**：实测输出 `service yghvpa = Stopped` / `device (not running: no link name to read)` / 打印四个阶段名后返回。
+  四段取证流程一次都没有真机执行 —— 因为驱动还是 `STOPPED`（1077），部署要 operator 明确同意。
+- 判据全是**文本匹配**：客户端输出格式一变（例如 `Show-InjX` 改了措辞），脚本会报 FAIL 而不是报「判据过期」。
+  这是有意的取舍：一个在格式漂移时假绿的取证脚本比没有更糟。
+- `early` 的 `RIP did not move` 只能证明**那一刻**线程没跑，不能证明 APC 会在预期的返回点被投递；
+  如果目标线程在被冻结的瞬间处于不可警报的等待，APC 会一直挂着（对取证无害，对「证明它能跑」不够）。
+- 目标进程默认 `notepad.exe`：它没有反注入、没有 protected 标志，所以这里测的是原语本身，不是「能不能进某个受保护进程」。
+
+**位置**：`YuanGuardHV/tools/yghv_probe9645.ps1`（新增，四阶段取证手册）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -1725,7 +1785,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077 —— 9.637 两次启动秒级冻机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）
-镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.645 构建，297,344 字节，已签名，B51CB24F；9.646 只加运行手册未重建；未部署）
 部署          : C:\yghv_pa.sys == 9.637 的 3cabfea7…abe1e；两次启动均秒级冻机后 yghvpa STOPPED（1077）；9.638–9.645 均未上机
 设备名        : \\.\YuanGuardHV_1c2a6df1（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
@@ -1737,7 +1797,7 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 op14 线程隐藏可用（system 进程被拦），op15 事件环实测父子关系正确
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 22 脚本 / 57 条 PASS（含 30 条自检）
-文档检查      : docs_check PASS（28 条记录）
-最新编号      : 9.645
+文档检查      : docs_check PASS（29 条记录）
+最新编号      : 9.646
 ```
 
