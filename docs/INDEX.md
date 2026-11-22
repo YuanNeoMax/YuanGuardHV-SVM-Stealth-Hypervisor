@@ -59,7 +59,7 @@
   > 发布用镜像是 **v0.4.3 tag 的** `f3b88948`（从 tag `bc2b417` 重新构建），见
   > [RELEASE_0.4.3.md](RELEASE_0.4.3.md)。
 - **测试**：33 源级检查器 / 97 PASS / 60 自检（两个 docs 门只判门、不计入条数）
-- **文档**：63 条记录（9.617–9.681）
+- **文档**：64 条记录（9.617–9.682）
 - **能力面**：16 项清单全部实现 + 9 个超越功能；`op0`–`op16` 全部可达。`op9` 进程摘链为
   **明确拒绝（带理由码）**；`op14` 线程隐藏可用（system 进程被拦）；`op15` 进程事件环为新增；`op16` 内核三表核查（IDT / 自身 MajorFunction / 自身 .text）9.653 新增，9.654 起同一 op 也能比 ntoskrnl 自己的可执行段，9.655 起 `integrity ci` 报 CI options 与内核调试器状态，9.656 起 `integrity syscall` 读 CPU 正在用的系统调用入口，9.657 起 `integrity image <pid>` 哈希任何进程的可执行页，并修掉 op16 第二个参数从来没被读到过的错位（`baseline sys` 此前一直采的是我们自己的 .text），9.661 起 `integrity sysmsr` 读 32 位兼容入口与 SYSCALL 依赖的两个 MSR，9.662 起 `integrity selfprot` 按指针比对自家派发表，9.663 起 `integrity notify` 搜内核可写数据里还存不存在我们的两个 notify 回调，9.664 起 `integrity nfyimage` 对第三个（映像加载）做同样的事
 - **上机状态**：**已上机**（2026-11-14 首次；2026-11-15 16:14 部署 9.631 镜像实测）：

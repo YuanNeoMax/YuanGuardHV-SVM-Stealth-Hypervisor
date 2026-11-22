@@ -9,6 +9,9 @@
        rebooted four times, so everything else must be read before it
     4. it calls Save-Progress at least once per step plus the two ends, so a
        crash cannot take the driver's own progress log with it
+    5. it writes a journey line BEFORE and AFTER every step (9.682: START then
+       END, so a crash leaves the name of the step it happened in on disk), and
+       it ships a -Report mode that says which step never reported END
 
   WHY 3 IS A RULE AND NOT A TASTE
     2026-11-22 11:34: the probe output lived in C:\Windows\Temp and the next
@@ -55,6 +58,20 @@ function Get-Findings([string]$text) {
         $problems.Add('the last step is ''' + $steps[$steps.Count - 1].Name + '''; the mem-bp leg must be last (it is the one that reboots)')
     }
 
+    $start = $text.IndexOf("Add-Journey ('START")
+    $call  = $text.IndexOf('& $script @scriptArgs')
+    $end   = $text.IndexOf("Add-Journey ('END")
+    if ($start -lt 0 -or $end -lt 0) {
+        $problems.Add('no journey marker around the steps -- a crash would leave no record of which step it happened in (9.682)')
+    } elseif ($call -lt 0 -or -not ($start -lt $call -and $call -lt $end)) {
+        $problems.Add('the journey START/END markers do not bracket the step call -- they must be written before and after it')
+    }
+
+    if (-not $text.Contains('if ($Report)')) {
+        $problems.Add('no -Report mode: after a reboot nobody can say which step the machine went down in')
+    } elseif (-not ($text.Contains('never reported END') -and $text.Contains('exit 2'))) {
+        $problems.Add('the -Report mode does not name the unfinished step and exit non-zero')
+    }
     $saves = ([regex]::Matches($text, 'Save-Progress')).Count
     if ($steps.Count -ge 1 -and $saves -lt ($steps.Count + 1)) {
         $problems.Add('Save-Progress appears ' + $saves + ' time(s) for ' + $steps.Count + ' step(s); every step needs a copy of the progress log')
@@ -80,42 +97,44 @@ if ($SelfTest) {
         }
     }
 
-    $good = @(
-        "`$r += Invoke-Step 'view' (Join-Path `$here 'yghv_hide_check.ps1') @('-Stage','both')",
-        "`$r += Invoke-Step 'membp' (Join-Path `$here 'yghv_probe_membp.ps1') @()",
-        "`$s = & sc.exe query yghvpa",
-        "Save-Progress 'before'",
-        "Save-Progress 'after_view'",
-        "Save-Progress 'after_membp'"
-    ) -join $nl
+    $good = @'
+$r += Invoke-Step 'view' (Join-Path $here 'yghv_hide_check.ps1') @('-Stage','both')
+$r += Invoke-Step 'membp' (Join-Path $here 'yghv_probe_membp.ps1') @()
+$s = & sc.exe query yghvpa
+Save-Progress 'before'
+Save-Progress 'after_view'
+Save-Progress 'after_membp'
+if ($Report) { Write-Host 'that step started and never reported END'; exit 2 }
+function Invoke-Step {
+    Add-Journey ('START ' + $name)
+    & $script @scriptArgs *>&1 | ForEach-Object { $_ }
+    Add-Journey ('END ' + $name)
+}
+'@
     Check 'complete runner' $good 0
+
+    $noJourney = $good -replace 'Add-Journey \(''START[^\r\n]*', ''
+    Check 'no journey marker' $noJourney 1
+
+    $noReport = $good -replace 'if \(\$Report\)', 'if ($false)'
+    Check 'no report mode' $noReport 1
 
     $missing = $good.Replace('yghv_probe_membp.ps1', 'yghv_probe_gone.ps1')
     Check 'step names a file that is not there' $missing 1
 
-    $starts = $good + $nl + '& sc.exe start yghvpa'
+    $starts = $good + [char]10 + '& sc.exe start yghvpa'
     Check 'runner starts the service' $starts 1
 
-    $wrongOrder = @(
-        "`$r += Invoke-Step 'membp' (Join-Path `$here 'yghv_probe_membp.ps1') @()",
-        "`$r += Invoke-Step 'view' (Join-Path `$here 'yghv_hide_check.ps1') @('-Stage','both')",
-        "`$s = & sc.exe query yghvpa",
-        "Save-Progress 'a'", "Save-Progress 'b'", "Save-Progress 'c'"
-    ) -join $nl
+    $wrongOrder = $good.Replace("Invoke-Step 'view'", "Invoke-Step 'late'").Replace("Invoke-Step 'membp'", "Invoke-Step 'view'").Replace("Invoke-Step 'late'", "Invoke-Step 'membp'")
     Check 'risky leg is not last' $wrongOrder 1
 
-    $noSave = @(
-        "`$r += Invoke-Step 'view' (Join-Path `$here 'yghv_hide_check.ps1') @()",
-        "`$r += Invoke-Step 'membp' (Join-Path `$here 'yghv_probe_membp.ps1') @()",
-        "`$s = & sc.exe query yghvpa"
-    ) -join $nl
+    $noSave = $good -replace 'Save-Progress [^\r\n]*', ''
     Check 'no progress-log copies' $noSave 1
 
     if ($script:fail -gt 0) { exit 1 }
     Write-Host '[PASS] self-test: all evidence-runner cases behaved'
     exit 0
 }
-
 if (-not (Test-Path -LiteralPath $target)) {
     Write-Host ('[FAIL] evidence runner: ' + $target + ' does not exist')
     exit 1

@@ -32,10 +32,43 @@
 #>
 param(
     [string]$Only = 'view,inject,membp',
-    [switch]$NoStart
+    [switch]$NoStart,
+    [string]$Report = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------- report mode
+# Reads a finished (or crashed) run and says which step the machine went down
+# inside. Touches nothing, needs no driver: this is what you run after a reboot.
+if ($Report) {
+    $j = Join-Path $Report 'journey.txt'
+    if (-not (Test-Path -LiteralPath $j)) {
+        Write-Host ('no journey.txt in ' + $Report + ' -- the run never started a step')
+        exit 1
+    }
+    $pending = ''
+    $order = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @(Get-Content -LiteralPath $j)) {
+        if ($line -match '\bSTART\s+([A-Za-z0-9_-]+)') { $pending = $Matches[1]; $order.Add(('ran      ' + $Matches[1] + '  | ' + $line)) }
+        elseif ($line -match '\bEND\s+([A-Za-z0-9_-]+)') { if ($pending -eq $Matches[1]) { $pending = '' } ; $order.Add(('finished ' + $Matches[1] + '  | ' + $line)) }
+    }
+    foreach ($o in $order) { Write-Host $o }
+    if ($pending) {
+        Write-Host ''
+        Write-Host ('WENT DOWN DURING: ' + $pending + '  (that step started and never reported END)')
+        $log = Join-Path $Report ($pending + '.log')
+        if (Test-Path -LiteralPath $log) {
+            Write-Host ('its log has ' + (Get-Item -LiteralPath $log).Length + ' bytes -- the tail is what the probe said last:')
+            $tail = @(Get-Content -LiteralPath $log | Select-Object -Last 8)
+            foreach ($l in $tail) { Write-Host ('  ' + $l) }
+        } else { Write-Host ('its log ' + $log + ' does not exist (0 bytes were written)') }
+        exit 2
+    }
+    Write-Host ''
+    Write-Host 'every started step reported END -- the machine survived this run'
+    exit 0
+}
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root   = Split-Path -Parent (Split-Path -Parent $here)
 $prog   = 'C:\Windows\yghv_progress.log'
@@ -77,11 +110,35 @@ function Get-ServiceState {
     return 'unknown'
 }
 
+function Get-DumpFingerprint {
+    $parts = @()
+    $md = 'C:\Windows\Minidump'
+    if (Test-Path $md) {
+        $newest = Get-ChildItem -LiteralPath $md -Filter *.dmp -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($newest) { $parts += ('minidump=' + $newest.Name + '@' + $newest.LastWriteTime.ToString('HH:mm:ss')) }
+        else { $parts += 'minidump=(none)' }
+    } else { $parts += 'minidump=(no dir)' }
+    $mem = 'C:\Windows\MEMORY.DMP'
+    if (Test-Path $mem) {
+        $mi = Get-Item -LiteralPath $mem
+        $parts += ('memory.dmp=' + $mi.Length + '@' + $mi.LastWriteTime.ToString('HH:mm:ss'))
+    } else { $parts += 'memory.dmp=(none)' }
+    return ($parts -join ' ')
+}
+
+function Add-Journey([string]$line) {
+    if (-not $script:JourneyPath) { return }
+    Out-File -LiteralPath $script:JourneyPath -Append -Encoding utf8 -InputObject ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $line)
+}
 function Invoke-Step([string]$name, [string]$script, [string[]]$scriptArgs) {
     $log = Join-Path $outDir ($name + '.log')
     New-Item -ItemType File -Path $log -Force | Out-Null
     Write-Host ''
     Write-Host ('=== ' + $name + '  (' + (Split-Path -Leaf $script) + ')')
+    # written BEFORE the step runs: if the machine goes down inside this step, this
+    # line is the only thing on disk that says which step that was.
+    Add-Journey ('START ' + $name + '  service=' + (Get-ServiceState) + '  ' + (Get-DumpFingerprint))
     $ok = $true
     try {
         & $script @scriptArgs *>&1 | ForEach-Object {
@@ -98,6 +155,7 @@ function Invoke-Step([string]$name, [string]$script, [string[]]$scriptArgs) {
     $state = Get-ServiceState
     Write-Host ('    service after step: ' + $state)
     Out-File -LiteralPath $log -Append -Encoding utf8 -InputObject ('service after step: ' + $state)
+    Add-Journey ('END   ' + $name + '  ok=' + $ok + '  service=' + $state + '  ' + (Get-DumpFingerprint))
     return [pscustomobject]@{ Name = $name; Ok = $ok; Log = $log; State = $state }
 }
 
@@ -129,6 +187,8 @@ if ($state -notmatch 'RUNNING') {
 if (-not $dev) { throw ('service is Running but no link name in ' + $prog) }
 
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+$script:JourneyPath = Join-Path $outDir 'journey.txt'
+Out-File -LiteralPath $script:JourneyPath -Encoding utf8 -InputObject ('RUN ' + $stamp + ' service=' + $state + ' selected=' + $Only)
 
 $env:YGHV_DEVICE_PATH = '\\.\' + $dev
 $env:YGHV_DEV_SUFFIX  = ($dev -replace '^YuanGuardHV_', '')
@@ -190,7 +250,11 @@ foreach ($r in $results) {
     foreach ($h in $hit) { $lines.Add($h.Trim()) }
     $lines.Add('')
 }
-$lines.Add('## What is NOT proved by any of the above')
+$lines.Add('## Journey (written before each step, so a crash leaves the name behind)')
+$lines.Add('')
+$lines.Add('```')
+foreach ($jl in @(Get-Content -LiteralPath $script:JourneyPath -ErrorAction SilentlyContinue)) { $lines.Add($jl) }
+$lines.Add('```')
 $lines.Add('')
 $lines.Add('- a PASS in a probe log proves that probe ran that far; it does not prove the next boot survives.')
 $lines.Add('- the mem-bp INT3 leg only counts when the shadow leaf flips: hits without flips is the 9.373 shape.')
@@ -199,6 +263,7 @@ Set-Content -LiteralPath $sum -Value $lines -Encoding utf8
 
 Write-Host ''
 Write-Host ('summary      : ' + $sum)
+Write-Host ('journey      : ' + $script:JourneyPath + '  (powershell -File yghv_evidence.ps1 -Report ' + $outDir + ' after a crash)')
 foreach ($r in $results) { Write-Host ('  ' + $r.Name.PadRight(8) + ' ' + $r.Log) }
 Write-Host ('progress     : ' + (Save-Progress 'after_all'))
 
