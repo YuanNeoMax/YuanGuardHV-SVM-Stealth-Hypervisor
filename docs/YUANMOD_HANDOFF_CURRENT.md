@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.685 重新测量，67 条）
+## 记录索引（9.686 重新测量，68 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -136,6 +136,7 @@
 | 9.683 一次被拒的分裂没说一句话：视图根本没初始化，客户端也没有 op 2 的分支 | 64 |
 | 9.684 一次失败的注入把「为什么」也一起丢了 —— 回复被状态码吃掉 | 65 |
 | 9.685 上下文调用把缓冲区当成用户内存 —— 所以 E_CTX 一直没有主语 | 67 |
+| 9.686 Early Bird 的判据从「队列收下了」改成「线程站在那里」 | 18 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3541,6 +3542,24 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 1. 9.685 的镜像**未部署**：`KernelMode` 是否真的让 `PsGetContextThread` 成功，只有下一次上机才知道。若仍失败，`out[8]` 会给原始 NTSTATUS，`out[9]` 会给阶段。
 2. 门禁只判「第三参数的字面量」，不判那个 CONTEXT 到底是不是内核缓冲——写成 `KernelMode` 而传用户缓冲同样错，这一侧靠人。
 3. 14:17 那次 `0x139/3` 未定因：崩溃时我方全局全空，破坏来源仍未知，不许把它记成「已修」。
+#### 9.686 Early Bird 的判据从「队列收下了」改成「线程站在那里」
+
+9.685 修好了 `inject ctx` 的 PreviousMode，下一次部署才第一次有可能读到 hijack 与 early 的判据。读回来之后发现 early 的判据本身是假的：tools/yghv_probe9645.ps1 的 $e 只看三件事 —— APC 已入队、RIP 未动、进程已恢复（:220-222）。三件都在描述**调用方**发生了什么，没有一件描述**目标线程**发生了什么。队列收下一个 APC 和那条 APC 被执行，是两件事；被拒是「入队失败」，但「入队成功、永不投递」同样是可能的（线程一直在内核态，或者进程在 APC 投递前死掉）。这一条和 9.675 那批「看起来像断言」的语句同族。
+
+改法（tools/yghv_probe9645.ps1，254 行 → 285 行，实测）：
+
+| 改动 | 为什么 |
+| --- | --- |
+| APC 例程 `EB FE`（jmp $）在 early 段自己写一遍，不再依赖 hijack 段是否跑过 | 9.685 之前 ctx 一失败 hijack 就 SKIPPED，early 也就永远拿不到例程 |
+| $loopVa 在拿到页之后就赋值（`if ($va -ne 0) { $loopVa = $va + 0x20 }`），不再只活在 hijack 的 else 分支里 | 同一个原因：判据不该被上一个阶段的失败连带取消 |
+| 入队成功后连读 12 次 `inject ctx`（每次 100 ms），任一次 `rip == loopVa` 即置 $apcFired | jmp $ 页只有一个可观测效果 —— 线程停在那儿。APC 在下一个 alertable 等待点投递，几毫秒的延迟是正常的 |
+| $e 在拿不到这个观测时改判 FAIL，并写「queue accepted it, execution did not」 | 把「已投递」从「已入队」里拆出来 |
+| 收尾释放页的条件加 `-and -not $apcFired` | 线程正站在那一页上，释放它就是在目标进程里造 use-after-free；宁可泄漏一页 |
+
+判据（下一次部署，一次取回三件事）：`[ctx]` 出现真实 rip → 9.685 生效；`[hijack]` PASS → 上下文写能改到被冻结的线程；`[early]` PASS 现在意味着补充观测里看见线程站在 APC 例程上，而不是仅仅「early 返回 OK」。
+
+未证三条：① 这段新逻辑只在 `-NoStart` 下跑过（脚本能解析、能打印计划），三段真机流程要等部署；② 12 × 100 ms 的窗口是估的，投递更慢时会误判 FAIL —— 误判的代价是多一次部署而不是一个错误结论，所以窗口没有继续加长；③ 「线程站在 jmp $ 页上」证明 APC 跑了，但不证明它是在**注入点**跑的（Early Bird 本意是进程主线程还没起来时投递），那需要另一次在 CreateProcess 挂起窗口里的测量。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3549,7 +3568,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 ```
 驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；14:17 第五次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.685 构建，319,360 字节，46439D26F4F0C5E21B5D6824CFE80D4CD2AB16E405CF3FAF7773F907BB411BB5，已签名；未部署
+镜像          : 9.685 构建，319,360 字节，46439D26F4F0C5E21B5D6824CFE80D4CD2AB16E405CF3FAF7773F907BB411BB5，已签名；未部署（9.686 只改工具脚本 tools/yghv_probe9645.ps1，不重建镜像）
 部署          : C:\yghv_pa.sys == 9.684 的 991C3CEF…B7E1（318,848 字节；上机至 14:17；inject write 64 字节含前 24 字节全等，inject ctx 报 E_CTX 且 rip/rsp 全 0 —— 9.685 定因）
 设备名        : \\.\YuanGuardHV_af25a105（9.684 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13 的 0x139/3（dxgmms2 的 VAD 链表，PROCESS csrss.exe）
@@ -3586,7 +3605,7 @@ boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13
                 并把原始 NTSTATUS / 阶段 / 上下文 flags 放进 out[8..11]（门禁 context_mode_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 35 脚本 / 109 条 PASS（含 70 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（66 条记录）
-最新编号      : 9.684
+文档检查      : docs_check PASS（68 条记录）
+最新编号      : 9.686
 ```
 

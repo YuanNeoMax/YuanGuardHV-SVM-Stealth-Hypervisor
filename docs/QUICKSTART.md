@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.685**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.686**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -58,7 +58,7 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
 | 驱动 | `yghvpa` · **STOPPED**（`STATE=1`，`WIN32_EXIT_CODE=1077`）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（最后一次是 `YuanGuardHV_cc92b9e3`，属于 9.679 那次加载）|
-| 最新编号 | **9.685** |
+| 最新编号 | **9.686** |
 | 工作树 | 干净（9.636–9.683 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
 | 静态检查 | **36 个源级脚本 / 116 条 PASS**（含 **76** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
 | 构建产物 | `bin/yuanguard_hv.sys` = `46439d26f4f0c5e2`（9.685 构建，319,360 字节，已签名；上下文调用按缓冲区的真实位置传 `KernelMode` —— `PsGetContextThread` 的第三参数是 PreviousMode（说缓冲区住哪），传 `UserMode` 时内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 因此恒报 E_CTX 且 rip/rsp 全 0；原始 NTSTATUS / 阶段 / 两个 CONTEXT flags 现在放进 `out[8..11]`，新门禁 `context_mode_check` 常驻；承前 9.684：注入的失败不再被状态码吃掉（`out[0]/out[1]` 即结论，状态恒 SUCCESS），门禁 `inject_status_check` 对旧源码报 14 处；9.683：`view` 段失败带原因码、`sys-bp-int3` 读分支答对齐计数、`inject alloc` 收十六进制；9.680：反射 `#BP` 不再多压错误码 |
