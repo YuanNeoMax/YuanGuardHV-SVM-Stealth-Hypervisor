@@ -106,14 +106,24 @@ int yghv_inj_apc(unsigned long pid, unsigned long tid, uint64_t routine_va,
  * yghv_inj_hijack()  must write, and always reads the context back afterwards.
  * yghv_inj_early()   queues a user APC while the process is still frozen.
  */
+/*
+ * 9.685: out_qw is how many qwords of reply room the caller has. ctx and
+ * hijack fill four more when it is >= 12:
+ *   [8] raw NTSTATUS of the failed kernel call (0 when none failed)
+ *   [9] which call: 1 first read, 2 write, 3 readback, 4 suspend
+ *  [10] CONTEXT flags this module asked for
+ *  [11] CONTEXT flags the kernel left behind after the call
+ * E_CTX alone names no cause; those four slots are the cause.
+ */
 int yghv_inj_ctx(unsigned long pid, unsigned long tid, uint64_t new_rip,
                  uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
-                 uint64_t *out);
+                 uint64_t *out, uint32_t out_qw);
 int yghv_inj_hijack(unsigned long pid, unsigned long tid, uint64_t new_rip,
                     uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
-                    uint64_t *out);
+                    uint64_t *out, uint32_t out_qw);
 int yghv_inj_early(unsigned long pid, unsigned long tid, uint64_t routine_va,
-                   uint64_t arg, unsigned long flags, uint64_t *out);
+                   uint64_t arg, unsigned long flags, uint64_t *out,
+                   uint32_t out_qw);
 
 /* Diagnostics: [0] allocs [1] writes [2] threads [3] apcs [4] frees
  *              [5] fails  [6] bytes written [7] apcs still in flight */

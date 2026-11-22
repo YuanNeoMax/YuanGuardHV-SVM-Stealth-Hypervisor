@@ -517,12 +517,28 @@ static NTSTATUS yghv_inj_get_ctx(PETHREAD thread, PCONTEXT ctx)
 {
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-    return PsGetContextThread(thread, ctx, UserMode);
+    /*
+     * 9.685: KernelMode, NOT UserMode.
+     *
+     * PreviousMode tells the kernel where the CONTEXT buffer lives, not who
+     * asked. With UserMode the call treats this kernel-stack buffer as user
+     * memory: it probes and captures it, the probe rejects a kernel address,
+     * and the whole read fails -- which is exactly what the first on-machine
+     * run measured: 'inject ctx 628 7636 0' answered NO (22 = E_CTX) with
+     * bits=0x1 (frozen, never read) and rip/rsp both 0.
+     *
+     * The freeze had already succeeded on that same call, so the failure was
+     * never about permissions or a live thread -- it was about the mode we
+     * told the kernel the buffer was in. KernelMode makes it operate on the
+     * buffer as what it is.
+     */
+    return PsGetContextThread(thread, ctx, KernelMode);
 }
 
 static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
                              uint64_t new_rip, uint64_t new_rcx, uint64_t new_rsp,
-                             int write, unsigned long flags, uint64_t *out)
+                             int write, unsigned long flags, uint64_t *out,
+                             uint32_t out_qw)
 {
     PEPROCESS proc = NULL;
     PETHREAD thread = NULL;
@@ -531,9 +547,26 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
     int rc;
     int frozen = 0;
     uint64_t bits = 0;
+    /*
+     * 9.685: THE STATUS ITSELF, NOT JUST THE CODE IT MAPS TO.
+     *
+     * YGHV_INJ_E_CTX says "a context call was refused" and nothing else, and
+     * the first on-machine run could not go further than that sentence. The
+     * raw NTSTATUS and the stage that produced it are what separate 'the
+     * buffer was in the wrong mode' (0xC0000005 / 0xC000000D) from 'the
+     * thread is going away' (0xC000010A) from 'the kernel does not like the
+     * ContextFlags' (0xC000000D). Both land in out[8] and out[9].
+     */
+    NTSTATUS lastSt = STATUS_SUCCESS;
+    uint64_t stage = 0;
+    uint64_t ctxFlags = 0;
 
-    if (!out) return YGHV_INJ_E_SIZE;
-    RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * sizeof(uint64_t));
+    if (!out || out_qw < YGHV_INJECT_HDR_QWORDS) return YGHV_INJ_E_SIZE;
+    /* 9.685: the caller says how much reply room it has; four extra qwords is
+     * what this op can fill, and a caller that asked for less gets less. */
+    if (out_qw > 12) out_qw = 12;
+    RtlZeroMemory(out, (SIZE_T)out_qw * sizeof(uint64_t));
+    RtlZeroMemory(&after, sizeof(after));
 
     rc = yghv_inj_xguard(pid, tid);
     if (rc != YGHV_INJ_OK) {
@@ -566,6 +599,7 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
     if (!(flags & YGHV_INJ_XT_NO_FREEZE)) {
         st = PsSuspendProcess(proc);
         if (!NT_SUCCESS(st)) {
+            lastSt = st; stage = 4;          /* 9.685 */
             rc = YGHV_INJ_E_SUSPEND;
             goto done;
         }
@@ -574,7 +608,9 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
     }
 
     st = yghv_inj_get_ctx(thread, &ctx);
+    ctxFlags = (uint64_t)ctx.ContextFlags;   /* 9.685: what we asked for */
     if (!NT_SUCCESS(st)) {
+        lastSt = st; stage = 1;              /* 9.685: the first read */
         rc = YGHV_INJ_E_CTX;
         goto done;
     }
@@ -587,8 +623,11 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
         ctx.Rcx = new_rcx;
         if (new_rsp) ctx.Rsp = new_rsp;
 
-        st = PsSetContextThread(thread, &ctx, UserMode);
+        /* 9.685: same PreviousMode correction as the read above -- the
+         * CONTEXT is our stack, not a user buffer. */
+        st = PsSetContextThread(thread, &ctx, KernelMode);
         if (!NT_SUCCESS(st)) {
+            lastSt = st; stage = 2;          /* 9.685: the write */
             rc = YGHV_INJ_E_CTX;
             goto done;
         }
@@ -604,6 +643,7 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
      */
     st = yghv_inj_get_ctx(thread, &after);
     if (!NT_SUCCESS(st)) {
+        lastSt = st; stage = 3;              /* 9.685: the readback */
         rc = YGHV_INJ_E_CTX;
         goto done;
     }
@@ -629,23 +669,33 @@ done:
     out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
     out[1] = (UINT64)rc;
     out[7] = bits;
+    if (out_qw >= 12) {
+        /* 9.685: the diagnosis travels with the answer. Without these four
+         * slots E_CTX is a dead end: it says a context call failed and
+         * nothing about which one or why. */
+        out[8] = (UINT64)lastSt;
+        out[9] = stage;
+        out[10] = ctxFlags;
+        out[11] = (UINT64)after.ContextFlags;
+    }
     if (rc != YGHV_INJ_OK) InterlockedIncrement64(&g_inj_fails);
     return rc;
 }
 
 int yghv_inj_ctx(unsigned long pid, unsigned long tid, uint64_t new_rip,
                  uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
-                 uint64_t *out)
+                 uint64_t *out, uint32_t out_qw)
 {
     return yghv_inj_ctx_core(pid, tid, new_rip, new_rcx, new_rsp,
-                             new_rip != 0, flags, out);
+                             new_rip != 0, flags, out, out_qw);
 }
 
 int yghv_inj_hijack(unsigned long pid, unsigned long tid, uint64_t new_rip,
                     uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
-                    uint64_t *out)
+                    uint64_t *out, uint32_t out_qw)
 {
-    return yghv_inj_ctx_core(pid, tid, new_rip, new_rcx, new_rsp, 1, flags, out);
+    return yghv_inj_ctx_core(pid, tid, new_rip, new_rcx, new_rsp, 1, flags, out,
+                             out_qw);
 }
 
 /*
@@ -661,7 +711,8 @@ int yghv_inj_hijack(unsigned long pid, unsigned long tid, uint64_t new_rip,
  * state the caller can reason about.
  */
 int yghv_inj_early(unsigned long pid, unsigned long tid, uint64_t routine_va,
-                   uint64_t arg, unsigned long flags, uint64_t *out)
+                   uint64_t arg, unsigned long flags, uint64_t *out,
+                   uint32_t out_qw)
 {
     PEPROCESS proc = NULL;
     PETHREAD thread = NULL;
@@ -671,7 +722,10 @@ int yghv_inj_early(unsigned long pid, unsigned long tid, uint64_t routine_va,
     unsigned long queued = 0;
     uint64_t bits = 0;
 
-    if (!out) return YGHV_INJ_E_SIZE;
+    if (!out || out_qw < YGHV_INJECT_HDR_QWORDS) return YGHV_INJ_E_SIZE;
+    /* 9.685: early answers in the eight-qword header; a caller that offered
+     * more room does not get the extra four slots filled (its whole answer is
+     * a bitmask and two RIPs). */
     RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * sizeof(uint64_t));
 
     rc = yghv_inj_xguard(pid, tid);
@@ -987,20 +1041,27 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
             (const yghv_ioctl_inj_xthread_req_t *)(const void *)&req;
         int rc;
 
-        *info = YGHV_INJECT_HDR_QWORDS * 8;
-        RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * sizeof(uint64_t));
+        /* 9.685: E_CTX was a dead end because it named no cause. ctx and
+         * hijack now answer with four diagnostic qwords on top of the header,
+         * so the reply is as large as the caller's buffer allows (12 qwords),
+         * not the eight this branch used to hard-code. */
+        uint32_t qw = (uint32_t)(out_len / sizeof(uint64_t));
+        if (qw > 12) qw = 12;
+        *info = qw * (ULONG)sizeof(uint64_t);
+        RtlZeroMemory(out, (SIZE_T)qw * sizeof(uint64_t));
 
         switch (req.op) {
         case YGHV_INJECT_OP_CTX:
             rc = yghv_inj_ctx(x->pid, x->tid, x->rip, x->arg, x->rsp,
-                              x->flags, out);
+                              x->flags, out, qw);
             break;
         case YGHV_INJECT_OP_HIJACK:
             rc = yghv_inj_hijack(x->pid, x->tid, x->rip, x->arg, x->rsp,
-                                 x->flags, out);
+                                 x->flags, out, qw);
             break;
         default:
-            rc = yghv_inj_early(x->pid, x->tid, x->rip, x->arg, x->flags, out);
+            rc = yghv_inj_early(x->pid, x->tid, x->rip, x->arg, x->flags, out,
+                                qw);
             break;
         }
 

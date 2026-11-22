@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.684 重新测量，66 条）
+## 记录索引（9.685 重新测量，67 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -135,6 +135,7 @@
 | 9.682 崩溃之后要能说出死在哪一步 | 62 |
 | 9.683 一次被拒的分裂没说一句话：视图根本没初始化，客户端也没有 op 2 的分支 | 64 |
 | 9.684 一次失败的注入把「为什么」也一起丢了 —— 回复被状态码吃掉 | 65 |
+| 9.685 上下文调用把缓冲区当成用户内存 —— 所以 E_CTX 一直没有主语 | 67 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3473,19 +3474,86 @@ VIEW op 0（`yghv_view_init`），而这一轮**没有任何东西发过 op 0**�
 1. 9.684 的镜像**未部署**：`inject ctx` 的真正错误码（22 E_CTX / 23 E_SUSPEND / 25 E_VERIFY）要等下一次上机才读得到；本次只证明「读不到」这件事被修掉了，没证明失败本身被修掉。
 2. 门禁只扫一个文件：`hv/yghv_map.c` 等其它 dispatch 有没有同类形状未查（它们目前按约定返回 SUCCESS，但那是惯例不是门禁）。
 3. 规则 (2) 的窗口是 6 行：标记写在更远处的豁免不会被认，只能把标记挪近。
+#### 9.685 上下文调用把缓冲区当成用户内存 —— 所以 E_CTX 一直没有主语
+
+##### 一、第五次非预期关机（2026-11-22 14:17，与注入无关，但必须一起记）
+
+新 minidump `C:\Windows\Minidump\112226-5437-01.dmp`（3,222,980 字节）+ `C:\Windows\MEMORY.DMP`（1,940,027,898 字节）。
+
+| 项 | 读数 |
+| --- | --- |
+| bugcheck | `0x139`，P1=`3`（FAST_FAIL_CORRUPT_LIST_ENTRY，一条 LIST_ENTRY 被摘了两次），P2/P3 = trap frame / exception record，P4=0 |
+| 现场 | `dxgmms2!VIDMM_GLOBAL::CloseOneAllocation+0xa51`（`int 29h`），栈 `KeBugCheckEx ← KiBugCheckDispatch ← KiFastFailDispatch ← KiRaiseSecurityCheckFailure ← CloseOneAllocation ← VIDMM_PAGE_TABLE::DestroyPageTable ← MakeOneVirtualAddressRangeNotResident ← EvictResource ← ProcessDeferredCommand` |
+| 进程 | `csrss.exe`，OS 19041.7291，uptime 2:42:22（本 boot 起于 11:34）|
+| 桶 | `0x139_3_CORRUPT_LIST_ENTRY_dxgmms2!VIDMM_GLOBAL::CloseOneAllocation` |
+
+按 9.684 的 `.map` 读崩溃瞬间的驱动全局（base+0x4000000 偏移换算，读数存 `logs/glob5437.txt`）：`g_view_hot` 全 0（没有视图页、没有观察者）、`g_bp_island_stage`=0、`g_bp_region` 全 0（没有断点在册）、`g_npt_res_free`=0x200（512 页一页未取）、`g_inj_fails=1 / g_inj_allocs=1 / g_inj_writes=1 / g_inj_frees=1 / g_inj_threads=0 / g_inj_apcs=0`。
+
+**判读**：崩溃那一刻我们没有任何活动的重映射、没有在册的断点、没有翻过的叶子 ⇒ 这条 `0x139/3` 不是「正在干的活」打死的，而是更早种下的破坏被别处（dxgmms2 的 VAD 链表）撞上。这与 10:01 / 11:34 那两次 `0x139/4` 不同形（那两次 `g_bp_island_stage` 分别是 5 与 8，指向我们自己的路径）。归因保留，不许当成已定因。
+
+##### 二、`inject ctx` 的失败有了主语
+
+9.684 部署后第一次真机跑 `inject ctx 628 7636 0`：`NO (22 = E_CTX)  rip=0x0 rsp=0x0 bits=0x1`。
+
+`bits&1` 是冻结位 ⇒ `PsSuspendProcess` **已经成功**，失败发生在随后的上下文调用里，且 `rip/rsp` 都是 0（一次都没读到）。9.684 之前这条回复会被状态码吃掉，只能看到 8 个 0。
+
+读源码 `hv/yghv_inject.c` 的 `yghv_inj_get_ctx`：
+
+```c
+RtlZeroMemory(ctx, sizeof(*ctx));
+ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
+```
+
+`ctx` 是**内核栈上的 CONTEXT**，而第三个参数 `PreviousMode` 说的是「这个缓冲区住哪、谁在问」。传 `UserMode`，内核就把它当用户地址去 probe 与 capture，probe 拒绝内核地址，整个调用失败。`PsSetContextThread` 同样写成 `UserMode`。
+
+##### 三、改法
+
+| 位置 | 改前 | 改后 |
+| --- | --- | --- |
+| `yghv_inj_get_ctx` | `PsGetContextThread(thread, ctx, UserMode)` | `KernelMode` |
+| 写入分支 | `PsSetContextThread(thread, &ctx, UserMode)` | `KernelMode` |
+| 读回分支 | 复用 `yghv_inj_get_ctx` | 同上（自动跟随）|
+
+诊断面：`yghv_inj_ctx_core` 多了四个局部（`lastSt` / `stage` / `ctxFlags` / `after` 清零）与签名参数 `uint32_t out_qw`；四处失败点记 `lastSt = st; stage = N;`（1 首次读 / 2 写 / 3 回读 / 4 `PsSuspendProcess`）；`done` 块在 `out_qw >= 12` 时填 `out[8]=lastSt`、`out[9]=stage`、`out[10]=ctx.ContextFlags`（问的）、`out[11]=after.ContextFlags`（内核留下的）。ctx/hijack/early 三个包装与 `hv/common/yghv_inject.h` 同步；dispatch 按 `out_len/8`（上限 12）决定 `*info` 与 `RtlZeroMemory` 长度，**回复长度跟着调用方要的走**，不再固定 8 槽。
+
+客户端 `Show-InjX` 的 NO 分支在回复 ≥96 字节时打印原始 NTSTATUS、阶段名、两个 flags，并对 `0xC0000005`（把内核缓冲当用户内存去 probe）、`0xC000000D`（参数/ContextFlags 不对）、`0xC000010A`（线程正在退出）各给一句话。
+
+##### 四、门禁 `tests/context_mode_check.ps1`
+
+规则：`hv/` 下每处 `PsGetContextThread` / `PsSetContextThread` 的第三个参数必须是 `KernelMode`；确实操作用户缓冲的调用在这行或前三行带 `YGHV-CONTEXT-MODE-OK` 说明理由。
+
+实现上有一处必须区分的东西：**原型不是调用**。`NTKERNELAPI NTSTATUS PsGetContextThread(PETHREAD, PCONTEXT, KPROCESSOR_MODE PreviousMode);` 的第三个参数写的是**类型**，调用写的是**值**，所以第三参数位置出现 `KPROCESSOR_MODE` 的一律当原型跳过。第一版没做这个区分，对 `hv/yghv_inject.c` 的两行原型报了两条假 FAIL。
+
+自检 6 条：原型静默、`UserMode` 被抓、`KernelMode` 静默、跨行调用静默、带标记静默、注释里的旧形状静默。树扫描当前 `2 context call site(s)`（get / set 各一），全 `KernelMode`；文件数 <10 或一处调用都找不到都直接 FAIL（防盲门）。
+
+##### 五、构建与检查
+
+| 项 | 值 |
+| --- | --- |
+| 镜像 | 319,360 字节，SHA256 46439D26F4F0C5E21B5D6824CFE80D4CD2AB16E405CF3FAF7773F907BB411BB5 |
+| 静态检查 | 36 脚本 / 116 PASS / 76 自检（`tests/check_stats.txt` 实测）|
+| 文档检查 | 67 条记录，最高 9.685 |
+| 新增门禁 | `tests/context_mode_check.ps1`（接入 `tests/run_source_checks.ps1`，排在 `inject_status_check.ps1` 之后）|
+
+##### 六、未证
+
+1. 9.685 的镜像**未部署**：`KernelMode` 是否真的让 `PsGetContextThread` 成功，只有下一次上机才知道。若仍失败，`out[8]` 会给原始 NTSTATUS，`out[9]` 会给阶段。
+2. 门禁只判「第三参数的字面量」，不判那个 CONTEXT 到底是不是内核缓冲——写成 `KernelMode` 而传用户缓冲同样错，这一侧靠人。
+3. 14:17 那次 `0x139/3` 未定因：崩溃时我方全局全空，破坏来源仍未知，不许把它记成「已修」。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : RUNNING（yghvpa；9.683 已部署，设备 \\.\YuanGuardHV_ba0dafdc）
+驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；14:17 第五次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.684 构建，318,848 字节，991C3CEFBB0DB97012D86CB9AF4273BD8BC6D784610A983FF87349D040A4B7E1，已签名；未部署
-部署          : C:\yghv_pa.sys == 9.683 的 5E43B65E…0CDF（13:48 上机、整机存活；干净 boot 上视图自举 lazy_init=1，hide_check 三条全过，INT3 二次成立 hits=15 leaf_flips=1，write 64 字节含前 24 字节全等）
-设备名        : \\.\YuanGuardHV_ba0dafdc（9.683 那次加载；每次启动随机，从 yghv_progress.log 读）
-boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
-蓝屏          : 6 次真实 bugcheck（新增 2026-11-22 08:52 的 0x139；栈里无 yghv 帧，见 9.672）
+镜像          : 9.685 构建，319,360 字节，46439D26F4F0C5E21B5D6824CFE80D4CD2AB16E405CF3FAF7773F907BB411BB5，已签名；未部署
+部署          : C:\yghv_pa.sys == 9.684 的 991C3CEF…B7E1（318,848 字节；上机至 14:17；inject write 64 字节含前 24 字节全等，inject ctx 报 E_CTX 且 rip/rsp 全 0 —— 9.685 定因）
+设备名        : \\.\YuanGuardHV_af25a105（9.684 那次加载；每次启动随机，从 yghv_progress.log 读）
+boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13 的 0x139/3（dxgmms2 的 VAD 链表，PROCESS csrss.exe）
+蓝屏          : 7 次非预期关机（11-21 19:56 0x1C7 / 21:00 0x101 / 11-22 00:05 0x1C7 / 10:01 0x139-4 / 11:34 0x139-4 / 14:17 0x139-3，另 08:52 一次 0x139 见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
                 视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
                 op9 摘链为明确拒绝（带理由码），
@@ -3514,6 +3582,8 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                walk 失败时改用 arm 时的 gpa 翻叶并计数（live-walk misses / served from arm gpa），
                9.677 起岛内所有分配都从加载时预分配的池里取，池空即拒绝并计数（门禁 island_alloc_check 常驻）
                9.684 起注入的失败也走数据（out[0]=0 / out[1]=错误码，服务端恒返回 SUCCESS，门禁 inject_status_check 常驻）
+                9.685 起上下文调用按缓冲区的真实位置传 KernelMode（此前传 UserMode，内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 恒 E_CTX），
+                并把原始 NTSTATUS / 阶段 / 上下文 flags 放进 out[8..11]（门禁 context_mode_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 35 脚本 / 109 条 PASS（含 70 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（66 条记录）

@@ -134,6 +134,13 @@ $scripts = @(
     # YGHV-STATUS-IS-DATA-EXEMPT (the request itself was broken). Verified to
     # FAIL against the pre-9.684 source with fourteen findings.
     'inject_status_check.ps1',
+    # 9.685: PsGetContextThread's third argument is the PREVIOUS MODE, and what it
+    # really says is where the CONTEXT buffer lives. This driver builds its CONTEXT
+    # on the kernel stack and passed UserMode for it -- the kernel probed a kernel
+    # address as user memory, the call failed, and "E_CTX" was all the caller ever
+    # saw. The rule: every context call under hv/ passes KernelMode, or carries
+    # YGHV-CONTEXT-MODE-OK saying why the buffer really is user memory.
+    'context_mode_check.ps1',
     # 9.681: a deployment costs a reboot risk, so the runner that drives every probe
     # in one pass has to stay runnable and has to stay unable to start or stop the
     # service itself (an operator does that), and its riskiest leg -- mem-bp INT3,

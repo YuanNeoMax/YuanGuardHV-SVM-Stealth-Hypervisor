@@ -7141,6 +7141,27 @@ try {
                 $bits = [BitConverter]::ToUInt64($o, 56)
                 if ($ok -eq 0) {
                     Write-Host ("{0}: NO ({1})  rip=0x{2:X} rsp=0x{3:X} bits=0x{4:X}" -f $who, (Get-InjErr $rc), $rip0, $rsp0, $bits)
+                    # 9.685: the driver fills four diagnostic qwords when the
+                    # caller offers 96 bytes, which this branch always does.
+                    # Without them 'E_CTX' is a sentence with no subject.
+                    if ($o.Length -ge 96) {
+                        $raw   = [BitConverter]::ToUInt64($o, 64)
+                        $stage = [BitConverter]::ToUInt64($o, 72)
+                        $want  = [BitConverter]::ToUInt64($o, 80)
+                        $got   = [BitConverter]::ToUInt64($o, 88)
+                        $stName = switch ($stage) {
+                            1 { 'PsGetContextThread (read)' }
+                            2 { 'PsSetContextThread (write)' }
+                            3 { 'PsGetContextThread (readback)' }
+                            4 { 'PsSuspendProcess' }
+                            default { '(none -- the call never happened)' }
+                        }
+                        Write-Host ("{0}: last kernel status 0x{1:X8} from {2}" -f $who, $raw, $stName)
+                        Write-Host ("{0}: CONTEXT flags asked 0x{1:X} / kernel left 0x{2:X}" -f $who, $want, $got)
+                        if ($raw -eq 0xC0000005) { Write-Host ("{0}: 0xC0000005 = the kernel probed the CONTEXT buffer as user memory; previous mode is wrong for a stack buffer" -f $who) }
+                        elseif ($raw -eq 0xC000000D) { Write-Host ("{0}: 0xC000000D = bad parameter (ContextFlags or alignment), not a permission problem" -f $who) }
+                        elseif ($raw -eq 0xC000010A) { Write-Host ("{0}: 0xC000010A = the thread is exiting; pick a thread that is still alive" -f $who) }
+                    }
                     return
                 }
                 if ($mode -eq 1) {
