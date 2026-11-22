@@ -51,8 +51,17 @@ extern int yghv_view_disown_frame(uint64_t spa);
 #if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
 extern int yghv_s206_dr7_apply_all(void);
 #define YGHV_BP_DR_HW() yghv_s206_dr7_apply_all()
+/*
+ * 9.670: the #BP intercept policy flag. This is now the ONLY door into that
+ * intercept, because yghv_s206_bp_int3_apply_all() is disabled (9.374) and the
+ * per-core edge in svm_simplevm206.cpp applies the flag on its own VMCB. Setting
+ * it here therefore needs no core walk and cannot repeat the 0x139.
+ */
+extern int yghv_s206_bp_int3_intercept(UINT32 on);
+#define YGHV_BP_INT3_POLICY(on) yghv_s206_bp_int3_intercept(on)
 #else
 #define YGHV_BP_DR_HW() (0)
+#define YGHV_BP_INT3_POLICY(on) (0)
 #endif
 
 /*
@@ -337,6 +346,30 @@ static volatile LONG64 g_bp_fail_mode;
 static volatile LONG64 g_bp_fail_va;
 static volatile LONG64 g_bp_fail_drslot;
 static volatile LONG64 g_bp_fail_patch;
+/*
+ * 9.669: WHY A SHADOW SWITCH REFUSED — the #BP chain's blind spot.
+ *
+ * Measured (9.669 run 1, deployed 9.665): "mem-bp int3" armed on 0x274C2000,
+ * the guest fetched the 0xCC, the hit counter moved 13 -> 14 and the breakpoint
+ * recorded nothing while shadow_switches stayed 0. yghv_bp_shadow_switch() has
+ * five ways to return 0 and every one of them ended in the same silent byte:
+ * the #BP was reflected, the target died on its own breakpoint, and the only
+ * number the operator could read was "leaf flips = 0".
+ *
+ * So each refusal names itself now, and fail_shadow carries the last reason in
+ * its high half. Encoding of g_bp_shadow_why:
+ *   1 the gpa was zero          (the caller could not translate the RIP)
+ *   2 no INT3 slot owns the page
+ *   3 the slot has no shadow frame
+ *   4 npt_split_2mb_to_4kb refused
+ *   5 npt_map_page refused
+ */
+static volatile LONG64 g_bp_shadow_fail;
+static volatile LONG   g_bp_shadow_why;
+
+#define BP_SHADOW_REFUSE(why) \
+    do { InterlockedExchange(&g_bp_shadow_why, (why)); \
+         InterlockedIncrement64(&g_bp_shadow_fail); } while (0)
 static volatile LONG64 g_bp_shadow_switches;   /* 9.373: leaf flips done */
 
 /* Virtual DR bank (9.327; premise corrected 9.588). The original note claimed
@@ -628,6 +661,31 @@ static void yghv_bp_record(uint64_t rip, uint64_t gpa, uint64_t va,
 }
 
 /* ---------- add ---------- */
+
+/*
+ * 9.670: KEEP THE #BP INTERCEPT BIT IN STEP WITH THE LIVE INT3 SLOTS.
+ *
+ * The bit must be on whenever any INT3 breakpoint exists (or the 0xCC reaches the
+ * guest and kills the target) and off when none does (or every #BP in the system
+ * pays an exit for nothing). Arm calls this after publishing its slot; remove and
+ * clear_mode call it after dropping theirs, so "last one out turns the light
+ * off" needs no separate bookkeeping.
+ *
+ * No core walk: hatching the flag is enough -- each core applies it on its next
+ * VMRUN (svm_simplevm206.cpp, the 9.670 per-core edge).
+ */
+static void yghv_bp_int3_policy_sync(void) {
+    int i, live = 0;
+
+    for (i = 0; i < YGHV_BP_MAX; i++) {
+        if (InterlockedCompareExchange(&g_bp[i].active, 0, 0) &&
+            g_bp[i].mode == YGHV_BP_MODE_INT3) {
+            live = 1;
+            break;
+        }
+    }
+    (void)YGHV_BP_INT3_POLICY(live ? 1u : 0u);
+}
 
 int yghv_bp_add(uint64_t gpa, uint64_t rip, uint32_t kinds) {
     return yghv_bp_add_ex(gpa, 0, rip, kinds, YGHV_BP_MODE_NPF);
@@ -925,6 +983,9 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
                     return -9;
                 }
             }
+            /* 9.670: the slot is published and the 0xCC is in place, so the
+             * intercept that makes it observable has to be armed too. */
+            yghv_bp_int3_policy_sync();
             return 1;
         }
         InterlockedIncrement64(&g_bp_fail_table);
@@ -1172,6 +1233,8 @@ int yghv_bp_remove(uint64_t gpa, uint64_t rip) {
             g_shadow_pa[slot] = 0;
         }
         RtlZeroMemory(&g_bp[slot], sizeof(g_bp[slot]));
+        /* 9.670: slot gone -- if it was the last INT3, the intercept goes too. */
+        yghv_bp_int3_policy_sync();
         return 1;
     } else if (g_bp[slot].mode == YGHV_BP_MODE_DR) {
         uint32_t s = g_bp[slot].dr_slot;
@@ -1254,6 +1317,9 @@ int yghv_bp_clear_mode(uint32_t mode) {
      * gone. One re-program at the end of the sweep covers every slot it freed. */
     if (dr_released)
         (void)YGHV_BP_DR_HW();
+    /* 9.670: same reason as remove - a sweep can drop the last INT3 slot. */
+    if (n)
+        yghv_bp_int3_policy_sync();
 
     return n;
 }
@@ -1323,26 +1389,38 @@ int yghv_bp_shadow_switch(uint64_t gpa, int to_shadow) {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     int slot;
 
-    if (!page)
+    if (!page) {
+        BP_SHADOW_REFUSE(1);
         return 0;
+    }
 
     slot = yghv_bp_find_int3_page(page);
-    if (slot < 0)
+    if (slot < 0) {
+        BP_SHADOW_REFUSE(2);
         return 0;
-    if (!g_shadow_pa[slot])
+    }
+    if (!g_shadow_pa[slot]) {
+        BP_SHADOW_REFUSE(3);
         return 0;
+    }
 
-    if (npt_split_2mb_to_4kb(&g_npt, page))
+    if (npt_split_2mb_to_4kb(&g_npt, page)) {
+        BP_SHADOW_REFUSE(4);
         return 0;
+    }
 
     if (to_shadow) {
         if (!NT_SUCCESS(npt_map_page(&g_npt, page,
                                      g_shadow_pa[slot] & ~(uint64_t)0xFFFULL,
-                                     NPT_4K_PAGE_FLAGS)))
+                                     NPT_4K_PAGE_FLAGS))) {
+            BP_SHADOW_REFUSE(5);
             return 0;
+        }
     } else {
-        if (!NT_SUCCESS(npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS)))
+        if (!NT_SUCCESS(npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS))) {
+            BP_SHADOW_REFUSE(5);
             return 0;
+        }
     }
     InterlockedIncrement64(&g_bp_shadow_switches);
     return 1;
@@ -1378,7 +1456,14 @@ int yghv_bp_find_int3_page(uint64_t page) {
     return -1;
 }
 
-int yghv_bp_on_int3(uint64_t va, uint32_t cpl, uint64_t cr3) {
+/*
+ * 9.669: gpa_seen is the PA the CALLER translated the faulting RIP to, or 0 if
+ * it could not translate it at all. The ring records what the handler actually
+ * worked with rather than the slot's arm-time gpa, because those two disagreeing
+ * IS the finding: slot 0x274C2000 with a recorded 0 says the #BP arrived for a
+ * page we can no longer translate from the CR3 the exit supplied.
+ */
+int yghv_bp_on_int3(uint64_t va, uint32_t cpl, uint64_t cr3, uint64_t gpa_seen) {
     int slot;
     uint32_t kind = YGHV_BP_EXEC;
     /* 9.485: the early-out asks "is ANY breakpoint armed" - the one question
@@ -1399,7 +1484,7 @@ int yghv_bp_on_int3(uint64_t va, uint32_t cpl, uint64_t cr3) {
 
     InterlockedIncrement((volatile LONG *)&g_bp[slot].hits);
     InterlockedIncrement64(&g_bp_hits);
-    yghv_bp_record(va, g_bp[slot].gpa, va, kind, cpl,
+    yghv_bp_record(va, gpa_seen ? gpa_seen : g_bp[slot].gpa, va, kind, cpl,
                    YGHV_BP_MODE_INT3, cr3);
     return 1;
 }
@@ -1494,7 +1579,11 @@ void yghv_bp_stats_get(yghv_bp_stats_t *out) {
     out->fail_drslot  = (uint64_t)InterlockedCompareExchange64(&g_bp_fail_drslot, 0, 0);
     out->fail_patch   = (uint64_t)InterlockedCompareExchange64(&g_bp_fail_patch, 0, 0);
     out->shadow_switches = (uint64_t)InterlockedCompareExchange64(&g_bp_shadow_switches, 0, 0);
-    out->fail_shadow  = 0;   /* switches that failed are counted by the caller's path */
+    /* 9.669: failures AND the last reason, so "leaf flips = 0" stops being a
+     * dead end. Low 32 bits = refusal count, high 32 bits = last reason (1..5,
+     * see g_bp_shadow_why next to g_bp_fail_patch). */
+    out->fail_shadow  = (uint64_t)InterlockedCompareExchange64(&g_bp_shadow_fail, 0, 0)
+                      | ((uint64_t)(uint32_t)InterlockedCompareExchange(&g_bp_shadow_why, 0, 0) << 32);
 
     for (i = 0; i < YGHV_BP_MAX; i++) {
         if (!InterlockedCompareExchange(&g_bp[i].active, 0, 0))

@@ -193,7 +193,7 @@ extern int yghv_bp_rearm_bare(UINT64 gpa);
 /* Tier 4.4: change one page's NPT permission (PASSIVE). */
 extern int yghv_protect_npt_set_perm(UINT64 gpa, UINT64 perm);
 /* Tier 4.4 (9.327, INT3 mode): #BP handling + the byte we displaced. */
-extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3);
+extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3, UINT64 gpa_seen);
 extern int yghv_bp_int3_orig(UINT64 va, UINT8 *out);
 /* 9.373: island-safe shadow switch (leaf write only). */
 extern int yghv_bp_shadow_switch(UINT64 gpa, int to_shadow);
@@ -4915,13 +4915,28 @@ tsc_policy_done:;
         {
             UINT64 bpVa = VpData->GuestVmcb.StateSaveArea.Rip;
             UINT8 origByte = 0;
+            /*
+             * 9.669: TRANSLATE FIRST, THEN LOOK UP.
+             *
+             * The handler used to translate AFTER the lookup, so a #BP whose
+             * page could not be translated and a #BP that simply matched no
+             * slot produced the same two readings: one hit, no leaf flip, no
+             * ring record. On a machine where every such run costs a load, that
+             * ambiguity is the whole cost of the experiment.
+             *
+             * Passing the translation in makes the ring say which one happened:
+             * a recorded gpa of 0 next to a non-zero cr3 means the exit's CR3
+             * could not walk the RIP, and that is a different bug from "the
+             * split refused".
+             */
+            UINT64 bpCr3 = VpData->HostStackLayout.Padding1;
 
             if (yghv_bp_on_int3(bpVa,
                                 (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
-                                VpData->HostStackLayout.Padding1) &&
+                                bpCr3,
+                                yghv_protect_guest_va_to_pa(bpCr3, bpVa)) &&
                 yghv_bp_int3_orig(bpVa, &origByte)) {
-                UINT64 bpGpa = yghv_protect_guest_va_to_pa(
-                                   VpData->HostStackLayout.Padding1, bpVa);
+                UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
                 /*
                  * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
                  *
@@ -5885,6 +5900,45 @@ tsc_policy_done:;
              * and the flush costs one line here.
              */
             VpData->GuestVmcb.ControlArea.TlbControl = 1;
+            VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+        }
+    }
+
+    /*
+     * 9.670: THE #BP POLICY, APPLIED BY THE CORE THAT OWNS THE VMCB.
+     *
+     * The runtime switch `sys-bp-int3 on` reached yghv_s206_bp_int3_intercept()
+     * and then yghv_s206_bp_int3_apply_all(), which 9.374 disabled for good:
+     * walking the cores from PASSIVE and rewriting another core's intercept bits
+     * cost two machines (0x139 MISSING_GSFRAME_STACKPTR) while that core was
+     * executing the page the bit governed. With the walk disabled the flag alone
+     * changed nothing at runtime, and the INT3 path became unreachable. Measured
+     * on two images (9.665 and 9.669): `mem-bp int3` wrote the 0xCC, hits did
+     * not move (13 -> 13, refusals 0), no #BP ever arrived, and the target died
+     * on its own breakpoint byte.
+     *
+     * What 9.374 ruled out is the WALK, not the capability. This is the same bit
+     * applied WITHOUT a walk: the core that is about to VMRUN compares the
+     * policy against ITS OWN VMCB and fixes the difference here, in its own
+     * context, with nothing else running on that state. That is exactly how the
+     * RDTSC policy bits are maintained (9.369e), and it cannot repeat the 0x139
+     * because no other core's VMCB is ever touched.
+     *
+     * VmcbClean = 0 so the clean-bit hint cannot let VMRUN skip the rewrite.
+     */
+    {
+        UINT32 wantBp = (UINT32)(InterlockedCompareExchange(
+                            (volatile LONG *)&g_BpInt3Intercept, 0, 0) != 0) << 3;
+        UINT32 haveBp = VpData->GuestVmcb.ControlArea.InterceptException &
+                        (UINT32)(1u << 3);
+        if (wantBp != haveBp)
+        {
+            if (wantBp)
+                VpData->GuestVmcb.ControlArea.InterceptException |= (UINT32)(1u << 3);
+            else
+                /* YGHV-POLICY-CLEAR: #BP is a policy bit; this line follows the
+                 * INT3 policy (g_BpInt3Intercept), never a performance mask. */
+                VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
             VpData->GuestVmcb.ControlArea.VmcbClean = 0;
         }
     }

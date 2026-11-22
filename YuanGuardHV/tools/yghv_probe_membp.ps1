@@ -264,6 +264,13 @@ try {
 
     $arm2 = Invoke-Client @('mem-bp', 'int3', ('0x{0:X}' -f $gpa2), ('0x{0:X}' -f $exeVa), 'x')
     $arm2Ok = ($arm2 -match 'mem-bp: int3 OK')
+    # 9.670: arming also has to turn the #BP intercept ON. It never did before
+    # this build: the policy flag was only read at prepare, the runtime walk was
+    # disabled in 9.374, and two measured runs showed the 0xCC reaching the guest
+    # (hits flat, refusals 0) with the target dying on its own breakpoint.
+    $pol2 = Invoke-Client @('sys-bp-int3')
+    $polOn = -1
+    if ($pol2 -match 'intercept=(\d)') { $polOn = [int]$Matches[1] }
     Start-Sleep -Seconds 3
     $diag2 = Invoke-Client @('mem-bp')
     $drain2 = Invoke-Client @('mem-bp', 'drain', '48')
@@ -271,8 +278,12 @@ try {
     $int3N = Get-Diag $diag2 'int3'
     $flips = Get-NumAfter $diag2 'shadow leaf flips'
     $rec2 = [bool](($drain2 -match 'INT3\s+X') -and ($drain2 -match ('gpa=0x{0:X}' -f $page2)))
-    $reading.int3 = ('arm={0} int3_mode={1} hits={2} leaf_flips={3} ring_record={4}' -f $arm2Ok, $int3N, $hits2, $flips, $rec2)
-    if ($arm2Ok -and $int3N -eq 1 -and $hits2 -ge 1 -and $flips -ge 1 -and $rec2) { $verdict.int3 = 'PASS' } else { $verdict.int3 = 'FAIL' }
+    # 9.669: a refusal reason is part of the reading, not a footnote. "leaf
+    # flips=0" has four possible causes and they need different fixes.
+    $refCount = Get-NumAfter $diag2 'shadow refusals'
+    $refWhy = Get-NumAfter $diag2 'last reason'
+    $reading.int3 = ('arm={0} policy={7} int3_mode={1} hits={2} leaf_flips={3} ring_record={4} refusals={5} why={6}' -f $arm2Ok, $int3N, $hits2, $flips, $rec2, $refCount, $refWhy, $polOn)
+    if ($arm2Ok -and $polOn -eq 1 -and $int3N -eq 1 -and $hits2 -ge 1 -and $flips -ge 1 -and $rec2) { $verdict.int3 = 'PASS' } else { $verdict.int3 = 'FAIL' }
 
     Invoke-Client @('mem-bp', 'clear', '2') | Out-Null
 }

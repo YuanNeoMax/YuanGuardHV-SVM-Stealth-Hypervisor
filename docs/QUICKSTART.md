@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.668**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.670**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -58,11 +58,11 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
 | 驱动 | `yghvpa` · **STOPPED**（`STATE=1`，`WIN32_EXIT_CODE=1077`）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（最后一次是 `YuanGuardHV_1bd179c2`，属于 9.637 那次冻机）|
-| 最新编号 | **9.668** |
-| 工作树 | 干净（9.636–9.668 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
+| 最新编号 | **9.670** |
+| 工作树 | 干净（9.636–9.670 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
 | 静态检查 | **26 个源级脚本 / 77 条 PASS**（含 **46** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
-| 构建产物 | `bin/yuanguard_hv.sys` = `9ab50a40af00c25f`（9.665 构建，315,264 字节，已签名；9.666 只加脚本与文档，未重建）|
-| 部署镜像 | `C:\yghv_pa.sys` = `0A5870231FAF3A87`（9.664）—— 已上机，yghvpa RUNNING（设备 `\\.\YuanGuardHV_0ecb29f4`）；9.665 / 9.666 未部署。部署属状态变更，需 operator 明确同意 |
+| 构建产物 | `bin/yuanguard_hv.sys` = `ccbf28e0655b6768`（9.670 构建，315,264 字节，已签名；含 INT3 策略位每核对齐与影子拒因码）|
+| 部署镜像 | `C:\yghv_pa.sys` = `544CABCDA7F5C4B2`（9.669）—— 已上机，yghvpa RUNNING（设备 `\\.\YuanGuardHV_da0cdadb`）；9.670 未部署。部署属状态变更，需 operator 明确同意 |
 | **部署后取证** | 三份手册都不启动驱动（服务必须已 Running）：`tools/yghv_probe9645.ps1` 取注入面四条（write/ctx/hijack/early，9.646），`tools/yghv_probe_membp.ps1` 取 mem-bp NPF/INT3 两条（9.647），`tools/yghv_probe9640.ps1` 取 271 前提六条（9.641）。两次重启的教训是：一次部署要把能取的判据一次取完 |
 | **最近一次卸载** | `invmrun at unload = 0x0`，无蓝屏（9.513）|
 | **性能（9.575-9.577 实测）** | 默认 **真 guest + 全部 12 个逻辑核**：12 线程 **1.05-1.08×**。旧默认（6 核桩模式）是 1.13-1.34× 且 G25 只有 15/17；现在 G25 **17/17**。可用 `CoreCount` / `RealGuestMode` 覆盖 |

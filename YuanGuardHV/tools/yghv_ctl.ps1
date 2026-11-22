@@ -2970,23 +2970,20 @@ try {
             $ok = [BitConverter]::ToUInt64($o2, 0)
             $walk = 0
             if ($o2.Length -ge 16) { $walk = [BitConverter]::ToUInt64($o2, 8) }
-            # 9.374: TWO SEPARATE OUTCOMES, reported separately on purpose.
-            #   flag set   the policy now says "intercept #BP"
-            #   walk done  every core's VMCB was updated at runtime
-            # The walk is DISABLED (it cost two restarts - see the note at
-            # yghv_s206_bp_int3_apply_all), so `walk=0` is the expected answer and
-            # NOT a failure. The flag takes effect at the next load, where prepare
-            # arms it per core.
+            # 9.670: THE FLAG IS THE WHOLE OPERATION NOW.
+            # Each core compares this flag against its own VMCB before every VMRUN
+            # and fixes the difference there, in its own context (the 0x139 that
+            # killed the old per-core WALK cannot arise when no other core's VMCB is
+            # touched). So no reload is needed and `walk=0` no longer means "not
+            # applied" - out[1] carries the flag that the cores will honour.
             if ($ok) {
                 Write-Host ("sys-bp-int3: policy flag -> {0}" -f $(if($w -eq 'on'){'ON'}else{'OFF'}))
             } else {
                 Write-Host ("sys-bp-int3: {0} -> REFUSED" -f $w)
             }
-            Write-Host ("  runtime per-core walk: {0}" -f $(if($walk){'applied to every core'}else{'DISABLED - takes effect at next load'}))
-            if (-not $walk -and $w -eq 'on') {
-                Write-Host '  The flag is set but the VMCB bits are NOT: a core keeps its old'
-                Write-Host '  mask until it re-enters prepare, which only happens at load. So for'
-                Write-Host '  #BP interception to be live, set this flag BEFORE loading the driver.'
+            Write-Host ("  every core applies it on its next VMRUN (flag now {0})" -f $walk)
+            if (-not $ok) {
+                Write-Host '  The write was refused, so nothing changed.'
             }
         }
         'unload-trace' {
@@ -3994,6 +3991,22 @@ try {
                 # exists in the shadow copy.
                 if ($out.Length -ge 128) {
                     Write-Host ("  shadow leaf flips={0}" -f [BitConverter]::ToUInt64($out,112))
+                    # 9.669: refusals of the shadow switch, and WHY the last one
+                    # refused. "leaf flips=0" alone cannot tell "the #BP arrived
+                    # for a page I could not translate" from "the NPT refused the
+                    # split", and those have different fixes.
+                    $fsRaw = [BitConverter]::ToUInt64($out,120)
+                    $fsCount = $fsRaw -band 0xFFFFFFFFL
+                    $fsWhy = ($fsRaw -shr 32) -band 0xFFFFFFFFL
+                    $whyText = switch ($fsWhy) {
+                        1 { 'the faulting gpa was 0 - the exit CR3 could not walk the RIP' }
+                        2 { 'no INT3 slot owns that page' }
+                        3 { 'the slot has no shadow frame' }
+                        4 { 'npt_split_2mb_to_4kb refused' }
+                        5 { 'npt_map_page refused' }
+                        default { 'none recorded' }
+                    }
+                    Write-Host ("  shadow refusals={0}  last reason={1} ({2})" -f $fsCount, $fsWhy, $whyText)
                 }
                 if ($out.Length -ge 152) {
                     Write-Host ("  dr7 apply: cores={0} unresolved={1} walk-failed={2}" -f [BitConverter]::ToUInt64($out,128), [BitConverter]::ToUInt64($out,136), [BitConverter]::ToUInt64($out,144))

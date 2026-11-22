@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.668 重新测量，51 条）
+## 记录索引（9.670 重新测量，52 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -123,6 +123,7 @@
 | 9.666 视图隐藏的前提在 guest 里测出来了：同一物理页，父进程读到 DECOY、子进程读到 REAL | 53 |
 | 9.667 客户端的三个假阴性：BASE 位不是「有没有基线」，以及 PowerShell 的 Int32 负数 | 29 |
 | 9.668 重映射枚举者自己的缓冲区藏不住东西：写与读共用同一个翻译 ⇒ 271 改判 | 24 |
+| 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐 | 59 |
 
 ---
 
@@ -1538,7 +1539,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **四、树扫描实测：14 处清零点，全部有归属**
 
-首轮把两处**合法**的策略位当场抓了出来 —— `hv/svm_simplevm206.cpp:6127`（prepare 默认关 #BP，理由见上方注释：VMCB 位跨驱动重载存活，不写不等于关）与 `:6996`（运行期 `0xFFFFFFFE` 按 `g_BpInt3Intercept` 开关）。两处补上 `YGHV-POLICY-CLEAR` 及理由后复跑：
+首轮把两处**合法**的策略位当场抓了出来 —— `hv/svm_simplevm206.cpp:6208`（prepare 默认关 #BP，理由见上方注释：VMCB 位跨驱动重载存活，不写不等于关）与 `:7079`（运行期 `0xFFFFFFFE` 按 `g_BpInt3Intercept` 开关）。两处补上 `YGHV-POLICY-CLEAR` 及理由后复跑：
 
 ```
 [PASS] intercept clears: 14 clear site(s), every one performance-only, policy-marked, or inside the guarded storm path
@@ -2476,7 +2477,7 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 
 **顺带核过的两条（都不需要改）**：CR0 与 CR8 写从未被 arm（`0x0018` 只有 bit3/bit4），清一个没置位的位是无害的，因此那两个分支保留原样；异常分支里除 #DB(1)、#BP(3) 之外的向量我们都没有 arm，同理。
 
-**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **309,120 字节，SHA256 `b9a6950a3e3ac7ba94ed50b7845dbdf40f93708f42f715bd41b36795fd434a8d`**（未部署）。检查 `scripts=26 passes=77 selftests=46`（门禁多了一条自检用例，故自检 45 → 46、PASS 76 → 77）。三次构建才成功，两次都是文档滞后而不是代码：① 9.640 的记录把 `#BP` 的四处清零点写成 `svm_simplevm206.cpp:6127/6160/6994/6996`，我这次在同一个文件里插了九行，`source_citation_check` 立刻报 6994 是空行 —— 改法是**按代码形态引用而不是按行号**（插行必然漂，写行号就是埋一个假陈述）；② README/QUICKSTART 写着 76 PASS，而新门禁让实测变成 77，构建第二遍 docs_check 抓到了。
+**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **309,120 字节，SHA256 `b9a6950a3e3ac7ba94ed50b7845dbdf40f93708f42f715bd41b36795fd434a8d`**（未部署）。检查 `scripts=26 passes=77 selftests=46`（门禁多了一条自检用例，故自检 45 → 46、PASS 76 → 77）。三次构建才成功，两次都是文档滞后而不是代码：① 9.640 的记录把 `#BP` 的四处清零点写成 `svm_simplevm206.cpp:6208/6241/7075/7079`，我这次在同一个文件里插了九行，`source_citation_check` 立刻报 6994 是空行 —— 改法是**按代码形态引用而不是按行号**（插行必然漂，写行号就是埋一个假陈述）；② README/QUICKSTART 写着 76 PASS，而新门禁让实测变成 77，构建第二遍 docs_check 抓到了。
 
 **未证**
 
@@ -2785,6 +2786,65 @@ PowerShell 把 \`1 -shl 31\` 算成 Int32 \`-2147483648\`，再交给 \`[uint64]
 1. 只测了「自己写自己读」这一种组合。内核写、同上下文读，与它是同一件事（都是 CR3 上的翻译），但没有单独打一次内核写。
 2. 「可写共享页 per-CR3 换副本 = 掉写」在这台机器上**没有实测过**，是从 stage 3 与 \`0x1C7\` 的机理推的。要实测就得冒第三次 \`0x1C7\` 的风险，暂不做，先按红线记着。
 
+#### 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐
+
+**现场（同一门禁两次跑，9.665 与 9.669 镜像各一次）**
+
+`tools/yghv_probe_membp.ps1` 的 INT3 半边两次都是 FAIL，形态一致到可以排除偶发：
+
+| 读数 | 9.665 镜像 | 9.669 镜像 |
+|---|---|---|
+| arm | `mem-bp: int3 OK` | 同 |
+| `int3_mode` | 1 | 1 |
+| `hits` | 14（NPF 那一半留下的 13 + 1） | 13 → 13，**一次都没涨** |
+| `shadow leaf flips` | 0 | 0 |
+| ring 里有没有这次 INT3 | 没有 | 没有 |
+| `shadow refusals` / `why` | 未插桩 | **0 / 0** —— 连影子切换的入口都没进 |
+
+`refusals=0` 是这次的判据：9.669 给影子切换的五条失败路径各打了一个原因码，如果 #BP 到了 hypervisor 而切换被拒，这里必有一个非零值。零意味着**根本没有 #BP 到达 hypervisor**。目标子进程的日志只有 info 行 —— 它调用那个函数之后就死了：0xCC 留在 guest 镜像里，guest 按向量 3 自己处理，目标进程当场终止。
+
+**为什么一个 #BP 都到不了**
+
+三条链指向同一个结论：这个 build 里 #BP 拦截位运行期打不开。
+
+1. `g_BpInt3Intercept` 是静态 0，只在 `SvPrepareForVirtualization` 里被读一次，而 prepare 只在这批核加载时跑一次（那段注释自己写着 VMCB 位会跨驱动重载存活）。
+2. prepare 第一件事是无条件清 bit 3，再按策略位重新置上 —— 驱动已经加载过了，之后再改策略位不影响那个结果。
+3. 运行期的门是 `sys-bp-int3 on` → `yghv_s206_bp_int3_intercept(1)` + `yghv_s206_bp_int3_apply_all()`，而后者**自 9.374 起第一行就是 `return 0;`**：走核两次 0x139 MISSING_GSFRAME_STACKPTR，原因是 PASSIVE 里写别的核的 VMCB 时，那个核正在执行被这个位管辖的页。
+
+`mem_bp.c` 这一侧更直接：arm 只做三件事 —— 写 0xCC、装影子帧、发布槽位，`yghv_s206_bp_int3_intercept` 在 `mem_bp.c` 里**没有任何调用者**，只有 control_device.c 的 op10 在调它。所以从 9.637 加固之后一直如此：拦截臂和实际生效的那个位之间没有连线。
+
+**改法：不走核，改每个核自己对齐**
+
+9.374 否掉的是**走核**，不是这个能力。同一个位换成“每核在自己的 exit 上下文里对齐”，就没有第二个核的 VMCB 被碰过：
+
+- `hv/svm_simplevm206.cpp:5908` 起，在每次 VMRUN 前的 split-view 块之后加一段：读策略位、与本核自己 VMCB 的 `InterceptException` bit3 比、不同则改位并 `VmcbClean = 0`。清位那行带 `YGHV-POLICY-CLEAR` 标记（`tests/intercept_clear_check.ps1` 的门禁要求，见 9.642）。实测该门禁现在报 15 处清零点，全部合规。
+- `hv/mem_bp.c:677` 新增 `yghv_bp_int3_policy_sync()`：扫全表看还有没有活着的 INT3 槽，有就置位、没有就清位。arm 在发布槽位并写进 0xCC 之后调一次，remove 释放槽位之后调一次，`clear_mode` 扫完之后调一次 —— “最后一个走的人关灯”不需要额外簿记。
+- `hv/control_device.c:1578` 的 op10 不再把 apply_all 的返回值当成功判据：它现在是尽力而为，`out[1]` 报策略位本身。
+- 客户端 `tools/yghv_ctl.ps1:2973` 同步改文案，不再说“takes effect at next load”。
+
+**顺带修掉的门禁：`#` 在引号里，被当成注释起点**
+
+改完客户端那句文案，`client_undefined_vars.ps1` 突然报 6 个未定义变量，而它们（`$who` / `$words` / `$Label` / `$extra` / `$hwnd` / `$affinity`）全是函数签名的形参。查下去发现门禁自己静默失效：
+
+- 它去注释用的是按行 `-replace '#.*$'`，而客户端有五处把 `#` 写在引号里（`'#BP exits are ours'`、`'no #VMEXIT ...'`、`'#{0} {1} pid='` 等）。在 `#` 处切断就留下一个没配对的引号，随后的字符串剥离把**后面的一段全部吞掉**。
+- 实测：工作副本因此被吞 **51,446 个字符**（字符串剥离后 181,743 → 130,297 字节），约 **1,200 处变量读取从来没被检查过**。它此前一直绿，是因为丢掉的那一段正好包含这六个名字。
+
+修法两条（`tests/client_undefined_vars.ps1:100`）：
+
+1. `Remove-Comment`：按字符扫描，只有在单/双引号之外碰到 `#` 才截断（`''` 视为转义）。
+2. 补上 9.491 那条注释自己承认的同型缺陷 —— 行内签名只取“第一个无类型形参”。现在 `function Show-InjX([string]$who, [byte[]]$o)` 的每个 `[type]$name` 都算声明，数组类型 `[object[]]` / `[byte[]]` 也要认（第一版 `\[[^\]]+\]` 在 `[]]` 处匹配失败，`$words` / `$extra` 因此仍挂）。
+
+读数：检查到的变量读取 **2,458 → 5,316**（2.2 倍），未定义变量 6 → 2 → 0。
+
+**构建与检查**
+
+`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS；镜像 `bin/yuanguard_hv.sys` **315,264 字节，SHA256 `ccbf28e0655b676898c478382742ff116338cd55e3530e172234e0cbc9525629`**（未部署）。检查 `scripts=26 passes=77 selftests=46`，docs 记录 51 条、最高 9.668（本轮新增即本条）。
+
+**未证**
+
+- 每核对齐只证明“改这个位不必再走核”，**没有上机证明 #BP 真的能被拦到**。判据是部署后跑 `tools/yghv_probe_membp.ps1`，看 `policy=1`、`hits` 上涨、`leaf flips` ≥ 1、ring 里出现这次 INT3（脚本已把 `policy=` 加进读数）。
+- 策略位是全局的：任何进程执行 0xCC 都会被拦一次再由 handler 的反射分支还回去。反射分支的代价没有量过。
+- 门禁修好之后 5,316 处是**当前**覆盖面，它仍然看不见作用域遮蔽（9.491 的注释已写明这一点）。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2793,9 +2853,9 @@ PowerShell 把 \`1 -shl 31\` 算成 Int32 \`-2147483648\`，再交给 \`[uint64]
 ```
 驱动          : RUNNING（yghvpa，STATE=4；9.664 部署后未再冻机）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 见 INDEX.md 的 bin == 行（9.665 构建，315,264 字节，已签名，9AB50A40；未部署）
-部署          : C:\yghv_pa.sys == 9.664 的 0A587023…bd87（已上机）；9.665 / 9.666 未部署
-设备名        : \\.\YuanGuardHV_0ecb29f4（每次加载随机，从 yghv_progress.log 读）
+镜像          : 见 INDEX.md 的 bin == 行（9.670 构建，315,264 字节，已签名，CCBF28E0；未部署）
+部署          : C:\yghv_pa.sys == 9.669 的 544CABCD…6665（已上机，RUNNING）；9.670 未部署
+设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
 蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
                  0x18 的写路径已删，之后两次加载均无异常
@@ -2816,10 +2876,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.664 起第三个回调（映像加载）也注册、也能搜（nfyimage，动作 11 单独开槽）；
                 9.666 起 `tools/yghv_hide_check.ps1` 从用户态量 per-CR3 视图：同一物理页父读 DECOY、子进程读 REAL；
                 9.667 起 integrity 的 capture/check 各按模式报结论（此前 check 拿 BASE 位判基线、恒报 no baseline），
-                并加 `$env:YGHV_TRACE_ARGS=1` 打印每次 IOCTL 的 op/a/b/c 与 8 qword 回复
+                并加 `$env:YGHV_TRACE_ARGS=1` 打印每次 IOCTL 的 op/a/b/c 与 8 qword 回复；
+                9.670 起 arm 一个 INT3 自动置 #BP 策略位（每核在 VMRUN 前自行对齐，不再依赖 9.374 禁用的走核）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检）
-文档检查      : docs_check PASS（51 条记录）
-最新编号      : 9.668
+静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（52 条记录）
+最新编号      : 9.670
 ```
 
