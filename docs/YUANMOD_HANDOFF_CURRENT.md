@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.670 重新测量，52 条）
+## 记录索引（9.671 重新测量，53 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -124,6 +124,7 @@
 | 9.667 客户端的三个假阴性：BASE 位不是「有没有基线」，以及 PowerShell 的 Int32 负数 | 29 |
 | 9.668 重映射枚举者自己的缓冲区藏不住东西：写与读共用同一个翻译 ⇒ 271 改判 | 24 |
 | 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐 | 59 |
+| 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答 | 30 |
 
 ---
 
@@ -2845,6 +2846,36 @@ PowerShell 把 \`1 -shl 31\` 算成 Int32 \`-2147483648\`，再交给 \`[uint64]
 - 每核对齐只证明“改这个位不必再走核”，**没有上机证明 #BP 真的能被拦到**。判据是部署后跑 `tools/yghv_probe_membp.ps1`，看 `policy=1`、`hits` 上涨、`leaf flips` ≥ 1、ring 里出现这次 INT3（脚本已把 `policy=` 加进读数）。
 - 策略位是全局的：任何进程执行 0xCC 都会被拦一次再由 handler 的反射分支还回去。反射分支的代价没有量过。
 - 门禁修好之后 5,316 处是**当前**覆盖面，它仍然看不见作用域遮蔽（9.491 的注释已写明这一点）。
+#### 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答
+
+9.670 把 #BP 策略位从死掉的走核路径搬进每核自己的 VMRUN 前奏，机制修好了；但**证据面没修**。改完之后能读到的仍然只有 `sys-bp-int3` 的 flag —— 它回答「要求了什么」，不回答「哪个核真的改了」。9.637–9.669 四版就绿在这同一个 flag 上：flag 一直是 1，位一直没开。这一条把计分器放到翻位的那三行里，于是那两个数字在物理上不可能是假的。
+
+**三处改动**
+
+| 文件 | 改动 | 为什么在这个位置 |
+|---|---|---|
+| `hv/svm_simplevm206.cpp` 定义区 | 新增 `g_BpInt3Aligns`（(core, flip) 对数）与 `g_BpInt3CoreMask`（第 K 位 = 核 K 翻过自己的位） | 只有翻位的那段代码能写它，别处拿不到这个事实 |
+| 同文件 VMRUN 前奏 | 翻位成功后 `InterlockedIncrement64` + `InterlockedOr64(1ULL << KeGetCurrentProcessorNumber())` | 在 owner 核的上下文里、翻完之后立刻记，中间没有窗口 |
+| 同文件 `extern "C" yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)` | 两个 `InterlockedCompareExchange64` 读 | 与 `yghv_s206_bp_int3_intercept_get` 同风格 |
+| `hv/control_device.c:1594` | op10 的 `info` 16 → 32，`out[2]=aligns`、`out[3]=mask` | 同一个 IOCTL 顺手带走，不新增 op（9.648 的豁免名单不必再动） |
+| `tools/yghv_ctl.ps1:2970` | 读 32 字节，打印 `applied: N core-flip(s), mask=0x… (K core(s))` | 人看的是增量与核数，不是 flag |
+| `tools/yghv_probe_membp.ps1:277` | arm 后立刻读一次、**3 秒流量之后再读一次**，解析 `aligns` / `mask`，PASS 条件加 `$aligns -ge 1` | 第一读只能证明 flag 存下了；第二读才证明有核动手了 —— 这个差别正是四版没被测到的东西 |
+
+**读数怎么解读（三分支，不含第四种）**
+
+- `aligns > 0` 且 mask 非零：策略在若干个具体的核上落地了；mask 的位数就是落地的核数。
+- `aligns = 0`：从写入到现在没有任何核走到过 VMRUN 前奏。若此时机器有负载，那就是「这段代码没被执行」而不是「策略没生效」——两者的修法完全不同，这是本条的整个目的。
+- flag = 1、`aligns = 0`、且 `mem-bp` 侧 `hits` 不涨：**仍是没到**。此时不必再猜，理由码已经排除了影子切换被拒（`refusals=0`）。
+
+**构建与检查**
+
+`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **315,776 字节，SHA256 `ddc63e382ed0d54747c0d9b80fbb4e9cbc67955607ee4fd1f70e317e2dd7e2fe`**（未部署）。检查 `scripts=26 passes=77 selftests=46`；docs 两遍都是 52 条（本条是第 53 条）。
+
+**未证**
+
+- 没上机。判据：部署后 `mem-bp int3` 的读数里出现 `aligns≥1` 与 `mask` 非零，且 `hits` 上涨、`leaf flips≥1`、环里出现这次 INT3。
+- `KeGetCurrentProcessorNumber()` 只到 64 位掩码；这台机 12 核，够用，但不是通用实现。
+- `aligns` 只增不清零：`on` → `off` → `on` 两轮会累积，读增量而不是读绝对值（status 里没做快照减法，因为跨轮比较本来就该由调用者记起点）。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -2853,7 +2884,7 @@ PowerShell 把 \`1 -shl 31\` 算成 Int32 \`-2147483648\`，再交给 \`[uint64]
 ```
 驱动          : RUNNING（yghvpa，STATE=4；9.664 部署后未再冻机）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 见 INDEX.md 的 bin == 行（9.670 构建，315,264 字节，已签名，CCBF28E0；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.671 构建，315,776 字节，已签名，DDC63E38；未部署）
 部署          : C:\yghv_pa.sys == 9.669 的 544CABCD…6665（已上机，RUNNING）；9.670 未部署
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
@@ -2877,10 +2908,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.666 起 `tools/yghv_hide_check.ps1` 从用户态量 per-CR3 视图：同一物理页父读 DECOY、子进程读 REAL；
                 9.667 起 integrity 的 capture/check 各按模式报结论（此前 check 拿 BASE 位判基线、恒报 no baseline），
                 并加 `$env:YGHV_TRACE_ARGS=1` 打印每次 IOCTL 的 op/a/b/c 与 8 qword 回复；
-                9.670 起 arm 一个 INT3 自动置 #BP 策略位（每核在 VMRUN 前自行对齐，不再依赖 9.374 禁用的走核）
+                9.670 起 arm 一个 INT3 自动置 #BP 策略位（每核在 VMRUN 前自行对齐，不再依赖 9.374 禁用的走核），
+                9.671 起 `sys-bp-int3` 另报「有几个核真的翻了位」（aligns / core mask），不再只报 flag
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（52 条记录）
-最新编号      : 9.670
+文档检查      : docs_check PASS（53 条记录）
+最新编号      : 9.671
 ```
 

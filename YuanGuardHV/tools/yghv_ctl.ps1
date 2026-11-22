@@ -2966,10 +2966,13 @@ try {
             $req = New-Object byte[] 32
             [BitConverter]::GetBytes([uint64]10).CopyTo($req, 0)
             [BitConverter]::GetBytes([uint64]$(if($w -eq 'on'){1}else{0})).CopyTo($req, 8)
-            $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 16
+            # 9.671: 32 bytes now - out[2] flips, out[3] core mask.
+            $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 32
             $ok = [BitConverter]::ToUInt64($o2, 0)
             $walk = 0
             if ($o2.Length -ge 16) { $walk = [BitConverter]::ToUInt64($o2, 8) }
+            $aligns = 0; $mask = 0
+            if ($o2.Length -ge 32) { $aligns = [BitConverter]::ToUInt64($o2, 16); $mask = [BitConverter]::ToUInt64($o2, 24) }
             # 9.670: THE FLAG IS THE WHOLE OPERATION NOW.
             # Each core compares this flag against its own VMCB before every VMRUN
             # and fixes the difference there, in its own context (the 0x139 that
@@ -2982,6 +2985,21 @@ try {
                 Write-Host ("sys-bp-int3: {0} -> REFUSED" -f $w)
             }
             Write-Host ("  every core applies it on its next VMRUN (flag now {0})" -f $walk)
+            # 9.671: the flag is what was ASKED. These two are what the cores DID -
+            # written on the VMRUN path that flips the bit, so they cannot be green
+            # while nothing happened (which is how 9.637-9.669 hid this).
+            $mset = 0
+            for ($bit = 0; $bit -lt 64; $bit++) { if (($mask -band ([uint64]1 -shl $bit)) -ne 0) { $mset++ } }
+            Write-Host ("  applied: {0} core-flip(s), mask=0x{1:X} ({2} core(s))" -f $aligns, $mask, $mset)
+            if ($ok -and $w -eq 'on') {
+                if ($aligns -eq 0) {
+                    Write-Host '  mask still empty: no core has reached its VMRUN since the'
+                    Write-Host '  write. That is normal within a second of the switch, and it'
+                    Write-Host '  is the shape of a broken path if it stays 0 under load.'
+                } else {
+                    Write-Host '  N core(s) flipped their own VMCB bit - the policy is live.'
+                }
+            }
             if (-not $ok) {
                 Write-Host '  The write was refused, so nothing changed.'
             }

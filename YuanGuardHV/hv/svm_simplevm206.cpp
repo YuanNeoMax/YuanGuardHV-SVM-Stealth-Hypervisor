@@ -945,6 +945,26 @@ static volatile LONG   g_TscInterceptArmed = 0;      /* is the intercept bit set
  */
 static volatile LONG   g_BpInt3Intercept = 0;
 
+/* 9.671: WHETHER THE POLICY REACHED THE CORES, COUNTED WHERE IT IS APPLIED.
+ *
+ * 9.670 moved the #BP policy bit out of the (dead) cross-core walk and into the
+ * per-core VMRUN preamble. That fixed the mechanism, but it left the same blind
+ * spot that hid the bug for four revisions: the only evidence available was the
+ * policy FLAG, which says what was ASKED for, not what any core actually has.
+ * The two numbers below are produced by the code that flips the bit, so they can
+ * only be non-zero if a core really did align:
+ *
+ *   aligns    - how many (core, flip) pairs have happened since load
+ *   core_mask - bit K set when core K has flipped its own bit at least once
+ *
+ * Read through yghv_s206_bp_int3_align_stats(). A mask with all live cores set
+ * is the shape of "every core picked it up"; a zero mask after the runtime
+ * switch was turned on, with traffic present, is the shape of "the policy never
+ * reached a VMRUN".
+ */
+static volatile LONG64 g_BpInt3Aligns = 0;
+static volatile LONG64 g_BpInt3CoreMask = 0;
+
 /* 9.588 (P1-1): DR-mode breakpoints.
  *
  * Two populations are counted, because they answer different questions. The
@@ -2677,6 +2697,21 @@ extern "C" LONG yghv_s206_guest_state(UINT64 *out)
 extern "C" int yghv_s206_bp_int3_intercept_get(VOID)
 {
     return (int)InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0);
+}
+
+/*
+ * 9.671: what the per-core alignment actually did. [0] flips, [1] core mask.
+ * Both are written only on the VMRUN path that owns the bit, so a non-zero mask
+ * is proof that at least that many cores run with the policy applied - unlike
+ * the policy flag, which is proof of nothing.
+ */
+extern "C" int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)
+{
+    if (aligns)
+        *aligns = (UINT64)InterlockedCompareExchange64(&g_BpInt3Aligns, 0, 0);
+    if (mask)
+        *mask = (UINT64)InterlockedCompareExchange64(&g_BpInt3CoreMask, 0, 0);
+    return 1;
 }
 
 /* Real-TSC ticks per millisecond, measured once. Used only for the freeze
@@ -5940,6 +5975,15 @@ tsc_policy_done:;
                  * INT3 policy (g_BpInt3Intercept), never a performance mask. */
                 VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
             VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+
+            /* 9.671: count it where it happens, so "did the cores get it" is a
+             * measurement and not an assumption about the flag. */
+            InterlockedIncrement64(&g_BpInt3Aligns);
+            {
+                UINT32 core = KeGetCurrentProcessorNumber();
+                if (core < 64)
+                    InterlockedOr64(&g_BpInt3CoreMask, (LONG64)(1ULL << core));
+            }
         }
     }
 

@@ -1588,7 +1588,21 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             (void)yghv_s206_bp_int3_apply_all();
             out[0] = (UINT64)(ok ? 1 : 0);
             out[1] = (UINT64)yghv_s206_bp_int3_intercept_get();
-            info = 16;
+            /*
+             * 9.671: the flag says what was ASKED; these say what the cores DID.
+             * out[2] counts (core, flip) pairs, out[3] is the bitmap of cores that
+             * have flipped their own bit. Both are written on the VMRUN path, so a
+             * zero mask with traffic present means the policy never reached a core
+             * -- the exact failure that hid for four revisions behind a green flag.
+             */
+            {
+                extern int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
+                UINT64 aligns = 0, mask = 0;
+                (void)yghv_s206_bp_int3_align_stats(&aligns, &mask);
+                out[2] = aligns;
+                out[3] = mask;
+            }
+            info = 32;
             status = STATUS_SUCCESS;
             break;
         }
