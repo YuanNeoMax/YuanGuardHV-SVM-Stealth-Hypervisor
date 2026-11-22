@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.687**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.688**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -57,12 +57,12 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 | 项 | 值 |
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
-| 驱动 | `yghvpa` · **STOPPED**（`STATE=1`，`WIN32_EXIT_CODE=1077`）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（最后一次是 `YuanGuardHV_cc92b9e3`，属于 9.679 那次加载）|
-| 最新编号 | **9.687** |
-| 工作树 | 干净（9.636–9.683 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
+| 驱动 | `yghvpa` · **STOPPED**（`STATE=1`，`WIN32_EXIT_CODE=1077`）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（最后一次是 `YuanGuardHV_3c34c9bc`，属于 9.687 那次加载）|
+| 最新编号 | **9.688** |
+| 工作树 | 干净（9.636–9.688 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
 | 静态检查 | **37 个源级脚本 / 123 条 PASS**（含 **82** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
 | 构建产物 | `bin/yuanguard_hv.sys` = `af910e41a4337072`（9.687 构建，319,872 字节，已签名；直接读写 `KTHREAD::TrapFrame`（偏移 0x090，三道守卫），`PsGetContextThread` 只作 `[api]` 回退，bits 16/32/64 与 `inject stats` 报出是哪一道拒绝的，门禁 `trapframe_guard_check` 常驻；上下文调用按缓冲区的真实位置传 `KernelMode` —— `PsGetContextThread` 的第三参数是 PreviousMode（说缓冲区住哪），传 `UserMode` 时内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 因此恒报 E_CTX 且 rip/rsp 全 0；原始 NTSTATUS / 阶段 / 两个 CONTEXT flags 现在放进 `out[8..11]`，新门禁 `context_mode_check` 常驻；承前 9.684：注入的失败不再被状态码吃掉（`out[0]/out[1]` 即结论，状态恒 SUCCESS），门禁 `inject_status_check` 对旧源码报 14 处；9.683：`view` 段失败带原因码、`sys-bp-int3` 读分支答对齐计数、`inject alloc` 收十六进制；9.680：反射 `#BP` 不再多压错误码 |
-| 部署镜像 | `C:\yghv_pa.sys` = `991C3CEF…B7E1`（9.684，318,848 字节）—— 上机至 2026-11-22 14:17（`inject write` 64 字节含前 24 字节全等，`inject ctx` 报 E_CTX 且 rip/rsp 全 0），随后一次 `0x139/3` 非预期关机（dxgmms2 的 VAD 链表，dump 里我方全局全空，归因保留）；`yghvpa` 现为 STOPPED（1077），设备名最后一次 `\\.\YuanGuardHV_af25a105`；9.685 未部署。部署属状态变更，需 operator 明确同意 |
+| 部署镜像 | `C:\yghv_pa.sys` = `AF910E41…34C4D`（9.687，319,872 字节，15:33:46 落盘）—— 载入 6 秒后一次 `0xA` 非预期关机（`NtTerminateProcess` 清扫句柄表时碰上一个锁字段为空的内核对象，栈里没有我方帧、`inject` 新代码一次都没执行，见 9.688）；`yghvpa` 现为 STOPPED；上一个 9.685 镜像备份在 `C:\yghv_pa.sys.9_685.bak` |
 | **部署后取证** | 三份手册都不启动驱动（服务必须已 Running）：`tools/yghv_probe9645.ps1` 取注入面四条（write/ctx/hijack/early，9.646），`tools/yghv_probe_membp.ps1` 取 mem-bp NPF/INT3 两条（9.647），`tools/yghv_probe9640.ps1` 取 271 前提六条（9.641）。两次重启的教训是：一次部署要把能取的判据一次取完 |
 | **最近一次卸载** | `invmrun at unload = 0x0`，无蓝屏（9.513）|
 | **性能（9.575-9.577 实测）** | 默认 **真 guest + 全部 12 个逻辑核**：12 线程 **1.05-1.08×**。旧默认（6 核桩模式）是 1.13-1.34× 且 G25 只有 15/17；现在 G25 **17/17**。可用 `CoreCount` / `RealGuestMode` 覆盖 |

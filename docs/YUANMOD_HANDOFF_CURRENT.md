@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.687 重新测量，69 条）
+## 记录索引（9.688 重新测量，70 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -141,6 +141,7 @@
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
+| 9.688 第八次崩溃是一次「迟到的发现」：崩的不是我们的代码，坏的是早就写坏的内核对象 | 44 |
 
 ---
 
@@ -3595,19 +3596,63 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 1. 9.687 **未部署**：frame 直读是否在真机上成功、`inject ctx` 是否第一次给出真实 rip，要等下一次上机。
 2. `KTHREAD::TrapFrame` 偏移 0x090 只在 1903–26200 范围内被引用过，本机是 19041.7291；偏移错时三道守卫会拒绝（frame_bad 增长），不会写坏——但也意味着换内核版本要重新量。
 3. hijack / early 的判据依赖 ctx 成功；9.686 已把 early 的判据从「队列收下了」改成「线程站在 APC 例程上」，这三条要一次部署一起取回。
+#### 9.688 第八次崩溃是一次「迟到的发现」：崩的不是我们的代码，坏的是早就写坏的内核对象
+
+9.687 构建完、本地提交 `60a89bc` 之后按 operator 的授权部署（stop 9.685 → 复制 → start 9.687）。**部署过程中整机再次重启**，这是第八次非预期关机。
+
+##### 一、现场（全部实测）
+
+| 项 | 读数 |
+| --- | --- |
+| 转储 | `C:/Windows/Minidump/112226-5609-01.dmp` 2,321,260 字节；`C:/Windows/MEMORY.DMP` 1,133,936,907 字节 @ 15:34:16 |
+| 崩溃时刻 | 调试会话时间 **2026-11-22 15:33:52**，**System Uptime 0 days 1:16:42** ⇒ 这个 boot 起于 14:17（第五次崩溃之后） |
+| 编码 | **0xA IRQL_NOT_LESS_OR_EQUAL**：P1=`0`（被访问的地址是空）、P2=`2`（IRQL 2 = DISPATCH）、P3=`1`（写）、P4=`fffff8041e84c48f` |
+| bucket | `AV_nt!KiAcquireKobjectLockSafe` |
+| 进程 | `DeepSeek Harness.exe`（本会话的宿主 UI） |
+| 栈 | `KeBugCheckEx ← KiBugCheckDispatch ← KiPageFault ← KiAcquireKobjectLockSafe+0xf ← KeDeregisterObjectNotification ← IopCancelWaitCompletionPacket ← IopCloseWaitCompletionPacket ← ObCloseHandleTableEntry ← ExSweepHandleTable ← ObKillProcess ← PspRundownSingleProcess ← PspExitThread ← NtTerminateProcess` |
+| 我方模块 | `lm m yghv*` = `yghv_pa` @ `fffff80459a40000`（loaded），另有一条同基址的 unloaded `yghv_pa.sys`（上一个实例） |
+| 驱动日志 | `C:/Windows/yghv_progress.log` 909 字节、mtime 15:33，内容是 9.687 的完整加载序列（`npt: reserve pages=0x200`、`dev: link name … YuanGuardHV_3c34c9bc`、`s206b entry rc=0`），**没有任何 ioctl 行** |
+| 现状 | `C:/yghv_pa.sys` = 9.687 的 AF910E41…（319,872 字节，15:33:46 落盘），备份 `C:/yghv_pa.sys.9_685.bak` = 46439D26…；`yghvpa` = Stopped |
+
+##### 二、这条崩溃说的事情，比它自己更重要
+
+崩溃栈里没有一个我们的帧，进程也不是我们拉起来的：它是一个进程在退出时清扫句柄表，关闭一个 wait-completion packet，取那个对象的锁，而**对象的锁字段是空**——也就是说这个内核对象的头部早就被写坏了。`KiAcquireKobjectLockSafe` 的写落在地址 0，于是 DISPATCH 上写无效页。
+
+这与第三次崩溃（`0x1C7`，内存压缩 chunk 的 hash 事后对不上）是同一类形状：**破坏发生在更早，发现发生在更晚**。`0x1C7` 是校验器隔了一段时间才发现内容被改；这一次是一个对象在别人退出时才第一次被碰到。
+
+而 uptime 1:16:42 说明这具内核从 14:17 起就在跑（那段时间 9.685 在载、跑过两轮 evidence 与 invprobe），9.687 只活了**几秒**、它的新代码（`inject` 的 trap frame 路径）**一次都没被调用**（日志里没有任何 ioctl）。所以：
+
+1. **不能**把这次记成 9.687 的缺陷——它连执行机会都没有。
+2. **也不能**记成「已修」。八次崩溃里已经有两次是「迟到的发现」，说明载着的 hypervisor 会在某个时刻让任意内核内存变坏；这条事实比任何一次的具体签名都重要。
+3. 时间上它确实紧跟在一次 `stop` + `start` 之后（15:33:46 复制，15:33:52 崩溃）。这条时序能解释「为什么偏在那一刻被发现」——退出/清扫让那个坏对象第一次被触碰——但**不能**证明就是停/起造成的。要分开这两件事，需要一次「本次 boot 里从未载过驱动」的干净启动（见第四节）。
+
+##### 三、这次没有做的事
+
+- 没有回滚磁盘上的镜像：`C:/yghv_pa.sys` 仍是 9.687，服务是 Stopped。下次 `sc start` 会载 9.687，而它至今**没有过一次含 ioctl 的上机**。
+- 没有再尝试启动（第八次崩溃之后，每多试一次就多一次重启风险，且现在的现场还不足以区分成因）。
+- 没有把 `0xA` 归因到 AVIC/TPR（源码里确有 AVIC 与 TPR 转发，但本次日志里没有 step25 段，配置没走到那条路）。
+
+##### 四、下一步（一次干净启动就能分开的两件事）
+
+当前 boot（15:34 之后）里驱动**从未被加载**。在这个状态下执行一次 `sc start yghvpa`：
+
+- **不崩** ⇒ 崩溃与「上一次的卸载路径」相关（stop 那一侧的收尾），9.687 的入口本身没问题，可以继续取 ctx 判据；
+- **崩** ⇒ 与我们加载/hypervisor 在跑这件事本身相关，与注入代码无关，优先级要提到所有能力面之前。
+
+两次都必须由 operator 明确同意，因为每次都可能再花一次重启。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；14:17 第五次非预期关机后未再启动）
+驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；15:33:52 第八次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
 镜像          : 9.687 构建，319,872 字节，AF910E41A433707262272D8B23B0F5E5E5EB668DEFB6C2904D5EF78897D34C4D，已签名；未部署
-部署          : C:\yghv_pa.sys == 9.684 的 991C3CEF…B7E1（318,848 字节；上机至 14:17；inject write 64 字节含前 24 字节全等，inject ctx 报 E_CTX 且 rip/rsp 全 0 —— 9.685 定因）
-设备名        : \\.\YuanGuardHV_af25a105（9.684 那次加载；每次启动随机，从 yghv_progress.log 读）
-boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13 的 0x139/3（dxgmms2 的 VAD 链表，PROCESS csrss.exe）
-蓝屏          : 7 次非预期关机（11-21 19:56 0x1C7 / 21:00 0x101 / 11-22 00:05 0x1C7 / 10:01 0x139-4 / 11:34 0x139-4 / 14:17 0x139-3，另 08:52 一次 0x139 见 9.672）
+部署          : C:\yghv_pa.sys == 9.687 的 AF910E41…34C4D（319,872 字节，15:33:46 落盘；6 秒后 0xA 重启，至今没有过一次含 ioctl 的加载）；上一个 9.685 备份在 C:\yghv_pa.sys.9_685.bak（46439D26…）
+设备名        : \.\YuanGuardHV_3c34c9bc（9.687 那次加载；每次启动随机，从 yghv_progress.log 读）
+boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52 的 0xA（NtTerminateProcess 清扫句柄表时碰上一个锁字段为空的内核对象，见 9.688）
+蓝屏          : 8 次非预期关机（11-21 19:56 0x1C7 / 21:00 0x101 / 11-22 00:05 0x1C7 / 10:01 0x139-4 / 11:34 0x139-4 / 14:17 0x139-3 / 15:33 0xA，另 08:52 一次 0x139 见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
                 视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
                 op9 摘链为明确拒绝（带理由码），
@@ -3638,9 +3683,12 @@ boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13
                9.684 起注入的失败也走数据（out[0]=0 / out[1]=错误码，服务端恒返回 SUCCESS，门禁 inject_status_check 常驻）
                 9.685 起上下文调用按缓冲区的真实位置传 KernelMode（此前传 UserMode，内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 恒 E_CTX），
                 并把原始 NTSTATUS / 阶段 / 上下文 flags 放进 out[8..11]（门禁 context_mode_check 常驻）
+                9.687 起上下文读写改走 KTHREAD 的 TrapFrame（PsGetContextThread 在目标线程未陷回内核时恒返 STATUS_UNSUCCESSFUL），
+                并带三道守卫与自带拒因（门禁 trapframe_guard_check 常驻）
+                9.688 是一份现场记录：第八次崩溃的栈里没有我们的帧，坏的是早就写好坏的内核对象（迟到的发现），不是 9.687 的缺陷
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 37 脚本 / 123 条 PASS（含 82 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（69 条记录）
-最新编号      : 9.687
+文档检查      : docs_check PASS（70 条记录）
+最新编号      : 9.688
 ```
 
