@@ -122,6 +122,11 @@ $scripts = @(
     # times on 2026-11-22. The rule: bit 11 only next to a vector that really
     # pushes an error code (#DF/#TS/#NP/#SS/#GP/#PF/#AC/#CP/#VC/#SX).
     'eventinj_encoding_check.ps1',
+    # 9.681: a deployment costs a reboot risk, so the runner that drives every probe
+    # in one pass has to stay runnable and has to stay unable to start or stop the
+    # service itself (an operator does that), and its riskiest leg -- mem-bp INT3,
+    # four reboots -- has to stay LAST so a crash costs one criterion instead of all.
+    'evidence_script_check.ps1',
     # 9.648: the view dispatch ends with one line -- 'if (op != ...) out[0] = ok' --
     # and every op that fills the reply itself has to be named in it. That list was
     # forgotten once per generation of the view probe (op 8 in 9.634, op 9 in 9.636,

@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.680 重新测量，62 条）
+## 记录索引（9.681 重新测量，63 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -131,6 +131,7 @@
 | 9.678 池子只出不进：补页这件事本身也有上下文 | 23 |
 | 9.679 补页函数自己不是队列 | 19 |
 | 9.680 反射一条 #BP 时多压了一个错误码 | 47 |
+| 9.681 一次部署只能取一次判据，要能一次取完 | 63 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3215,6 +3216,69 @@ EventInj = (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
 3. 门禁只判形状：如果哪天有人用计算出来的向量写 `EventInj`（不是字面量），它既抓不到也不会误报——那时得改成「先算出 vector，再判是否压错误码」的运行时检查。
 4. 08:52 与 10:02 那两次没有 stage 可读（9.676 才加的面包屑），只能凭「hits 涨、shadow_switches 0、0x139 子码 4、PROCESS powershell.exe」这四条与本次同形来认定同源；这是推断，不是证据。
 
+#### 9.681 一次部署只能取一次判据 —— 所以那次部署要能一次取完
+
+##### 为什么这条要单独写
+
+到 9.680 为止，真机判据散在四份手册里：`tools/yghv_probe9640.ps1`（271 前提六条）、
+`tools/yghv_probe9645.ps1`（注入面 write / ctx / hijack / early）、`tools/yghv_probe_membp.ps1`
+（NPF / INT3 两形态）、`tools/yghv_hide_check.ps1`（视图机制三 stage）。每次部署之后要靠人记着
+跑哪几条、按什么顺序跑。2026-11-22 一天里机器重启四次，其中 11:34 那次把代价算清楚了：
+探针输出写在 `C:\Windows\Temp`，第二天开机被清；驱动自己的 `C:\Windows\yghv_progress.log`
+也被清（`Test-Path` 为假，`C:\Windows` 下一个 `*.log` 都没有，C: 可用空间从 20.3 GB 涨到 42.8 GB）；
+于是那次崩溃只能靠 `MEMORY.DMP` 反推 —— 9.676 与 9.680 两条结论都是这么来的。
+
+教训不是「再小心一点」，而是：一次部署只能取一次判据，所以那次部署必须自己把判据取完，
+并且在崩溃发生时把已经取到的部分留在盘上。
+
+##### 新增 `tools/yghv_evidence.ps1`
+
+| 阶段 | 做什么 |
+|---|---|
+| preflight | 读服务状态、`bin` 与 `C:\yghv_pa.sys` 各自的字节数与 SHA256、从进度日志最后一条 `dev: link name` 取设备名；`-NoStart` 到此为止，一个字不写 |
+| 拒绝 | 服务不是 `RUNNING` 就抛错并说明「本脚本从不启动它，启动要 operator 同意」；此时连输出目录都不建 |
+| 取证 | 顺序固定 `view` → `inject` → `membp`，每步把子脚本的每一行**当时**追加到 `logs/evidence_<时间戳>/<步骤>.log`（不是等子进程退出再写，所以崩溃也有东西留下） |
+| 留痕 | 每步前后各复制一次 `C:\Windows\yghv_progress.log` 到 `progress_before/after_<步骤>/after_all.log`，并打印字节数 |
+| 汇总 | 写 `SUMMARY.md`：镜像与部署态哈希、每步日志名、每步之后的 `sc query` 状态、每步 PASS/FAIL 文本计数、抽出的判据行，以及「上面这些都没证明什么」三条 |
+
+顺序不是随手排的：`membp` 那条腿是这台机器重启四次的地方（9.669 / 9.671 / 9.674 / 9.679 各一次），
+所以它排最后 —— 前面能读的判据全读完再冒这个险。9.680 修的正是那条腿深处的 `#BP` 反射编码。
+
+##### 门禁 `tests/evidence_script_check.ps1`
+
+| 规则 | 判据 |
+|---|---|
+| 步骤引用真实存在 | 每一行 `Invoke-Step '<名>' (Join-Path $here '<文件>')` 里的文件必须在 `tools/` 里 |
+| 不许改机器状态 | 全文不许出现 `sc.exe start` / `stop` / `create` / `delete` / `config`，但必须出现 `sc.exe query` |
+| 危险的腿必须最后 | 最后一个 `Invoke-Step` 的步骤名必须是 `membp` |
+| 每步都要留进度日志 | `Save-Progress` 出现次数 ≥ 步数 + 1 |
+
+自检 5 条（完整 runner 静默 / 引用不存在的文件报 1 / 出现 `sc.exe start` 报 1 / 顺序反了报 1 /
+没有 `Save-Progress` 报 1）全过，对真实文件的扫描输出：
+`[PASS] evidence runner: 3 step(s) name existing scripts, service state is only queried, the mem-bp leg is last, and every step copies the progress log`。
+
+##### 只跑到哪一步
+
+- `-NoStart` 在真机上跑过：读到的就是本节开头那三行（服务 `1 STOPPED`、`bin` = 9.680 的 318,336 字节、
+  `C:\yghv_pa.sys` = 9.679 的 317,824 字节），没有创建任何目录。
+- 拒绝路径在真机上跑过：服务 `STOPPED` 时抛错，且**不**留下空的 `logs/evidence_*` 目录（第一版会留，已改）。
+- `view` / `inject` / `membp` 三段**一次都没跑过** —— 它们要求服务 `RUNNING`，而启动驱动是 operator 的事。
+  所以这个脚本目前的证据只到「它不会自己动手」和「它引用的脚本都在」，不到「它能把判据取回来」。
+
+##### 未证
+
+1. 三段取证没有真机执行过；`SUMMARY.md` 的 PASS/FAIL 是**文本计数**，不是判据语义 —— 一条 PASS 只说明日志里出现过
+   `PASS` 字样。真正的判据行（`[npf]` / `[int3]` / `[write]` / `[ctx]` / `[hijack]` / `[early]` / `VERDICT`）也一并抄进
+   `SUMMARY.md`，但它们仍然要人读。
+2. 它不防止崩溃，只保证崩溃前取到的部分留在盘上。`C:\Windows\yghv_progress.log` 本身仍可能被下一次开机清掉；
+   副本落在 `D:\yuanguard\logs\`，那才是活下来的那份。
+3. 门禁只判形状：如果有人把危险的腿写成别的步骤名（不叫 `membp`），顺序规则就抓不到；那时得改成按脚本文件判。
+
+##### 构建与检查
+
+这一条**没有重建镜像** —— 改的是 `tools/` 与 `tests/`，驱动二进制一个字节没动，所以 `bin/yuanguard_hv.sys` 仍是
+9.680 的 318,336 字节 / `6781b1a7…62a8`（未部署）。静态检查从 32 脚本 / 96 PASS / 60 自检变成
+**33 脚本 / 97 PASS / 60 自检**（新门禁自己那一条 PASS），`docs_check` 63 条记录、最高编号 9.681。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3256,8 +3320,8 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                walk 失败时改用 arm 时的 gpa 翻叶并计数（live-walk misses / served from arm gpa），
                9.677 起岛内所有分配都从加载时预分配的池里取，池空即拒绝并计数（门禁 island_alloc_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 32 脚本 / 96 条 PASS（含 60 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（62 条记录）
-最新编号      : 9.680
+静态检查      : 33 脚本 / 97 条 PASS（含 60 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（63 条记录）
+最新编号      : 9.681
 ```
 
