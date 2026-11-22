@@ -135,6 +135,8 @@ void SvInvlpgaByVa(UINT64 gva, UINT32 asid);         // asm helper
 UINT64 yghv_protect_fake_alt_pa(void);
 /* Tier 4.1: split-view NPT selection (island-safe, no calls). */
 extern UINT64 yghv_view_pick_ncr3(UINT64 guest_cr3);
+extern UINT64 yghv_view_alt_pa(void);
+extern UINT64 yghv_view_main_pa(void);
 /* Tier 4.6: NPF watchpoints (island-safe). */
 extern int  yghv_watch_match(UINT64 gpa, UINT32 kind);
 extern void yghv_watch_record(UINT64 cr3, UINT64 rip, UINT64 gpa, UINT32 kind, UINT32 cpl);
@@ -5846,8 +5848,22 @@ tsc_policy_done:;
             LONG forced = *(volatile LONG *)&g_vp_force_view;
 
             if (forced >= 0) {
-                UINT64 wantPa = forced ? yghv_protect_fake_alt_pa()
-                                       : yghv_protect_fake_main_pa();
+                /*
+                 * 9.665: THE TABLE THAT WAS FORCED HERE WAS THE WRONG ONE.
+                 *
+                 * This asked yghv_protect_fake_alt_pa() / _main_pa() -- the
+                 * 9.2xx FAKE-PROTECTION tables, which are only allocated when
+                 * that separate feature is in use. The split view that
+                 * yghv_view_add() populates has its OWN pair of NPTs
+                 * (g_view_main / g_view_alt, published by yghv_view_main_pa()
+                 * and yghv_view_alt_pa()). With the protection tables absent,
+                 * wantPa was 0 on every exit, the force silently did nothing,
+                 * and 9.639 read that as "the table switch is not visible to
+                 * the guest". The hits counter is what exposes it: it stayed
+                 * at 0 while the flag said a force was armed.
+                 */
+                UINT64 wantPa = forced ? yghv_view_alt_pa()
+                                       : yghv_view_main_pa();
                 if (wantPa) {
                     viewNcr3 = wantPa;
                     InterlockedIncrement64((volatile LONG64 *)&g_vp_force_hits);
