@@ -201,6 +201,13 @@ $scripts = @(
     # replaced with itself, so the cases were one line and the arithmetic was never
     # exercised - a green self-test that could not fail.
     'gate_hygiene_check.ps1',
+    # 9.689: every registration must have a cancellation reachable from
+    # DriverUnload. Eight shutdowns in, the recurring shapes are a callback that
+    # outlived the image (0xCE) and a structure written by us and found corrupt
+    # later (0x1C7 / 0xA). Pairing is per registration for the notify routines -
+    # routine name plus flavour, because cancelling an Ex registration with the
+    # plain spelling returns an error and cancels nothing.
+    'teardown_pair_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

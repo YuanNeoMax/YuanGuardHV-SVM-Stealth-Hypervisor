@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.688 重新测量，70 条）
+## 记录索引（9.689 重新测量，71 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -142,6 +142,7 @@
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
 | 9.688 第八次崩溃是一次「迟到的发现」：崩的不是我们的代码，坏的是早就写坏的内核对象 | 44 |
+| 9.689 注册与注销必须成对 —— 这条现在由机器判，而且判到「风味」 | 78 |
 
 ---
 
@@ -3640,6 +3641,84 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 - **崩** ⇒ 与我们加载/hypervisor 在跑这件事本身相关，与注入代码无关，优先级要提到所有能力面之前。
 
 两次都必须由 operator 明确同意，因为每次都可能再花一次重启。
+#### 9.689 注册与注销必须成对 —— 这条现在由机器判，而且判到「风味」
+
+##### 一、为什么这件事值得单独立一条
+
+八次非预期关机里，属于「注册生命周期」的占了两类：
+
+| 形态 | 崩溃签名 | 机制 |
+| --- | --- | --- |
+| 回调活得比镜像久 | 0xCE（本树至今没撞上） | 卸载后内核仍回调一段已经不存在的代码 |
+| 结构被写坏、后来才被发现 | 第三次与第八次：0x1C7 / 0xA | 崩溃栈里没有我们的帧，坏的对象早就坏了（9.688） |
+
+这两类之所以难，不是因为修不了，而是因为**没有任何东西会为它们报错**：编译器不看回调注册表，内核在你注销失败时只返回一个 NTSTATUS 而调用点大多把手里的返回值丢掉了。9.663 那一整条能力面（值搜索回调地址）就是在替这件事做人工判断——而人工判断每次都要一次上机、一次 dump 分析。
+
+所以 9.689 不修 bug。它把「每个注册在卸载路径上都有注销」变成一条每次构建都跑的读数，让下一次「回调漏注销」在构建期就红，而不是在第九次关机后让我从 dump 里猜。
+
+##### 二、规则
+
+设 **U = 从 DriverUnload 可达的函数闭包**（本次实测 80 个函数）。注册分两类，判据不同：
+
+| 类别 | API | 判据 |
+| --- | --- | --- |
+| 点名 routine | `PsSetCreateProcessNotifyRoutine(Ex)` / `PsSetCreateThreadNotifyRoutine` / `PsSetLoadImageNotifyRoutine` | **逐条**：每个注册的 routine，U 里必须有注销点名它 |
+| 拿句柄 | `ObRegisterCallbacks` / `IoQueueWorkItem` / `KeSetTimer` | **逐族**：这一族在 U 里出现过注销即可 |
+
+逐条那一列还带着**风味**：配对键是 `routine + flavour`。原因是一个真实的静默失败——`PsSetCreateProcessNotifyRoutineEx(fn, FALSE)` 注册的回调，用 `PsSetCreateProcessNotifyRoutine(fn, TRUE)` 是注销不掉的（返回 STATUS_INVALID_PARAMETER），而调用点通常不在乎返回值，于是回调就那么留着。只按 routine 名配对会把这种写法判成绿。
+
+##### 三、门禁自己
+
+新增 `tests/teardown_pair_check.ps1`，9 条自检，全部是「这条规则会不会放过它」的针对性用例：
+
+| 用例 | 期望 |
+| --- | --- |
+| init 注册、unload 按名注销 | 静默 |
+| 用 `PsSet...(fn, TRUE)` 这种拼法注销 | 静默（那是合法注销） |
+| 注册两个 routine、只注销一个 | **抓**（family 级规则会放过它，这正是按条判的理由） |
+| Ex 注册、plain 拼法注销 | **抓**（见上） |
+| 注销存在于一棵没人调用的函数里 | **抓**（在树里，不在 U 里） |
+| routine 名对、family 错 | **抓** |
+| work item 入队、U 里没有 `IoFreeWorkItem` | **抓** |
+| timer 在两跳之下被取消 | 静默 |
+| API 只出现在注释里 | 静默 |
+
+同一份文件里写清了它看不见什么，其中一条不是假想：`hv/yghv_obguard.c` **根本不调用 `ObRegisterCallbacks`**（它按注释在运行时解析这些 API），所以这条门禁对句柄降权那一整套零发言权。把空格标明出来，比让下一个人以为「全绿」等于「全都管」要有用。
+
+##### 四、树上的读数
+
+`[PASS] teardown pairs: 13 registration site(s) across 5 family(ies), all cancelled from DriverUnload (80 function(s) in the unload closure)`，配对清单：
+
+| family | 注册点 | 配对 |
+| --- | --- | --- |
+| process notify | 6 | `yghv_s206_process_notify`、`yghv_proc_notify_ex:Ex`、`yghv_proc_notify_basic` |
+| thread notify | 1 | `yghv_proc_thread_notify` |
+| image notify | 1 | `yghv_proc_image_notify` |
+| work item | 1 | 族级（`IoFreeWorkItem` 在 `yghv_control_device_cleanup`） |
+| timer | 4 | 族级（`KeCancelTimer` 在控制面的 cleanup 与 svm_core 的收尾） |
+| object callbacks | 0 | 见上：obguard 运行时解析 API，文本里没有注册点 |
+
+##### 五、证伪：先证明它会红
+
+9.644 立下的规矩，门禁不许只报绿。把 `hv` 整目录复制到临时树（不动仓库），在副本里删两行：
+
+1. 删掉 `hv/yghv_proc.c` 里那句 `(void)PsRemoveLoadImageNotifyRoutine(yghv_proc_image_notify);` ⇒ `[FAIL] image notify: yghv_proc_image_notify registered, but nothing on the unload path cancels …`，`exit 1`；
+2. 再删掉 `hv/control_device.c` 里的 `IoFreeWorkItem(g_link_work);` ⇒ `2 problem(s)`，`exit 1`。
+
+仓库里的树恢复原样后回到 PASS。这两条也说明判据不是「文件里有没有这个字符串」——第二行删掉后字符串还有一处（`IoAllocateWorkItem` 不算），它判的是**U 里**有没有。
+
+##### 六、构建与检查
+
+- 本次**没有改 C/C++**，镜像不变：9.687 的 319,872 字节 / `AF910E41…34C4D`，不重建。
+- 套件：38 脚本 / 133 条 PASS（含 91 条自检）——比 9.688 的 37 / 123 / 82 多出 1 脚本 / 10 PASS / 9 自检，全部来自这条门禁。
+- 六处计数同步（README 两处、PLAN、INDEX、QUICKSTART）；README 的「检查器（N 个脚本）」是**文件数**，也一并从 39 改到 40。
+
+##### 七、未证
+
+1. 判据是静态的：注销在 U 里，不等于每条卸载路径都会走到它。`hv/main.c` 在 `inside != 0` 时跳过 `npt_cleanup` / `svm_core_cleanup`，文本看不见这个分支。
+2. 通过函数指针调用的 API 不可见（obguard 就是活例子），族清单本身也是清单——新加一个注册 API 不会被管，直到有人把它写进这张表。
+3. 注销是否真的成功，没有运行时证据；本次没有上机（部署属状态变更，未获同意）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3686,9 +3765,10 @@ boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52
                 9.687 起上下文读写改走 KTHREAD 的 TrapFrame（PsGetContextThread 在目标线程未陷回内核时恒返 STATUS_UNSUCCESSFUL），
                 并带三道守卫与自带拒因（门禁 trapframe_guard_check 常驻）
                 9.688 是一份现场记录：第八次崩溃的栈里没有我们的帧，坏的是早就写好坏的内核对象（迟到的发现），不是 9.687 的缺陷
+                9.689 起门禁 teardown_pair_check 判「每个注册在卸载路径上都有注销」，notify 类按 routine+风味逐条判（门禁常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 37 脚本 / 123 条 PASS（含 82 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（70 条记录）
-最新编号      : 9.688
+静态检查      : 38 脚本 / 133 条 PASS（含 91 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（71 条记录）
+最新编号      : 9.689
 ```
 
