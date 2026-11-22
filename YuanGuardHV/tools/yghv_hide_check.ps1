@@ -140,9 +140,21 @@ if ($Stage -eq 'both' -or $Stage -eq '1') {
     $split1 = $false; $split2 = $false; $obs = $false
     try {
         [void](Invoke-View 10 2 1 0)                       # allow foreign decoy frames
+        # 9.683: a refusal now names itself. out[1] is the driver's reason code
+        # and out[2] says whether the view was up at all -- the two facts whose
+        # absence turned "split refused" into a hunt across four sessions. The
+        # view is brought up by the split itself on a 9.683+ driver, so reason 1
+        # no longer means "send op 0 first", it means the ALT table is missing.
         $o = Invoke-View 2 $paA1 $paA1 $paD; $split1 = [bool]$o[0]
+        if (-not $split1) {
+            Write-Host ("stage 1: split REFUSED  reason={0} view_ready={1} alt=0x{2:X}" -f $o[1], $o[2], $o[3])
+            throw ("stage 1: split refused (reason {0})" -f $o[1])
+        }
         $o = Invoke-View 2 $paA2 $paA2 $paD; $split2 = [bool]$o[0]
-        if (-not ($split1 -and $split2)) { throw 'stage 1: split refused' }
+        if (-not $split2) {
+            Write-Host ("stage 1: second split REFUSED  reason={0} view_ready={1} alt=0x{2:X}" -f $o[1], $o[2], $o[3])
+            throw ("stage 1: split refused (reason {0})" -f $o[1])
+        }
         $v0 = [Runtime.InteropServices.Marshal]::ReadInt64($pA1)
         $v0n = Format-Magic $v0
         Write-Host ("stage1 S0 no observer, A1 read: 0x{0:X16} {1}" -f $v0, $v0n)
@@ -193,7 +205,10 @@ $acc.Dispose(); $mm.Dispose()
     try {
         [void](Invoke-View 10 2 1 0)
         $o = Invoke-View 2 $paShared $paShared $paDecoy; $split = [bool]$o[0]
-        if (-not $split) { throw 'stage 2: split refused' }
+        if (-not $split) {
+            Write-Host ("stage 2: split REFUSED  reason={0} view_ready={1} alt=0x{2:X}" -f $o[1], $o[2], $o[3])
+            throw ("stage 2: split refused (reason {0})" -f $o[1])
+        }
         $p0 = Format-Magic ([Runtime.InteropServices.Marshal]::ReadInt64($mappedPtr))
         $c0out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child
         $c0 = if ("$c0out" -match '0x([0-9A-F]{16})') { Format-Magic ([int64][Convert]::ToUInt64($Matches[1], 16)) } else { '?' }
@@ -237,7 +252,10 @@ if ($Stage -eq 'both' -or $Stage -eq '3') {
     try {
         [void](Invoke-View 10 2 1 0)
         $o = Invoke-View 2 $paB $paB $paE; $split = [bool]$o[0]
-        if (-not $split) { throw 'stage 3: split refused' }
+        if (-not $split) {
+            Write-Host ("stage 3: split REFUSED  reason={0} view_ready={1} alt=0x{2:X}" -f $o[1], $o[2], $o[3])
+            throw ("stage 3: split refused (reason {0})" -f $o[1])
+        }
         $o = Invoke-View 4 $cr3 0 0; $obs = [bool]$o[0]
         if (-not $obs) { throw 'stage 3: observer refused' }
         Start-Sleep -Milliseconds 150

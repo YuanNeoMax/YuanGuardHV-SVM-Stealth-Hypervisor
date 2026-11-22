@@ -135,6 +135,13 @@ $scripts = @(
     # is exactly what a successful hide looks like. The set of case labels >= 6 and
     # the set of exempt numbers must now be equal -- missing = overwritten reply,
     # stale = the guard quietly off for a future op that reuses the number.
+    # 9.683: a refusal that says nothing costs a session. 'mem-view split' printed
+    # nothing at all (no branch for op 2) and the driver returned bare 0 without
+    # moving a counter, so 'ready=0 alt=0xC7DED000 failures=0' was the entire
+    # evidence for a refused split. The reason codes are now a three-sided
+    # contract -- header defines them, yghv_view_add_ex() can produce them, the
+    # client describes each one -- and this gate refuses any drift between sides.
+    'view_reason_check.ps1',
     'view_op_exempt_check.ps1',
     # 9.659: control_device.c passes its own a/b/c into a helper as
     # (action, a, b, out), so inside the helper 'a' is the caller's b and 'b'

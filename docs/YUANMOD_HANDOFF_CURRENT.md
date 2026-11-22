@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.682 重新测量，64 条）
+## 记录索引（9.683 重新测量，65 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -133,6 +133,7 @@
 | 9.680 反射一条 #BP 时多压了一个错误码 | 47 |
 | 9.681 一次部署只能取一次判据，要能一次取完 | 63 |
 | 9.682 崩溃之后要能说出死在哪一步 | 62 |
+| 9.683 一次被拒的分裂没说一句话：视图根本没初始化，客户端也没有 op 2 的分支 | 64 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3342,17 +3343,81 @@ powershell -NoProfile -ExecutionPolicy Bypass -File yghv_evidence.ps1 -Report D:
 2. journey 只保护「哪一步」，不保护「哪一行」：崩溃可能发生在某一步内部很深处，那一步的名字会留下，
    内部的阶段仍要靠 9.676 的 `g_bp_island_stage` 这类面包屑（要 dump 才能读）。
 3. 指纹只记 `Minidump` 与 `MEMORY.DMP` 这两个默认路径；改了 `CrashControl` 的机器上它会说「没有」。
+#### 9.683 一次被拒的分裂没说一句话：视图根本没初始化，而客户端连 op 2 的分支都没有
+
+**现场（2026-11-22 13:13，9.680 已部署、设备 \\.\YuanGuardHV_cbbb0313）**
+
+`evidence` 首轮跑完，`view` 那一步的日志只有一行 `final: pages=0 observers=0 to_alt=0 to_main=0 fail=0`；
+手工跑 `yghv_hide_check.ps1 -Stage both` 得到一句 `stage 1: split refused`（脚本第 145 行）。
+同一个时刻的视图诊断：
+
+```
+mem-view: ready=0 main=0xC7B16000 alt=0xC7DED000
+  pages=0 observers=0 to_alt=0 to_main=0 failures=0
+```
+
+ALT 表是好的（0xC7DED000 非零，identity 克隆早就在加载时建好），`failures` 是 0，
+而 `mem-view split` **一个字都不打印**。这就是当时能拿到的全部证据。
+
+**为什么失败（一行修法的三问三答）**
+
+`hv/mem_view.c` 的 `yghv_view_add` 第一句是 `if (!yghv_view_ready()) return 0;`，而
+`yghv_view_ready()` = `g_view_up && alt != 0`。`g_view_up` 只有一个地方会置 1 ——
+VIEW op 0（`yghv_view_init`），而这一轮**没有任何东西发过 op 0**：
+
+- `tools/yghv_hide_check.ps1` 的注释写得很明白：「It never initializes the view subsystem」；
+- 客户端 `mem-view` 对 op 2 没有任何打印分支，所以连「被拒了」这句话都要靠脚本自己抛；
+- 驱动这条 `return 0` 在计数之前，于是 `failures` 不动 —— 唯一会被人看的数字说「什么都没发生」。
+
+9.666 那次同一条脚本是**过**的，原因是那个 boot 里先跑过 `vprobe setup`（`hv/yghv_vprobe.c:127` 调 `yghv_view_init`），
+把 `g_view_up` 留成了 1。一个靠别的测试留下的状态才通过的判据，测的不是它自己声称的东西。
+
+**三处改动**
+
+| 位置 | 改什么 | 为什么 |
+|---|---|---|
+| `hv/mem_view.c` | `yghv_view_add_ex(gpa, real, decoy, &why)`：先判 IRQL/参数，视图没起来就**自己**调 `yghv_view_init()`（该函数只翻一个标志、确认 ALT 存在，不分配），照样失败才计 `g_view_notready`；每条出口都走同一个 `refuse:` 标号，计 `g_view_fail` 并回原因码。`yghv_view_add` 保留为 0/1 包装 | 初始化是**性质**不是仪式；每个「不」都要有名字 |
+| `hv/common/mem_view.h` | `YGHV_VIEW_ADD_*` 八个原因码（0..7）+ 原型；`yghv_view_stats_t` 加 `not_ready` / `lazy_init` | 原因码是客户端与驱动之间的契约，必须显式 |
+| `hv/control_device.c` | op 2 回 `out[0]=installed`、`out[1]=reason`、`out[2]=ready`、`out[3]=alt base`；诊断（`in_len==0`）在原来是 8 qword 之后**追加** `out[8]=not_ready`、`out[9]=lazy_init`，只读 64 字节的旧客户端照旧拿到旧布局 | 「被拒」和「根本没有 ALT 表可分裂」把人指向相反的方向 |
+| `tools/yghv_ctl.ps1` | 新增 op 2 分支：`mem-view split: OK/REFUSED reason=N (文字)` + ready/alt；诊断输出长度 64→80 并打印新增两计数 | 此前 op 2 一个字都不打 |
+| `tools/yghv_hide_check.ps1` | 三个 stage 的分裂失败都打印 `reason= / view_ready= / alt=` 并写进异常消息 | 把「split refused」换成一句能查的话 |
+| `tests/view_reason_check.ps1`（新） | 原因码的三方契约门禁：头文件定义（必须从 0 连续）、`yghv_view_add_ex` 体内能产生、客户端 `switch ($why)` 每码都有文字；5 条自检（缺客户端分支 / 驱动不产生 / 号段跳号 / 头文件空 / 全齐静默） | 这类「探针不说话」的事故已经第四次（9.644 哈希门禁、9.651 读取面、9.659 参数错位） |
+
+**判据（部署后第一次 `mem-view split` 就能读出来）**
+
+| 读到的 | 含义 |
+|---|---|
+| `OK reason=0`，随后 `ready=1` | 视图由这次分裂自己拉起来（`lazy_init` 加 1），9.666 的判据可以在**干净的 boot** 上重跑 |
+| `REFUSED reason=1 ready=0` | ALT 表真的不存在（`protect fake init` 失败），不是「忘了发 op 0」 |
+| `REFUSED reason=4` | decoy 不是我们拥有的帧 —— 用户态自造页要 `mem-view own` 或 `mem-view allow 1` |
+| `REFUSED reason=5` | 32 个分裂槽用满（`unsplit` 释放） |
+
+**构建与检查**
+
+- 镜像 318,848 字节，SHA256 5e43b65ec9218a2b2260cba9396ec7daa93ca870acb945ae61fc55f6ddd40cdf，已签名（未部署；机器上跑的是 9.680 的 6781B1A7…2CA8）。
+- `tests/run_source_checks.ps1`：34 个脚本 / 103 条 PASS（含 65 条自检）；
+  `view_reason_check` 树扫描报 `[PASS] view reason: 8 reason code(s) declared, producible by yghv_view_add_ex(), and described by the client`。
+- `docs_check`：DOCS683 条记录，最高 9.683。
+
+**未证**
+
+1. 上面四条判据一条都还没有读数 —— 9.683 未部署，部署属状态变更，要 operator 明确同意。
+2. 惰性初始化只覆盖「视图没起来」这一种。`g_view_up` 在 `mem-view stop` 之后仍会被下一次 split 拉起来，
+   这是有意的（stop 只还原映射），但「stop 之后又自动起来」这件事本身没有上机量过。
+3. `not_ready` / `lazy_init` 两个计数器只在诊断输出里；`vprobe status` 与 `hide_check` 的 stats 行仍是 8 槽，
+   没有把它们接进去（读取面够用，就没有再改一处已公布的布局）。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.680 未部署）
+驱动          : RUNNING（yghvpa；9.680 已部署，设备 \\.\YuanGuardHV_cbbb0313）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.680 构建，318,336 字节，6781B1A7124CE5BBCD9E86C336196CCB10103C6120D6AE98280C648707AC62A8，已签名；未部署
-部署          : C:\yghv_pa.sys == 9.679 的 B4698A1B…C002A（已上机；11:34 跑 mem-bp 的 INT3 段时 0x139 重启，现 STOPPED/1077）
-设备名        : \\.\YuanGuardHV_cc92b9e3（9.679 那次加载；每次启动随机，从 yghv_progress.log 读）
+镜像          : 9.683 构建，318,848 字节，5E43B65EC9218A2B2260CBA9396EC7DAA93CA870ACB945AE61FC55F6DDD40CDF，已签名；未部署
+部署          : C:\yghv_pa.sys == 9.680 的 6781B1A7…2CA8（13:13 上机、整机存活；INT3 形态首次成立：hits=14 leaf_flips=1）
+设备名        : \\.\YuanGuardHV_cbbb0313（9.680 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
 蓝屏          : 6 次真实 bugcheck（新增 2026-11-22 08:52 的 0x139；栈里无 yghv 帧，见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
@@ -3383,8 +3448,8 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                walk 失败时改用 arm 时的 gpa 翻叶并计数（live-walk misses / served from arm gpa），
                9.677 起岛内所有分配都从加载时预分配的池里取，池空即拒绝并计数（门禁 island_alloc_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 33 脚本 / 97 条 PASS（含 60 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（64 条记录）
-最新编号      : 9.682
+静态检查      : 34 脚本 / 103 条 PASS（含 65 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（65 条记录）
+最新编号      : 9.683
 ```
 

@@ -1580,6 +1580,24 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         if (op == 9 && out_len >= sizeof(UINT64)) {
             out[0] = (UINT64)yghv_s206_bp_int3_intercept_get();
             info = 8;
+            /*
+             * 9.683: the read used to answer with the flag alone, so the only
+             * way to learn what the cores had DONE was to write the flag again.
+             * The probe that judges the INT3 path therefore read a verdict it
+             * could never satisfy (it waited for `applied:` from a read, which
+             * only the write path printed) and reported FAIL on a run where the
+             * breakpoint had fired 14 times and the shadow leaf had flipped.
+             * A read now answers with the same two counters when the caller
+             * offers room for them.
+             */
+            if (out_len >= 4 * sizeof(UINT64)) {
+                extern int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
+                UINT64 aligns = 0, mask = 0;
+                (void)yghv_s206_bp_int3_align_stats(&aligns, &mask);
+                out[2] = aligns;
+                out[3] = mask;
+                info = 32;
+            }
             status = STATUS_SUCCESS;
             break;
         }
@@ -2679,7 +2697,25 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             out[5] = vs.switches_to_alt;
             out[6] = vs.switches_to_main;
             out[7] = vs.failures;
-            info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            /*
+             * 9.683: THE TWO NUMBERS THAT WOULD HAVE ENDED THE LAST HUNT.
+             *
+             * out[0] said ready=0 while out[7] said failures=0, and the split
+             * that failed left no trace at all. A refusal now always moves a
+             * counter, and these two say which kind: not_ready (the view was
+             * down) versus 0 (something else refused). lazy_init>0 means a split
+             * brought the view up by itself, which is legal but worth seeing.
+             *
+             * Kept as an EXTENSION of the eight qwords, never a renumbering:
+             * a client that asks for 64 bytes still gets the old layout.
+             */
+            if (out_len >= (YGHV_VIEW_OUT_QWORDS + 2) * sizeof(UINT64)) {
+                out[8] = vs.not_ready;
+                out[9] = vs.lazy_init;
+                info = (YGHV_VIEW_OUT_QWORDS + 2) * sizeof(UINT64);
+            } else {
+                info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            }
             status = STATUS_SUCCESS;
             break;
         }
@@ -2693,7 +2729,26 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             switch (op) {
             case 0: ok = yghv_view_init(); break;
             case 1: yghv_view_stop(); ok = 1; break;
-            case 2: ok = yghv_view_add((uint64_t)a, (uint64_t)b, (uint64_t)c); break;
+            /*
+             * 9.683 op 2: ok, and WHY.
+             *
+             *   out[0] installed   out[1] reason code (see mem_view.h)
+             *   out[2] view ready  out[3] alt NPT base
+             *
+             * The old call returned a bare 0 and, for the case that actually
+             * happened on a fresh boot, did not even move a counter. out[2]/out[3]
+             * are here because "refused" and "there is no alt table to split into"
+             * send a reader in opposite directions.
+             */
+            case 2: {
+                uint64_t why = 0;
+                ok = yghv_view_add_ex((uint64_t)a, (uint64_t)b, (uint64_t)c, &why);
+                out[0] = (UINT64)(ok ? 1 : 0);
+                out[1] = why;
+                out[2] = (UINT64)(yghv_view_ready() ? 1 : 0);
+                out[3] = yghv_view_alt_pa();
+                break;
+            }
             case 3: ok = yghv_view_remove((uint64_t)a); break;
             case 4: ok = yghv_view_add_observer((uint64_t)a); break;
             case 5: ok = yghv_view_remove_observer((uint64_t)a); break;

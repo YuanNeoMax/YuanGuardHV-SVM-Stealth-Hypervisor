@@ -153,6 +153,17 @@ static volatile LONG64 g_view_foreign_refused;
 /* Cold: only the IOCTL reporting path reads these, never the island. */
 static volatile LONG64 g_view_installs;
 static volatile LONG64 g_view_fail;
+/*
+ * 9.683: A REFUSAL THAT WAS NOT COUNTED.
+ *
+ * "ready=0, alt=0xC7DED000, failures=0, split -> ok=0" was the whole of what a
+ * live run could say about a refused split. failures stayed zero because the
+ * not-ready branch returned BEFORE any counter, so the one number a caller would
+ * look at said nothing happened. The branch also refused a state that repairs
+ * itself (see yghv_view_add_ex), which is the actual defect.
+ */
+static volatile LONG64 g_view_notready;
+static volatile LONG64 g_view_lazy_init;
 
 int yghv_view_ready(void) {
     return g_view_up && yghv_protect_fake_alt_pa() != 0;
@@ -224,19 +235,68 @@ static int yghv_view_find(uint64_t gpa) {
     return -1;
 }
 
-int yghv_view_add(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa) {
+/*
+ * 9.683: WHY THE SPLIT SAID NO, AND THE STATE THAT NO LONGER SAYS NO.
+ *
+ * Measured on a fresh boot of 9.680 (device \\.\YuanGuardHV_cbbb0313):
+ *
+ *     mem-view          -> ready=0 main=0xC7B16000 alt=0xC7DED000
+ *                          pages=0 observers=0 to_alt=0 to_main=0 failures=0
+ *     mem-view allow 1  -> ok=1
+ *     mem-view split    -> ok=0                      (silent, failures still 0)
+ *
+ * The alt table existed and was fine; g_view_up was 0 because nothing had sent
+ * VIEW op 0. yghv_view_ready() therefore answered no, and the function returned
+ * at the top without touching a counter -- so the ONE number a caller reads said
+ * "nothing happened". tools/yghv_hide_check.ps1 documents that it never sends op
+ * 0 ("It never initializes the view subsystem"), and the 9.666 run only worked
+ * because a vprobe setup had initialized the view earlier in that boot. A gate
+ * that passes because of state left behind by another test is not measuring what
+ * it claims to.
+ *
+ * Two changes, one reason each:
+ *
+ *  1. INIT IS A PROPERTY, NOT A RITUAL. yghv_view_init() only flips g_view_up
+ *     after confirming the alt table exists -- no allocation, no IRQL change.
+ *     A split caller that finds the view down can therefore bring it up itself,
+ *     which is what every caller already assumed had happened. lazy_init counts
+ *     the times that happened, so "it worked without op 0" is visible rather
+ *     than folklore.
+ *  2. EVERY EXIT SAYS WHY. yghv_view_add_ex() hands back a reason code and the
+ *     counters move, so a refusal has a name the client can print. The old
+ *     int yghv_view_add() stays as the 0/1 wrapper every existing caller uses.
+ */
+int yghv_view_add_ex(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa, uint64_t *why) {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     int slot;
     int i;
+    int reason = YGHV_VIEW_ADD_OK;
 
-    if (!yghv_view_ready())
-        return 0;
-    if (!page || !decoy_spa) {
-        InterlockedIncrement64(&g_view_fail);
-        return 0;
+    if (why)
+        *why = YGHV_VIEW_ADD_OK;
+
+    /*
+     * PASSIVE-only, and asked FIRST: the answer does not depend on readiness,
+     * and a caller at DISPATCH must not be told "not ready" when the truth is
+     * "not here". 9.311's lesson in the other direction.
+     */
+    if (KeAreAllApcsDisabled()) {
+        reason = YGHV_VIEW_ADD_IRQL;
+        goto refuse;
     }
-    if (KeAreAllApcsDisabled())
-        return 0;                       /* PASSIVE-only: see 9.311 */
+    if (!page || !decoy_spa) {
+        reason = YGHV_VIEW_ADD_BAD_ARG;
+        goto refuse;
+    }
+
+    if (!yghv_view_ready()) {
+        if (!yghv_view_init()) {
+            InterlockedIncrement64(&g_view_notready);
+            reason = YGHV_VIEW_ADD_NOT_READY;
+            goto refuse;
+        }
+        InterlockedIncrement64(&g_view_lazy_init);
+    }
 
     /*
      * 9.637 (P0-a): THE DECOY MUST BE A FRAME WE STILL OWN.
@@ -250,8 +310,8 @@ int yghv_view_add(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa) {
      */
     if (!yghv_view_foreign_allowed() && !yghv_view_is_owned(decoy_spa)) {
         InterlockedIncrement64(&g_view_foreign_refused);
-        InterlockedIncrement64(&g_view_fail);
-        return 0;
+        reason = YGHV_VIEW_ADD_FOREIGN;
+        goto refuse;
     }
 
     /* Re-splitting an existing page: just update the decoy frame. */
@@ -269,14 +329,14 @@ int yghv_view_add(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa) {
             goto claim;
         }
     }
-    InterlockedIncrement64(&g_view_fail);
-    return 0;                           /* table full */
+    reason = YGHV_VIEW_ADD_FULL;
+    goto refuse;                            /* table full */
 
 claim:
     g_view_pages[slot].gpa       = page;
     g_view_pages[slot].real_spa  = real_spa & ~(uint64_t)0xFFFULL;
     g_view_pages[slot].decoy_spa = decoy_spa & ~(uint64_t)0xFFFULL;
-    /* Publish AFTER the fields are filled — the island scans by count. */
+    /* Publish AFTER the fields are filled  the island scans by count. */
     InterlockedExchange(&g_view_pages[slot].active, 1);
     InterlockedIncrement(&g_view_page_count);
 
@@ -291,16 +351,26 @@ program:
      * (NPT_4K_PAGE_FLAGS), never just the permission bits.
      */
     if (!yghv_protect_npt_remap(page, g_view_pages[slot].real_spa, 0, NULL)) {
-        InterlockedIncrement64(&g_view_fail);
-        return 0;
+        reason = YGHV_VIEW_ADD_MAIN_FAIL;
+        goto refuse;
     }
     if (!yghv_protect_npt_remap(page, g_view_pages[slot].decoy_spa, 1, NULL)) {
-        InterlockedIncrement64(&g_view_fail);
-        return 0;
+        reason = YGHV_VIEW_ADD_ALT_FAIL;
+        goto refuse;
     }
 
     InterlockedIncrement64(&g_view_installs);
     return 1;
+
+refuse:
+    InterlockedIncrement64(&g_view_fail);
+    if (why)
+        *why = (uint64_t)reason;
+    return 0;
+}
+
+int yghv_view_add(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa) {
+    return yghv_view_add_ex(gpa, real_spa, decoy_spa, NULL);
 }
 
 int yghv_view_remove(uint64_t gpa) {
@@ -539,6 +609,8 @@ void yghv_view_stats_get(yghv_view_stats_t *out) {
     out->switches_to_main = (uint64_t)InterlockedCompareExchange64(&g_view_to_main, 0, 0);
     out->installs  = (uint64_t)InterlockedCompareExchange64(&g_view_installs, 0, 0);
     out->failures  = (uint64_t)InterlockedCompareExchange64(&g_view_fail, 0, 0);
+    out->not_ready = (uint64_t)InterlockedCompareExchange64(&g_view_notready, 0, 0);
+    out->lazy_init = (uint64_t)InterlockedCompareExchange64(&g_view_lazy_init, 0, 0);
 }
 
 void yghv_view_stats_reset(void) {
@@ -546,6 +618,8 @@ void yghv_view_stats_reset(void) {
     InterlockedExchange64(&g_view_to_main, 0);
     InterlockedExchange64(&g_view_installs, 0);
     InterlockedExchange64(&g_view_fail, 0);
+    InterlockedExchange64(&g_view_notready, 0);
+    InterlockedExchange64(&g_view_lazy_init, 0);
 }
 
 

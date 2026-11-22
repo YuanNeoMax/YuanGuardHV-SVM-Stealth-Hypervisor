@@ -68,6 +68,9 @@ typedef struct {
     uint64_t switches_to_main;
     uint64_t installs;
     uint64_t failures;
+    /* 9.683: the two numbers that would have explained a silent split refusal. */
+    uint64_t not_ready;        /* splits refused because the view was down */
+    uint64_t lazy_init;        /* splits that brought the view up themselves */
 } yghv_view_stats_t;
 
 /*
@@ -87,6 +90,28 @@ int  yghv_view_ready(void);
  * Returns 1 on success.
  */
 int yghv_view_add(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa);
+
+/*
+ * 9.683: WHY the split said no.
+ *
+ * yghv_view_add() answers 0/1, and measured on 9.680 that 0 could mean any of
+ * seven things -- the one that actually happened (the view was never up) did not
+ * even move the failure counter. This variant hands the reason back so a probe
+ * can print it instead of "split refused".
+ *
+ * It also brings the view up itself when it is down: yghv_view_init() only
+ * flips g_view_up after confirming the alt table exists (no allocation), and a
+ * caller that has to send op 0 first is a caller that will forget.
+ */
+#define YGHV_VIEW_ADD_OK          0
+#define YGHV_VIEW_ADD_NOT_READY   1   /* no alt NPT at all -- see protect init */
+#define YGHV_VIEW_ADD_BAD_ARG     2   /* gpa or decoy is 0 */
+#define YGHV_VIEW_ADD_IRQL        3   /* not PASSIVE */
+#define YGHV_VIEW_ADD_FOREIGN     4   /* decoy is not a frame we own */
+#define YGHV_VIEW_ADD_FULL        5   /* 32 split slots in use */
+#define YGHV_VIEW_ADD_MAIN_FAIL   6   /* identity remap in MAIN failed */
+#define YGHV_VIEW_ADD_ALT_FAIL    7   /* decoy remap in ALT failed */
+int yghv_view_add_ex(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa, uint64_t *why);
 
 /* Remove a split page (restores identity in both tables). */
 int yghv_view_remove(uint64_t gpa);

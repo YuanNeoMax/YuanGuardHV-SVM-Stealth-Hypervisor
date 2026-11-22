@@ -2955,10 +2955,20 @@ try {
             if ($null -eq $Arg1) {
                 $r0 = New-Object byte[] 32
                 [BitConverter]::GetBytes([uint64]9).CopyTo($r0, 0)
-                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $r0 -OutputLength 8
+                # 9.683: ask for the counters too. Reading the flag alone made the
+                # probe wait for an `applied:` line only the WRITE path printed,
+                # so a run with hits=14 and a flipped leaf still read FAIL.
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $r0 -OutputLength 32
                 $v = [BitConverter]::ToUInt64($o, 0)
                 Write-Host ("sys-bp-int3: intercept={0} ({1})" -f $v, $(if($v){'#BP exits are ours'}else{'default: the guest handles its own #BP'}))
                 if ($v -and $v -ne 1) { Write-Host '  WARNING: reported value is not 0/1' }
+                if ($o.Length -ge 32) {
+                    $ra = [BitConverter]::ToUInt64($o, 16)
+                    $rm = [BitConverter]::ToUInt64($o, 24)
+                    $rc2 = 0
+                    for ($bit = 0; $bit -lt 64; $bit++) { if (($rm -band ([uint64]1 -shl $bit)) -ne 0) { $rc2++ } }
+                    Write-Host ("  applied: {0} core-flip(s), mask=0x{1:X} ({2} core(s))" -f $ra, $rm, $rc2)
+                }
                 return
             }
             $w = "$Arg1".ToLower()
@@ -4345,13 +4355,24 @@ try {
             #                                              9.653 kernel tables; 'sys'
             #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
+                # 9.683: 80 bytes, not 64. The two extra qwords are the counters
+                # that would have named the silent split refusal; a driver older
+                # than 9.683 answers with 64 and they are simply absent.
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 80
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
                     [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8), [BitConverter]::ToUInt64($out,16))
                 Write-Host ("  pages={0} observers={1} to_alt={2} to_main={3} failures={4}" -f `
                     [BitConverter]::ToUInt64($out,24), [BitConverter]::ToUInt64($out,32),
                     [BitConverter]::ToUInt64($out,40), [BitConverter]::ToUInt64($out,48),
                     [BitConverter]::ToUInt64($out,56))
+                if ($out.Length -ge 80) {
+                    Write-Host ("  not_ready={0} lazy_init={1}" -f `
+                        [BitConverter]::ToUInt64($out,64), [BitConverter]::ToUInt64($out,72))
+                    if ([BitConverter]::ToUInt64($out,64) -gt 0 -and [BitConverter]::ToUInt64($out,0) -eq 0) {
+                        Write-Host '  VERDICT: the view is DOWN and something asked for a split -- on a'
+                        Write-Host '           9.683+ driver that means the ALT table itself is missing.'
+                    }
+                }
                 return
             }
             $v = "$Arg1".ToLower()
@@ -4612,6 +4633,47 @@ try {
             #   s4  observer off, no exit-> DECOY    still the run that started
             #   s5  observer off + CPUID -> REAL     reversible
             #
+            #
+            # 9.683: OP 2 SAID ONLY "0", AND NOTHING AT ALL WAS PRINTED.
+            #
+            # Measured on a fresh boot of 9.680: "mem-view split" produced no
+            # output whatsoever -- not a refusal line, not a counter -- because
+            # this client had no branch for op 2. The one probe that does print
+            # something is yghv_hide_check.ps1, and what it printed was "split
+            # refused" with no reason. The driver now answers a reason code in
+            # out[1] plus readiness and the ALT base, so the next refusal names
+            # itself.
+            #
+            #   reason 1 not ready (no ALT NPT)   2 bad argument
+            #          3 not PASSIVE              4 the decoy is not our frame
+            #          5 all 32 slots in use      6 MAIN remap failed
+            #          7 ALT remap failed
+            #
+            if ($op -eq 2) {
+                $okv  = [BitConverter]::ToUInt64($out,0)
+                $why  = [BitConverter]::ToUInt64($out,8)
+                $rdy  = [BitConverter]::ToUInt64($out,16)
+                $altp = [BitConverter]::ToUInt64($out,24)
+                $whyText = switch ($why) {
+                    0       { 'installed' }
+                    1       { 'not ready -- no ALT NPT to split into' }
+                    2       { 'gpa or decoy frame is 0' }
+                    3       { 'not PASSIVE (a split remaps page tables)' }
+                    4       { 'the decoy is not a frame we own -- "mem-view own <pa>" or "mem-view allow 1"' }
+                    5       { 'all 32 split slots are in use' }
+                    6       { 'the identity remap in MAIN failed' }
+                    7       { 'the decoy remap in ALT failed' }
+                    default { "reason $why" }
+                }
+                Write-Host ("mem-view split: {0}  reason={1} ({2})" -f `
+                    $(if ($okv -ne 0) { 'OK' } else { 'REFUSED' }), $why, $whyText)
+                Write-Host ("  view ready={0} alt=0x{1:X}" -f $rdy, $altp)
+                if ($okv -eq 0 -and $rdy -eq 0) {
+                    Write-Host '  the view was DOWN: 9.683 makes add bring it up itself, so on a'
+                    Write-Host '  9.683+ driver this line means the ALT table is missing entirely.'
+                }
+                return
+            }
             if ($op -eq 9) {
                 $act = $a
                 $r0 = [BitConverter]::ToUInt64($out,0)
@@ -6924,9 +6986,18 @@ try {
             if ($v -eq 'alloc') {
                 if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject alloc: usage: inject alloc <pid> <size> [hex_protect]' }
                 $p = [uint32]::Parse($Arg2)
-                $sz = [uint64]::Parse($Arg3)
+                # 9.683: the optional protect is documented as HEX and the probe
+                # passes 0x40, but this parsed it as decimal -> FormatException
+                # "Input string was not in a correct format", so the whole inject
+                # leg of the evidence run died on its first command.
+                $szTxt = ("$Arg3").Trim()
+                $sz = if ($szTxt.StartsWith('0x') -or $szTxt.StartsWith('0X')) { [Convert]::ToUInt64($szTxt.Substring(2), 16) } else { [uint64]::Parse($szTxt) }
                 $pr = [uint32]0
-                if ($null -ne $Arg4) { $pr = [uint32]::Parse($Arg4) }
+                if ($null -ne $Arg4) {
+                    $prTxt = ("$Arg4").Trim()
+                    if ($prTxt.StartsWith('0x') -or $prTxt.StartsWith('0X')) { $pr = [Convert]::ToUInt32($prTxt.Substring(2), 16) }
+                    else { $pr = [uint32]::Parse($prTxt) }
+                }
                 $req = New-InjReq 0 $p 0 $sz 0 $pr
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
                 $ok = [BitConverter]::ToUInt64($out, 0)
