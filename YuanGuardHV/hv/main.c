@@ -5391,6 +5391,29 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
             yghv_ut_mark(54);          /* 54 = both cleanups skipped */
         } else {
             yghv_ut_mark_val(53, 0);
+            /*
+             * 9.690: give back what the features took before the tables they
+             * live in are freed. Until this existed, a load/arm/unload cycle
+             * kept the shadow frame owned and the clone table allocated, and
+             * enough cycles turned a working feature into a refusing one - the
+             * leak reported itself as a broken arm (-10), not as a leak.
+             *
+             * Order matters and is the same as in yghv_bp_remove(): put the
+             * page back (byte, permission, DR slot), then the leaf, then free.
+             * Both calls restore leaves, so they belong INSIDE this branch -
+             * the branch that has already established no core is inside vmrun.
+             */
+            {
+                extern void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out);
+                extern void yghv_protect_alt_cleanup(void);
+                uint64_t bp_frames = 0;
+                uint64_t bp_slots = 0;
+
+                yghv_bp_unload(&bp_frames, &bp_slots);
+                yghv_ut_mark_val(YGHV_UT_BP_UNLOAD, bp_frames);
+                yghv_protect_alt_cleanup();
+                yghv_ut_mark(YGHV_UT_ALT_CLEANUP);
+            }
             yghv_ut_mark(YGHV_UT_NPT_CLEANUP);
             npt_cleanup(&g_npt);
             /* 9.677: pages still in the pool were never handed to a table, so the

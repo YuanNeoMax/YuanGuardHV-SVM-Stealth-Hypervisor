@@ -208,6 +208,13 @@ $scripts = @(
     # routine name plus flavour, because cancelling an Ex registration with the
     # plain spelling returns an error and cancels nothing.
     'teardown_pair_check.ps1',
+    # 9.690: the other half of the same story. 9.689 pairs what a REGISTRATION
+    # takes; this pairs what a FEATURE takes - a frame it owns, a table it builds
+    # - with a release the unload path can actually reach. Measured: a shadow
+    # frame per armed INT3 slot and the whole clone NPT table were both being
+    # leaked per load/unload cycle, and the tree looked correct because the
+    # release existed in a function the unload never called.
+    'teardown_ownership_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

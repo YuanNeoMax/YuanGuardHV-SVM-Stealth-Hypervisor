@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.689 重新测量，71 条）
+## 记录索引（9.690 重新测量，72 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -143,6 +143,7 @@
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
 | 9.688 第八次崩溃是一次「迟到的发现」：崩的不是我们的代码，坏的是早就写坏的内核对象 | 44 |
 | 9.689 注册与注销必须成对 —— 这条现在由机器判，而且判到「风味」 | 78 |
+| 9.690 卸载时释放不了的东西，会以「功能坏了」的方式回来（影子帧与克隆 NPT 表的账）| 59 |
 
 ---
 
@@ -3719,6 +3720,65 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 2. 通过函数指针调用的 API 不可见（obguard 就是活例子），族清单本身也是清单——新加一个注册 API 不会被管，直到有人把它写进这张表。
 3. 注销是否真的成功，没有运行时证据；本次没有上机（部署属状态变更，未获同意）。
 
+#### 9.690 卸载时释放不了的东西，会以「功能坏了」的方式回来
+
+##### 为什么单独立一条
+
+9.689 判的是「注册有没有在卸载路径上注销」。这条判的是同一次加载的另一半账：功能运行期从内核拿走的东西，卸载路径有没有给回。
+
+实测两处，都不报错、都不蓝屏，只让下一次功能不好用：
+
+| 资源 | 谁在拿 | 谁在还 | 卸载路径 |
+|------|--------|--------|----------|
+| mem_bp 的影子帧（每个 armed slot 一个 4KB 连续页）| `yghv_bp_arm`（`MmAllocateContiguousMemory` + `yghv_view_own_frame(..., 'BPSH')`）| `yghv_bp_remove` / `yghv_bp_clear_mode`（9.674 已统一到 `yghv_bp_release_shadow`）| **没有** —— DriverUnload 两个都不调 |
+| 克隆 NPT 表 `g_npt_alt` | `yghv_protect_fake_init()` 里的 `npt_init(&g_npt_alt, 0x8000000000ULL)` | 全树没有 `npt_cleanup(&g_npt_alt)` | 没有 |
+
+影子帧的后果不是「少了 4KB」，而是归属表被占满：`YGHV_VIEW_MAX_OWNED` = 24（`hv/mem_view.c`），满了之后 `yghv_view_own_frame` 直接拒绝，arm 返 **-10**。现象是「mem-bp 忽然 arm 不上了」，与 9.674 记的那条同族：泄漏最后不是以泄漏的样子出现，而是以功能坏了的样子出现。
+
+##### 三处改动
+
+| 位置 | 改动 |
+|------|------|
+| `hv/mem_bp.c` | 新增 `void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out)`：遍历 64 槽，live 的按 `mode` 还原（INT3 写回 `orig_byte` / NPF 恢复 `PRESENT\|WRITABLE` / DR 清 `g_dr_shadow` 与 `g_dr_used` 位）→ `yghv_bp_release_shadow` → `active` 清零 → `RtlZeroMemory(&g_bp[i])`；首行 `if (KeAreAllApcsDisabled()) return;`（岛内不许碰叶）|
+| `hv/common/mem_bp.h` | 原型 |
+| `hv/protect.c` | 新增 `void yghv_protect_alt_cleanup(void)`：`g_npt_alt_ready && g_npt_alt.pml4_pa` 时才 `npt_cleanup(&g_npt_alt)`，随后清 ready 与整个结构 |
+| `hv/common/protect.h` | 原型 |
+| `hv/main.c` | 两个调用都放进 `inside == 0` 的 else 分支，在 `npt_cleanup(&g_npt)` 之前 —— 卸不掉的那颗核还在 vmrun 时改叶子是更大的爆炸半径 |
+| `hv/common/yghv_unload_trace.h` | `YGHV_UT_BP_UNLOAD` 95 / `YGHV_UT_ALT_CLEANUP` 96（步骤号是十位刻度，插在 90 与 100 之间）|
+| `hv/control_device.c` | op10 的 own 调用点加 `YGHV-UNLOAD-FREE-OK` 标记：那一页是**调用方**的，`sub == 1` 就是它把帧还回来，不是驱动的账 |
+
+顺序上「先写回字节、后释放帧」与 `yghv_bp_remove` 同序：稳态时 NPT 叶指向 real，影子帧只在 `#BP` 处理期被 `shadow_switch` 短暂翻过去，卸载路径不该看到指向影子的叶。
+
+##### 门禁 `tests/teardown_ownership_check.ps1`
+
+两条规则，都是「两处必须对得上」的形状：
+
+- **R1（逐文件）**：某文件里有 `yghv_view_own_frame` 调用点，则该文件必须定义「在 DriverUnload 闭包里、且调用 `yghv_view_disown_frame`」的函数。逐文件而不是整树，是因为这次的坏树恰好是「`hv/mem_bp.c` 里有释放函数，但卸载路径不调它，而另一处（`hv/yghv_vprobe.c`）的释放是在的」—— 整树规则会放过它。
+- **R2（逐表名）**：每个 `npt_init(&X` 都要求在闭包里出现 `npt_cleanup(&X`；永久表用同行标记 `YGHV-NPT-PERMANENT`。
+
+两个实现上的坑，都是先写错再改的：
+
+- **extern 声明不是调用。** 第一版里 DriverUnload 自己那句 `extern void yghv_protect_alt_cleanup(void);` 满足了 R2，坏树被判 PASS。现在先把 `\bextern\b[^;{}]*;` 整体涂成空格再找。
+- **去注释必须保行号。** 块注释按字符替换成空格但保留换行，否则注释里出现的 `own` 字样会被当成调用点。
+
+自检 10 条（含「同一行两个 `npt_init` 只放一个」这种必须报的用例），盲门三道 throw：没有 DriverUnload 定义 / 闭包不足 20 个函数 / 判据总数 0，一律拒绝报告而不是报绿。
+
+读数：`[PASS] teardown ownership: 2 table(s) and 3 frame claim(s) inspected, all released from DriverUnload (84 function(s) in the unload closure)`，明细是 frames 1 marked caller-owned + 1 in mem_bp.c + 2 in yghv_vprobe.c，表 `g_npt` / `g_npt_alt` 都已释放。
+
+证伪（9.644 立的规矩，门禁先证明自己会红）：把 `hv` + `tests` 复制到临时树，删掉 `hv/main.c` 里那两行调用（只留 extern），门禁报 2 条 FAIL —— `frames: 1 claim(s) in mem_bp.c` 与 `table g_npt_alt: npt_init on load, and no npt_cleanup(&g_npt_alt) reachable from DriverUnload`，exit 1。临时树已删。
+
+##### 构建与检查
+
+- 构建：`Build SUCCESS`、签名成功、`ALL MAP CHECKS PASS`、`page-layout PASS`；镜像 **320,384 字节 / SHA256 a4ebce760402a1272b9277c0f7b460ad18e6623d1574a9371a2b2db2560810d8**（未部署）。
+- 套件实测 **39 个脚本 / 144 条 PASS / 101 条自检**（新增 1 个脚本 + 10 条自检）；README、`docs/PLAN.md`、`docs/INDEX.md`、`docs/QUICKSTART.md` 四处按实测改。
+- 第一次构建是红的，红在文档而不是代码：`[FAIL] README.md:143 claims 40 for tests/ checker count, disk has 41` —— 新加检查器后 `tests/` 的文件数变了，README 两处（目录树与「构建期检查器」小节标题）还写着 40。改完重建才绿。这类红是好事：它说明门在数真实文件，不是在数一句话。
+
+##### 不声称的事
+
+- 卸载路径这段新代码一次都没执行过（镜像未部署）。它证明的是「代码在、且在正确的分支里」，不是「跑通」。
+- 「归属表满 → arm 返 -10」是从源码推的：-10 是 `yghv_view_own_frame` 被拒后的返回值，没有上机读数。
+- R1 是文件级：「同文件里有释放」不等于「每条 acquire 路径都有对应 release」（比如 arm 失败回滚那一段），后者归 9.674 的 `shadow_release_check.ps1` 管。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3727,7 +3787,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 ```
 驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；15:33:52 第八次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.687 构建，319,872 字节，AF910E41A433707262272D8B23B0F5E5E5EB668DEFB6C2904D5EF78897D34C4D，已签名；未部署
+镜像          : 9.690 构建，320,384 字节，A4EBCE760402A1272B9277C0F7B460AD18E6623D1574A9371A2B2DB2560810D8，已签名；未部署（上一个 9.687 是 319,872 字节 / AF910E41…）
 部署          : C:\yghv_pa.sys == 9.687 的 AF910E41…34C4D（319,872 字节，15:33:46 落盘；6 秒后 0xA 重启，至今没有过一次含 ioctl 的加载）；上一个 9.685 备份在 C:\yghv_pa.sys.9_685.bak（46439D26…）
 设备名        : \.\YuanGuardHV_3c34c9bc（9.687 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52 的 0xA（NtTerminateProcess 清扫句柄表时碰上一个锁字段为空的内核对象，见 9.688）
@@ -3766,9 +3826,10 @@ boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52
                 并带三道守卫与自带拒因（门禁 trapframe_guard_check 常驻）
                 9.688 是一份现场记录：第八次崩溃的栈里没有我们的帧，坏的是早就写好坏的内核对象（迟到的发现），不是 9.687 的缺陷
                 9.689 起门禁 teardown_pair_check 判「每个注册在卸载路径上都有注销」，notify 类按 routine+风味逐条判（门禁常驻）
+                9.690 起卸载路径也交还运行期拿走的资源（mem_bp 影子帧 + 克隆 NPT 表 g_npt_alt），门禁 teardown_ownership_check 常驻
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 38 脚本 / 133 条 PASS（含 91 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（71 条记录）
-最新编号      : 9.689
+静态检查      : 39 脚本 / 144 条 PASS（含 101 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（72 条记录）
+最新编号      : 9.690
 ```
 

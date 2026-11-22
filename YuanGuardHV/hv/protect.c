@@ -887,6 +887,29 @@ void yghv_protect_cleanup(void) {
     yghv_hook_diag_flush();
 }
 
+/*
+ * 9.690: the clone table was built on every load and never freed.
+ *
+ * yghv_protect_init() calls npt_init(&g_npt_alt, ...) unconditionally, which
+ * pins a PML4 plus whatever page tables the feature later split. Nothing ever
+ * freed it: npt_cleanup() runs for g_npt and for nothing else, so every
+ * load/unload cycle leaked the whole clone. Same shape as the shadow frames -
+ * a leak that only shows itself as "the feature stopped working" after enough
+ * cycles, which is the most expensive way to learn about it.
+ *
+ * By the time the unload tail calls this, every leaf that could point at a
+ * decoy or a shadow frame has been put back (yghv_guard_decoy_free() and
+ * yghv_bp_unload() run first), so freeing the tables leaves nothing dangling
+ * behind them.
+ */
+void yghv_protect_alt_cleanup(void) {
+    if (!g_npt_alt_ready || !g_npt_alt.pml4_pa)
+        return;
+    (void)npt_cleanup(&g_npt_alt);
+    g_npt_alt_ready = 0;
+    RtlZeroMemory(&g_npt_alt, sizeof(g_npt_alt));
+}
+
 NTSTATUS yghv_protect_set_target(uint32_t pid) {
     PEPROCESS proc = NULL;
     uint64_t cr3;

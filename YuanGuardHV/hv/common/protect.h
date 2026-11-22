@@ -201,6 +201,8 @@ int yghv_protect_npt_set_perm(uint64_t gpa, uint64_t perm);
 /* Tier 4.4: re-arm an instruction-level breakpoint page (PASSIVE). */
 int yghv_bp_rearm_bare(uint64_t gpa);
 UINT64 yghv_protect_fake_alt_pa(void);
+/* 9.690: the clone table is built on every load; free it on the way out. */
+void yghv_protect_alt_cleanup(void);
 
 int  yghv_protect_npt_remap(uint64_t gpa, uint64_t spa, int use_alt,
                             uint64_t *prev_spa);

@@ -68,6 +68,11 @@
 #define YGHV_UT_WAIT_RESIDENTS     70
 #define YGHV_UT_CONTROL_CLEANUP    80
 #define YGHV_UT_PROTECT_CLEANUP    90
+/* 9.690: hand back the shadow frames and the clone table. They sit between
+ * PROTECT_CLEANUP and NPT_CLEANUP because the tables they live in are freed by
+ * the latter, and a dump that stops at 95 says the frames were still owned. */
+#define YGHV_UT_BP_UNLOAD           95
+#define YGHV_UT_ALT_CLEANUP         96
 #define YGHV_UT_NPT_CLEANUP       100
 #define YGHV_UT_CORE_CLEANUP      110
 #define YGHV_UT_DONE              120

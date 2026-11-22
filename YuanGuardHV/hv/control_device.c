@@ -2864,6 +2864,9 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              */
             case 10: {
                 uint32_t sub = (uint32_t)a;
+                /* YGHV-UNLOAD-FREE-OK: the CALLER's page, not one we allocated -
+                 * sub==1 (op 10 b=1) is the caller handing it back, so the unload
+                 * has nothing of its own to release. */
                 if (sub == 0)
                     ok = yghv_view_own_frame((uint64_t)b, 'USRM');
                 else if (sub == 1)

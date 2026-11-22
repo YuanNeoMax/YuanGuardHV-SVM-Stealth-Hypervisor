@@ -110,6 +110,9 @@ int yghv_bp_remove(uint64_t gpa, uint64_t rip);
 
 /* Remove every breakpoint of one mode (0 = all). */
 int yghv_bp_clear_mode(uint32_t mode);
+/* 9.690: release every shadow frame and undo every armed slot before the image
+ * goes away. Reached only from DriverUnload, after the NPT is known idle. */
+void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out);
 
 /*
  * Is this page currently guarded by a NPF breakpoint?
