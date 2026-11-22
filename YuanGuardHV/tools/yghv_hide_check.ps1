@@ -29,13 +29,13 @@
 
   USAGE
     $env:YGHV_DEV_SUFFIX = '0ecb29f4'      # tail of \\.\YuanGuardHV_xxxxxxxx
-    powershell -NoProfile -ExecutionPolicy Bypass -File yghv_hide_check.ps1 [-Stage 1|2|both]
+    powershell -NoProfile -ExecutionPolicy Bypass -File yghv_hide_check.ps1 [-Stage 1|2|3|both]
 
   The script tears everything down in finally: unobserver, unsplit, allow off.
   It never initializes the view subsystem (VIEW op 0 is init, not stats -- see the
   trap note in the 9.666 record).
 #>
-param([string]$Stage = 'both')
+param([string]$Stage = 'both')  # 1 | 2 | 3 | both
 
 $ErrorActionPreference = 'Stop'
 
@@ -216,6 +216,42 @@ $acc.Dispose(); $mm.Dispose()
         [void][YghvHide]::UnmapViewOfFile($mappedPtr)
         $mm.Dispose()
         Remove-Item -Path $child -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------------- stage 3
+# can the SAME process be fooled through its own buffer? (it cannot: write and
+# read share one translation, so whatever the writer stores the reader sees)
+if ($Stage -eq 'both' -or $Stage -eq '3') {
+    $pB = [YghvHide]::VirtualAlloc([IntPtr]::Zero, $SZ, 0x3000, 4)
+    $pE = [YghvHide]::VirtualAlloc([IntPtr]::Zero, $SZ, 0x3000, 4)
+    [void][YghvHide]::VirtualLock($pB, $SZ); [void][YghvHide]::VirtualLock($pE, $SZ)
+    [Runtime.InteropServices.Marshal]::WriteInt64($pB, $MAGIC_REAL)
+    [Runtime.InteropServices.Marshal]::WriteInt64($pE, $MAGIC_DECOY)
+    $rb = Resolve-Pa ([uint64]$pB.ToInt64())
+    $re = Resolve-Pa ([uint64]$pE.ToInt64())
+    if (-not $rb[0] -or -not $re[0]) { throw 'stage 3: page walk failed' }
+    $paB = $rb[2]; $paE = $re[2]; $cr3 = $rb[1]
+    Write-Host ("stage3: pid={0} cr3=0x{1:X} buffer pa=0x{2:X} decoy pa=0x{3:X}" -f $PID, $cr3, $paB, $paE)
+    $split = $false; $obs = $false
+    try {
+        [void](Invoke-View 10 2 1 0)
+        $o = Invoke-View 2 $paB $paB $paE; $split = [bool]$o[0]
+        if (-not $split) { throw 'stage 3: split refused' }
+        $o = Invoke-View 4 $cr3 0 0; $obs = [bool]$o[0]
+        if (-not $obs) { throw 'stage 3: observer refused' }
+        Start-Sleep -Milliseconds 150
+        $before = [Runtime.InteropServices.Marshal]::ReadInt64($pB)
+        [Runtime.InteropServices.Marshal]::WriteInt64($pB, 0x2222333344445555)
+        $after = [Runtime.InteropServices.Marshal]::ReadInt64($pB)
+        Write-Host ("stage3 same-process write+read: before=0x{0:X16} after=0x{1:X16}" -f $before, $after)
+        $probeOk = ($before -eq $MAGIC_DECOY) -and ($after -eq [int64]0x2222333344445555)
+        $results += "stage3 same-CR3 buffer: before=" + (Format-Magic $before) + " write=VISIBLE -> " +
+            $(if ($probeOk) { 'REDIRECTING THE ENUMERATOR BUFFER CANNOT HIDE (writer and reader share the translation)' } else { 'UNEXPECTED - inspect the numbers' })
+    } finally {
+        if ($obs)   { [void](Invoke-View 5 $cr3 0 0) }
+        if ($split) { [void](Invoke-View 3 $paB 0 0) }
+        [void](Invoke-View 10 2 0 0)
     }
 }
 
