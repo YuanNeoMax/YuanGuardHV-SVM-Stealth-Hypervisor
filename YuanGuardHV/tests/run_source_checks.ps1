@@ -215,6 +215,13 @@ $scripts = @(
     # leaked per load/unload cycle, and the tree looked correct because the
     # release existed in a function the unload never called.
     'teardown_ownership_check.ps1',
+    # 9.691: the same ledger, for the resources that are not frames: a page or a
+    # MAPPING the kernel handed out and a module-level variable still names when
+    # the image unloads. Measured: two APIC mappings (MmMapIoSpace takes a system
+    # PTE) and the xAPIC shadow page were never given back, and the selfmap
+    # window's MDL was only freed from an IOCTL path - so a load/unload cycle
+    # drained system PTEs with nothing in this repository saying so.
+    'unload_resource_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

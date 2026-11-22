@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.690 重新测量，72 条）
+## 记录索引（9.691 重新测量，73 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -144,6 +144,7 @@
 | 9.688 第八次崩溃是一次「迟到的发现」：崩的不是我们的代码，坏的是早就写坏的内核对象 | 44 |
 | 9.689 注册与注销必须成对 —— 这条现在由机器判，而且判到「风味」 | 78 |
 | 9.690 卸载时释放不了的东西，会以「功能坏了」的方式回来（影子帧与克隆 NPT 表的账）| 59 |
+| 9.691 归还的不只是帧和表：映射类资源也在账上，而它们从不以「泄漏」的样子出现 | 73 |
 
 ---
 
@@ -3106,7 +3107,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 
 **正解：不要判上下文，让岛内根本没有可分配的东西。** 512 个页表页在加载时一次分配好（`hv/npt_core.c:110` `npt_reserve_init()`，上限 `#define YGHV_NPT_RESERVE_PAGES 512` 在 `hv/npt_core.c:106`），岛内 split 只从池里取一页（`hv/npt_core.c:137` `npt_reserve_take()`，InterlockedDecrement 抢槽，零分配、与 GIF/IRQL 无关），池空就是普通的错误返回 + 计数。两条 split 入口共享同一段填表逻辑 `npt_split_fill()`（`hv/npt_core.c:311`），差别只剩一件事：PT 页是刚分配的（`npt_split_2mb_to_4kb`，`hv/npt_core.c:325`，PASSIVE/加载期用）还是从池里取的（`npt_split_4k_safe`，`hv/npt_core.c:378`，岛内用）。差别只有一处，修补不会只到一个调用者。
 
-**清理**：被取走的页此刻已经是普通页表，由 `npt_cleanup` 的遍历释放；池里没被取走的页不属于任何表，卸载时由 `npt_reserve_release()`（`hv/npt_core.c:126`）释放，调用点在 `npt_cleanup(&g_npt)` 之后（`hv/main.c:5399`），所以不存在「释放一个还写在各核 NCr3 里的表」这种 9.283 式双重释放。
+**清理**：被取走的页此刻已经是普通页表，由 `npt_cleanup` 的遍历释放；池里没被取走的页不属于任何表，卸载时由 `npt_reserve_release()`（`hv/npt_core.c:126`）释放，调用点在 `npt_cleanup(&g_npt)` 之后（`hv/main.c:5448`，9.691 往前面插了行，此处随实测更新），所以不存在「释放一个还写在各核 NCr3 里的表」这种 9.283 式双重释放。
 
 **新门禁 `tests/island_alloc_check.ps1`**：把「岛内不许分配」变成可执行的规则，而不是这次改动里的一个好习惯。
 
@@ -3779,6 +3780,79 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 - 「归属表满 → arm 返 -10」是从源码推的：-10 是 `yghv_view_own_frame` 被拒后的返回值，没有上机读数。
 - R1 是文件级：「同文件里有释放」不等于「每条 acquire 路径都有对应 release」（比如 arm 失败回滚那一段），后者归 9.674 的 `shadow_release_check.ps1` 管。
 
+#### 9.691 归还的不只是帧和表：映射类资源也在账上，而它们从不以「泄漏」的样子出现
+
+##### 为什么单独立一条
+
+9.690 判的是「影子帧与克隆 NPT 表有没有还给内核」。同一次加载里还有第三类资源：**映射与页** —— `MmMapIoSpace` 换来的一段系统 PTE、`MmMapLockedPagesSpecifyCache` 换来的 MDL 加映射、`MmAllocateContiguousMemory` 换来的连续页。
+
+它们与帧、表的区别在**存储位置**：帧在 mem_bp 的槽里、表在 `g_npt_alt` 里，都有归属记录可查；这些的句柄只活在一个模块级变量里，谁都没数过它们，卸载路径自然也不会有人想起来。
+
+泄漏的症状也不在自己身上。系统 PTE 是全局池，被吃光的后果是**别的驱动**建映射失败；MDL 一次泄漏 4KB 加一段映射，攒到一个会话几百轮 load/unload 之后， симптомы 属于别人。这跟 9.674 / 9.690 记的是同一条规律：**泄漏最后不以泄漏的样子出现**。
+
+##### 实测到的四处
+
+| 资源 | 谁在拿 | 谁在还 | 卸载路径 |
+|------|--------|--------|----------|
+| `g_v98_apic_shadow_va`（4KB 连续页，APIC 影子）| `yghv_v98_apic_shadow_apply` 里的 `MmAllocateContiguousMemory` | 全树没有 | **没有** |
+| `g_v98_real_apic_va`（APIC 真页的 `MmMapIoSpace`）| 同一函数 | 全树没有 | 没有 |
+| `g_v96_apic_tpr_va`（TPR 页的 `MmMapIoSpace`）| `hv/main.c` 里更早的那条 APIC 路径 | 全树没有 | 没有 |
+| `g_window_mdl` + `g_window_locked`（`IoAllocateMdl` / `MmMapLockedPagesSpecifyCache`）| `hv/mem_selfmap.c` | `yghv_selfmap_stop()` | **有释放函数，但没人调** —— 它唯一的调用点在 IOCTL 的停止分支，DriverUnload 不调 |
+
+另有两处**有意保留**，已加 `YGHV-UNLOAD-KEEP:` 标记写在分配行上方：
+
+- `g_ut_page`（`hv/yghv_unload_trace.c`）：卸载记录页本身。释放它等于在记录「我卸载了」的同一刻擦掉证据。
+- `g_svp_rec_page`（`hv/svm_simplevm_port.c`）：它的物理地址在启动时就打进日志，dump 里靠 `SVPRCD1` 魔术字搜。释放之后那帧会被复用，搜出来的东西就不是记录了。
+
+##### 修法
+
+| 位置 | 改动 |
+|------|------|
+| `hv/main.c` | 新增 `static void yghv_v98_apic_teardown(void)`（定义在 `yghv_v98_apic_shadow_apply` 之后）：幂等、PASSIVE，依次 `MmUnmapIoSpace` 两个映射、`MmFreeContiguousMemory` 影子页，全部置 NULL 并清 `g_v98_apic_shadow_pa` / `g_v98_apic_shadow` |
+| `hv/main.c` | 卸载的 `inside == 0` 分支里，`npt_reserve_release()` 之后插入 `yghv_v98_apic_teardown()` 与 `yghv_selfmap_stop()` 两个调用，各配一个步骤号 |
+| `hv/common/yghv_unload_trace.h` | `YGHV_UT_APIC_CLEANUP` 97 / `YGHV_UT_SELFMAP_STOP` 98（插在 96 与 100 之间，注释写明执行顺序在 NPT 之后）|
+
+**顺序不是随便排的**：guest 的 0xFEE00000 被重映射到影子页，那张叶子随 `npt_cleanup(&g_npt)` 消失之后，影子页才能释放 —— 否则中间那一段里叶子仍指向一帧没人拥有的物理内存，正是 9.637 那次「先释放、叶还指着它」的短引信形状。selfmap 同属「改自己 PTE 叶子」的东西，跟帧与表一样只在 `inside == 0` 的分支里做：卸不掉的那颗核还在 VMRUN 时改它的叶子，爆炸半径比泄漏大得多。
+
+##### 门禁 `tests/unload_resource_check.ps1`
+
+规则一句话：**凡把分配/映射的结果存进模块级变量（`g_...`，含 `g_x[i]` 与 `g_x.field`）的语句，其家族对应的释放调用必须出现在从 DriverUnload 可达的函数闭包里**，否则 FAIL。
+
+| 家族 | 分配 API | 释放 API |
+|------|----------|----------|
+| contiguous | `MmAllocateContiguousMemory` / `...NodeMemory` | `MmFreeContiguousMemory` |
+| pool | `ExAllocatePoolWithTag` / `ExAllocatePool2` / `ExAllocatePoolWithQuotaTag` / `ExAllocatePool` | `ExFreePoolWithTag` / `ExFreePool` |
+| iospace | `MmMapIoSpaceEx` / `MmMapIoSpace` | `MmUnmapIoSpace` |
+| mdl | `IoAllocateMdl` | `IoFreeMdl` |
+| locked mapping | `MmMapLockedPagesSpecifyCache` / `MmMapLockedPages` | `MmUnmapLockedPages` |
+
+两跳赋值也算：先存局部变量、同函数内再存进全局，同样进账（这次的 APIC 两条就是这种形状）。豁免是行级的 `YGHV-UNLOAD-KEEP`，窗口是分配行及其上 4 行。
+
+**第一版是假绿的，坑值得记**：最初把闭包拼成一个大字符串再找释放 API，于是「`hv/mem_selfmap.c` 里 `IoFreeMdl(` 在函数末尾」和「另一个函数里的 `g_window_mdl`」被配成了一次不存在的释放 —— 全树报绿，坏树也是绿的。改成**逐函数判定**（每个站点只认它自己所在函数，以及闭包里能找到的释放）之后才对。同一族的错在 9.644 也踩过：判据的形状对了、指向的对象错了，比不判更糟。另外 `extern` 声明要先涂空（声明不是调用），否则 DriverUnload 里那句 `extern void yghv_selfmap_stop(void);` 会替所有调用作证。
+
+自检 11 条，盲门三道 throw：hv 源文件少于 10 个、闭包少于 20 个函数、站点数为 0，一律拒绝报绿。
+
+**它先抓到了旧树**：把 HEAD 的 `main.c` / `mem_selfmap.c` / `yghv_unload_trace.c` / `svm_simplevm_port.c` 覆盖到临时副本，配上新门禁实测 **7 条 FAIL** —— `g_v96_apic_tpr_va`(iospace)、`g_v98_apic_shadow_va`(contiguous)、`g_v98_real_apic_va`(iospace)、`g_window_mdl`(mdl)、`g_window_locked`(locked mapping)，外加两个还没打 KEEP 的记录页。改完之后的读数：
+
+```
+[PASS] unload resources: 18 allocation site(s) in module-level variables,
+       every one released from DriverUnload or declared to outlive the image
+       (2 kept, 86 function(s) in the unload closure)
+```
+
+##### 构建与检查
+
+- 构建：`Build SUCCESS`、签名成功、`ALL MAP CHECKS PASS`、`page-layout PASS`；镜像 **320,384 字节 / SHA256 15638b1906b9c3a83fb1b56bae20071723a4297bf4f06a5120937c1c43dd748e**（未部署；与 9.690 同字节数、不同哈希）。
+- 套件实测 **40 个脚本 / 156 条 PASS / 112 条自检**（新增 1 个脚本 + 11 条自检）；README 的检查器目录计数 41 → 42 两处同步，README / `docs/PLAN.md` / `docs/INDEX.md` / `docs/QUICKSTART.md` 四处计数按实测改。
+- 往 `hv/main.c` 前部插了约 31 行，把本文档里引用 `npt_reserve_release` 调用点的那处行号顶掉了（原写 5399，现在是 5448），已按实测更新并注明原因 —— 这是第四次同一类漂移。
+
+##### 不声称的事
+
+- 没有上机。卸载路径这段新代码一次都没执行过，证明的是「代码在、在正确分支里、顺序有理由」，不是「跑通」。
+- 判据是文本的：门禁只认「闭包可达」，不认分支。放进 `else` 里、被条件包住，都算释放。真正「这条路径会不会被走到」归 9.689 的注册对与 9.690 的归属对，不归这条。
+- 两个 KEEP 是人为声明：门禁只要求它们**带着标记**，标记本身对不对得靠人读理由。
+- 家族表只覆盖五个家族。`MmAllocateMappingAddress`、`_vsnprintf` 之外的缓存页、以及将来新加的分配 API 都不在表里 —— 新 API 出现时门禁不会自己长出规则。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3787,7 +3861,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 ```
 驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；15:33:52 第八次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.690 构建，320,384 字节，A4EBCE760402A1272B9277C0F7B460AD18E6623D1574A9371A2B2DB2560810D8，已签名；未部署（上一个 9.687 是 319,872 字节 / AF910E41…）
+镜像          : 9.691 构建，320,384 字节，15638B1906B9C3A83FB1B56BAE20071723A4297BF4F06A5120937C1C43DD748E，已签名；未部署（部署态仍是 9.687 的 319,872 字节 / AF910E41…）
 部署          : C:\yghv_pa.sys == 9.687 的 AF910E41…34C4D（319,872 字节，15:33:46 落盘；6 秒后 0xA 重启，至今没有过一次含 ioctl 的加载）；上一个 9.685 备份在 C:\yghv_pa.sys.9_685.bak（46439D26…）
 设备名        : \.\YuanGuardHV_3c34c9bc（9.687 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52 的 0xA（NtTerminateProcess 清扫句柄表时碰上一个锁字段为空的内核对象，见 9.688）
@@ -3827,9 +3901,10 @@ boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52
                 9.688 是一份现场记录：第八次崩溃的栈里没有我们的帧，坏的是早就写好坏的内核对象（迟到的发现），不是 9.687 的缺陷
                 9.689 起门禁 teardown_pair_check 判「每个注册在卸载路径上都有注销」，notify 类按 routine+风味逐条判（门禁常驻）
                 9.690 起卸载路径也交还运行期拿走的资源（mem_bp 影子帧 + 克隆 NPT 表 g_npt_alt），门禁 teardown_ownership_check 常驻
+                9.691 起映射类资源也在账上（APIC 两个 MmMapIoSpace + 一个影子页、selfmap 的 MDL 与映射都在卸载路径归还），门禁 unload_resource_check 常驻
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 39 脚本 / 144 条 PASS（含 101 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（72 条记录）
-最新编号      : 9.690
+静态检查      : 40 脚本 / 156 条 PASS（含 112 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（73 条记录）
+最新编号      : 9.691
 ```
 

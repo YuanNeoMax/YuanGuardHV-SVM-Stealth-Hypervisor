@@ -1687,6 +1687,32 @@ static void yghv_v98_apic_shadow_apply(svm_vcpu_t *v) {
     yghv_trace_u64("v98 apic shadow armed", g_v98_apic_shadow_pa);
 }
 
+/* 9.691: the APIC pages this feature maps at runtime were never given back.
+   MmMapIoSpace takes a system PTE and the shadow itself is a contiguous page;
+   every load/arm/unload cycle leaked one of each, and the visible symptom is
+   never "a leak" - it is some unrelated mapping failing to be created much
+   later, in whatever driver happens to run out of system PTEs first.
+
+   Idempotent, PASSIVE only, and it must run after npt_cleanup(&g_npt): guest
+   0xFEE00000 was remapped onto the shadow page, so the leaf pointing at it has
+   to be gone before the page is. */
+static void yghv_v98_apic_teardown(void) {
+    if (g_v98_real_apic_va) {
+        MmUnmapIoSpace(g_v98_real_apic_va, HV_PAGE_SIZE);
+        g_v98_real_apic_va = NULL;
+    }
+    if (g_v96_apic_tpr_va) {
+        MmUnmapIoSpace(g_v96_apic_tpr_va, HV_PAGE_SIZE);
+        g_v96_apic_tpr_va = NULL;
+    }
+    if (g_v98_apic_shadow_va) {
+        MmFreeContiguousMemory(g_v98_apic_shadow_va);
+        g_v98_apic_shadow_va = NULL;
+    }
+    g_v98_apic_shadow_pa = 0;
+    g_v98_apic_shadow = FALSE;
+}
+
 static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     uint32_t core = (uint32_t)(uintptr_t)ctx;
     svm_vcpu_t *v;
@@ -5420,6 +5446,22 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
              * walk above did not see them. Taken ones are ordinary page tables by
              * now and were freed there. */
             npt_reserve_release();
+            /*
+             * 9.691: the same ledger as 9.690, for the resources that are not
+             * frames: two runtime mappings (MmMapIoSpace) and the shadow RAM
+             * page the guest's xAPIC window was pointed at. They sit after
+             * npt_cleanup because the leaf into the shadow page has to be gone
+             * first, and inside the inside==0 branch for the same reason as
+             * 9.690 - a core still in vmrun is still translating.
+             */
+            {
+                extern void yghv_selfmap_stop(void);
+
+                yghv_v98_apic_teardown();
+                yghv_ut_mark(YGHV_UT_APIC_CLEANUP);
+                yghv_selfmap_stop();
+                yghv_ut_mark(YGHV_UT_SELFMAP_STOP);
+            }
             yghv_ut_mark(YGHV_UT_CORE_CLEANUP);
             svm_core_cleanup();
         }

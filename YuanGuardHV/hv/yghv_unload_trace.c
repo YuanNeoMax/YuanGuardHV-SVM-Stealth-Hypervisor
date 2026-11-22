@@ -146,6 +146,9 @@ int yghv_ut_init(void) {
         return 1;
 
     highest.QuadPart = 0xFFFFFFFFLL;
+/* YGHV-UNLOAD-KEEP: this page IS the unload record. Freeing it at unload would
+   erase the evidence of the unload that is being recorded, and the whole point
+   is that a dump taken afterwards still says how far we got. */
     g_ut_page = MmAllocateContiguousMemory(4096, highest);
     if (!g_ut_page)
         return 0;
