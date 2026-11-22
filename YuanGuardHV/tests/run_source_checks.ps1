@@ -122,6 +122,18 @@ $scripts = @(
     # times on 2026-11-22. The rule: bit 11 only next to a vector that really
     # pushes an error code (#DF/#TS/#NP/#SS/#GP/#PF/#AC/#CP/#VC/#SX).
     'eventinj_encoding_check.ps1',
+    # 9.684: a failed inject operation used to return STATUS_UNSUCCESSFUL, and
+    # that status deletes the reply: the IOCTL layer zeroes Information, a
+    # METHOD_BUFFERED reply of length 0 copies nothing back, so the error code
+    # the operation had just written into out[1] never reached user mode.
+    # Measured: 'inject ctx' answered four times, every raw probe read zeros,
+    # and that is indistinguishable from the driver never seeing the request.
+    # The rule: in hv/yghv_inject.c the answer is data -- STATUS_SUCCESS with ok
+    # in out[0] and the code in out[1] -- so STATUS_UNSUCCESSFUL must not appear,
+    # and a failing status after the reply is written needs
+    # YGHV-STATUS-IS-DATA-EXEMPT (the request itself was broken). Verified to
+    # FAIL against the pre-9.684 source with fourteen findings.
+    'inject_status_check.ps1',
     # 9.681: a deployment costs a reboot risk, so the runner that drives every probe
     # in one pass has to stay runnable and has to stay unable to start or stop the
     # service itself (an operator does that), and its riskiest leg -- mem-bp INT3,

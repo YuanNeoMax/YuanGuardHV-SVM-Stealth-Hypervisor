@@ -4194,6 +4194,21 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
 
             status = yghv_inject_dispatch(buf, injPayload, injPayloadLen,
                                           buf, out_len, &injInfo);
+            /*
+             * 9.684: THIS LINE IS WHY A FAILING OPERATION MUST NOT FAIL.
+             *
+             * On a failing status the reply length stays 0, and a
+             * METHOD_BUFFERED reply of length 0 copies nothing back -- so the
+             * error code the callee wrote into out[1] is discarded along with
+             * the status. The caller then sees a bare failure and cannot tell
+             * it apart from a request the driver never received.
+             *
+             * yghv_inject_dispatch therefore answers STATUS_SUCCESS for every
+             * operation-level outcome and reports it in out[0]/out[1]; only a
+             * broken request (short header, unstageable payload, unknown op)
+             * comes back here as a failure, and for those there is nothing in
+             * the reply worth reading.
+             */
             if (NT_SUCCESS(status)) info = injInfo;
         }
         break;

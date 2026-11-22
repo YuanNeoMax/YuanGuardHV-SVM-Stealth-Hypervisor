@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.683 重新测量，65 条）
+## 记录索引（9.684 重新测量，66 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -134,6 +134,7 @@
 | 9.681 一次部署只能取一次判据，要能一次取完 | 63 |
 | 9.682 崩溃之后要能说出死在哪一步 | 62 |
 | 9.683 一次被拒的分裂没说一句话：视图根本没初始化，客户端也没有 op 2 的分支 | 64 |
+| 9.684 一次失败的注入把「为什么」也一起丢了 —— 回复被状态码吃掉 | 65 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3407,17 +3408,82 @@ VIEW op 0（`yghv_view_init`），而这一轮**没有任何东西发过 op 0**�
 3. `not_ready` / `lazy_init` 两个计数器只在诊断输出里；`vprobe status` 与 `hide_check` 的 stats 行仍是 8 槽，
    没有把它们接进去（读取面够用，就没有再改一处已公布的布局）。
 
+#### 9.684 一次失败的注入把「为什么」也一起丢了 —— 回复被状态码吃掉
+
+##### 一、先记 9.683 的上机读数（2026-11-22 13:48 部署，判据全成立）
+
+镜像 `5e43b65e…0cdf`（318,848 字节）→ `C:\yghv_pa.sys`，`sc start` 后 STATE 4 RUNNING（没有复现 9.637 那种秒级冻机），设备 `\\.\YuanGuardHV_ba0dafdc`。
+
+| 判据 | 实测 |
+| --- | --- |
+| 视图是否自举 | 干净 boot 上诊断先是 `not_ready=0 lazy_init=0`（此前是 `not_ready=1`）；跑一次 `yghv_hide_check.ps1 -Stage 1` 后 `ready=1 main=0xC7913000 alt=0xC7BC0000 lazy_init=1 to_alt=236 to_main=11011`——**没有人发过 op 0**，视图是 add 自己起来的 |
+| 9.666 的三条 | `-Stage both` 全过：stage1 `S0=REAL S1=DECOY S2=DECOY`（HIDING WORKS，to_alt=376 / to_main=20745）；stage2 两进程同页 `pa=0x2629F3000`，登记父 CR3 后父=DECOY 子=REAL（PER-CR3 HIDING WORKS）；stage3 自己缓冲 `before=DECOY after=0x2222333344445555`——重映射枚举者自己的输出缓冲藏不住（9.668 结论复现）|
+| `#BP` 第二次上机 | `arm=True policy=1 aligns=12 mask=0xFFF int3_mode=1 hits=15 leaf_flips=1 refusals=0 why=0`，环里 `#15 INT3 X cpl=3 rip=0x2DBF5740000 gpa=0x218754000 cr3=0x2D6903000` |
+| 9.680 的 arm-gpa 回落 | 诊断新增 `#BP exit translation: live-walk misses=1 served from arm gpa=1 last arm gpa=0x218754000`——live walk 失败的那一次确实被 arm 时记下的地址接住了 |
+| 9.643 的 payload 修复 | `inject alloc 12512 64 0x40` 得 `va=0x21087EB0000`，`inject write` 64 字节后 `mem-read hex 64` **64 字节全等，含前 24 字节**——这条路径此前从未上机验证过 |
+
+整机存活，服务 RUNNING，`logs/evidence_20261122_134914/journey.txt` 里 view 与 membp 两段闭合为 ok=True。
+
+##### 二、失败被丢掉的机制
+
+`inject ctx 12512 14452 0` 抛 `DeviceIoControl 0x594720E4 failed, Win32 error 0x0000001F`。用裸 IOCTL 探针（把客户端排除在链条外，40 字节 xthread 请求，op=12，`flags` 0 与 1 各一次）复现：`ok=False err=0x1F ret=0 out[0..7] 全 0`。再发一个空长度的 op=1，得 `err=0x57`、`ret=0`——**任何失败都读不到回复**。
+
+原因在两处，缺一不可：
+
+1. `hv/control_device.c:4212` 是 `if (NT_SUCCESS(status)) info = injInfo;`。METHOD_BUFFERED 的回复长度就是 `Information`，失败时它保持 0，而长度为 0 的回复**一个字节都不拷回用户态**——于是 callee 刚写进 `out[1]` 的错误码和状态一起被丢掉。
+2. `hv/yghv_inject.c` 里 ctx/hijack/early 分支当时是 `return (rc == YGHV_INJ_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;`，alloc/free/thread/apc 四个分支在写完 `out[0]/out[1]` 之后又置 `st = STATUS_UNSUCCESSFUL`。
+
+两者叠加的后果不是「少了一个错误码」，而是**失败与没收到请求在用户态完全同形**（都是 8 个 0）。这一条最贵：9.639/9.665 两轮判断都吃过同类亏（把「读不到」当成「没发生」）。
+
+##### 三、改法：答案走数据，状态只标「请求本身坏了」
+
+`hv/yghv_inject.c:889` 起写死这条约定（与 map ops 6..11 早就在做的一致）：每个操作的结论走 `out[0]`（ok）与 `out[1]`（错误码），`return STATUS_SUCCESS` 恒成立；只有**请求本身坏了**才返回失败状态——头短、payload 装不进 pool、未知 op。
+
+| 位置 | 改前 | 改后 |
+| --- | --- | --- |
+| ctx / hijack / early 分支 | `return ok ? SUCCESS : UNSUCCESSFUL` | `return STATUS_SUCCESS`（`out[0]/out[1]/out[7]` 由 `yghv_inj_*` 自己填）|
+| alloc / free / thread / apc | 写完 out 后 `st = STATUS_UNSUCCESSFUL` | 删掉这四行，`st` 保持 SUCCESS |
+| op 1 的 stage 失败 | `return sst`（回复被丢）| `out[1]=err; return STATUS_SUCCESS` |
+| 未知 op | 失败状态 | 仍是失败状态，但带 `YGHV-STATUS-IS-DATA-EXEMPT` 标记说明「这里没有值得读的错误码」|
+
+客户端侧：`inject` 的 usage 补上 ctx/hijack/early 三行，并写明「打印 NO (code) 时那个 code 是真的」；`Show-InjX` 本来就支持 `ok=0` 打印 `NO (rc)`，不必改判定。
+
+##### 四、门禁 `tests/inject_status_check.ps1`
+
+两条规则，都只扫 `hv/yghv_inject.c`（这个文件的整个约定就是「答案即数据」）：
+
+1. 注释剥掉之后不许出现 `STATUS_UNSUCCESSFUL`——出现即意味着某条回复会被连带丢弃；
+2. 在**同一个函数内**、回复已经写过（`RtlZeroMemory(out …)`）之后，任何失败状态必须带 `YGHV-STATUS-IS-DATA-EXEMPT`（窗口 6 行，从原文读，因为标记在注释里）。
+
+第五条自检用例是「注释里提到 STATUS_UNSUCCESSFUL 不算命中」，因为这条记录的正文本身就会出现这个符号。
+
+**证伪**：把 `git show HEAD:YuanGuardHV/hv/yghv_inject.c`（9.684 之前的版本）放回原路径再跑，报 14 条 FAIL（932/979/993/1002/1012/1025/1036/1040 各两条）；换回修好的文件后 PASS。自检 5 条全过。
+
+##### 五、构建与检查
+
+| 项 | 值 |
+| --- | --- |
+| 镜像 | 318,848 字节，SHA256 991C3CEFBB0DB97012D86CB9AF4273BD8BC6D784610A983FF87349D040A4B7E1 |
+| 静态检查 | 35 脚本 / 109 PASS / 70 自检（`tests/check_stats.txt` 实测）|
+| 文档检查 | 66 条记录，最高 9.684 |
+| 新增门禁 | `tests/inject_status_check.ps1`（已接入 `tests/run_source_checks.ps1`，排在 `eventinj_encoding_check.ps1` 之后）|
+
+##### 六、未证
+
+1. 9.684 的镜像**未部署**：`inject ctx` 的真正错误码（22 E_CTX / 23 E_SUSPEND / 25 E_VERIFY）要等下一次上机才读得到；本次只证明「读不到」这件事被修掉了，没证明失败本身被修掉。
+2. 门禁只扫一个文件：`hv/yghv_map.c` 等其它 dispatch 有没有同类形状未查（它们目前按约定返回 SUCCESS，但那是惯例不是门禁）。
+3. 规则 (2) 的窗口是 6 行：标记写在更远处的豁免不会被认，只能把标记挪近。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : RUNNING（yghvpa；9.680 已部署，设备 \\.\YuanGuardHV_cbbb0313）
+驱动          : RUNNING（yghvpa；9.683 已部署，设备 \\.\YuanGuardHV_ba0dafdc）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.683 构建，318,848 字节，5E43B65EC9218A2B2260CBA9396EC7DAA93CA870ACB945AE61FC55F6DDD40CDF，已签名；未部署
-部署          : C:\yghv_pa.sys == 9.680 的 6781B1A7…2CA8（13:13 上机、整机存活；INT3 形态首次成立：hits=14 leaf_flips=1）
-设备名        : \\.\YuanGuardHV_cbbb0313（9.680 那次加载；每次启动随机，从 yghv_progress.log 读）
+镜像          : 9.684 构建，318,848 字节，991C3CEFBB0DB97012D86CB9AF4273BD8BC6D784610A983FF87349D040A4B7E1，已签名；未部署
+部署          : C:\yghv_pa.sys == 9.683 的 5E43B65E…0CDF（13:48 上机、整机存活；干净 boot 上视图自举 lazy_init=1，hide_check 三条全过，INT3 二次成立 hits=15 leaf_flips=1，write 64 字节含前 24 字节全等）
+设备名        : \\.\YuanGuardHV_ba0dafdc（9.683 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
 蓝屏          : 6 次真实 bugcheck（新增 2026-11-22 08:52 的 0x139；栈里无 yghv 帧，见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
@@ -3447,9 +3513,10 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                9.680 起反射一条 #BP 不再多压错误码（bit 11 只在真压码的向量上），
                walk 失败时改用 arm 时的 gpa 翻叶并计数（live-walk misses / served from arm gpa），
                9.677 起岛内所有分配都从加载时预分配的池里取，池空即拒绝并计数（门禁 island_alloc_check 常驻）
+               9.684 起注入的失败也走数据（out[0]=0 / out[1]=错误码，服务端恒返回 SUCCESS，门禁 inject_status_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 34 脚本 / 103 条 PASS（含 65 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（65 条记录）
-最新编号      : 9.683
+静态检查      : 35 脚本 / 109 条 PASS（含 70 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（66 条记录）
+最新编号      : 9.684
 ```
 

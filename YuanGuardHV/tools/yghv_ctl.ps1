@@ -6924,6 +6924,16 @@ try {
             #   inject free  <pid> <hex_va>
             #   inject thread <pid> <hex_start> [hex_arg] [suspended]
             #   inject apc   <pid> <tid> <hex_routine> [hex_arg]
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject early  <pid> <tid> <hex_routine> [hex_arg]
+            #
+            # 9.684: every one of these answers with ok in out[0] and the error
+            # code in out[1], INCLUDING when it fails. The driver used to return
+            # a failing NTSTATUS, which made the IOCTL layer drop the reply
+            # altogether -- so a failed call and an unseen call looked the same
+            # from here (both all zeros), and the code that says WHY was
+            # unreachable. If a line below prints NO (code), that code is real.
             #
             # Request header is 40 bytes; for WRITE the payload follows it, which
             # is why the driver takes a separate payload pointer instead of

@@ -886,6 +886,19 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
      * completely rather than truncating, so the check it needs is the caller's
      * real buffer -- which the IOCTL layer passes down as out_len.
      *
+     * 9.684 GENERALISES THIS TO THE WHOLE FILE. Every operation below answers
+     * through out[] -- ok in out[0], the error code in out[1] -- and returns
+     * STATUS_SUCCESS whether or not the operation worked. Only a broken request
+     * (buffer too small, unknown op, payload that cannot be staged) is a real
+     * failure status; a target that refused to be patched is an answer.
+     *
+     * The reason is mechanical, not stylistic: for a failing status the IOCTL
+     * layer zeroes Information, and a METHOD_BUFFERED reply of length 0 copies
+     * nothing back. A STATUS_UNSUCCESSFUL therefore deletes the very error code
+     * that would explain it, and the caller is left holding a bare 0xC0000001
+     * -- 'something failed', which is what a driver that never saw the request
+     * also looks like.
+     *
      * The IOCTL returns STATUS_SUCCESS for a failed map operation too: the map
      * status is DATA in out[YGHV_MAP_Q_STATUS], not a control-flow signal.
      * Nothing else fits -- out[0] is the base, so a failure and a success at
@@ -917,8 +930,10 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         *info = YGHV_INJECT_HDR_QWORDS * 8;
 
         if (!NT_SUCCESS(sst)) {
+            /* 9.684: same rule as everywhere else in this file -- what went
+             * wrong is DATA, because a failing status erases the reply. */
             out[1] = (UINT64)err;
-            return sst;
+            return STATUS_SUCCESS;
         }
 
         rc = yghv_inj_write(req.pid, (uint64_t)req.va, staged,
@@ -929,7 +944,20 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         out[1] = (UINT64)rc;
         out[2] = (UINT64)done;
         out[3] = (UINT64)done;
-        return (rc == YGHV_INJ_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        /*
+         * 9.684: THE FAILURE IS THE ANSWER, NOT A CONTROL-FLOW SIGNAL.
+         *
+         * Returning STATUS_UNSUCCESSFUL here made the whole reply unreachable:
+         * the IOCTL layer zeroes Information on any failing status, and a
+         * METHOD_BUFFERED reply of length 0 copies nothing back, so the caller
+         * saw a bare Win32 0x1F while out[1] -- the error code this branch
+         * just computed -- was thrown away inside the kernel.
+         *
+         * Measured: 'inject ctx' failed four times and every probe read
+         * out[0..7] as zeros, which reads exactly like "the driver never saw
+         * the request". It had seen it, four times, and answered each one.
+         */
+        return STATUS_SUCCESS;
     }
 
     /*
@@ -976,7 +1004,8 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
             break;
         }
 
-        return (rc == YGHV_INJ_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        (void)rc;   /* 9.684: out[0] already carries it, the status is data */
+        return STATUS_SUCCESS;
     }
 
     RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
@@ -990,7 +1019,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
         out[1] = (UINT64)rc;
         out[2] = va;
-        if (rc != YGHV_INJ_OK) st = STATUS_UNSUCCESSFUL;
         break;
     }
 
@@ -999,7 +1027,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         int rc = yghv_inj_free(req.pid, (uint64_t)req.va, (uint64_t)req.arg0);
         out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
         out[1] = (UINT64)rc;
-        if (rc != YGHV_INJ_OK) st = STATUS_UNSUCCESSFUL;
         break;
     }
     case YGHV_INJECT_OP_THREAD:
@@ -1009,7 +1036,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         out[0] = (rc == YGHV_INJ_OK) ? 1 : 0;
         out[1] = (UINT64)rc;
         out[2] = (UINT64)a;
-        if (rc != YGHV_INJ_OK) st = STATUS_UNSUCCESSFUL;
         break;
     }
     case YGHV_INJECT_OP_APC:
@@ -1022,7 +1048,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         out[1] = (UINT64)rc;
         out[2] = (UINT64)req.flags;
         out[3] = (UINT64)b;
-        if (rc != YGHV_INJ_OK) st = STATUS_UNSUCCESSFUL;
         break;
     }
     case YGHV_INJECT_OP_STATS:
@@ -1033,6 +1058,8 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
     default:
         out[0] = 0;
         out[1] = (UINT64)YGHV_INJ_E_SIZE;
+        /* YGHV-STATUS-IS-DATA-EXEMPT: an unknown op is a broken request, not
+         * an outcome -- there is no error code worth reading here. */
         st = STATUS_INVALID_PARAMETER;
         break;
     }

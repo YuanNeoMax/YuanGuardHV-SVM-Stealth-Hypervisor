@@ -2,7 +2,7 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.683**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.684**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
@@ -58,11 +58,11 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
 | 驱动 | `yghvpa` · **STOPPED**（`STATE=1`，`WIN32_EXIT_CODE=1077`）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（最后一次是 `YuanGuardHV_cc92b9e3`，属于 9.679 那次加载）|
-| 最新编号 | **9.683** |
+| 最新编号 | **9.684** |
 | 工作树 | 干净（9.636–9.683 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
-| 静态检查 | **34 个源级脚本 / 103 条 PASS**（含 **65** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
-| 构建产物 | `bin/yuanguard_hv.sys` = `5e43b65ec9218a2b`（9.683 构建，318,848 字节，已签名；一次被拒的分裂现在带原因码 —— `yghv_view_add_ex` 在视图没起来时自己调 `yghv_view_init` 并计 `lazy_init`，每个「不」回 0..7 原因码，VIEW op 2 回 `installed/reason/ready/alt`，客户端与 `hide_check` 都打印，新门禁 `view_reason_check` 守「头文件定义 / 驱动能产生 / 客户端有文字」三方契约 —— 此前 `yghv_view_add` 首句 `if (!yghv_view_ready()) return 0;` 在计数之前，`view` 段就是这样一个字都不说地失败（9.666 能过只因同 boot 先跑过 `vprobe setup`）；`sys-bp-int3` 读分支现在也答对齐计数器，`int3` 判据不再恒假；`inject alloc` 接受 `0x` 十六进制；承前 9.680：反射 `#BP` 不再多压错误码（`EventInj` 的 `bit11` 已去掉，新门禁 `eventinj_encoding_check` 常驻）；9.679：补页加 busy 闸并计 `refill skips`；9.678：岛内 split 从加载时预分配的 512 页池取，池空即拒绝；9.677：`island_alloc_check` 常驻「岛内不许分配」；9.676：INT3 叶子翻转不在岛内 split，改 arm 时预拆）|
-| 部署镜像 | `C:\yghv_pa.sys` = `6781B1A7…2CA8`（9.680，318,336 字节）—— 13:13 上机、整机存活，INT3 形态第一次成立（`int3 hits=14 leaf_flips=1 refusals=0`）；`yghvpa` RUNNING，设备 `\\.\YuanGuardHV_cbbb0313`；9.683 未部署。部署属状态变更，需 operator 明确同意 |
+| 静态检查 | **35 个源级脚本 / 109 条 PASS**（含 **70** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
+| 构建产物 | `bin/yuanguard_hv.sys` = `991c3cefbb0db970`（9.684 构建，318,848 字节，已签名；注入的失败不再被状态码吃掉 —— `return STATUS_UNSUCCESSFUL` 会让 IOCTL 层把回复长度置 0，METHOD_BUFFERED 长度为 0 就一个字节都不拷回，`out[1]` 里刚写的错误码随之消失，「`inject ctx` 失败」与「驱动没收到请求」在用户态完全同形（实测四次 `ret=0 out 全 0`）；现在 `hv/yghv_inject.c` 的结论一律走 `out[0]/out[1]`、状态恒 SUCCESS，只有请求本身坏了才失败，新门禁 `inject_status_check` 对 9.684 之前的源码报 14 处；承前 9.683：`view` 段失败会带原因码，`sys-bp-int3` 读分支答对齐计数，`inject alloc` 收十六进制；9.680：反射 `#BP` 不再多压错误码 |
+| 部署镜像 | `C:\yghv_pa.sys` = `5E43B65E…0CDF`（9.683，318,848 字节）—— 13:48 上机、整机存活：干净 boot 上视图自举（`lazy_init=1`）、`hide_check -Stage both` 三条全过（HIDING / PER-CR3 / stage3 否掉缓冲重映射）、INT3 二次成立（`hits=15 leaf_flips=1`）、`inject write` 64 字节含前 24 字节全等；`yghvpa` RUNNING，设备 `\.\YuanGuardHV_ba0dafdc`；9.684 未部署。部署属状态变更，需 operator 明确同意 |
 | **部署后取证** | 三份手册都不启动驱动（服务必须已 Running）：`tools/yghv_probe9645.ps1` 取注入面四条（write/ctx/hijack/early，9.646），`tools/yghv_probe_membp.ps1` 取 mem-bp NPF/INT3 两条（9.647），`tools/yghv_probe9640.ps1` 取 271 前提六条（9.641）。两次重启的教训是：一次部署要把能取的判据一次取完 |
 | **最近一次卸载** | `invmrun at unload = 0x0`，无蓝屏（9.513）|
 | **性能（9.575-9.577 实测）** | 默认 **真 guest + 全部 12 个逻辑核**：12 线程 **1.05-1.08×**。旧默认（6 核桩模式）是 1.13-1.34× 且 G25 只有 15/17；现在 G25 **17/17**。可用 `CoreCount` / `RealGuestMode` 覆盖 |
