@@ -200,6 +200,15 @@ extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3, UINT64 gpa_seen);
 extern int yghv_bp_int3_orig(UINT64 va, UINT8 *out);
 /* 9.373: island-safe shadow switch (leaf write only). */
 extern int yghv_bp_shadow_switch(UINT64 gpa, int to_shadow);
+/*
+ * 9.676: one integer per step, so a crash inside the island still says where.
+ * Nothing in here can write a file: the trace log is flushed from PASSIVE and
+ * the machine is gone first. Kernel memory is not lost, though - a bugcheck
+ * writes all of it to MEMORY.DMP, and mem_bp.c keeps the value at a fixed
+ * symbol. After a hang, read it with cdb: image base + (symbol RVA). Stage
+ * numbers are spelled out where they are set, below.
+ */
+extern void yghv_bp_island_stage(int stage);
 /* Tier 4.4 (9.327, DR mode): which breakpoint fired, per DR6. */
 extern int yghv_bp_on_dr(UINT64 dr6, UINT64 rip, UINT32 cpl, UINT64 cr3);
 /* 9.588: the DR7 + addresses mem_bp wants programmed (see mem_bp.c). */
@@ -4966,6 +4975,10 @@ tsc_policy_done:;
         {
             UINT64 bpVa = VpData->GuestVmcb.StateSaveArea.Rip;
             UINT8 origByte = 0;
+
+            /* 9.676 stage 1: we are in #BP. Everything below is island work and
+             * may not allocate. A dump that says 1 never got past the lookup. */
+            yghv_bp_island_stage(1);
             /*
              * 9.669: TRANSLATE FIRST, THEN LOOK UP.
              *
@@ -4988,6 +5001,10 @@ tsc_policy_done:;
                                 yghv_protect_guest_va_to_pa(bpCr3, bpVa)) &&
                 yghv_bp_int3_orig(bpVa, &origByte)) {
                 UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
+
+                /* 9.676 stage 3: slot matched AND the original byte came back.
+                 * stage 4: the RIP translated (0 means the walk failed). */
+                yghv_bp_island_stage(bpGpa ? 4 : 8);
                 /*
                  * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
                  *
@@ -5007,12 +5024,21 @@ tsc_policy_done:;
                  * failed), the switch fails and the #BP is REFLECTED to the guest
                  * rather than silently pretending the instruction ran.
                  */
-                if (bpGpa && yghv_bp_shadow_switch(bpGpa, 1)) {
-                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
-                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
-                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
-                    break;
+                /* 9.676 stage 5: about to flip the leaf - the exact call that
+                 * took the machine down on 2026-11-22 10:02 by splitting a 2MB
+                 * entry in here. Stage 5 with shadow_switches still 0 is that
+                 * failure and nothing else. */
+                if (bpGpa) {
+                    yghv_bp_island_stage(5);
+                    if (yghv_bp_shadow_switch(bpGpa, 1)) {
+                        yghv_bp_island_stage(6);   /* leaf -> shadow frame */
+                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
+                        VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                        VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                        yghv_bp_island_stage(7);   /* TF + marker published */
+                        break;
+                    }
                 }
                 /* No shadow: fall through to the reflect branch below, so the
                  * guest still sees its own #BP semantics instead of a silently
@@ -5021,6 +5047,7 @@ tsc_policy_done:;
 
             /* No INT3 breakpoint here: this #BP is the guest's own.
              * Reflect it as a real #BP so Windows raises the usual exception. */
+            yghv_bp_island_stage(8);   /* 9.676: reflecting, no flip happened */
             VpData->GuestVmcb.ControlArea.EventInj =
                 (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
         }
@@ -5107,6 +5134,8 @@ tsc_policy_done:;
                      * slot is a plain GPA with bit0 clear).
                      */
                     UINT64 int3Va = slot & ~3ULL;
+                    /* 9.676 stage 10: our TF #DB arrived for an INT3 slot. */
+                    yghv_bp_island_stage(10);
                     UINT64 int3Gpa = yghv_protect_guest_va_to_pa(
                                          VpData->HostStackLayout.Padding1,
                                          int3Va);
@@ -5126,6 +5155,7 @@ tsc_policy_done:;
                      */
                     if (int3Gpa) {
                         (void)yghv_bp_shadow_switch(int3Gpa, 0);
+                        yghv_bp_island_stage(11);   /* 9.676: leaf back on real */
                     }
                     VpData->GuestVmcb.ControlArea.VmcbClean = 0;
                     VpData->GuestVmcb.ControlArea.TlbControl = 1;

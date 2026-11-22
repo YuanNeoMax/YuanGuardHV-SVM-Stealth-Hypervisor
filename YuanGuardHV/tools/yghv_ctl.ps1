@@ -4115,7 +4115,7 @@ try {
                 1  { 'OK' }
                 -1 { 'FAILED (stage -1: wrong IRQL, must be PASSIVE)' }
                 -2 { 'FAILED (stage -2: engine is not PTE - run mem-engine pte first)' }
-                -3 { 'FAILED (stage -3: could not split 2MB page to 4K)' }
+                -3 { 'FAILED (stage -3: could not split the 2MB page to 4K - for INT3 this now happens at ARM time (9.676), because the split allocates and the #BP exit may not)' }
                 -4 { 'FAILED (stage -4: could not set NPT permission)' }
                 -5 { 'FAILED (stage -5: breakpoint table full)' }
                 -6 { 'FAILED (stage -6: bad mode or arguments)' }

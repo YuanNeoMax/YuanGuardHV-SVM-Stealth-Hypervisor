@@ -50,6 +50,18 @@ int npt_write_entry(npt_mgr_t*m,uint64_t g,uint64_t v);
 int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g);
 int npt_map_page(npt_mgr_t*m,uint64_t g,uint64_t spa,uint64_t flags);
 int npt_get_entry(npt_mgr_t*m,uint64_t g,uint64_t*out);   /* 9.329: read a leaf entry back */
+/*
+ * 9.676: ASK GRANULARITY WITHOUT SPLITTING.
+ *
+ * npt_map_page() splits a 2MB entry on its own, and splitting ALLOCATES a PT
+ * (MmAllocateContiguousMemory). That is fine from IOCTL context and fatal from
+ * the #BP exit: measured 2026-11-22 10:02, the first INT3 hit on a page still
+ * under a 2MB identity entry produced 0x139 MISSING_GSFRAME_STACKPTR with
+ * shadow_switches still 0 - the flip never completed, the allocation did not
+ * return. The island therefore needs a way to ask "would this allocate?" and
+ * refuse instead. This answers that question and touches nothing.
+ */
+int npt_page_is_large(npt_mgr_t*m,uint64_t g);
 int npt_exclude_pa(npt_mgr_t*m,uint64_t g);
 int npt_exclude_range(npt_mgr_t*m,uint64_t g,uint64_t s);
 int npt_exclude_self(npt_mgr_t*m);

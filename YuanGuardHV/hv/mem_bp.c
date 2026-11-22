@@ -374,6 +374,29 @@ static volatile LONG   g_bp_shadow_why;
          InterlockedIncrement64(&g_bp_shadow_fail); } while (0)
 static volatile LONG64 g_bp_shadow_switches;   /* 9.373: leaf flips done */
 
+/*
+ * 9.676: WHERE THE ISLAND LAST GOT TO.
+ *
+ * A crash inside a #VMEXIT leaves no writable file behind - the trace log is
+ * flushed from PASSIVE and the machine is gone before it next runs. What does
+ * survive is kernel memory, and a bugcheck writes all of it to MEMORY.DMP. So
+ * the island writes ONE integer at each step, and after a crash the dump says
+ * which step it never left.
+ *
+ * The value is written with InterlockedExchange and read with
+ * InterlockedCompareExchange(,0,0), so it is safe from any IRQL and needs no
+ * lock. Stage numbers are documented at the call sites in svm_simplevm206.cpp.
+ */
+static volatile LONG g_bp_island_stage;
+
+void yghv_bp_island_stage(int stage) {
+    InterlockedExchange(&g_bp_island_stage, (LONG)stage);
+}
+
+int yghv_bp_island_stage_get(void) {
+    return (int)InterlockedCompareExchange(&g_bp_island_stage, 0, 0);
+}
+
 /* Virtual DR bank (9.327; premise corrected 9.588). The original note claimed
  * the guest's DR0-DR3 accesses were intercepted, so the target saw this bank.
  * That was never true: InterceptDrRead/InterceptDrWrite have no writer and no
@@ -869,6 +892,20 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
             return 1;                   /* idempotent */
 
         off = va & 0xFFF;
+        /*
+         * 9.676: SPLIT THE CONTAINING 2MB ENTRY NOW, WHILE WE MAY BLOCK.
+         *
+         * The #BP handler flips this page's NPT leaf, and a flip needs a 4KB
+         * leaf to exist. NPF mode already splits at arm time for its own
+         * reason (a PDE-wide permission change would cover 2MB); INT3 never
+         * did, so the split happened inside the island on the first hit and
+         * took the machine down. Same failure, same fix, and it belongs at
+         * the one place in this file that is allowed to allocate.
+         */
+        if (!yghv_protect_npt_split_4k(page)) {
+            InterlockedIncrement64(&g_bp_fail_split);
+            return -3;
+        }
         if (!yghv_pa_read(page + off, &orig, 1)) {
             InterlockedIncrement64(&g_bp_fail_patch);
             return -9;
@@ -1435,13 +1472,21 @@ int yghv_bp_on_npf(uint64_t gpa, uint64_t rip, uint32_t kind, uint32_t cpl,
  * Point the NPT leaf for `gpa` at the shadow frame (to_shadow=1) or back at the
  * real frame (0). Nothing but leaf arithmetic:
  *
- *   npt_split_2mb_to_4kb   table walks in memory we already mapped
+ *   npt_page_is_large      reads the PD entry (no walk into a PT it may lack)
  *   npt_map_page           writes one 8-byte entry
  *   VmcbClean / TlbControl are set by the CALLER, which owns the VMCB
  *
  * No allocation, no MDL, no call that can block. That is the whole point: the
  * previous implementation of this step was yghv_pa_write(), and calling it from
  * here is what produced 0x139.
+ *
+ * 9.676: the list above used to name npt_split_2mb_to_4kb as "table walks in
+ * memory we already mapped". It does walk, and then it can ALLOCATE the PT it
+ * is missing - MmAllocateContiguousMemory, from the island. That is the same
+ * class of call the paragraph above is warning about, and it cost a reboot on
+ * 2026-11-22 10:02. The split now happens at arm time; this function refuses
+ * (BP_SHADOW_REFUSE(4)) rather than splitting, so the island cannot allocate
+ * even if someone arms a page behind this function's back.
  *
  * Returns 1 when the leaf now points where asked, 0 when it could not (no
  * shadow for this page, no NPT entry, split failed). A 0 means the caller must
@@ -1468,7 +1513,24 @@ int yghv_bp_shadow_switch(uint64_t gpa, int to_shadow) {
         return 0;
     }
 
-    if (npt_split_2mb_to_4kb(&g_npt, page)) {
+    /*
+     * 9.676: THIS IS THE ISLAND, SO A SPLIT IS NOT ALLOWED HERE.
+     *
+     * npt_split_2mb_to_4kb() allocates the PT it needs with
+     * MmAllocateContiguousMemory(). That call is fine at PASSIVE and fatal
+     * inside the #BP exit: measured 2026-11-22 10:02, the FIRST INT3 hit on a
+     * page that was still under a 2MB identity entry produced
+     * 0x139 MISSING_GSFRAME_STACKPTR (nt!KiFastFailDispatch) with
+     * shadow_switches still 0 - the flip never completed because the
+     * allocation never returned, and the machine went down with the slot still
+     * armed (dump: g_bp_count = 1, slot0 mode = INT3, hits = 1).
+     *
+     * 9.373's rule for this function is "nothing but leaf arithmetic". A split
+     * is not leaf arithmetic, so the page is now split at ARM time (PASSIVE,
+     * see the INT3 branch of yghv_bp_add_ex) and this only VERIFIES the
+     * granularity. Asking is free; discovering it by allocating is a reboot.
+     */
+    if (npt_page_is_large(&g_npt, page)) {
         BP_SHADOW_REFUSE(4);
         return 0;
     }

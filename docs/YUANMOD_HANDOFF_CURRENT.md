@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.675 重新测量，57 条）
+## 记录索引（9.676 重新测量，58 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -126,6 +126,7 @@
 | 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐 | 59 |
 | 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答 | 30 |
 | 9.675 三个门禁的自检自己假绿了 | 28 |
+| 9.676 INT3 第一次命中就把机器打死：岛里做了一次分配 | 45 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -2822,7 +2823,7 @@ PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转
 
 9.374 否掉的是**走核**，不是这个能力。同一个位换成“每核在自己的 exit 上下文里对齐”，就没有第二个核的 VMCB 被碰过：
 
-- `hv/svm_simplevm206.cpp:5908` 起，在每次 VMRUN 前的 split-view 块之后加一段：读策略位、与本核自己 VMCB 的 `InterceptException` bit3 比、不同则改位并 `VmcbClean = 0`。清位那行带 `YGHV-POLICY-CLEAR` 标记（`tests/intercept_clear_check.ps1` 的门禁要求，见 9.642）。实测该门禁现在报 15 处清零点，全部合规。
+- `hv/svm_simplevm206.cpp:6008` 起，在每次 VMRUN 前的 split-view 块之后加一段：读策略位、与本核自己 VMCB 的 `InterceptException` bit3 比、不同则改位并 `VmcbClean = 0`。清位那行带 `YGHV-POLICY-CLEAR` 标记（`tests/intercept_clear_check.ps1` 的门禁要求，见 9.642）。实测该门禁现在报 15 处清零点，全部合规。
 - `hv/mem_bp.c:677` 新增 `yghv_bp_int3_policy_sync()`：扫全表看还有没有活着的 INT3 槽，有就置位、没有就清位。arm 在发布槽位并写进 0xCC 之后调一次，remove 释放槽位之后调一次，`clear_mode` 扫完之后调一次 —— “最后一个走的人关灯”不需要额外簿记。
 - `hv/control_device.c:1578` 的 op10 不再把 apply_all 的返回值当成功判据：它现在是尽力而为，`out[1]` 报策略位本身。
 - 客户端 `tools/yghv_ctl.ps1:2973` 同步改文案，不再说“takes effect at next load”。
@@ -3032,6 +3033,51 @@ $text = $c.Text.Replace('@@N@@', $nl)
 
 **未证**：规则只覆盖这两个形状。用 `throw` 报错的老门禁的「能不能失败」不在覆盖面内；也没有任何东西保证用例的期望值本身是对的（那只能靠人把用例写反一次看它变红）。
 
+#### 9.676 INT3 第一次命中就把机器打死：岛里做了一次分配
+
+**现场**：2026-11-22 10:01–10:02，`tools/yghv_probe_membp.ps1` 跑到 INT3 段时第三次非预期关机。minidump `112226-4953-01.dmp`（2,081,740 字节）给出 0x139 / P1=4 / bucket `0x139_MISSING_GSFRAME_STACKPTR_ERROR_nt!KiFastFailDispatch`，进 dump 的进程是 powershell.exe，栈 `KeBugCheckEx ← KiBugCheckDispatch ← KiFastFailDispatch ← KiRaiseSecurityCheckFailure ← RtlpGetStackLimitsEx ← RtlDispatchException ← KiDispatchException`，与 08:52 那次同形。
+
+**证据只有内核内存这一份**（崩溃前落盘的探针日志在重启后被清掉：C:/Windows/Temp 被清空、C:/Windows/yghv_progress.log 已不存在，C: 可用空间 20.3GB→42.8GB）。所以用 MEMORY.DMP（1,297,936,652 字节）按 9.674 镜像的 .map 读驱动全局，`lm m yghv*` = yghv_pa @ fffff806`d2ba0000，换算 runtime = base + (symbol - 0x140000000)：
+
+| 全局 | 读到的值 | 含义 |
+| --- | --- | --- |
+| g_bp_region slot0 | gpa 0x2c9ecd000、va=rip 0x18febb10000、kinds=4 且 mode=2、orig_byte 0x31、hits=1 | 崩溃瞬间恰好一个 **INT3** 断点在册且未清，NPF 段已经跑完 |
+| g_hot | bp_count=1、bp_hits=0xf、recorded=0xf、seq=0xf、refusals=0、missed=0 | 15 次命中 = 14 次 NPF + 1 次 INT3 |
+| g_bp_shadow / g_bp_shadow_va | 0xc7bbb000 / 0xffffc081`06f23000 | 影子帧仍分配、指针仍有效 ⇒ clear 从未执行到 |
+| g_bp_shadow_switches | **0** | INT3 的 NPT 叶子一次都没翻成功 |
+| g_view_hot / g_view_region | 全 0 | 崩溃时没有 split view 在用，与 271 无关 |
+| g_BpInt3Intercept / g_BpInt3Aligns / g_BpInt3CoreMask | 1 / 0xc / 0xfff | 9.670/9.671 的每核策略对齐工作正常，不是它 |
+
+**机制（一次解释全部读数）**：`#BP` 处理在 `hv/svm_simplevm206.cpp` 的 `VMEXIT_EXCEPTION_BP` 分支里调 `yghv_bp_shadow_switch(bpGpa, 1)`。这个函数的职责从 9.373 起就是「只做叶子算术」，而它内部**第一个动作是 `npt_split_2mb_to_4kb`**：页还在 2MB 身份映射下时，这个调用会 `npt_alloc_table()` → `MmAllocateContiguousMemory`（`hv/npt_core.c`）。也就是说 9.373 想从 #BP 里赶走的那类「可能阻塞的调用」，被 split 自己又请了回来 —— 在 DISPATCH、GIF=0 的岛内分配，异常抛出后展开用线程栈，FAST_FAIL_INCORRECT_STACK，整机重启。NPF 分支早在 arm 时就 `yghv_protect_npt_split_4k` 预拆了（`hv/mem_bp.c:764`），INT3 从来没有，所以它第一次命中就直接踩：hits=1、shadow_switches=0、槽位未清、影子未释放，四条读数彼此吻合。
+
+**三处改动**：
+
+| 位置 | 改动 | 为什么 |
+| --- | --- | --- |
+| `hv/npt_core.c:262` | 新增 `npt_page_is_large(m, g)`：只走 `npt_get_pd`，返回 `pd[p1].present && pd[p1].large_page` | 岛内需要「问一句会不会分配」的能力，而所有现成入口（`npt_map_page`）都会顺手 split |
+| `hv/mem_bp.c:905` | INT3 arm 在 `yghv_pa_read` 之前调 `yghv_protect_npt_split_4k(page)`，失败 `g_bp_fail_split++` 并返回 -3 | 拆分放到 PASSIVE，这是本文件里唯一允许分配的地方；失败必须是可见的拒绝，不是岛内的一次赌博 |
+| `hv/mem_bp.c:1533` | `yghv_bp_shadow_switch` 不再调 `npt_split_2mb_to_4kb`，改成 `if (npt_page_is_large(...)) { BP_SHADOW_REFUSE(4); return 0; }` | 纵深：即使有人绕过 arm 去翻一个没预拆的页，岛内也只拒绝，不分配 |
+
+另加**岛内面包屑** `hv/mem_bp.c:390` 的 `static volatile LONG g_bp_island_stage`（`yghv_bp_island_stage()` 写、`yghv_bp_island_stage_get()` 读，Interlocked 一对，任何 IRQL 可用）：崩溃前岛内写不了文件，但内核内存会整份进 MEMORY.DMP，所以每一步写一个整数，事后按 .map 读回「它停在哪个阶段」。调用点从 `hv/svm_simplevm206.cpp:4981` 起。
+
+| 阶段 | 含义 |
+| --- | --- |
+| 1 | 进了 #BP，还没查表 |
+| 4 / 8 | 译出了 RIP 的 GPA / 译不出来（走反射） |
+| 5 | 正要翻叶子 —— 10:02 那次就死在这里 |
+| 6 / 7 | 叶子已指向影子 / TF 与标记已发布 |
+| 10 / 11 | 我们的 #DB 到了 / 叶子已翻回真实帧 |
+
+**客户端**：`tools/yghv_ctl.ps1` 里 `mem-bp` 的 rc 表把 -3 的说明改清楚（「arm 时拆 2MB 页失败」），因为它现在的触发点从岛内挪到了 arm。
+
+**构建与检查**：`YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`，Build SUCCESS + 签名 + ALL MAP CHECKS PASS + page-layout PASS；镜像 **316,288 字节 / SHA256 9b8a873621d0f150b1ebe360e68c11578a51c6114af278dab41e9049b80958ef**。门禁：`ALL SOURCE CHECKS PASS`、`scripts=30 passes=81 selftests=47`；page-layout 显示新增全局把 `g_bp_region` 从 0x69000 挤到 0x6A000（`g_bp_island_stage` 占 0x69000）—— 读旧 dump 必须用**那个镜像的** .map，地址会随构建漂移。
+
+**未证**：
+
+- 这次修复**没有上机**。判据是「同一条探针跑完 INT3 段不再重启，且 diag 里 `leaf_flips ≥ 1`」；若仍崩，`g_bp_island_stage` 会指出停在哪一步，那是下一轮的直接输入。
+- arm 时预拆会让该页从 2MB 变 4KB 映射（512 个叶子），对 guest 的语义不变但 TLB 形态变了；本次没有测这对性能或其他断点的影响。
+- 面包屑只有一个整数，只保留最后一次；多核并发时最后写入者胜出，足够回答「哪一步不过」，不足以还原交错。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3040,7 +3086,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.674 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 见 INDEX.md 的 bin == 行（9.674 构建，315,776 字节，C899EC01…D38，已签名；未部署；9.675 只加脚本未重建）
+镜像          : 9.676 构建，316,288 字节，9B8A8736…58EF，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
 部署          : C:\yghv_pa.sys == 9.671 的 DDC63E38…E2FE（已上机；08:52 跑 mem-bp 时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
@@ -3070,7 +3116,7 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 9.674 起 INT3 的 clear 与 arm 失败也释放影子帧（三条死亡路径共用一个释放函数，此前只有 remove 会释放）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 30 脚本 / 81 条 PASS（含 47 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（57 条记录）
-最新编号      : 9.675
+文档检查      : docs_check PASS（58 条记录）
+最新编号      : 9.676
 ```
 
