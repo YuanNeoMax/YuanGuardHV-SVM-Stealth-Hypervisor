@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.686 重新测量，68 条）
+## 记录索引（9.687 重新测量，69 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -137,6 +137,7 @@
 | 9.684 一次失败的注入把「为什么」也一起丢了 —— 回复被状态码吃掉 | 65 |
 | 9.685 上下文调用把缓冲区当成用户内存 —— 所以 E_CTX 一直没有主语 | 67 |
 | 9.686 Early Bird 的判据从「队列收下了」改成「线程站在那里」 | 18 |
+| 9.687 读线程上下文这件事，API 一直在替我们排队 —— 那就直接读那个帧 | 34 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3560,6 +3561,40 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 
 未证三条：① 这段新逻辑只在 `-NoStart` 下跑过（脚本能解析、能打印计划），三段真机流程要等部署；② 12 × 100 ms 的窗口是估的，投递更慢时会误判 FAIL —— 误判的代价是多一次部署而不是一个错误结论，所以窗口没有继续加长；③ 「线程站在 jmp $ 页上」证明 APC 跑了，但不证明它是在**注入点**跑的（Early Bird 本意是进程主线程还没起来时投递），那需要另一次在 CreateProcess 挂起窗口里的测量。
 
+#### 9.687 读线程上下文这件事，API 一直在替我们排队 —— 那就直接读那个帧
+
+9.685 把 `PsGetContextThread` 的第三个参数从 `UserMode` 改成 `KernelMode`，问题没有消失，但**主语出现了**：9.685 部署后（镜像 46439D26…BB5，设备 `\\.\YuanGuardHV_44e5b5a3`）跑 `inject ctx`，失败码从「E_CTX」变成 **`0xFFFFFFFFC0000001`（STATUS_UNSUCCESSFUL）**，`stage=1`（`PsGetContextThread` 读那一步），CONTEXT flags asked `0x100003` / kernel left `0x0`，`bits=0x1`（进程冻结成功）。
+
+对 notepad 的全部 19 个线程逐个试：**19/19 全同**；`freeze` 与 `nofreeze` 两模式结果相同（nofreeze 时 `bits=0x0`，说明冻结标志确实生效、失败与它无关）。⇒ 不是某个线程的特殊性，是这个调用本身在拒绝。
+
+原因（外部取证）：`PsGetContextThread` 自己不读寄存器，它给目标线程排一个内核 APC，让那条 APC 在目标线程的用户态返回点上抓 `KTHREAD::TrapFrame`；线程不在那个点上（trap frame 未填充）时返回 `STATUS_UNSUCCESSFUL`。也就是说这个 API 描述的是「帮我安排一次读」，不是「读」。而我们要做的注入本来就是**改**那个帧——既然读要排队，写也可以直接做。
+
+##### 一、改法
+
+| 位置 | 改动 | 为什么 |
+| --- | --- | --- |
+| hv/yghv_inject.c | 新增 `#define YGHV_KTHREAD_TRAPFRAME 0x090` 与 `static PKTRAP_FRAME yghv_inj_frame(PETHREAD, int *why)`：读 `thread+0x090`，依次校验指针落在内核范围、`MmIsAddressValid`、`frame->Rip <= YGHV_USER_VA_MAX`（0x00007FFFFFFEFFFF，取自 hv/common/mem_pte.h） | 偏移是写死的，错一个字节就是指向别的东西；三道守卫让错误偏移**拒绝**而不是写坏内存 |
+| 同上 | `yghv_inj_ctx_core` 默认走 frame：读段直接取 `frame->Rip/Rsp/Rcx`，写段直接赋 `frame->Rip/Rcx`（`new_rsp` 非 0 才动 Rsp），回读段再读 frame 比对 | 同一份数据，不排队、不依赖目标线程的可调度性 |
+| hv/common/control_ioctl.h | 新增 `YGHV_INJ_XT_VIA_API 0x4u`：调用方显式要求走旧路径 | 回退要能选，不能靠改代码 |
+| hv/yghv_inject.c | bits 新增 `0x10` frame 服务 / `0x20` frame 被拒 / `0x40` 回退到 API；`out[11]` 高位报 frame 拒因（1 空指针 / 2 无效映射 / 3 不是用户态 RIP），bit40 报「这次是 frame 服务」 | 失败要说清是哪道守卫拒绝的，否则又一个没有主语的 E_CTX |
+| 同上 | 四个计数器 `g_inj_frame_reads / _writes / _bad / g_inj_api_reads`，`inject stats` 的 out[8..11] 报出 | 错误的偏移不会崩，只会一直失败；frame_bad 与 frame_reads 一起看才分得清「偏移错」和「线程不在用户态」 |
+| tools/yghv_ctl.ps1 | ctx/hijack/early 的参数改成扫描 flag 词（`nofreeze` / `api` / `frame` 与 `early`）再取三个十六进制位置；`Get-InjXHex` 不再把 flag 词当 0；`Show-InjX` 打 `source:` 行与 frame 拒因 | 旧的 `[uint32]::Parse($Arg4)` 会把 `nofreeze` 当年抛异常，参数一旦加词整条命令就不可用 |
+
+##### 二、门禁
+
+`tests/trapframe_guard_check.ps1`（新增，常驻）：hv/ 下**每一处**提到 `YGHV_KTHREAD_TRAPFRAME` 的函数块必须同时含 `MmIsAddressValid` 与 `YGHV_USER_VA_MAX`；**每一处**对 `KTRAP_FRAME` 的 `->Rip/->Rsp/->Rcx` 赋值必须含 `PsSuspendProcess`（写一条活线程的帧，它退出时会自己盖回去）。签名与函数体一起判（类型通常在签名里），标记 `YGHV-TRAPFRAME-OK` 可豁免。自检 6 条（两个缺陷形状 + 两个正确形状 + 注释假形状 + 被标记形状），树扫描实测 1 处帧访问 / 1 处帧写全部合规。
+
+门禁自己也修过三处：① 只查函数体时标记被注释掩码吃掉 ⇒ 标记改在 raw 文本同区间查；② 规则二误报 4 处 VMEXIT 岛里的 `GUEST_REGS->Rcx` ⇒ 加 `KTRAP_FRAME` 前置；③ `{` 单独成行时签名取到空串 ⇒ 重写块提取（跟踪行首、行号、上一条非空行）。
+
+##### 三、构建与检查
+
+镜像 **319,872 字节 SHA256 AF910E41A433707262272D8B23B0F5E5E5EB668DEFB6C2904D5EF78897D34C4D**（已签名），静态检查 **37 脚本 / 123 条 PASS / 82 条自检**（新增 `trapframe_guard_check.ps1`，6 条自检）。
+
+##### 四、未证
+
+1. 9.687 **未部署**：frame 直读是否在真机上成功、`inject ctx` 是否第一次给出真实 rip，要等下一次上机。
+2. `KTHREAD::TrapFrame` 偏移 0x090 只在 1903–26200 范围内被引用过，本机是 19041.7291；偏移错时三道守卫会拒绝（frame_bad 增长），不会写坏——但也意味着换内核版本要重新量。
+3. hijack / early 的判据依赖 ctx 成功；9.686 已把 early 的判据从「队列收下了」改成「线程站在 APC 例程上」，这三条要一次部署一起取回。
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3568,7 +3603,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 ```
 驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；14:17 第五次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.685 构建，319,360 字节，46439D26F4F0C5E21B5D6824CFE80D4CD2AB16E405CF3FAF7773F907BB411BB5，已签名；未部署（9.686 只改工具脚本 tools/yghv_probe9645.ps1，不重建镜像）
+镜像          : 9.687 构建，319,872 字节，AF910E41A433707262272D8B23B0F5E5E5EB668DEFB6C2904D5EF78897D34C4D，已签名；未部署
 部署          : C:\yghv_pa.sys == 9.684 的 991C3CEF…B7E1（318,848 字节；上机至 14:17；inject write 64 字节含前 24 字节全等，inject ctx 报 E_CTX 且 rip/rsp 全 0 —— 9.685 定因）
 设备名        : \\.\YuanGuardHV_af25a105（9.684 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13 的 0x139/3（dxgmms2 的 VAD 链表，PROCESS csrss.exe）
@@ -3604,8 +3639,8 @@ boot          : 2026-11-22 14:17 之后 —— 上一个 boot 结束于 14:17:13
                 9.685 起上下文调用按缓冲区的真实位置传 KernelMode（此前传 UserMode，内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 恒 E_CTX），
                 并把原始 NTSTATUS / 阶段 / 上下文 flags 放进 out[8..11]（门禁 context_mode_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 35 脚本 / 109 条 PASS（含 70 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（68 条记录）
-最新编号      : 9.686
+静态检查      : 37 脚本 / 123 条 PASS（含 82 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（69 条记录）
+最新编号      : 9.687
 ```
 

@@ -6924,8 +6924,8 @@ try {
             #   inject free  <pid> <hex_va>
             #   inject thread <pid> <hex_start> [hex_arg] [suspended]
             #   inject apc   <pid> <tid> <hex_routine> [hex_arg]
-            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze]
-            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze] [api]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze] [api]
             #   inject early  <pid> <tid> <hex_routine> [hex_arg]
             #
             # 9.684: every one of these answers with ok in out[0] and the error
@@ -6988,6 +6988,13 @@ try {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
                 Write-Host ("inject: allocs={0} writes={1} threads={2} apcs={3}" -f  [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8),  [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24))
                 Write-Host ("inject: frees={0} fails={1} bytes={2} apc_live={3}" -f  [BitConverter]::ToUInt64($out, 32), [BitConverter]::ToUInt64($out, 40),  [BitConverter]::ToUInt64($out, 48), [BitConverter]::ToUInt64($out, 56))
+                # 9.687: which source served ctx/hijack since load. 'rejected'
+                # climbing while 'frame reads' stays at 0 is exactly what a
+                # wrong KTHREAD::TrapFrame offset looks like -- the guard turns
+                # a bad constant into a countable refusal instead of a crash.
+                if ($out.Length -ge 96) {
+                    Write-Host ("inject: frame reads={0} writes={1} rejected={2} api reads={3}" -f [BitConverter]::ToUInt64($out, 64), [BitConverter]::ToUInt64($out, 72), [BitConverter]::ToUInt64($out, 80), [BitConverter]::ToUInt64($out, 88))
+                }
                 return
             }
 
@@ -7108,13 +7115,22 @@ try {
             # where the driver's second view says they sit:
             #   off 0 op, 4 pid, 8 tid, 12 flags, 16 rip, 24 arg, 32 rsp
             #
-            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze]
-            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze] [api]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze] [api]
             #   inject early  <pid> <tid> <hex_routine> [hex_arg]
             #
             # ctx and hijack both read the context back and say whether the swap
             # stuck: "the set call returned success" is not a fact about what the
             # thread will execute next.
+            #
+            # 9.687: THE FRAME IS THE DEFAULT SOURCE. PsGetContextThread answered
+            # STATUS_UNSUCCESSFUL (0xC0000001) on 19 of 19 threads of a live
+            # notepad, because it captures KTHREAD::TrapFrame through a kernel APC
+            # and refuses when no frame is populated. ctx/hijack now read and write
+            # KTRAP_FRAME::Rip/Rsp/Rcx directly on the suspended thread, after
+            # validating the pointer and that Rip is a user VA. 'api' forces the
+            # old path so the two can be measured back to back on one thread; the
+            # flag words may sit in any of the optional positions.
             function New-InjXReq([uint32]$op, [uint32]$pidVal, [uint32]$tid, [uint32]$fl, [uint64]$rip, [uint64]$arg, [uint64]$rsp) {
                 $req = New-Object byte[] 40
                 [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
@@ -7127,7 +7143,11 @@ try {
                 return ,$req
             }
             function Get-InjXHex([object]$s) {
-                if ($null -eq $s -or "$s" -eq '' -or "$s".ToLower() -eq 'nofreeze') { return [uint64]0 }
+                # 9.687: flag words ('api', 'nofreeze', 'frame') can sit in any
+                # optional position, and an empty placeholder is how PowerShell
+                # spells "skip this one". Anything that is not hexadecimal is
+                # therefore not an address.
+                if ($null -eq $s -or "$s" -notmatch '^(0[xX])?[0-9a-fA-F]+$') { return [uint64]0 }
                 return [Convert]::ToUInt64(("$s" -replace '^0[xX]', ''), 16)
             }
             function Show-InjX([string]$who, [byte[]]$o, [int]$mode) {
@@ -7158,6 +7178,22 @@ try {
                         }
                         Write-Host ("{0}: last kernel status 0x{1:X8} from {2}" -f $who, $raw, $stName)
                         Write-Host ("{0}: CONTEXT flags asked 0x{1:X} / kernel left 0x{2:X}" -f $who, $want, $got)
+                        # 9.687: when the frame path was tried first, out[11]
+                        # carries its verdict: bits 32..39 the rejection reason,
+                        # bit 40 "the frame served this call".
+                        $fwhy = ($got -shr 32) -band 0xFF
+                        if (($got -band ([uint64]1 -shl 40)) -ne 0) {
+                            Write-Host ("{0}: the trap frame served the read/write (no kernel API was asked)" -f $who)
+                        } elseif ($fwhy -gt 0) {
+                            $fwhyName = switch ($fwhy) {
+                                1 { 'KTHREAD::TrapFrame is zero or not a kernel pointer' }
+                                2 { 'the frame pointer is not mapped (MmIsAddressValid)' }
+                                3 { 'frame Rip is not a user-mode address -- the thread is not at a user boundary' }
+                                default { ('reason ' + $fwhy) }
+                            }
+                            Write-Host ("{0}: the trap frame was unusable: {1}" -f $who, $fwhyName)
+                            Write-Host ("{0}: a wrong KTHREAD::TrapFrame offset looks exactly like this -- compare 'inject stats' frame_bad against frame_reads" -f $who)
+                        }
                         if ($raw -eq 0xC0000005) { Write-Host ("{0}: 0xC0000005 = the kernel probed the CONTEXT buffer as user memory; previous mode is wrong for a stack buffer" -f $who) }
                         elseif ($raw -eq 0xC000000D) { Write-Host ("{0}: 0xC000000D = bad parameter (ContextFlags or alignment), not a permission problem" -f $who) }
                         elseif ($raw -eq 0xC000010A) { Write-Host ("{0}: 0xC000010A = the thread is exiting; pick a thread that is still alive" -f $who) }
@@ -7173,6 +7209,10 @@ try {
                     return
                 }
                 Write-Host ("{0}: rip 0x{1:X} -> 0x{2:X}  rsp 0x{3:X} -> 0x{4:X}  rcx(before)=0x{5:X}" -f $who, $rip0, $rip1, $rsp0, $rsp1, $rcx0)
+                Write-Host ("{0}: source: {1}" -f $who,
+                    $(if (($bits -band 16) -ne 0) { 'KTHREAD trap frame (direct load/store)' }
+                      elseif (($bits -band 64) -ne 0) { 'PsGet/PsSetContextThread' }
+                      else { 'none reported -- driver older than 9.687?' }))
                 Write-Host ("{0}: {1} / {2} / {3}" -f $who,
                     $(if (($bits -band 1) -ne 0) { 'process frozen around the swap' } else { 'no freeze (the caller owned the race)' }),
                     $(if (($bits -band 2) -ne 0) { 'context written' } else { 'read-only' }),
@@ -7184,22 +7224,35 @@ try {
                     throw ('inject ' + $v + ': usage: inject ' + $v + ' <pid> <tid> ...')
                 }
                 if ($v -eq 'hijack' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
-                    throw 'inject hijack: needs the new RIP: inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]'
+                    throw 'inject hijack: needs the new RIP: inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze] [api]'
                 }
                 if ($v -eq 'early' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
                     throw 'inject early: needs the APC routine: inject early <pid> <tid> <hex_routine> [hex_arg]'
                 }
                 $p   = [uint32]::Parse($Arg2)
                 $tid = [uint32]::Parse($Arg3)
-                $fl  = [uint32]0
-                if ("$Arg7".ToLower() -eq 'nofreeze') { $fl = [uint32]1 }
-                if ($v -eq 'early') { $fl = [uint32]2 }
                 $opc = 12
                 if ($v -eq 'hijack') { $opc = 13 }
                 if ($v -eq 'early')  { $opc = 14 }
-                $rip = Get-InjXHex $Arg4
-                $arg = Get-InjXHex $Arg5
-                $rsp = Get-InjXHex $Arg6
+                # 9.687: flag words may sit in ANY optional position, so they
+                # are lifted out before the hex arguments are read. Without this
+                # the caller had to count empty placeholders to reach the flag
+                # slot, and 'inject ctx 628 7636 api' parsed 'api' as a RIP.
+                $fl  = [uint32]0
+                $pos = @()
+                foreach ($w in @($Arg4, $Arg5, $Arg6, $Arg7)) {
+                    if ($null -eq $w -or "$w" -eq '') { continue }
+                    if ("$w" -match '^(0[xX])?[0-9a-fA-F]+$') { $pos += "$w"; continue }
+                    foreach ($f in ("$w".ToLower() -split '[,+ ]')) {
+                        if ($f -eq 'nofreeze') { $fl = $fl -bor 1 }
+                        elseif ($f -eq 'api')  { $fl = $fl -bor 4 }
+                        elseif ($f -eq 'frame') { }   # the default; accepted so a script can name it
+                    }
+                }
+                if ($v -eq 'early') { $fl = $fl -bor 2 }
+                $rip = Get-InjXHex ($pos | Select-Object -Index 0)
+                $arg = Get-InjXHex ($pos | Select-Object -Index 1)
+                $rsp = Get-InjXHex ($pos | Select-Object -Index 2)
                 $req = New-InjXReq $opc $p $tid $fl $rip $arg $rsp
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
                 Show-InjX ('inject ' + $v + (' (pid ' + $p + ')')) $out $(if ($v -eq 'early') { 1 } else { 0 })

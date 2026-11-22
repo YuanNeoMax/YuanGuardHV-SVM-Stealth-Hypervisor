@@ -100,6 +100,11 @@ static volatile LONG64 g_inj_frees;
 static volatile LONG64 g_inj_fails;
 static volatile LONG64 g_inj_bytes;
 static volatile LONG64 g_inj_apc_live;
+/* 9.687: which path served the context, and why the frame lost when it did. */
+static volatile LONG64 g_inj_frame_reads;
+static volatile LONG64 g_inj_frame_writes;
+static volatile LONG64 g_inj_frame_bad;
+static volatile LONG64 g_inj_api_reads;
 
 /*
  * A queued user APC is non-paged pool owned by this driver, and the kernel
@@ -455,6 +460,10 @@ typedef char yghv_inj_xthread_size_check[
 #define YGHV_INJ_XB_WROTE    0x2u   /* ctx/hijack: a context write was issued  */
 #define YGHV_INJ_XB_VERIFIED 0x4u   /* ctx/hijack: the readback matched       */
 #define YGHV_INJ_XB_MISMATCH 0x8u   /* ctx/hijack: it did not                 */
+/* 9.687: which source answered, and whether the frame was tried and refused. */
+#define YGHV_INJ_XB_FRAME    0x10u  /* ctx/hijack: the KTHREAD trap frame served it */
+#define YGHV_INJ_XB_FRAME_BAD 0x20u /* ctx/hijack: the frame was tried and unusable */
+#define YGHV_INJ_XB_API      0x40u  /* ctx/hijack: PsGet/PsSetContextThread did    */
 #define YGHV_INJ_XB_QUEUED   0x2u   /* early: the APC was inserted            */
 #define YGHV_INJ_XB_RESUMED  0x4u   /* early: the process was resumed         */
 #define YGHV_INJ_XB_RIPSAME  0x8u   /* early: RIP did not move across the queue */
@@ -535,6 +544,73 @@ static NTSTATUS yghv_inj_get_ctx(PETHREAD thread, PCONTEXT ctx)
     return PsGetContextThread(thread, ctx, KernelMode);
 }
 
+/*
+ * 9.687: THE FRAME, NOT THE API.
+ *
+ * Measured on 9.685, on notepad, on all nineteen of its threads, frozen and
+ * not frozen: PsGetContextThread answers STATUS_UNSUCCESSFUL (0xC0000001)
+ * every single time. The reason is what the call actually does -- it queues a
+ * kernel APC that captures the target's KTHREAD::TrapFrame, and refuses when
+ * there is no populated frame to capture. A thread parked in a wait has no
+ * frame worth shipping, so the API has nothing to give and says so with the
+ * one status that names no cause.
+ *
+ * The frame is still there. KTHREAD::TrapFrame is a pointer to the trap frame
+ * the thread will resume from, and it is at offset 0x090 on everything from
+ * Win10 1903 to Win11 26200. KTRAP_FRAME::Rip / Rsp / Rcx are then the three
+ * words a hijack needs, and the WDK declares that struct, so the compiler
+ * computes their offsets instead of this file guessing them.
+ *
+ * NO APC, NO QUEUE, NO API. Reading and writing the frame of a suspended
+ * thread is a load and a store to non-paged kernel memory.
+ *
+ * WHY 0x090 IS ACCEPTABLE HERE WHEN OTHER OFFSETS IN THIS TREE ARE DERIVED
+ *   It is guarded on both sides: the pointer must be a kernel address that
+ *   MmIsAddressValid accepts, and its Rip must be a user-mode address -- a
+ *   thread we can hijack is by definition about to return to user mode. A
+ *   wrong offset then fails closed instead of writing into whatever 0x090 of
+ *   the thread object happens to be, and every rejection is counted, so a
+ *   wrong offset shows up as frame_bad climbing while frame_reads stays zero.
+ */
+#define YGHV_KTHREAD_TRAPFRAME 0x090
+
+/* Why the frame path was not usable. Counted, never guessed at. */
+#define YGHV_FRAME_WHY_NULL  1   /* TrapFrame is zero or not a kernel pointer */
+#define YGHV_FRAME_WHY_MAP   2   /* MmIsAddressValid said no                   */
+#define YGHV_FRAME_WHY_VA    3   /* Rip is not a user-mode address             */
+
+static PKTRAP_FRAME yghv_inj_frame(PETHREAD thread, int *why)
+{
+    UINT64 addr = 0;
+    PKTRAP_FRAME f;
+
+    if (why) *why = YGHV_FRAME_WHY_NULL;
+    if (!thread) return NULL;
+
+    RtlCopyMemory(&addr, (const UCHAR *)thread + YGHV_KTHREAD_TRAPFRAME,
+                  sizeof(addr));
+    if (addr < 0xFFFF800000000000ULL) return NULL;
+
+    if (!MmIsAddressValid((PVOID)addr)) {
+        if (why) *why = YGHV_FRAME_WHY_MAP;
+        return NULL;
+    }
+
+    f = (PKTRAP_FRAME)addr;
+    /*
+     * Rip must be a user VA. This is the check that turns a wrong offset into
+     * a refusal: whatever 0x090 points at in some future build, it is not
+     * going to look like a thread parked at a user-mode return address.
+     */
+    if (f->Rip > YGHV_USER_VA_MAX) {
+        if (why) *why = YGHV_FRAME_WHY_VA;
+        return NULL;
+    }
+
+    if (why) *why = 0;
+    return f;
+}
+
 static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
                              uint64_t new_rip, uint64_t new_rcx, uint64_t new_rsp,
                              int write, unsigned long flags, uint64_t *out,
@@ -560,6 +636,12 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
     NTSTATUS lastSt = STATUS_SUCCESS;
     uint64_t stage = 0;
     uint64_t ctxFlags = 0;
+    /* 9.687: set when the frame served this call; frameWhy says why it could
+     * not when it could not (0 means "we never tried", i.e. the API was asked
+     * for explicitly). */
+    PKTRAP_FRAME frame = NULL;
+    int frameWhy = -1;
+    int viaFrame = 0;
 
     if (!out || out_qw < YGHV_INJECT_HDR_QWORDS) return YGHV_INJ_E_SIZE;
     /* 9.685: the caller says how much reply room it has; four extra qwords is
@@ -607,31 +689,75 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
         bits |= YGHV_INJ_XB_FROZEN;
     }
 
-    st = yghv_inj_get_ctx(thread, &ctx);
-    ctxFlags = (uint64_t)ctx.ContextFlags;   /* 9.685: what we asked for */
-    if (!NT_SUCCESS(st)) {
-        lastSt = st; stage = 1;              /* 9.685: the first read */
-        rc = YGHV_INJ_E_CTX;
-        goto done;
-    }
-    out[2] = (UINT64)ctx.Rip;
-    out[3] = (UINT64)ctx.Rsp;
-    out[4] = (UINT64)ctx.Rcx;
+    /*
+     * 9.687: READ THE FRAME FIRST, AND ONLY FALL BACK TO THE API.
+     *
+     * The API failed on 19 of 19 threads, so it is no longer the first
+     * question -- it is the second one, kept because a thread that really is
+     * sitting at a user-mode boundary may still be served better by the call
+     * that knows how to ask. The frame path is a load of three words from
+     * the suspended thread's kernel stack, and it says why it could not when
+     * it could not.
+     */
+    if (!(flags & YGHV_INJ_XT_VIA_API)) frame = yghv_inj_frame(thread, &frameWhy);
 
-    if (write) {
-        ctx.Rip = new_rip;
-        ctx.Rcx = new_rcx;
-        if (new_rsp) ctx.Rsp = new_rsp;
-
-        /* 9.685: same PreviousMode correction as the read above -- the
-         * CONTEXT is our stack, not a user buffer. */
-        st = PsSetContextThread(thread, &ctx, KernelMode);
+    if (frame) {
+        viaFrame = 1;
+        bits |= YGHV_INJ_XB_FRAME;
+        InterlockedIncrement64(&g_inj_frame_reads);
+        out[2] = (UINT64)frame->Rip;
+        out[3] = (UINT64)frame->Rsp;
+        out[4] = (UINT64)frame->Rcx;
+        ctxFlags = (uint64_t)(CONTEXT_CONTROL | CONTEXT_INTEGER);
+    } else {
+        if (frameWhy > 0) {
+            /* Tried and rejected: the frame is not usable on this thread. */
+            bits |= YGHV_INJ_XB_FRAME_BAD;
+            InterlockedIncrement64(&g_inj_frame_bad);
+        }
+        bits |= YGHV_INJ_XB_API;
+        st = yghv_inj_get_ctx(thread, &ctx);
+        ctxFlags = (uint64_t)ctx.ContextFlags;   /* 9.685: what we asked for */
         if (!NT_SUCCESS(st)) {
-            lastSt = st; stage = 2;          /* 9.685: the write */
+            lastSt = st; stage = 1;              /* 9.685: the first read */
             rc = YGHV_INJ_E_CTX;
             goto done;
         }
-        bits |= YGHV_INJ_XB_WROTE;
+        InterlockedIncrement64(&g_inj_api_reads);
+        out[2] = (UINT64)ctx.Rip;
+        out[3] = (UINT64)ctx.Rsp;
+        out[4] = (UINT64)ctx.Rcx;
+    }
+
+    if (write) {
+        if (viaFrame) {
+            /*
+             * 9.687: the whole point. The thread is frozen and this is the
+             * three words it will resume from -- no APC, no queue, no status
+             * to interpret. Rsp is only replaced when the caller asked for
+             * it: a hijack that moves Rip into a stub usually wants the old
+             * stack, and truncating it by accident would be unrecoverable.
+             */
+            frame->Rip = new_rip;
+            frame->Rcx = new_rcx;
+            if (new_rsp) frame->Rsp = new_rsp;
+            InterlockedIncrement64(&g_inj_frame_writes);
+            bits |= YGHV_INJ_XB_WROTE;
+        } else {
+            ctx.Rip = new_rip;
+            ctx.Rcx = new_rcx;
+            if (new_rsp) ctx.Rsp = new_rsp;
+
+            /* 9.685: same PreviousMode correction as the read above -- the
+             * CONTEXT is our stack, not a user buffer. */
+            st = PsSetContextThread(thread, &ctx, KernelMode);
+            if (!NT_SUCCESS(st)) {
+                lastSt = st; stage = 2;          /* 9.685: the write */
+                rc = YGHV_INJ_E_CTX;
+                goto done;
+            }
+            bits |= YGHV_INJ_XB_WROTE;
+        }
     }
 
     /*
@@ -641,22 +767,41 @@ static int yghv_inj_ctx_core(unsigned long pid, unsigned long tid,
      * bare "PsSetContextThread returned success" says nothing about what the
      * thread will actually execute next.
      */
-    st = yghv_inj_get_ctx(thread, &after);
-    if (!NT_SUCCESS(st)) {
-        lastSt = st; stage = 3;              /* 9.685: the readback */
-        rc = YGHV_INJ_E_CTX;
-        goto done;
-    }
-    out[5] = (UINT64)after.Rip;
-    out[6] = (UINT64)after.Rsp;
-
-    if (write) {
-        if (after.Rip == new_rip && (new_rsp == 0 || after.Rsp == new_rsp))
+    if (viaFrame) {
+        /*
+         * The readback of a frame write is a re-read of the same three words.
+         * It proves the store landed; it cannot prove the thread will use it,
+         * because that depends on the thread still being suspended -- which
+         * is exactly why this module freezes first and resumes last.
+         */
+        out[5] = (UINT64)frame->Rip;
+        out[6] = (UINT64)frame->Rsp;
+        if (write) {
+            if (frame->Rip == new_rip && (new_rsp == 0 || frame->Rsp == new_rsp))
+                bits |= YGHV_INJ_XB_VERIFIED;
+            else
+                bits |= YGHV_INJ_XB_MISMATCH;
+        } else {
             bits |= YGHV_INJ_XB_VERIFIED;
-        else
-            bits |= YGHV_INJ_XB_MISMATCH;
+        }
     } else {
-        bits |= YGHV_INJ_XB_VERIFIED;
+        st = yghv_inj_get_ctx(thread, &after);
+        if (!NT_SUCCESS(st)) {
+            lastSt = st; stage = 3;              /* 9.685: the readback */
+            rc = YGHV_INJ_E_CTX;
+            goto done;
+        }
+        out[5] = (UINT64)after.Rip;
+        out[6] = (UINT64)after.Rsp;
+
+        if (write) {
+            if (after.Rip == new_rip && (new_rsp == 0 || after.Rsp == new_rsp))
+                bits |= YGHV_INJ_XB_VERIFIED;
+            else
+                bits |= YGHV_INJ_XB_MISMATCH;
+        } else {
+            bits |= YGHV_INJ_XB_VERIFIED;
+        }
     }
 
     rc = (bits & YGHV_INJ_XB_MISMATCH) ? YGHV_INJ_E_VERIFY : YGHV_INJ_OK;
@@ -677,6 +822,18 @@ done:
         out[9] = stage;
         out[10] = ctxFlags;
         out[11] = (UINT64)after.ContextFlags;
+        /*
+         * 9.687: stage only names a failure, and on the frame path there is
+         * no failed call to name. out[9] therefore keeps its meaning and the
+         * frame diagnosis rides in the top half of out[11], which is zero on
+         * this path because no CONTEXT ever came back: bits 32..39 hold the
+         * rejection reason (0 none / 1 no pointer / 2 unmapped / 3 not a
+         * user VA) and bit 40 says the frame served the call.
+         */
+        if (out_qw >= 12) {
+            out[11] |= ((UINT64)(frameWhy > 0 ? (UINT32)frameWhy : 0u)) << 32;
+            if (viaFrame) out[11] |= (1ULL << 40);
+        }
     }
     if (rc != YGHV_INJ_OK) InterlockedIncrement64(&g_inj_fails);
     return rc;
@@ -831,6 +988,23 @@ void yghv_inj_stats(uint64_t *out)
     out[5] = (uint64_t)InterlockedCompareExchange64(&g_inj_fails, 0, 0);
     out[6] = (uint64_t)InterlockedCompareExchange64(&g_inj_bytes, 0, 0);
     out[7] = (uint64_t)InterlockedCompareExchange64(&g_inj_apc_live, 0, 0);
+}
+
+/*
+ * 9.687: [0] frame reads [1] frame writes [2] frame rejections [3] API reads.
+ *
+ * A wrong KTHREAD::TrapFrame offset does not crash -- it fails the user-VA
+ * check and lands here as a rising rejection count while frame reads stay at
+ * zero. That is what makes a hardcoded 0x090 defensible: it is measured, not
+ * trusted.
+ */
+void yghv_inj_frame_stats(uint64_t *out)
+{
+    if (!out) return;
+    out[0] = (uint64_t)InterlockedCompareExchange64(&g_inj_frame_reads, 0, 0);
+    out[1] = (uint64_t)InterlockedCompareExchange64(&g_inj_frame_writes, 0, 0);
+    out[2] = (uint64_t)InterlockedCompareExchange64(&g_inj_frame_bad, 0, 0);
+    out[3] = (uint64_t)InterlockedCompareExchange64(&g_inj_api_reads, 0, 0);
 }
 
 
@@ -1069,6 +1243,34 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         return STATUS_SUCCESS;
     }
 
+    /*
+     * 9.687: stats answers twelve qwords when the caller has room for twelve.
+     *
+     * It is lifted out of the switch below for the same reason ops 12..14 are
+     * above it: the generic tail sizes the reply at the eight-qword header,
+     * and the four frame counters would have had nowhere to go. The caller's
+     * buffer decides, so an older client that asks for 64 bytes still gets
+     * exactly what it always got.
+     */
+    if (req.op == YGHV_INJECT_OP_STATS) {
+        uint32_t qw = (uint32_t)(out_len / sizeof(uint64_t));
+        if (qw > 12) qw = 12;
+        *info = qw * (ULONG)sizeof(uint64_t);
+        RtlZeroMemory(out, (SIZE_T)qw * sizeof(uint64_t));
+        yghv_inj_stats(out);
+        out[0] = 1;
+        if (qw >= 12) {
+            uint64_t fs[4];
+            RtlZeroMemory(fs, sizeof(fs));
+            yghv_inj_frame_stats(fs);
+            out[8] = fs[0];
+            out[9] = fs[1];
+            out[10] = fs[2];
+            out[11] = fs[3];
+        }
+        return STATUS_SUCCESS;
+    }
+
     RtlZeroMemory(out, YGHV_INJECT_HDR_QWORDS * 8);
     *info = YGHV_INJECT_HDR_QWORDS * 8;
 
@@ -1111,11 +1313,6 @@ NTSTATUS yghv_inject_dispatch(const void *in, const void *payload, ULONG payload
         out[3] = (UINT64)b;
         break;
     }
-    case YGHV_INJECT_OP_STATS:
-        yghv_inj_stats(out);
-        out[0] = 1;
-        break;
-
     default:
         out[0] = 0;
         out[1] = (UINT64)YGHV_INJ_E_SIZE;

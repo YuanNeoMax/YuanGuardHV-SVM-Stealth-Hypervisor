@@ -141,6 +141,14 @@ $scripts = @(
     # saw. The rule: every context call under hv/ passes KernelMode, or carries
     # YGHV-CONTEXT-MODE-OK saying why the buffer really is user memory.
     'context_mode_check.ps1',
+    # 9.687: PsGetContextThread captures KTHREAD::TrapFrame through a kernel APC
+    # and refused on 19 of 19 threads of a live notepad, so ctx/hijack now read
+    # and write the frame directly -- which means one hardcoded offset, 0x090.
+    # A wrong offset is not a crash, it is a pointer to something else, so the
+    # rule is that every frame access block must validate the pointer (kernel
+    # address, MmIsAddressValid, user-mode Rip) and every frame write block must
+    # freeze the target first. Verified to FAIL against an unguarded accessor.
+    'trapframe_guard_check.ps1',
     # 9.681: a deployment costs a reboot risk, so the runner that drives every probe
     # in one pass has to stay runnable and has to stay unable to start or stop the
     # service itself (an operator does that), and its riskiest leg -- mem-bp INT3,

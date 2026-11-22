@@ -1031,6 +1031,14 @@ typedef struct {
  * APC sits queued and the process stays frozen -- useful for a two-step plan
  * (queue now, release later) and the honest default for a probe. */
 #define YGHV_INJ_XT_RESUME    0x2u
+/*
+ * 9.687: force the PsGet/PsSetContextThread path even when the KTHREAD trap
+ * frame is readable. The frame path is the default because the API refused 19
+ * of 19 threads on this machine; this bit exists so the two can be compared on
+ * the same thread in the same second, which is the only way the comparison
+ * means anything.
+ */
+#define YGHV_INJ_XT_VIA_API   0x4u
 
 typedef struct {
     ULONG  op;
