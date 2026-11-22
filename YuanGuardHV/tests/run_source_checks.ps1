@@ -145,6 +145,11 @@ $scripts = @(
     # were the two paths that forgot. The registry is capped at 24 frames, so the
     # leak ends by refusing every later INT3 arm with -10.
     'shadow_release_check.ps1',
+    # 9.675: the checkers check the code; this one checks the checkers. Three gates
+    # (shadow, rearm, heal) built multiline self-test cases with a placeholder that
+    # replaced with itself, so the cases were one line and the arithmetic was never
+    # exercised - a green self-test that could not fail.
+    'gate_hygiene_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

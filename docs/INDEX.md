@@ -45,7 +45,7 @@
 
 ## 当前状态（2026-11-21 17:46 实测）
 
-- **版本**：v0.4.3 ｜ **最新编号**：9.674
+- **版本**：v0.4.3 ｜ **最新编号**：9.675
 - **镜像**：bin == c899ec01a853cbb0
 
   > `bin\yuanguard_hv.sys` 是 **9.674 构建**（315,776 字节，已签名；INT3 断点的三条死亡路径（`remove` / `clear_mode` / arm 里补丁写失败）现在共用一个 `yghv_bp_release_shadow`：把叶项指回原帧、交还视图归属名额、释放影子帧，此前只有 `remove` 会释放而 clear 与 arm 失败都漏，漏满 24 个名额后 arm 恒返 -10；`#NPF` 的兜底放行改走 `yghv_protect_heal_page_bare`，不再被 `g_protect.active` 挡掉（页可能是 mem_bp 撤的 WRITE，它从不看那个标志）；含 `mem-bp` 拆除路径的归属闸（`yghv_bp_owns_page`）：重挂断点前先问这一页还有没有活槽位，没有就不动页权限 —— 2026-11-22 08:52 那次 0x139 的形状正是 `mem-bp clear 1` 之后一次单步残留标记把没有人认领的页改成只读；`sys-bp-int3` 现在报告「有几个核真的翻转了 VMCB 的 #BP 位」（aligns 与 64 位 core mask，写在翻位那三行里，所以不可能是假绿）；含 `mem-view` 侧两处修复：arm 一个 INT3 现在会自动置 #BP 策略位（每核在自己 VMRUN 前对齐，不再依赖 9.374 禁用的走核 `apply_all`），影子切换被拒时有原因码；含 `mem-view integrity nfyimage`：映像加载回调（`PsSetLoadImageNotifyRoutine`）也注册、也能被同一个值搜索在内核可写数据里找到（动作 11 单独开槽，不动 `notify` 已公布的 8 槽布局），判据与 `notify` 一致 —— 命中归零才是结论；含 `mem-view integrity notify`：在 ntoskrnl 的可写非执行段里按 4 KB 页搜我们的两个 notify 回调地址（数组符号不存在，`PsSetCreateProcessNotifyRoutineEx` 存低位置 1 的地址、线程那条存裸指针，比较前 `& ~1`），**命中数归零就是「注册被摘掉」的形状**，命中 >0 只算「仍被内核数据引用」，扫描上限 4096 页并单独报 `NFY_PARTIAL`；含 `mem-view integrity selfprot [capture|check]`：把 `MajorFunction` 每个槽的**指针**记下来再比对（不是哈希也不是「在镜像内」——钩子可以就在我们自己镜像里），另查 `DriverUnload` 与设备对象的回指；含 `mem-view integrity sysmsr [capture|check]`：从 `IA32_CSTAR` 读 32 位兼容入口、`IA32_STAR` 读 SYSCALL 载入的选择子对、`IA32_SFMASK` 读入口强制清掉的标志位，判据分两类 —— CSTAR 地址与前 32 字节与基线比（实测）、kernel CS 是否 `0x10` 与 SFMASK 是否同时清 IF/DF/AC（documented 值）；含 `mem-view integrity image <pid> [capture|check]`：对任何进程的 EXECUTE 段按 4 KB 页逐页读并用 FNV-1a 存基线或比对，比对前先问 pid + image base + SizeOfImage 是否与基线一致（不一致就报「基线属于别的进程」，不打无意义的差异），读失败报「一处都没比」而不是「没变」；含 `mem-view integrity syscall [capture|check]`：从 `IA32_LSTAR` 读 CPU 此刻真正跳转的系统调用入口，判它是否在镜像内、头 32 字节 FNV 与基线是否一致、以及 IDT 0x2E 门的归属；含 `mem-view integrity ci`：查 code-integrity options（`ZwQuerySystemInformation` 类 103）与内核调试器状态（`KUSER_SHARED_DATA+0x2A`，读不到记 0xFF 而不是"关"）；含内核自身可执行段比对 `mem-view integrity selft sys`：按加载器链表的 BaseDllName 找 ntoskrnl.exe、采 2048 页 FNV-1a 基线，并且先问「基线是不是这个镜像的」（换了镜像报 `[0]=3`，而不是打印一个无意义的差异）；含 P0 反蓝屏加固 + exit 风暴看门狗默认关闭（CPUID/MSR/VMMCALL/IRET/CR3 写/#BP 六个机制位只记录不清位）+ 强制表判据：帧归属白名单 /
@@ -56,8 +56,8 @@
   > 证据、两条结论需更正，实况见 [YUANMOD_HANDOFF_CURRENT.md](YUANMOD_HANDOFF_CURRENT.md) 的 9.632。
   > 发布用镜像是 **v0.4.3 tag 的** `f3b88948`（从 tag `bc2b417` 重新构建），见
   > [RELEASE_0.4.3.md](RELEASE_0.4.3.md)。
-- **测试**：29 源级检查器 / 80 PASS / 46 自检（两个 docs 门只判门、不计入条数）
-- **文档**：56 条记录（9.617–9.674）
+- **测试**：30 源级检查器 / 81 PASS / 47 自检（两个 docs 门只判门、不计入条数）
+- **文档**：57 条记录（9.617–9.675）
 - **能力面**：16 项清单全部实现 + 9 个超越功能；`op0`–`op16` 全部可达。`op9` 进程摘链为
   **明确拒绝（带理由码）**；`op14` 线程隐藏可用（system 进程被拦）；`op15` 进程事件环为新增；`op16` 内核三表核查（IDT / 自身 MajorFunction / 自身 .text）9.653 新增，9.654 起同一 op 也能比 ntoskrnl 自己的可执行段，9.655 起 `integrity ci` 报 CI options 与内核调试器状态，9.656 起 `integrity syscall` 读 CPU 正在用的系统调用入口，9.657 起 `integrity image <pid>` 哈希任何进程的可执行页，并修掉 op16 第二个参数从来没被读到过的错位（`baseline sys` 此前一直采的是我们自己的 .text），9.661 起 `integrity sysmsr` 读 32 位兼容入口与 SYSCALL 依赖的两个 MSR，9.662 起 `integrity selfprot` 按指针比对自家派发表，9.663 起 `integrity notify` 搜内核可写数据里还存不存在我们的两个 notify 回调，9.664 起 `integrity nfyimage` 对第三个（映像加载）做同样的事
 - **上机状态**：**已上机**（2026-11-14 首次；2026-11-15 16:14 部署 9.631 镜像实测）：

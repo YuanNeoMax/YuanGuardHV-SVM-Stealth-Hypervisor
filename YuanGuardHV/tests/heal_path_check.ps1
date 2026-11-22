@@ -102,7 +102,9 @@ function Get-SourceSet {
 }
 
 if ($SelfTest) {
-    $nl = "@@N@@"
+    # 9.675: a real newline. A literal @@N@@ made .Replace() a no-op, so every
+    # case was ONE line and brace/line arithmetic was never exercised.
+    $nl = [string][char]10
     $cases = @(
         @{ Name = 'reopen-statement';      Text = '                yghv_protect_reopen_page_bare(gpa);'; Want = 1 }
         @{ Name = 'heal-statement';        Text = '                yghv_protect_heal_page_bare(gpa);'; Want = 0 }
