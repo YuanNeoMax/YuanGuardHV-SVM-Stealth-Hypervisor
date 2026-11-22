@@ -119,6 +119,37 @@ $scripts = @(
     # the set of exempt numbers must now be equal -- missing = overwritten reply,
     # stale = the guard quietly off for a future op that reuses the number.
     'view_op_exempt_check.ps1',
+    # 9.659: control_device.c passes its own a/b/c into a helper as
+    # (action, a, b, out), so inside the helper 'a' is the caller's b and 'b'
+    # is the caller's c. Three helpers shipped reading the wrong one and
+    # returning 0 -- 9.654/9.656 (integrity SELFTEXT/BASELINE/SYSCALL), fixed in
+    # 9.657, and 9.659 (vprobe SOURCE/ABTEST/FORCE). A helper called in that
+    # shape must now carry an ARGUMENT MAPPING note in its body. Verified to
+    # FAIL against the pre-9.659 yghv_vprobe.c (one finding) and to pass after.
+    'shifted_arg_check.ps1',
+    # 9.672: the #DB path re-arms a page by calling yghv_bp_rearm_bare(),
+    # which revokes WRITE on whatever page it is handed. The marker naming that
+    # page is cleared by the #DB that consumes it, not by the teardown, so it can
+    # outlive 'mem-bp clear' by one single-step -- and an unguarded re-arm then
+    # write-protects a page nobody owns. Measured 2026-11-22 08:52: 0x139 at
+    # nt!KiFastFailDispatch on the first 'mem-bp clear 1'. Every call must now
+    # sit in a condition that also asks yghv_bp_owns_page(). Verified to FAIL
+    # against the pre-9.672 svm_simplevm206.cpp (one finding, line 5122).
+    'rearm_ownership_check.ps1',
+    # 9.673: the last-resort #NPF heal must not be gated on g_protect.active.
+    # The page may have been write-protected by mem_bp, which never consults
+    # that flag, and the protection subsystem quiesces itself around batch
+    # mutations - a silent no-op heal leaves the guest retrying the store.
+    'heal_path_check.ps1',
+    # 9.674: a slot that dies must release its shadow frame, and clear/arm-failure
+    # were the two paths that forgot. The registry is capped at 24 frames, so the
+    # leak ends by refusing every later INT3 arm with -10.
+    'shadow_release_check.ps1',
+    # 9.675: the checkers check the code; this one checks the checkers. Three gates
+    # (shadow, rearm, heal) built multiline self-test cases with a placeholder that
+    # replaced with itself, so the cases were one line and the arithmetic was never
+    # exercised - a green self-test that could not fail.
+    'gate_hygiene_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

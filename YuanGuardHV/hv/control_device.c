@@ -1574,14 +1574,35 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         if (op == 10 && in_len >= 32) {
             UINT64 onv = ((UINT64 *)buf)[1];
             int ok = yghv_s206_bp_int3_intercept((UINT32)(onv ? 1 : 0));
-            int walked = 0;
-            /* 9.372: setting the flag is not enough - the VMCB bit is per-core
-             * state and prepare runs once at load. Walk the cores and write it. */
-            if (ok)
-                walked = yghv_s206_bp_int3_apply_all();
-            out[0] = (UINT64)((ok && walked) ? 1 : 0);
-            out[1] = (UINT64)walked;
-            info = 16;
+            /*
+             * 9.670: THE FLAG IS THE WHOLE OPERATION NOW.
+             *
+             * This used to also call yghv_s206_bp_int3_apply_all() and report
+             * success only if that walk worked. The walk has been disabled since
+             * 9.374 (two 0x139s), so this path reported 0 for a request that had
+             * in fact been recorded -- and the INT3 breakpoint could never fire
+             * because no core ever set the bit. Each core now applies the flag on
+             * its own VMCB before its next VMRUN, so setting it is complete:
+             * out[1] reports the flag rather than a walk that does not happen.
+             */
+            (void)yghv_s206_bp_int3_apply_all();
+            out[0] = (UINT64)(ok ? 1 : 0);
+            out[1] = (UINT64)yghv_s206_bp_int3_intercept_get();
+            /*
+             * 9.671: the flag says what was ASKED; these say what the cores DID.
+             * out[2] counts (core, flip) pairs, out[3] is the bitmap of cores that
+             * have flipped their own bit. Both are written on the VMRUN path, so a
+             * zero mask with traffic present means the policy never reached a core
+             * -- the exact failure that hid for four revisions behind a green flag.
+             */
+            {
+                extern int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
+                UINT64 aligns = 0, mask = 0;
+                (void)yghv_s206_bp_int3_align_stats(&aligns, &mask);
+                out[2] = aligns;
+                out[3] = mask;
+            }
+            info = 32;
             status = STATUS_SUCCESS;
             break;
         }

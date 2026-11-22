@@ -2966,27 +2966,42 @@ try {
             $req = New-Object byte[] 32
             [BitConverter]::GetBytes([uint64]10).CopyTo($req, 0)
             [BitConverter]::GetBytes([uint64]$(if($w -eq 'on'){1}else{0})).CopyTo($req, 8)
-            $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 16
+            # 9.671: 32 bytes now - out[2] flips, out[3] core mask.
+            $o2 = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $req -OutputLength 32
             $ok = [BitConverter]::ToUInt64($o2, 0)
             $walk = 0
             if ($o2.Length -ge 16) { $walk = [BitConverter]::ToUInt64($o2, 8) }
-            # 9.374: TWO SEPARATE OUTCOMES, reported separately on purpose.
-            #   flag set   the policy now says "intercept #BP"
-            #   walk done  every core's VMCB was updated at runtime
-            # The walk is DISABLED (it cost two restarts - see the note at
-            # yghv_s206_bp_int3_apply_all), so `walk=0` is the expected answer and
-            # NOT a failure. The flag takes effect at the next load, where prepare
-            # arms it per core.
+            $aligns = 0; $mask = 0
+            if ($o2.Length -ge 32) { $aligns = [BitConverter]::ToUInt64($o2, 16); $mask = [BitConverter]::ToUInt64($o2, 24) }
+            # 9.670: THE FLAG IS THE WHOLE OPERATION NOW.
+            # Each core compares this flag against its own VMCB before every VMRUN
+            # and fixes the difference there, in its own context (the 0x139 that
+            # killed the old per-core WALK cannot arise when no other core's VMCB is
+            # touched). So no reload is needed and `walk=0` no longer means "not
+            # applied" - out[1] carries the flag that the cores will honour.
             if ($ok) {
                 Write-Host ("sys-bp-int3: policy flag -> {0}" -f $(if($w -eq 'on'){'ON'}else{'OFF'}))
             } else {
                 Write-Host ("sys-bp-int3: {0} -> REFUSED" -f $w)
             }
-            Write-Host ("  runtime per-core walk: {0}" -f $(if($walk){'applied to every core'}else{'DISABLED - takes effect at next load'}))
-            if (-not $walk -and $w -eq 'on') {
-                Write-Host '  The flag is set but the VMCB bits are NOT: a core keeps its old'
-                Write-Host '  mask until it re-enters prepare, which only happens at load. So for'
-                Write-Host '  #BP interception to be live, set this flag BEFORE loading the driver.'
+            Write-Host ("  every core applies it on its next VMRUN (flag now {0})" -f $walk)
+            # 9.671: the flag is what was ASKED. These two are what the cores DID -
+            # written on the VMRUN path that flips the bit, so they cannot be green
+            # while nothing happened (which is how 9.637-9.669 hid this).
+            $mset = 0
+            for ($bit = 0; $bit -lt 64; $bit++) { if (($mask -band ([uint64]1 -shl $bit)) -ne 0) { $mset++ } }
+            Write-Host ("  applied: {0} core-flip(s), mask=0x{1:X} ({2} core(s))" -f $aligns, $mask, $mset)
+            if ($ok -and $w -eq 'on') {
+                if ($aligns -eq 0) {
+                    Write-Host '  mask still empty: no core has reached its VMRUN since the'
+                    Write-Host '  write. That is normal within a second of the switch, and it'
+                    Write-Host '  is the shape of a broken path if it stays 0 under load.'
+                } else {
+                    Write-Host '  N core(s) flipped their own VMCB bit - the policy is live.'
+                }
+            }
+            if (-not $ok) {
+                Write-Host '  The write was refused, so nothing changed.'
             }
         }
         'unload-trace' {
@@ -3994,6 +4009,22 @@ try {
                 # exists in the shadow copy.
                 if ($out.Length -ge 128) {
                     Write-Host ("  shadow leaf flips={0}" -f [BitConverter]::ToUInt64($out,112))
+                    # 9.669: refusals of the shadow switch, and WHY the last one
+                    # refused. "leaf flips=0" alone cannot tell "the #BP arrived
+                    # for a page I could not translate" from "the NPT refused the
+                    # split", and those have different fixes.
+                    $fsRaw = [BitConverter]::ToUInt64($out,120)
+                    $fsCount = $fsRaw -band 0xFFFFFFFFL
+                    $fsWhy = ($fsRaw -shr 32) -band 0xFFFFFFFFL
+                    $whyText = switch ($fsWhy) {
+                        1 { 'the faulting gpa was 0 - the exit CR3 could not walk the RIP' }
+                        2 { 'no INT3 slot owns that page' }
+                        3 { 'the slot has no shadow frame' }
+                        4 { 'npt_split_2mb_to_4kb refused' }
+                        5 { 'npt_map_page refused' }
+                        default { 'none recorded' }
+                    }
+                    Write-Host ("  shadow refusals={0}  last reason={1} ({2})" -f $fsCount, $fsWhy, $whyText)
                 }
                 if ($out.Length -ge 152) {
                     Write-Host ("  dr7 apply: cores={0} unresolved={1} walk-failed={2}" -f [BitConverter]::ToUInt64($out,128), [BitConverter]::ToUInt64($out,136), [BitConverter]::ToUInt64($out,144))
@@ -4084,7 +4115,7 @@ try {
                 1  { 'OK' }
                 -1 { 'FAILED (stage -1: wrong IRQL, must be PASSIVE)' }
                 -2 { 'FAILED (stage -2: engine is not PTE - run mem-engine pte first)' }
-                -3 { 'FAILED (stage -3: could not split 2MB page to 4K)' }
+                -3 { 'FAILED (stage -3: could not split the 2MB page to 4K - for INT3 this now happens at ARM time (9.676), because the split allocates and the #BP exit may not)' }
                 -4 { 'FAILED (stage -4: could not set NPT permission)' }
                 -5 { 'FAILED (stage -5: breakpoint table full)' }
                 -6 { 'FAILED (stage -6: bad mode or arguments)' }
@@ -4292,7 +4323,12 @@ try {
             #   mem-view chan [drain]                      9.651 channel queue counters
             #   mem-view chan-selftest                     9.652 end-to-end queue run
             #   mem-view integrity [status|idt|major|selft|baseline|ci] [sys]
+            #   mem-view integrity sysmsr [capture|check]  9.661 CSTAR/STAR/SFMASK
+            #   mem-view integrity selfprot [capture|check] 9.662 our own dispatch table
+            #   mem-view integrity notify                  9.663 is our callback still registered
+            #   mem-view integrity nfyimage                9.664 and the load-image one
             #   mem-view integrity syscall [capture|check]
+            #   mem-view integrity image <pid> [capture|check]
             #                                              9.653 kernel tables; 'sys'
             #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
@@ -4435,7 +4471,7 @@ try {
                 # 'mem-view integrity' must not silently run a scan that walks
                 # every IDT gate.
                 #
-                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6 }
+                $integNames = @{ 'status'=0; 'idt'=1; 'major'=2; 'selft'=3; 'baseline'=4; 'ci'=5; 'syscall'=6; 'image'=7; 'sysmsr'=8; 'selfprot'=9; 'notify'=10; 'nfyimage'=11 }
                 $integName  = $(if ($null -eq $Arg2 -or "$Arg2".Trim().Length -eq 0) { 'status' } else { "$Arg2".Trim().ToLower() })
                 if ($integNames.ContainsKey($integName)) { $a = [uint64]$integNames[$integName] }
                 else { $a = ConvertFrom-ViewNum $Arg2 'action' }
@@ -4447,6 +4483,28 @@ try {
                 $integWord = $(if ($null -eq $Arg3) { '' } else { "$Arg3".Trim().ToLower() })
                 if ($a -eq 2) {
                     $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'slot' })
+                }
+                elseif ($a -eq 7) {
+                    # 9.657: 'image <pid> [capture|check]' -- a pid, then a
+                    # word. Neither may reach the generic conversion.
+                    $b = $(if ($integWord.Length -eq 0) { [uint64]0 } else { ConvertFrom-ViewNum $Arg3 'pid' })
+                    $modeWord2 = $(if ($null -eq $Arg4) { '' } else { "$Arg4".Trim().ToLower() })
+                    $c2 = $(if ($modeWord2 -eq 'capture' -or $modeWord2 -eq 'save' -or $modeWord2 -eq 'base') { [uint64]1 }
+                            elseif ($modeWord2 -eq 'check' -or $modeWord2 -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
+                }
+                elseif ($a -eq 9) {
+                    # 9.662: 'selfprot [capture|check]' -- a word again.
+                    $b = $(if ($integWord -eq 'capture' -or $integWord -eq 'save' -or $integWord -eq 'base') { [uint64]1 }
+                            elseif ($integWord -eq 'check' -or $integWord -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
+                }
+                elseif ($a -eq 8) {
+                    # 9.661: 'sysmsr [capture|check]' -- the same word mapping
+                    # as syscall, for CSTAR / STAR / SFMASK.
+                    $b = $(if ($integWord -eq 'capture' -or $integWord -eq 'save' -or $integWord -eq 'base') { [uint64]1 }
+                            elseif ($integWord -eq 'check' -or $integWord -eq 'compare') { [uint64]2 }
+                            else { [uint64]0 })
                 }
                 elseif ($a -eq 6) {
                     # 9.656: 'syscall [capture|check]' -- a word again, never an
@@ -4495,7 +4553,17 @@ try {
             [BitConverter]::GetBytes([uint64]$b).CopyTo($req, 16)
             [BitConverter]::GetBytes([uint64]$c2).CopyTo($req, 24)
 
+            if ($env:YGHV_TRACE_ARGS) {
+                # 9.665: 'the numbers I typed are not the numbers the driver
+                # got' has now cost three rounds (9.651 op14, 9.657 act 7,
+                # 9.665 acts 6/8/9). One variable prints them; off by default.
+                Write-Host ("[args] op={0} a={1} b={2} c={3}" -f $op, $a, $b, $c2)
+            }
             $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -InBytes $req -OutputLength 64
+            if ($env:YGHV_TRACE_ARGS) {
+                $raw = @(); for ($i = 0; $i -lt 8; $i++) { $raw += ('{0:X}' -f [BitConverter]::ToUInt64($out, $i * 8)) }
+                Write-Host ('[out] ' + ($raw -join ' '))
+            }
             #
             # 9.633: op 7 answers with the DISAGREEMENT between the two tables.
             # Reported here rather than as a bare ok/0 because "the tables agree"
@@ -4772,7 +4840,7 @@ try {
                         @{ bit = 10; name = 'SYS_PARTIAL    only the first 2048 executable pages were hashed' }
                     )
                     foreach ($one in $fs) {
-                        $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
+                        $mark = $(if (($x0 -band (([uint64]1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
                         Write-Host ("  [{0}] {1}" -f $mark, $one.name)
                     }
                     Write-Host ("  image base     0x{0:X}" -f $x1)
@@ -4828,10 +4896,29 @@ try {
                         @{ bit = 21; name = 'SC_DIFF        it does NOT -- this is the finding' },
                         @{ bit = 22; name = 'SC_LSTARMOVED  LSTAR is not the address the baseline was taken at' },
                         @{ bit = 23; name = 'SC_GATE2E_OK   the int 2E gate points into an image' },
-                        @{ bit = 24; name = 'SC_GATE2E_BAD  ...or it does not' }
+                        @{ bit = 24; name = 'SC_GATE2E_BAD  ...or it does not' },
+                        @{ bit = 25; name = 'MSR_BASE       a CSTAR baseline was captured (9.661)' },
+                        @{ bit = 26; name = 'MSR_SAME       CSTAR prologue + STAR + SFMASK unchanged' },
+                        @{ bit = 27; name = 'MSR_DIFF       at least one of them changed' },
+                        @{ bit = 28; name = 'MSR_CSTARMOVED CSTAR is not the captured address' },
+                        @{ bit = 29; name = 'MSR_CSTAR_SHAPE the compat entry starts with E9 / FF25' },
+                        @{ bit = 30; name = 'MSR_CSTAR_NOIMG CSTAR is not inside any loaded image' },
+                        @{ bit = 31; name = 'MSR_SFMASK_WEAK SFMASK does not clear IF / DF / AC' },
+                        @{ bit = 32; name = 'MSR_STAR_ODD   STAR kernel CS is not the documented 0x10' },
+                        @{ bit = 33; name = 'SP_BASE        a pointer baseline was captured (9.662)' },
+                        @{ bit = 34; name = 'SP_SAME        every MajorFunction slot still points where it did' },
+                        @{ bit = 35; name = 'SP_DIFF        at least one does not' },
+                        @{ bit = 36; name = 'SP_UNLOAD      DriverUnload was replaced' },
+                        @{ bit = 37; name = 'SP_HANDLER_NOIMG a handler is not claimed by any image' },
+                        @{ bit = 38; name = 'SP_DEVOBJ      the device object DriverObject is not ours' },
+                        @{ bit = 39; name = 'NFY_RAN        the notify scan has been run (9.663)' },
+                        @{ bit = 40; name = 'NFY_PROC       the process callback is still in kernel data' },
+                        @{ bit = 41; name = 'NFY_THREAD     the thread callback is still in kernel data' },
+                        @{ bit = 42; name = 'NFY_PARTIAL    the scan stopped at its 4096-page cap' }
+                        @{ bit = 43; name = 'NFY_IMAGE      the load-image callback is still in kernel data (9.664)' }
                     )
                     foreach ($one in $f) {
-                        $mark = $(if (($x0 -band ([uint64](1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
+                        $mark = $(if (($x0 -band (([uint64]1 -shl $one.bit))) -ne 0) { 'yes' } else { ' no' })
                         Write-Host ("  [{0}] {1}" -f $mark, $one.name)
                     }
                     Write-Host ("  idt: {0} present gate(s), {1} not in an image" -f $x3, $x4)
@@ -4918,6 +5005,223 @@ try {
                     }
                     return
                 }
+                if ($a -eq 7) {
+                    #
+                    # 9.657: a target process's own executable pages. The driver
+                    # reads them through yghv_mem_read (the same path every other
+                    # read uses) and hashes 4 KB at a time; this prints the
+                    # status, the page count and -- when there is a difference --
+                    # the one page that differs.
+                    #
+                    $tstat = [uint64]$x0
+                    if ($tstat -ne 1) {
+                        $why = switch ($tstat) {
+                            2 { 'no such process (or it is gone)' }
+                            3 { 'the process has no image base yet' }
+                            4 { 'the PE headers of the target image did not parse' }
+                            5 { 'the image has no EXECUTE pages' }
+                            6 { 'a page read failed -- NOTHING was compared (this is not "unchanged")' }
+                            default { 'nothing was measured' }
+                        }
+                        Write-Host ("mem-view integrity (image): {0}" -f $why)
+                        if ($tstat -eq 6) {
+                            Write-Host ("  pages read before the failure: {0}" -f $x4)
+                        }
+                        return
+                    }
+                    $verdict = [uint64]$x5
+                    $trunc = (($verdict -band [uint64]0x100) -ne 0)
+                    $v = $verdict -band [uint64]0xFF
+                    Write-Host ("mem-view integrity (image): pid {0}  base 0x{1:X16}  SizeOfImage 0x{2:X}" -f $x1, [uint64]$x2, [uint64]$x3)
+                    Write-Host ("  pages hashed: {0}{1}" -f $x4, $(if ($trunc) { "  (TRUNCATED -- the first 192 EXECUTE pages only)" } else { '' }))
+                    switch ($v) {
+                        1 { Write-Host '  VERDICT: baseline captured for this process. Run again with "check" to compare.' }
+                        2 { Write-Host '  VERDICT: every hashed page is unchanged since the baseline.' }
+                        3 {
+                            Write-Host ("  VERDICT: page {0} differs (0x{1:X16})." -f $x6, [uint64]$x7)
+                            Write-Host '           The rest of the pages match, so this is a localised patch, not a reload.'
+                        }
+                        4 { Write-Host '  VERDICT: no baseline yet -- run "image <pid> capture" first.' }
+                        5 { Write-Host '  VERDICT: the baseline belongs to another process or the image moved; comparison would be noise. Re-capture.' }
+                        default { Write-Host '  VERDICT: reported only, nothing captured or compared.' }
+                    }
+                    return
+                }
+                if ($a -eq 11) {
+                    #
+                    # 9.664: the load-image registration, found the same way as
+                    # the other two. It gets its own action rather than a mode of
+                    # op 10 so that the published eight-slot layout of op 10 stays
+                    # exactly as it was.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (nfyimage): nothing was scanned -- the load-image callback is not registered,'
+                        Write-Host '  or there is no kernel image to search. The driver logs the registration failure at load.'
+                        return
+                    }
+                    $if2 = [uint64]$x5
+                    Write-Host ("mem-view integrity (nfyimage): pages scanned {0}{1}" -f [uint64]$x4, $(if (($if2 -band ([uint64]1 -shl 42)) -ne 0) { '  (CAPPED at 4096 -- a zero below proves less)' } else { '' }))
+                    Write-Host ("  image callback 0x{0:X16}  slots holding it: {1}" -f [uint64]$x1, [uint64]$x2)
+                    if (([uint64]$x2) -gt 0) { Write-Host ("    first at 0x{0:X16}" -f [uint64]$x3) }
+                    if (($if2 -band ([uint64]1 -shl 43)) -ne 0) {
+                        Write-Host '  VERDICT: the load-image registration is still referenced in kernel data on this boot.'
+                        Write-Host '           A hit is a reference; the array slot itself has no symbol.'
+                    } else {
+                        Write-Host '  the load-image callback is referenced nowhere in the scanned kernel data:'
+                        Write-Host '  that is what an un-linked registration looks like -- the slot zeroed, no API called,'
+                        Write-Host '  nothing reported an error.'
+                    }
+                    return
+                }
+                if ($a -eq 10) {
+                    #
+                    # 9.663: the classic way to switch a notify registration off
+                    # is to zero the slot in the kernel's array. No symbol exists
+                    # for that array, so this looks for the one value it must
+                    # contain -- our own callback address.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (notify): nothing was scanned (no kernel image, or no callback address).'
+                        return
+                    }
+                    $nf = [uint64]$x7
+                    Write-Host ("mem-view integrity (notify): pages scanned {0}{1}" -f [uint64]$x6, $(if (($nf -band ([uint64]1 -shl 42)) -ne 0) { '  (CAPPED at 4096 -- a zero below proves less)' } else { '' }))
+                    Write-Host ("  process callback 0x{0:X16}  slots holding it: {1}" -f [uint64]$x1, [uint64]$x2)
+                    if (([uint64]$x2) -gt 0) { Write-Host ("    first at 0x{0:X16}" -f [uint64]$x3) }
+                    Write-Host ("  thread  callback 0x{0:X16}  slots holding it: {1}" -f [uint64]$x4, [uint64]$x5)
+                    if (([uint64]$x5) -gt 0) { Write-Host ("    first at 0x{0:X16}" -f [uint64]$x5) }
+                    if (($nf -band ([uint64]1 -shl 40)) -eq 0) {
+                        Write-Host '  the PROCESS callback is referenced nowhere in the scanned kernel data:'
+                        Write-Host '  that is what an un-linked registration looks like (the slot was zeroed,'
+                        Write-Host '  no API was called, nothing reported an error).'
+                    }
+                    if (($nf -band ([uint64]1 -shl 41)) -eq 0) {
+                        Write-Host '  the THREAD callback is referenced nowhere in the scanned kernel data.'
+                    }
+                    if (($nf -band ([uint64]1 -shl 40)) -ne 0 -and ($nf -band ([uint64]1 -shl 41)) -ne 0) {
+                        Write-Host '  VERDICT: both callbacks are still referenced in kernel data on this boot.'
+                        Write-Host '           A hit is a reference, not proof of the array slot -- but zero hits is a finding.'
+                    }
+                    return
+                }
+                if ($a -eq 9) {
+                    #
+                    # 9.662: the table we installed, compared pointer by pointer.
+                    # No hash and no symbol: if a slot no longer holds the
+                    # function it held at capture time, that is the finding,
+                    # whatever the bytes at the new address look like.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (selfprot): no device object -- nothing to compare.'
+                        return
+                    }
+                    $pf = [uint64]$x5
+                    $differ = [uint64]$x1
+                    Write-Host ("mem-view integrity (selfprot): device 0x{0:X16}  driver 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
+                    # 9.665: mode-aware, same reason as act 6 / act 8. BASE is a
+                    # CAPTURE-time flag; a check that answered from it was always
+                    # going to say "no baseline" on a machine that had one.
+                    $spMode = [uint64]$b
+                    if ($spMode -eq 1) {
+                        if (($pf -band ([uint64]1 -shl 33)) -ne 0) {
+                            Write-Host '  VERDICT: pointer baseline captured (MajorFunction + DriverUnload + device object).'
+                            Write-Host '           Run "integrity selfprot check" to compare.'
+                        } else {
+                            Write-Host '  VERDICT: the capture did NOT take -- no baseline was stored.'
+                        }
+                    } elseif ($spMode -eq 2) {
+                        Write-Host ("  MajorFunction slots differing: {0}" -f $differ)
+                        if ($differ -gt 0) {
+                            Write-Host ("  first: slot 0x{0:X}  now 0x{1:X16}  then 0x{2:X16}" -f [uint64]$x2, [uint64]$x3, [uint64]$x4)
+                        }
+                        if (($pf -band ([uint64]1 -shl 36)) -ne 0) {
+                            Write-Host '  DriverUnload is not the function that was there when the baseline was taken.'
+                        }
+                        if (($pf -band ([uint64]1 -shl 37)) -ne 0) {
+                            Write-Host '  a handler is not claimed by any loaded image: a pool trampoline has no PE header.'
+                        }
+                        if (($pf -band ([uint64]1 -shl 38)) -ne 0) {
+                            Write-Host '  the device object no longer points back at our driver object.'
+                        }
+                        if (($pf -band ([uint64]1 -shl 34)) -ne 0) {
+                            Write-Host '  VERDICT: every slot still points where it pointed at capture time.'
+                            Write-Host '           That is the table, not the code at those addresses -- selft covers the code.'
+                        } elseif (($pf -band ([uint64]1 -shl 35)) -ne 0) {
+                            Write-Host '  VERDICT: the dispatch table was rewritten after the baseline. Pointer equality is the'
+                            Write-Host '           whole evidence here; it holds even when the new target is inside our own image,'
+                            Write-Host '           which is exactly the case an image-ownership test cannot see.'
+                        } else {
+                            Write-Host '  VERDICT: neither SAME nor DIFF was set -- the driver had no baseline to compare against.'
+                        }
+                    } else {
+                        Write-Host '  VERDICT: reported only -- add "capture" or "check" to get a comparison.'
+                    }
+                    return
+                }
+                if ($a -eq 8) {
+                    #
+                    # 9.661: the compat entry and the two MSRs around it. Every
+                    # number printed here is read out of the MSR by the driver, so
+                    # it is what the CPU will do on the next sysenter -- not what
+                    # the linker believed.
+                    #
+                    if ($x0 -ne 1) {
+                        Write-Host 'mem-view integrity (sysmsr): nothing was measured.'
+                        return
+                    }
+                    $mf = [uint64]$x5
+                    $cstarPa = [uint64]$x1
+                    $starRaw = [uint64]$x3
+                    $sfRaw = [uint64]$x4
+                    $sfIf = $(if (($sfRaw -band [uint64]0x200) -ne 0) { 'yes' } else { 'NO' })
+                    $sfDf = $(if (($sfRaw -band [uint64]0x400) -ne 0) { 'yes' } else { 'NO' })
+                    $sfAc = $(if (($sfRaw -band [uint64]0x40000) -ne 0) { 'yes' } else { 'NO' })
+                    Write-Host ("mem-view integrity (sysmsr): CSTAR = 0x{0:X16}   in an image: {1}" -f $cstarPa, $(if (([uint64]$x2) -eq 1) { 'yes' } else { 'NO' }))
+                    Write-Host ("  STAR   = 0x{0:X16}   kernel CS = 0x{1:X4}" -f $starRaw, (($starRaw -shr 32) -band 0xFFFF))
+                    Write-Host ("  SFMASK = 0x{0:X16}   clears IF: {1}  DF: {2}  AC: {3}" -f $sfRaw, $sfIf, $sfDf, $sfAc)
+                    Write-Host ("  CSTAR prologue FNV-1a (32 bytes): now 0x{0:X16}  baseline 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
+                    if (([uint64]$x6) -eq 0) {
+                        Write-Host '  the prologue could not be read -- neither same nor different is claimed below'
+                    }
+                    if (($mf -band ([uint64]1 -shl 29)) -ne 0) {
+                        Write-Host '  the prologue starts with a jump (E9 / FF25) -- shape test, not a verdict'
+                    }
+                    if (($mf -band ([uint64]1 -shl 30)) -ne 0) {
+                        Write-Host '  CSTAR is NOT inside any loaded image: a pool trampoline has no PE header,'
+                        Write-Host '  so this is a hook by construction -- or an MSR the platform never set.'
+                    }
+                    if (($mf -band ([uint64]1 -shl 31)) -ne 0) {
+                        Write-Host '  SFMASK does not clear all of IF / DF / AC: the entry no longer forces them.'
+                    }
+                    if (($mf -band ([uint64]1 -shl 32)) -ne 0) {
+                        Write-Host '  STAR kernel CS is not the documented 0x10: the CPU would enter another code segment.'
+                    }
+                    # 9.665: same fix as act 6 -- BASE is set by CAPTURE only, so
+                    # the mode the caller asked for decides which question this is.
+                    $msMode = [uint64]$b
+                    if ($msMode -eq 1) {
+                        if (($mf -band ([uint64]1 -shl 25)) -ne 0) {
+                            Write-Host '  VERDICT: baseline captured for this boot. Run "integrity sysmsr check" to compare.'
+                        } else {
+                            Write-Host '  VERDICT: the capture did NOT take -- there is no baseline even though this was a capture.'
+                        }
+                    } elseif ($msMode -eq 2) {
+                        if (($mf -band ([uint64]1 -shl 28)) -ne 0) {
+                            Write-Host '  VERDICT: CSTAR is not the address the baseline was taken at. It moved, and the'
+                            Write-Host '           hash comparison is meaningless until you capture again.'
+                        } elseif (($mf -band ([uint64]1 -shl 27)) -ne 0) {
+                            Write-Host '  VERDICT: one of CSTAR prologue / STAR / SFMASK differs from the baseline on this boot.'
+                        } elseif (($mf -band ([uint64]1 -shl 26)) -ne 0) {
+                            Write-Host '  VERDICT: CSTAR prologue and both routing MSRs still match the baseline on this boot.'
+                            Write-Host '           Only the first 32 bytes, and only since the baseline was taken.'
+                        } else {
+                            Write-Host '  VERDICT: no baseline yet -- this was a check, and the driver had nothing to compare against.'
+                        }
+                    } else {
+                        Write-Host '  VERDICT: reported only -- add "capture" or "check" to get a comparison.'
+                    }
+                    return
+                }
                 if ($a -eq 6) {
                     #
                     # 9.656: the address the CPU itself jumps to on a syscall.
@@ -4933,25 +5237,42 @@ try {
                     $fl = [uint64]$x4
                     $lst = [uint64]$x1
                     $gate = [uint64]$x5
-                    Write-Host ("mem-view integrity (syscall): LSTAR = 0x{0:X16}   in an image: {1}" -f $lst, $(if (($fl -band [uint64](1 -shl 17)) -ne 0) { 'yes' } else { 'NO' }))
+                    Write-Host ("mem-view integrity (syscall): LSTAR = 0x{0:X16}   in an image: {1}" -f $lst, $(if (($fl -band ([uint64]1 -shl 17)) -ne 0) { 'yes' } else { 'NO' }))
                     Write-Host ("  first 8 prologue bytes as a qword: 0x{0:X16}" -f [uint64]$x3)
                     Write-Host ("  prologue FNV-1a (32 bytes): now 0x{0:X16}  baseline 0x{1:X16}" -f [uint64]$x6, [uint64]$x7)
-                    Write-Host ("  IDT 0x2E (legacy int 2E path): 0x{0:X16}   {1}" -f $gate, $(if (($fl -band [uint64](1 -shl 23)) -ne 0) { 'in an image' } elseif (($fl -band [uint64](1 -shl 24)) -ne 0) { 'NOT in an image' } else { 'gate absent or unreadable' }))
-                    if (($fl -band [uint64](1 -shl 18)) -ne 0) {
+                    Write-Host ("  IDT 0x2E (legacy int 2E path): 0x{0:X16}   {1}" -f $gate, $(if (($fl -band ([uint64]1 -shl 23)) -ne 0) { 'in an image' } elseif (($fl -band ([uint64]1 -shl 24)) -ne 0) { 'NOT in an image' } else { 'gate absent or unreadable' }))
+                    if (($fl -band ([uint64]1 -shl 18)) -ne 0) {
                         Write-Host '  the prologue starts with a jump (E9 / FF25) -- that is a shape test, not a verdict'
                     }
-                    if (($fl -band [uint64](1 -shl 19)) -eq 0) {
-                        Write-Host '  VERDICT: no baseline yet -- run "integrity syscall capture", then come back with "check".'
-                    } elseif (($fl -band [uint64](1 -shl 22)) -ne 0) {
-                        Write-Host '  VERDICT: LSTAR is not the address the baseline was taken at. The hash comparison below'
-                        Write-Host '           is meaningless until you capture again -- and LSTAR moving is itself a finding.'
-                    } elseif (($fl -band [uint64](1 -shl 21)) -ne 0) {
-                        Write-Host '  VERDICT: the syscall prologue changed since the baseline. Somebody patched the entry'
-                        Write-Host '           the CPU jumps to; 32-byte scope means a patch past byte 32 is invisible here.'
-                    } elseif (($fl -band [uint64](1 -shl 20)) -ne 0) {
-                        Write-Host '  VERDICT: the prologue hashes exactly as captured, and LSTAR still points into an image.'
+                    #
+                    # 9.665: the verdict used to be read off the flag bits alone, and
+                    # the BASE bit is only set by a CAPTURE -- so a successful capture
+                    # fell through to "could not be read" and every check answered
+                    # "no baseline yet" while printing a non-zero baseline. The mode
+                    # the caller asked for is the only thing that can say which
+                    # question this was.
+                    #
+                    $scMode = [uint64]$b
+                    if ($scMode -eq 1) {
+                        if (($fl -band ([uint64]1 -shl 19)) -ne 0) {
+                            Write-Host '  VERDICT: baseline captured for this boot. Run "integrity syscall check" to compare.'
+                        } else {
+                            Write-Host '  VERDICT: the capture did NOT take -- there is no baseline even though this was a capture.'
+                        }
+                    } elseif ($scMode -eq 2) {
+                        if (($fl -band ([uint64]1 -shl 22)) -ne 0) {
+                            Write-Host '  VERDICT: LSTAR is not the address the baseline was taken at. The hash comparison below'
+                            Write-Host '           is meaningless until you capture again -- and LSTAR moving is itself a finding.'
+                        } elseif (($fl -band ([uint64]1 -shl 21)) -ne 0) {
+                            Write-Host '  VERDICT: the syscall prologue changed since the baseline. Somebody patched the entry'
+                            Write-Host '           the CPU jumps to; 32-byte scope means a patch past byte 32 is invisible here.'
+                        } elseif (($fl -band ([uint64]1 -shl 20)) -ne 0) {
+                            Write-Host '  VERDICT: the prologue hashes exactly as captured, and LSTAR still points into an image.'
+                        } else {
+                            Write-Host '  VERDICT: no baseline yet -- this was a check, and the driver had nothing to compare against.'
+                        }
                     } else {
-                        Write-Host '  VERDICT: the prologue could not be read -- not the same as unchanged.'
+                        Write-Host '  VERDICT: reported only -- add "capture" or "check" to get a comparison.'
                     }
                     return
                 }
@@ -4992,7 +5313,11 @@ try {
                         Write-Host '  kernel debugger: off'
                     }
                     Write-Host ("  loosened indicators: {0} of 3 (CI off / test signing / debugger)" -f $x5)
-                    Write-Host ("  raw options bits beyond the ones named above: 0x{0:X8}" -f ($opt -band [uint32]0xFFFFD0F0))
+                    # 9.665: the literal 0xFFFFD0F0 is an Int32 negative number in PowerShell, so
+                    # both [uint32] and [uint64] casts of it throw 'cannot convert -12048'.
+                    # Hexadecimal literals above 0x7FFFFFFF must be built from a string.
+                    $ciRest = $opt -band ([System.Convert]::ToUInt64('FFFFD0F0', 16))
+                    Write-Host ("  raw options bits beyond the ones named above: 0x{0:X8}" -f $ciRest)
                     if ($x5 -eq 0) {
                         Write-Host '  VERDICT: the box is in its normal enforcing state.'
                     } else {

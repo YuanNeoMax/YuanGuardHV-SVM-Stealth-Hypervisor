@@ -56,6 +56,21 @@
 #define YGHV_INTEG_ACT_BASELINE  4
 #define YGHV_INTEG_ACT_CI        5   /* 9.655: signing/debug state of the box */
 #define YGHV_INTEG_ACT_SYSCALL   6   /* 9.656: the entry the CPU itself jumps to */
+#define YGHV_INTEG_ACT_IMAGE     7   /* 9.657: a target process's EXECUTE pages */
+#define YGHV_INTEG_ACT_SYSMSR    8   /* 9.661: CSTAR / STAR / SFMASK */
+#define YGHV_INTEG_ACT_SELFPROT  9   /* 9.662: are our own entry points still ours */
+#define YGHV_INTEG_ACT_NOTIFY   10   /* 9.663: is our notify registration still there */
+#define YGHV_INTEG_ACT_NFYIMAGE 11   /* 9.664: and the load-image one */
+
+/*
+ * ARGUMENT MAPPING (9.657, learned the hard way).
+ *
+ * The dispatch in control_device.c passes (action, client_b, client_c) into
+ * (action, a, b) of yghv_integrity_op. So 'a' is the caller's FIRST argument
+ * after the action name and 'b' is the SECOND. 9.654 and 9.656 both read 'b'
+ * where they meant 'a' -- which is invisible in testing, because a zero there
+ * silently selects the default branch.
+ */
 
 /* Which image SELFTEXT / BASELINE / STATUS hash (9.654). */
 #define YGHV_INTEG_WHICH_SELF    0   /* our own driver image */
@@ -89,6 +104,29 @@
 #define YGHV_INTEG_F_SC_LSTARMOVED (1ULL << 22) /* LSTAR is not the captured one */
 #define YGHV_INTEG_F_SC_GATE2E_OK  (1ULL << 23) /* the 0x2E gate points into an image */
 #define YGHV_INTEG_F_SC_GATE2E_BAD (1ULL << 24) /* ...or it does not */
+/* 9.661: the compat entry and the selectors/mask the instruction rides on. */
+#define YGHV_INTEG_F_MSR_BASE        (1ULL << 25) /* a CSTAR baseline was captured */
+#define YGHV_INTEG_F_MSR_SAME        (1ULL << 26) /* prologue + STAR + SFMASK unchanged */
+#define YGHV_INTEG_F_MSR_DIFF        (1ULL << 27) /* at least one of them changed */
+#define YGHV_INTEG_F_MSR_CSTARMOVED  (1ULL << 28) /* CSTAR is not the captured one */
+#define YGHV_INTEG_F_MSR_CSTAR_SHAPE (1ULL << 29) /* its prologue starts with E9 / FF25 */
+#define YGHV_INTEG_F_MSR_CSTAR_NOIMG (1ULL << 30) /* CSTAR is not inside any image */
+#define YGHV_INTEG_F_MSR_SFMASK_WEAK (1ULL << 31) /* IF / DF / AC are not all cleared */
+#define YGHV_INTEG_F_MSR_STAR_ODD    (1ULL << 32) /* kernel CS is not the documented 0x10 */
+/* 9.662: pointer equality on the table we installed ourselves. */
+#define YGHV_INTEG_F_SP_BASE          (1ULL << 33) /* a pointer baseline was captured */
+#define YGHV_INTEG_F_SP_SAME          (1ULL << 34) /* every slot still points where it did */
+#define YGHV_INTEG_F_SP_DIFF          (1ULL << 35) /* at least one does not */
+#define YGHV_INTEG_F_SP_UNLOAD        (1ULL << 36) /* DriverUnload was replaced */
+#define YGHV_INTEG_F_SP_HANDLER_NOIMG (1ULL << 37) /* a handler is not claimed by any image */
+#define YGHV_INTEG_F_SP_DEVOBJ        (1ULL << 38) /* the device object's DriverObject is not ours */
+/* 9.663: our callbacks found in the kernel's own writable data. */
+#define YGHV_INTEG_F_NFY_RAN          (1ULL << 39) /* the scan has been run at least once */
+#define YGHV_INTEG_F_NFY_PROC         (1ULL << 40) /* the process callback is still referenced */
+#define YGHV_INTEG_F_NFY_THREAD       (1ULL << 41) /* the thread callback is still referenced */
+#define YGHV_INTEG_F_NFY_PARTIAL      (1ULL << 42) /* the scan stopped at its page cap */
+/* 9.664: the load-image callback, same value search, its own entry point. */
+#define YGHV_INTEG_F_NFY_IMAGE        (1ULL << 43) /* the load-image callback is still referenced */
 
 /*
  * One action, up to eight qwords out. out[0] is always this action's own
@@ -122,6 +160,44 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out);
  *             [5] the IDT 0x2E handler   [6] FNV-1a of the first 32 bytes
  *             (0 = unreadable)   [7] the same hash from the baseline, 0 if none
  *             b: 0 report, 1 capture baseline, 2 compare
+ *   IMAGE     a = pid, b = mode (0 report, 1 capture, 2 compare).
+ *             [0] status 1 ok / 2 no such process / 3 no image base /
+ *             4 PE parse failed / 5 no EXECUTE pages / 6 a page read failed
+ *             (nothing was compared)   [1] pid   [2] image base
+ *             [3] SizeOfImage   [4] pages hashed   [5] verdict
+ *             (bit 8 = the page set was truncated: only the first
+ *             YGHV_INTEG_TGT_PAGES pages were hashed)   [6] first differing
+ *             page index, 0xFFFFFFFF when none   [7] that page's address
+ *             verdict: 0 reported only / 1 captured / 2 same / 3 different /
+ *             4 no baseline / 5 the baseline belongs to another process or
+ *             image (the image moved, so the comparison would be noise)
+ *   SYSMSR    a = mode (0 report, 1 capture, 2 compare)
+ *             [0] 1 measured / 0 not    [1] CSTAR (the 32-bit compat entry,
+ *             straight from the MSR)   [2] 1 = it is inside a loaded image
+ *             [3] STAR (raw)   [4] SFMASK (raw)
+ *             [5] flags   [6] FNV-1a of CSTAR's first 32 bytes now
+ *             (0 = unreadable)   [7] the same hash from the baseline, 0 if none
+ *             STAR and SFMASK are printed raw because their "documented"
+ *             values are a shape claim; the measured part is the baseline
+ *             comparison, and the two documented-value checks only add a flag
+ *             each (kernel CS 0x10, SFMASK clears IF/DF/AC).
+ *   SELFPROT  a = mode (0 report, capturing on first use, 1 capture, 2 compare)
+ *             [0] 1 measured / 0 no device object
+ *             [1] how many MajorFunction slots differ   [2] the first one
+ *             [3] its pointer now   [4] its pointer in the baseline
+ *             [5] flags   [6] device object   [7] driver object
+ *             Pointer equality, not a hash: a hook placed by rewriting the
+ *             table is caught here even when the target is inside our image.
+ *   NOTIFY    [0] 1 measured / 0 nothing to look for or no kernel image
+ *             [1] the process callback address   [2] how many kernel-data slots
+ *             hold it (0 = the registration was un-linked)   [3] the first such
+ *             address   [4] the thread callback   [5] how many slots hold it
+ *             [6] pages scanned   [7] flags (bit40/41 = found, bit42 = capped)
+ *   NFYIMAGE  [0] 1 measured / 0 not (the callback was never registered)
+ *             [1] the load-image callback address   [2] how many kernel-data
+ *             slots hold it (0 = the registration was un-linked)
+ *             [3] the first such address   [4] pages scanned   [5] flags
+ *             (bit43 = found, bit42 = capped)
  *   CI        [0] 1 queried / 0 failed    [1] options (raw bitmask)
  *             [2] NTSTATUS of the query   [3] Length the kernel reported
  *             [4] 1 = a kernel debugger is enabled

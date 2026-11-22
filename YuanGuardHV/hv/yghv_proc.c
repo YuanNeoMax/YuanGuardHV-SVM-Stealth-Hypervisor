@@ -156,6 +156,76 @@ static void yghv_proc_ring_push(ULONG pid, ULONG ppid, ULONG create)
  */
 extern int yghv_view_pid_exit(uint64_t pid);
 
+/*
+ * 9.663: the two callback addresses, so the integrity module can look for
+ * them in the kernel's own tables. They are static functions here; handing
+ * out the address is the smallest thing that lets another file ask "is this
+ * registration still in the array" without duplicating the registration.
+ */
+/* Both are defined further down; the address is all this file needs. */
+static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
+                                PPS_CREATE_NOTIFY_INFO CreateInfo);
+static VOID yghv_proc_thread_notify(HANDLE ProcessId, HANDLE ThreadId,
+                                    BOOLEAN Create);
+static VOID yghv_proc_image_notify(PUNICODE_STRING FullImageName, HANDLE ProcessId,
+                                   PIMAGE_INFO ImageInfo);
+
+uint64_t yghv_proc_notify_ex_addr(void)
+{
+    return (uint64_t)(ULONG_PTR)&yghv_proc_notify_ex;
+}
+
+uint64_t yghv_proc_notify_thread_addr(void)
+{
+    return (uint64_t)(ULONG_PTR)&yghv_proc_thread_notify;
+}
+
+/* 9.664: the load-image callback's address, so the integrity scan can look for
+ * it in the kernel's own array the same way it looks for the other two. */
+uint64_t yghv_proc_notify_image_addr(void)
+{
+    return (uint64_t)(ULONG_PTR)&yghv_proc_image_notify;
+}
+
+/*
+ * 9.664 (roadmap 140): the load-image registration, and nothing more.
+ *
+ * The roadmap row is "image load callback"; the honest version of it is a
+ * callback that EXISTS and is observable. So it counts and remembers, and it
+ * deliberately does not parse FullImageName: that string is supplied by the
+ * caller's context, and a driver that walks it on every image load is a driver
+ * that can fault on every image load. The counter is what makes the callback
+ * provable; the policy that will read it comes later.
+ */
+static volatile LONG64 g_image_events;
+static volatile LONG64 g_image_pid;
+static volatile LONG64 g_image_base;
+static volatile LONG64 g_image_size;
+static volatile LONG   g_image_notify_on;
+
+static VOID yghv_proc_image_notify(PUNICODE_STRING FullImageName, HANDLE ProcessId,
+                                   PIMAGE_INFO ImageInfo)
+{
+    UNREFERENCED_PARAMETER(FullImageName);
+
+    InterlockedIncrement64(&g_image_events);
+    if (ImageInfo) {
+        InterlockedExchange64(&g_image_base, (LONG64)(ULONG_PTR)ImageInfo->ImageBase);
+        InterlockedExchange64(&g_image_size, (LONG64)ImageInfo->ImageSize);
+    }
+    InterlockedExchange64(&g_image_pid, (LONG64)(ULONG_PTR)ProcessId);
+}
+
+int yghv_proc_image_stats(uint64_t *events, uint64_t *pid, uint64_t *base,
+                          uint64_t *size)
+{
+    if (events) *events = (uint64_t)g_image_events;
+    if (pid)    *pid    = (uint64_t)g_image_pid;
+    if (base)   *base   = (uint64_t)g_image_base;
+    if (size)   *size   = (uint64_t)g_image_size;
+    return g_image_notify_on ? 1 : 0;
+}
+
 static VOID yghv_proc_notify_ex(PEPROCESS Process, HANDLE ProcessId,
                                 PPS_CREATE_NOTIFY_INFO CreateInfo)
 {
@@ -1547,6 +1617,18 @@ int yghv_proc_init(void)
         KeInitializeSpinLock(&g_hidden_threads_lock);
         g_hidden_threads_lock_ready = 1;
     }
+    /*
+     * 9.664: image loads. Same rule as the two callbacks above -- unregistered
+     * before the image can go away (a callback outliving its driver is 0xCE).
+     */
+    {
+        NTSTATUS im = PsSetLoadImageNotifyRoutine(yghv_proc_image_notify);
+        yghv_trace_u64("proc: image notify reg rc", (uint64_t)(ULONG)im);
+        if (NT_SUCCESS(im))
+            g_image_notify_on = 1;
+        else
+            yghv_trace("proc: image notify FAILED - integrity notify image will report 0");
+    }
     {
         NTSTATUS tn = PsSetCreateThreadNotifyRoutine(yghv_proc_thread_notify);
         yghv_trace_u64("proc: thread notify reg rc", (uint64_t)(ULONG)tn);
@@ -2017,6 +2099,11 @@ static VOID yghv_proc_thread_notify(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN C
  * is 0xCE, measured. */
 void yghv_proc_thread_notify_off(void)
 {
+    /* 9.664: same reason as the thread hook -- remove before the code can go. */
+    if (g_image_notify_on) {
+        (void)PsRemoveLoadImageNotifyRoutine(yghv_proc_image_notify);
+        g_image_notify_on = 0;
+    }
     if (g_hidden_threads_lock_ready) {
         (void)PsRemoveCreateThreadNotifyRoutine(yghv_proc_thread_notify);
         g_hidden_threads_lock_ready = 0;

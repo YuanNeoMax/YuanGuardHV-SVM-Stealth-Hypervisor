@@ -55,11 +55,23 @@
 #include "common/debug.h"
 #include "common/yghv_safe.h"
 #include "common/yghv_sig.h"
+#include "common/yghv_nt.h"       /* 9.657: the target's image base slot */
+#include "common/mem_engine.h"    /* 9.657: yghv_mem_read(PEPROCESS, va, ...) */
+#include "common/yghv_pe.h"
+#include "common/yghv_proc.h" /* 9.663: our own callback addresses */       /* 9.657: section table of the target image */
 #include "common/yghv_integrity.h"
 
 /* Declared in yghv_sig.c for the same reason: the 10.0.19041 WDK headers do
  * not declare it, and the documented prototype is all we need. */
 NTKERNELAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage);
+
+/*
+ * 9.657: wdm.h leaves the process lookup undeclared for a driver that never
+ * pulled in ntifs.h. It has to sit up here, not next to the CI code below --
+ * the target-page scan uses it, and that scan is earlier in the file.
+ */
+NTKERNELAPI NTSTATUS PsLookupProcessByProcessId(HANDLE ProcessId,
+                                               PEPROCESS *Process);
 
 /* From control_device.c -- the object whose MajorFunction table action 2 reads. */
 extern PDEVICE_OBJECT yghv_control_device_object(void);
@@ -186,6 +198,14 @@ static int integ_in_image(uint64_t pc, uint64_t *base)
  * and it is labelled as such.
  */
 #define YGHV_MSR_LSTAR 0xC0000082UL
+/* 9.661: the other three MSRs the same instruction is built out of. */
+#define YGHV_MSR_STAR   0xC0000081UL   /* the selector pair SYSCALL loads */
+#define YGHV_MSR_CSTAR  0xC0000083UL   /* the compat (32-bit) entry point */
+#define YGHV_MSR_SFMASK 0xC0000084UL   /* the flags the CPU clears on entry */
+#define YGHV_CS_KERNEL64 0x10ULL       /* the documented ring0 code selector */
+#define YGHV_SFMASK_IF   0x200ULL      /* interrupts off until the kernel says so */
+#define YGHV_SFMASK_DF   0x400ULL      /* string ops never inherit a caller's DF */
+#define YGHV_SFMASK_AC   0x40000ULL    /* SMAP is forced on, whatever the caller had */
 #define YGHV_SC_PROLOGUE 32
 
 /* integ_read_idtr lives with the IDT scan below; the gate helper needs it. */
@@ -196,6 +216,15 @@ typedef struct {
     uint64_t lstar;
     uint64_t crc;
     UCHAR    bytes[YGHV_SC_PROLOGUE];
+    /*
+     * 9.661: the compat entry and the two MSRs that route it. Same page, same
+     * lifetime: they describe one instruction and one boot.
+     */
+    int      msr_ready;
+    uint64_t cstar;
+    uint64_t star;
+    uint64_t sfmask;
+    uint64_t cstar_crc;
 } yghv_integ_sc_t;
 
 typedef struct __declspec(align(4096)) {
@@ -305,6 +334,676 @@ static int integ_scan_syscall(uint64_t mode, uint64_t *out)
 
     out[0] = 1;
     out[4] = flags;
+    return 1;
+}
+
+/* -------------------------------- our notifications (9.663) ------------ */
+
+/*
+ * Roadmap 143-147 (callback un-linking). The classic way to switch a notify
+ * registration off is not to call PsRemoveCreateProcessNotifyRoutine -- it is
+ * to zero the slot in the kernel's own array, so the kernel simply never calls
+ * us again and nothing reports an error.
+ *
+ * We do not have a symbol for that array and never will (ntoskrnl exports no
+ * PspCreateProcessNotifyRoutine). What we do have is the one value the array
+ * is guaranteed to contain if our registration is live: OUR function address.
+ * PsSetCreateProcessNotifyRoutineEx stores it with the low bit set (the "this
+ * is the Ex flavour" tag), PsSetCreateThreadNotifyRoutine stores it plain -- so
+ * both are found by masking the low bit and comparing 8-byte values.
+ *
+ * That turns "is our callback still registered" into a memory search over
+ * ntoskrnl's writable data, which needs a symbol for nothing. Bounded on
+ * purpose: YGHV_INTEG_NFY_PAGES pages (16 MB) of writable non-execute sections,
+ * and the flag says so when the cap was hit.
+ *
+ * What this does NOT claim: that every copy found is the array slot we care
+ * about (a pointer can also sit in a pool block or a cached structure). A hit
+ * count of ZERO is the finding; a count above zero means "still referenced
+ * somewhere in the kernel's data", which is what an un-link would remove.
+ */
+#define YGHV_INTEG_NFY_PAGES 4096
+
+/* Defined further down with the rest of the image helpers; used here first. */
+static int integ_target(uint32_t which, YGHV_SIG_MODULE *mod);
+
+static int integ_collect_data_pages(uint64_t base, uint64_t size, uint32_t max_pages,
+                                     uint64_t *addr, uint32_t *count, uint32_t *partial)
+{
+    PIMAGE_DOS_HEADER dos;
+    PIMAGE_NT_HEADERS64 nt;
+    PIMAGE_SECTION_HEADER sec;
+    UCHAR hdr[0x1000];
+    uint32_t i;
+    uint32_t pages = 0;
+
+    *count = 0;
+    *partial = 0;
+    if (base == 0 || size < sizeof(IMAGE_DOS_HEADER))
+        return 0;
+    RtlZeroMemory(hdr, sizeof(hdr));
+    if (!yghv_safe_read((const void *)(ULONG_PTR)base, hdr, sizeof(hdr)))
+        return 0;
+    dos = (PIMAGE_DOS_HEADER)hdr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    if ((uint64_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > sizeof(hdr))
+        return 0;
+    nt = (PIMAGE_NT_HEADERS64)(hdr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return 0;
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        uint32_t ch = sec[i].Characteristics;
+        uint64_t va;
+        uint64_t end;
+
+        if ((ch & IMAGE_SCN_MEM_WRITE) == 0 || (ch & IMAGE_SCN_MEM_EXECUTE) != 0)
+            continue;
+        va = base + sec[i].VirtualAddress;
+        end = va + sec[i].Misc.VirtualSize;
+        if (sec[i].Misc.VirtualSize == 0)
+            continue;
+        for (; va + 0x1000 <= end; va += 0x1000) {
+            if (pages >= max_pages) {
+                *partial = 1;
+                break;
+            }
+            addr[pages++] = va;
+        }
+        if (*partial)
+            break;
+    }
+    *count = pages;
+    return pages > 0;
+}
+
+static struct {
+    int      ran;
+    uint64_t addr[YGHV_INTEG_NFY_PAGES];
+} g_integ_nfy;
+
+static UCHAR g_integ_nfy_buf[0x1000];
+
+/*
+ * One pass over the pages, three callback addresses tested per qword.
+ *
+ * 9.664 adds the load-image callback (roadmap 140/144): it is registered the
+ * same way and un-linked the same way, so it is found by the same search. The
+ * three results are counted in one pass because the cost is the page reads,
+ * not the comparisons.
+ */
+static int integ_notify_pass(uint32_t *ex_hits, uint64_t *ex_first,
+                             uint32_t *th_hits, uint64_t *th_first,
+                             uint32_t *im_hits, uint64_t *im_first,
+                             uint32_t *pages_out, uint32_t *partial_out)
+{
+    YGHV_SIG_MODULE mod;
+    uint32_t pages = 0;
+    uint32_t partial = 0;
+    uint32_t i;
+    uint32_t j;
+    uint64_t ex_cb = yghv_proc_notify_ex_addr();
+    uint64_t th_cb = yghv_proc_notify_thread_addr();
+    uint64_t im_cb = yghv_proc_notify_image_addr();
+
+    *ex_hits = 0; *ex_first = 0;
+    *th_hits = 0; *th_first = 0;
+    *im_hits = 0; *im_first = 0;
+    *pages_out = 0; *partial_out = 0;
+    if (ex_cb == 0 && th_cb == 0 && im_cb == 0)
+        return 0;
+    if (!integ_target(YGHV_INTEG_WHICH_KERNEL, &mod))
+        return 0;
+    if (!integ_collect_data_pages(mod.base, mod.size, YGHV_INTEG_NFY_PAGES,
+                                  g_integ_nfy.addr, &pages, &partial))
+        return 0;
+
+    for (i = 0; i < pages; i++) {
+        uint64_t *q = (uint64_t *)g_integ_nfy_buf;
+
+        if (!yghv_safe_read((const void *)(ULONG_PTR)g_integ_nfy.addr[i],
+                            g_integ_nfy_buf, 0x1000))
+            continue;
+        for (j = 0; j < 0x1000 / 8; j++) {
+            uint64_t v = q[j] & ~1ULL;
+
+            if (v == 0)
+                continue;
+            if (ex_cb != 0 && v == ex_cb) {
+                (*ex_hits)++;
+                if (*ex_first == 0)
+                    *ex_first = g_integ_nfy.addr[i] + j * 8;
+            } else if (th_cb != 0 && v == th_cb) {
+                (*th_hits)++;
+                if (*th_first == 0)
+                    *th_first = g_integ_nfy.addr[i] + j * 8;
+            } else if (im_cb != 0 && v == im_cb) {
+                (*im_hits)++;
+                if (*im_first == 0)
+                    *im_first = g_integ_nfy.addr[i] + j * 8;
+            }
+        }
+    }
+
+    *pages_out = pages;
+    *partial_out = partial;
+    g_integ_nfy.ran = 1;
+    return 1;
+}
+
+static int integ_scan_notify(uint64_t *out)
+{
+    uint32_t ex_hits = 0, th_hits = 0, im_hits = 0;
+    uint32_t pages = 0, partial = 0;
+    uint64_t ex_first = 0, th_first = 0, im_first = 0;
+    uint64_t flags = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = yghv_proc_notify_ex_addr();
+    out[4] = yghv_proc_notify_thread_addr();
+    if (!integ_notify_pass(&ex_hits, &ex_first, &th_hits, &th_first,
+                           &im_hits, &im_first, &pages, &partial))
+        return 0;
+
+    out[0] = 1;
+    out[2] = ex_hits;
+    out[3] = ex_first;
+    out[5] = th_hits;
+    out[6] = pages;
+    if (ex_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_PROC;
+    if (th_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_THREAD;
+    if (im_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_IMAGE;
+    if (partial)
+        flags |= YGHV_INTEG_F_NFY_PARTIAL;
+    LOG_INFO("integrity: notify scan pages=%u proc_hits=%u thread_hits=%u image_hits=%u",
+             pages, ex_hits, th_hits, im_hits);
+    out[7] = flags;
+    return 1;
+}
+
+/*
+ * 9.664 (roadmap 144): the load-image array gets its own entry point rather
+ * than a fifth use of the eight reply slots. The proc/thread layout above is
+ * already published (client + docs) and stretching it would make one call
+ * answer two questions -- which is how the argument shift in 9.657 happened.
+ */
+static int integ_scan_notify_image(uint64_t *out)
+{
+    uint32_t ex_hits = 0, th_hits = 0, im_hits = 0;
+    uint32_t pages = 0, partial = 0;
+    uint64_t ex_first = 0, th_first = 0, im_first = 0;
+    uint64_t flags = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    out[1] = yghv_proc_notify_image_addr();
+    if (out[1] == 0)
+        return 0;
+    if (!integ_notify_pass(&ex_hits, &ex_first, &th_hits, &th_first,
+                           &im_hits, &im_first, &pages, &partial))
+        return 0;
+
+    out[0] = 1;
+    out[2] = im_hits;
+    out[3] = im_first;
+    out[4] = pages;
+    if (im_hits > 0)
+        flags |= YGHV_INTEG_F_NFY_IMAGE;
+    if (partial)
+        flags |= YGHV_INTEG_F_NFY_PARTIAL;
+    LOG_INFO("integrity: image notify scan pages=%u hits=%u", pages, im_hits);
+    out[5] = flags;
+    return 1;
+}
+
+/* ------------------------------- our own entry points (9.662) --------- */
+
+/*
+ * 9.653 asked whether a MajorFunction handler is claimed by SOME image. That
+ * passes for a hook written inside our own image -- and a driver is the one
+ * place an attacker can put a hook without a new image at all (patch the
+ * code, or repoint the table at another function of ours).
+ *
+ * So this records the pointers themselves at capture time and compares the
+ * pointers later. Pointer equality is a weaker-sounding test than a hash and
+ * a stronger one in practice: it needs no assumptions about what the bytes
+ * mean, and it survives matching against an attacker who moved a page table.
+ *
+ * What is checked: DriverObject identity, every MajorFunction slot 0..
+ * IRP_MJ_MAXIMUM_FUNCTION, DriverUnload, the device object's DriverObject
+ * back-pointer, and -- separately flagged -- whether each non-NULL handler is
+ * still claimed by a loaded image (a pointer can be ours AND point at pool
+ * memory if someone rewrote it after we captured ours).
+ *
+ * What this does NOT claim: that the code AT those addresses is unmodified.
+ * That is TEXT_OK's job (9.653). This one answers a different question -- is
+ * the table still the table we installed -- and the two are cheap together.
+ */
+typedef struct {
+    int      ready;
+    uint32_t slots;                 /* how many slots were captured */
+    uint64_t driver_object;
+    uint64_t device_object;
+    uint64_t unload;
+    uint64_t fn[IRP_MJ_MAXIMUM_FUNCTION + 1];
+} yghv_integ_sp_t;
+
+typedef struct __declspec(align(4096)) {
+    yghv_integ_sp_t sp;
+    UCHAR pad[4096 - sizeof(yghv_integ_sp_t)];
+} yghv_integ_sp_page_t;
+
+static yghv_integ_sp_page_t g_integ_sp_page;
+
+static int integ_scan_selfprot(uint64_t mode, uint64_t *out)
+{
+    yghv_integ_sp_t *sp = &g_integ_sp_page.sp;
+    PDEVICE_OBJECT dev = yghv_control_device_object();
+    PDRIVER_OBJECT drv;
+    uint64_t flags = 0;
+    uint32_t slot;
+    uint32_t differs = 0;
+    uint32_t first = 0xFFFFFFFFu;
+    uint64_t first_now = 0;
+    uint64_t first_then = 0;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+
+    if (dev == NULL || dev->DriverObject == NULL) {
+        out[0] = 0;
+        return 0;
+    }
+    drv = dev->DriverObject;
+
+    out[6] = (uint64_t)(ULONG_PTR)dev;
+    out[7] = (uint64_t)(ULONG_PTR)drv;
+
+    if (mode == 1 || (mode == 0 && !sp->ready)) {
+        sp->device_object = (uint64_t)(ULONG_PTR)dev;
+        sp->driver_object = (uint64_t)(ULONG_PTR)drv;
+        sp->unload = (uint64_t)(ULONG_PTR)drv->DriverUnload;
+        sp->slots = 0;
+        for (slot = 0; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+            sp->fn[slot] = (uint64_t)(ULONG_PTR)drv->MajorFunction[slot];
+            if (drv->MajorFunction[slot] != NULL)
+                sp->slots++;
+        }
+        sp->ready = 1;
+        flags |= YGHV_INTEG_F_SP_BASE;
+        LOG_INFO("integrity: self-protection baseline slots=%u unload=0x%llx",
+                 sp->slots, (unsigned long long)sp->unload);
+    } else if (sp->ready) {
+        if (sp->driver_object != (uint64_t)(ULONG_PTR)drv) {
+            /* a different driver object means every pointer below is suspect */
+            flags |= YGHV_INTEG_F_SP_DIFF;
+            differs = 1;
+        }
+        for (slot = 0; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+            uint64_t now = (uint64_t)(ULONG_PTR)drv->MajorFunction[slot];
+
+            if (now == sp->fn[slot])
+                continue;
+            differs++;
+            if (first == 0xFFFFFFFFu) {
+                first = slot;
+                first_now = now;
+                first_then = sp->fn[slot];
+            }
+        }
+        if (sp->unload != (uint64_t)(ULONG_PTR)drv->DriverUnload) {
+            flags |= YGHV_INTEG_F_SP_UNLOAD;
+            differs++;
+        }
+        if (dev->DriverObject != drv) {
+            /* cannot happen in the same breath as the read above, kept as a
+             * shape: if it ever fires, the device object is not ours */
+            flags |= YGHV_INTEG_F_SP_DEVOBJ;
+        }
+        for (slot = 0; slot <= IRP_MJ_MAXIMUM_FUNCTION; slot++) {
+            PDRIVER_DISPATCH fn = drv->MajorFunction[slot];
+
+            if (fn == NULL)
+                continue;
+            if (!integ_in_image((uint64_t)(ULONG_PTR)fn, NULL))
+                flags |= YGHV_INTEG_F_SP_HANDLER_NOIMG;
+        }
+        if (differs == 0)
+            flags |= YGHV_INTEG_F_SP_SAME;
+        else
+            flags |= YGHV_INTEG_F_SP_DIFF;
+    }
+
+    out[0] = 1;
+    out[1] = differs;
+    out[2] = first;
+    out[3] = first_now;
+    out[4] = first_then;
+    out[5] = flags;
+    return 1;
+}
+
+/* ------------------------------- the other three MSRs (9.661) ---------- */
+
+/*
+ * 9.656 asked the CPU where it jumps for a 64-bit syscall (LSTAR). This asks
+ * the same question for the instruction the CPU was born with -- and about the
+ * two MSRs that decide where the "kernel" it lands in actually is:
+ *
+ *   CSTAR   the entry for `sysenter` from 32-bit compat (WOW64) code. A hook
+ *           that only a 32-bit caller reaches is invisible to every 64-bit
+ *           check on this machine, and this is where such a hook has to live.
+ *   STAR    supplies CS/SS for SYSCALL and SYSRET. The kernel's CS field is the
+ *           documented 0x10; anything else means the "kernel" the CPU enters is
+ *           another code segment, which is a ring0 hook built out of the GDT
+ *           rather than out of a page.
+ *   SFMASK  the set of RFLAGS bits the CPU clears on entry. Windows clears
+ *           IF, DF and AC (among others) there; if a value is missing from the
+ *           mask, that flag is no longer forced at entry -- interrupts on,
+ *           direction flag inherited, SMAP not applied.
+ *
+ * None of these needs a symbol. All of them are read in four instructions.
+ *
+ * What this does NOT claim: a clean reading means these four MSRs still say
+ * what they said when the baseline was taken on THIS boot, and (for the
+ * documented selectors) that they match the documented values. It does not
+ * prove KiSystemCall32 itself is unmodified -- the prologue hash does that,
+ * for the first 32 bytes only.
+ */
+static int integ_scan_sysmsr(uint64_t mode, uint64_t *out)
+{
+    yghv_integ_sc_t *sc = &g_integ_sc_page.sc;
+    UCHAR pro[YGHV_SC_PROLOGUE];
+    uint64_t cstar;
+    uint64_t star;
+    uint64_t sfmask;
+    uint64_t crc = 0;
+    uint64_t flags = 0;
+    uint64_t need = YGHV_SFMASK_IF | YGHV_SFMASK_DF | YGHV_SFMASK_AC;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(pro, sizeof(pro));
+
+    cstar  = integ_rdmsr(YGHV_MSR_CSTAR);
+    star   = integ_rdmsr(YGHV_MSR_STAR);
+    sfmask = integ_rdmsr(YGHV_MSR_SFMASK);
+
+    out[1] = cstar;
+    out[3] = star;
+    out[4] = sfmask;
+
+    if (cstar != 0 && integ_in_image(cstar, NULL))
+        out[2] = 1;
+    else if (cstar != 0)
+        flags |= YGHV_INTEG_F_MSR_CSTAR_NOIMG;
+
+    if (cstar != 0 &&
+        yghv_safe_read((const void *)(ULONG_PTR)cstar, pro, sizeof(pro))) {
+        crc = integ_hash(pro, sizeof(pro));
+        out[6] = crc;
+        if (pro[0] == 0xE9 || (pro[0] == 0xFF && pro[1] == 0x25))
+            flags |= YGHV_INTEG_F_MSR_CSTAR_SHAPE;
+    }
+
+    if (((star >> 32) & 0xFFFFULL) != YGHV_CS_KERNEL64)
+        flags |= YGHV_INTEG_F_MSR_STAR_ODD;
+
+    if ((sfmask & need) != need)
+        flags |= YGHV_INTEG_F_MSR_SFMASK_WEAK;
+
+    if (mode == 1) {
+        sc->msr_ready = 1;
+        sc->cstar = cstar;
+        sc->star = star;
+        sc->sfmask = sfmask;
+        sc->cstar_crc = crc;
+        flags |= YGHV_INTEG_F_MSR_BASE;
+        LOG_INFO("integrity: msr baseline cstar=0x%llx star=0x%llx sfmask=0x%llx crc=0x%llx",
+                 (unsigned long long)cstar, (unsigned long long)star,
+                 (unsigned long long)sfmask, (unsigned long long)crc);
+    } else if (sc->msr_ready) {
+        out[7] = sc->cstar_crc;
+        if (sc->cstar != cstar)
+            flags |= YGHV_INTEG_F_MSR_CSTARMOVED;
+        /*
+         * A prologue that could not be read (crc == 0) is reported as such and
+         * gets neither SAME nor DIFF. Folding "unreadable" into "changed" is
+         * the false-alarm shape; folding it into "same" is the false-clean one.
+         */
+        if (mode == 2 && crc != 0) {
+            if (crc == sc->cstar_crc && sc->star == star && sc->sfmask == sfmask)
+                flags |= YGHV_INTEG_F_MSR_SAME;
+            else
+                flags |= YGHV_INTEG_F_MSR_DIFF;
+        }
+    }
+
+    out[0] = 1;
+    out[5] = flags;
+    return 1;
+}
+
+/* -------------------------------------------- a target image (9.657) ---- */
+
+/*
+ * Roadmap 132 ("a game's .text CRC") generalised to any process: hash the
+ * EXECUTE sections of a target's main image and keep the result.
+ *
+ * The read path is the existing one -- yghv_mem_read(PEPROCESS, va, ...) picks
+ * a translation strategy per call -- so this file adds no new way to touch
+ * another process's memory. What it adds is the arithmetic that makes a
+ * comparison mean something: page count, truncation flag, and the fact that a
+ * failed read is reported as "read failed" rather than folded into "changed",
+ * which is the shape the 9.644/9.648/9.651/9.652 records all complain about.
+ *
+ * ONE target at a time, on purpose. A table of eight baselines would need a
+ * policy for eviction, and an evicted baseline is indistinguishable from "this
+ * process is clean". Capturing a second process replaces the first and says so.
+ */
+#define YGHV_INTEG_TGT_PAGES 192      /* 768 KB of EXECUTE pages */
+#define YGHV_INTEG_TGT_NONE  0xFFFFFFFFu
+
+typedef struct {
+    int      ready;
+    uint32_t pid;
+    uint32_t pages;
+    uint32_t partial;         /* 1 = the image has more EXECUTE pages than fit */
+    uint64_t image_base;
+    uint64_t size;            /* SizeOfImage at capture time */
+    uint64_t addr[YGHV_INTEG_TGT_PAGES];
+    uint64_t crc[YGHV_INTEG_TGT_PAGES];
+} yghv_integ_tgt_t;
+
+typedef struct __declspec(align(4096)) {
+    yghv_integ_tgt_t t;
+    UCHAR pad[4096 - sizeof(yghv_integ_tgt_t)];
+} yghv_integ_tgt_page_t;
+
+static yghv_integ_tgt_page_t g_integ_tgt_page;
+static UCHAR g_integ_tgt_page_buf[4096];
+
+/*
+ * Status codes for out[0]. Separate values, because "I could not find the
+ * image" and "I hashed it and it is different" must never be the same number.
+ */
+#define YGHV_TGT_OK        1
+#define YGHV_TGT_NOPROC    2
+#define YGHV_TGT_NOBASE    3
+#define YGHV_TGT_NOPE      4
+#define YGHV_TGT_NOPAGES   5
+#define YGHV_TGT_READFAIL  6
+
+/* out[5] */
+#define YGHV_TGT_REPORTED     0      /* nothing was captured or compared */
+#define YGHV_TGT_CAPTURED     1
+#define YGHV_TGT_SAME         2
+#define YGHV_TGT_DIFF         3
+#define YGHV_TGT_NOBASELINE   4
+#define YGHV_TGT_OTHERIMAGE   5      /* the baseline belongs to another process/image */
+
+static int integ_scan_target(uint32_t pid, uint64_t mode, uint64_t *out)
+{
+    PEPROCESS proc = NULL;
+    yghv_pe_image_t img;
+    yghv_integ_tgt_t *t = &g_integ_tgt_page.t;
+    uint64_t addr[YGHV_INTEG_TGT_PAGES];
+    uint64_t crc[YGHV_INTEG_TGT_PAGES];
+    uint64_t base = 0;
+    uint32_t pages = 0;
+    uint32_t partial = 0;
+    uint32_t i;
+    uint32_t first_bad = YGHV_INTEG_TGT_NONE;
+    uint64_t status = YGHV_TGT_OK;
+    uint64_t verdict = YGHV_TGT_REPORTED;
+    NTSTATUS st;
+
+    RtlZeroMemory(out, 8 * sizeof(uint64_t));
+    RtlZeroMemory(&img, sizeof(img));
+    RtlZeroMemory(addr, sizeof(addr));
+    RtlZeroMemory(crc, sizeof(crc));
+
+    out[1] = (uint64_t)pid;
+
+    if (pid == 0) {
+        out[0] = YGHV_TGT_NOPROC;
+        return 0;
+    }
+
+    st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc);
+    if (!NT_SUCCESS(st) || proc == NULL) {
+        out[0] = YGHV_TGT_NOPROC;
+        return 0;
+    }
+
+    {
+        PVOID *slot = yghv_proc_base_slot(proc);
+        PVOID v = NULL;
+
+        if (slot && yghv_safe_read(slot, &v, sizeof(v)))
+            base = (uint64_t)(ULONG_PTR)v;
+    }
+    out[2] = base;
+
+    if (base == 0) {
+        ObDereferenceObject(proc);
+        out[0] = YGHV_TGT_NOBASE;
+        return 0;
+    }
+
+    if (yghv_pe_parse(proc, base, &img) != YGHV_PE_OK) {
+        ObDereferenceObject(proc);
+        out[0] = YGHV_TGT_NOPE;
+        return 0;
+    }
+
+    out[3] = (uint64_t)img.size_of_image;
+
+    for (i = 0; i < img.section_count && pages < YGHV_INTEG_TGT_PAGES; i++) {
+        const yghv_pe_section_t *sec = &img.sections[i];
+        uint32_t sec_pages;
+        uint32_t p;
+
+        if (!sec->executable)
+            continue;
+
+        sec_pages = (sec->vsize + 0xFFFu) / 0x1000u;
+        for (p = 0; p < sec_pages; p++) {
+            uint64_t va = base + (uint64_t)sec->va + (uint64_t)p * 0x1000ull;
+            SIZE_T done = 0;
+
+            if (pages >= YGHV_INTEG_TGT_PAGES) {
+                partial = 1;
+                break;
+            }
+
+            if (!NT_SUCCESS(yghv_mem_read(proc, va, g_integ_tgt_page_buf, 0x1000,
+                                          &done, NULL)) ||
+                done != 0x1000) {
+                status = YGHV_TGT_READFAIL;
+                break;
+            }
+
+            addr[pages] = va;
+            crc[pages] = integ_hash(g_integ_tgt_page_buf, 0x1000);
+            pages++;
+        }
+        if (status == YGHV_TGT_READFAIL)
+            break;
+    }
+
+    ObDereferenceObject(proc);
+
+    if (status == YGHV_TGT_READFAIL) {
+        out[0] = YGHV_TGT_READFAIL;
+        out[4] = (uint64_t)pages;     /* how many pages WERE read */
+        return 0;
+    }
+
+    if (pages == 0) {
+        out[0] = YGHV_TGT_NOPAGES;
+        return 0;
+    }
+
+    out[0] = YGHV_TGT_OK;
+    out[4] = (uint64_t)pages;
+
+    if (mode == 1) {
+        RtlZeroMemory(t, sizeof(*t));
+        t->ready = 1;
+        t->pid = pid;
+        t->pages = pages;
+        t->partial = partial;
+        t->image_base = base;
+        t->size = (uint64_t)img.size_of_image;
+        RtlCopyMemory(t->addr, addr, (size_t)pages * sizeof(addr[0]));
+        RtlCopyMemory(t->crc, crc, (size_t)pages * sizeof(crc[0]));
+        verdict = YGHV_TGT_CAPTURED;
+        LOG_INFO("integrity: target baseline pid=%u base=0x%llx pages=%u partial=%u",
+                 (unsigned)pid, (unsigned long long)base, (unsigned)pages,
+                 (unsigned)partial);
+    } else if (mode == 2) {
+        if (!t->ready) {
+            verdict = YGHV_TGT_NOBASELINE;
+        } else if (t->pid != pid || t->image_base != base ||
+                   t->size != (uint64_t)img.size_of_image) {
+            verdict = YGHV_TGT_OTHERIMAGE;
+        } else {
+            uint32_t n = pages < t->pages ? pages : t->pages;
+            uint32_t k;
+
+            verdict = YGHV_TGT_SAME;
+            for (k = 0; k < n; k++) {
+                if (crc[k] != t->crc[k]) {
+                    verdict = YGHV_TGT_DIFF;
+                    first_bad = k;
+                    break;
+                }
+            }
+            if (verdict == YGHV_TGT_SAME && pages != t->pages) {
+                verdict = YGHV_TGT_DIFF;        /* the page set itself moved */
+                first_bad = n < pages ? n : t->pages;
+            }
+        }
+    }
+
+    /*
+     * The layout below is fixed and documented in the header, because two of
+     * these fields would otherwise fight for the same qword:
+     *   [4] pages hashed   [5] verdict (bit 8 set = the page set was truncated)
+     *   [6] first differing page index, 0xFFFFFFFF when none
+     *   [7] that page's address, 0 when none
+     * "Truncated" rides on the verdict as a bit rather than taking [7], so a
+     * difference always comes with an address to look at.
+     */
+    if (partial)
+        verdict |= 0x100u;
+    out[5] = verdict;
+    out[6] = (first_bad == YGHV_INTEG_TGT_NONE) ? (uint64_t)YGHV_INTEG_TGT_NONE
+                                                : (uint64_t)first_bad;
+    if (first_bad != YGHV_INTEG_TGT_NONE && first_bad < pages)
+        out[7] = addr[first_bad];
     return 1;
 }
 
@@ -692,6 +1391,7 @@ typedef struct __declspec(align(4096)) {
 NTKERNELAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG, PVOID, ULONG,
                                                     PULONG);
 
+
 static yghv_integ_ci_page_t g_integ_ci_page;
 
 static int integ_scan_ci(uint64_t *out)
@@ -1021,9 +1721,17 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         }
         if (g_integ_sc_page.sc.ready)
             flags |= YGHV_INTEG_F_SC_BASE;
+        if (g_integ_sc_page.sc.msr_ready)
+            flags |= YGHV_INTEG_F_MSR_BASE;
+        if (g_integ_sp_page.sp.ready)
+            flags |= YGHV_INTEG_F_SP_BASE;
+        if (g_integ_nfy.ran)
+            flags |= YGHV_INTEG_F_NFY_RAN;
         if (flags & (YGHV_INTEG_F_IDT_RAN | YGHV_INTEG_F_MAJOR_RAN |
                      YGHV_INTEG_F_TEXT_BASE | YGHV_INTEG_F_SYS_BASE |
-                     YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE))
+                     YGHV_INTEG_F_CI_RAN | YGHV_INTEG_F_SC_BASE |
+                     YGHV_INTEG_F_MSR_BASE |
+                     YGHV_INTEG_F_SP_BASE | YGHV_INTEG_F_NFY_RAN))
             flags |= YGHV_INTEG_F_READY;
 
         /*
@@ -1082,14 +1790,40 @@ int yghv_integrity_op(uint32_t action, uint64_t a, uint64_t b, uint64_t *out)
         return integ_scan_idt(out);
     case YGHV_INTEG_ACT_MAJOR:
         return integ_scan_major(a, out);
+    /*
+     * 9.657 -- argument mapping, written down because it was wrong for two
+     * releases and nobody could see it: control_device passes
+     * (action, client_b, client_c) into (action, a, b) here. So the client's
+     * FIRST argument after the action is this function's 'a', and its second
+     * is 'b'. Before this fix BASELINE/SELFTEXT read 'b' (always 0 from the
+     * client) and therefore always measured SELF -- "baseline sys" would have
+     * captured our own driver and reported a clean comparison against the
+     * wrong image.
+     */
     case YGHV_INTEG_ACT_SELFTEXT:
-        return integ_selft_text(b, out);
+        return integ_selft_text(a, out);
     case YGHV_INTEG_ACT_BASELINE:
-        return integ_capture_baseline(b, out);
+        return integ_capture_baseline(a, out);
     case YGHV_INTEG_ACT_CI:
         return integ_scan_ci(out);
     case YGHV_INTEG_ACT_SYSCALL:
-        return integ_scan_syscall(b, out);
+        return integ_scan_syscall(a, out);
+    case YGHV_INTEG_ACT_IMAGE:
+        return integ_scan_target((uint32_t)a, b, out);
+    case YGHV_INTEG_ACT_SYSMSR:
+        return integ_scan_sysmsr(a, out);
+    case YGHV_INTEG_ACT_SELFPROT:
+        return integ_scan_selfprot(a, out);
+    case YGHV_INTEG_ACT_NOTIFY:
+        return integ_scan_notify(out);
+    /*
+     * 9.664: the load-image registration. Separate action rather than a mode
+     * of NOTIFY, because NOTIFY's eight reply slots are already published and
+     * adding a fifth use would make one call answer two questions -- the shape
+     * of mistake that cost 9.657 a debugging round.
+     */
+    case YGHV_INTEG_ACT_NFYIMAGE:
+        return integ_scan_notify_image(out);
     default:
         RtlZeroMemory(out, 8 * sizeof(uint64_t));
         return 0;

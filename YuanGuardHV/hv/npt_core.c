@@ -254,6 +254,21 @@ int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g){
     return STATUS_SUCCESS;
 }
 
+/*
+ * 9.676: granularity only -- no split, no allocation, safe with GIF=0.
+ * Returns 1 when the containing entry is a 2MB page (so npt_map_page would
+ * allocate), 0 when a 4KB leaf already exists or no page table is present yet.
+ */
+int npt_page_is_large(npt_mgr_t*m,uint64_t g){
+    npt_entry_t *pd;
+    uint32_t p4=(uint32_t)NPT_PML4_INDEX(g),p2=(uint32_t)NPT_PDPT_INDEX(g),p1=(uint32_t)NPT_PD_INDEX(g);
+
+    if(!m||!m->pml4_va)return 0;
+    pd=npt_get_pd(m,p4,p2);
+    if(!pd||!pd[p1].present)return 0;
+    return pd[p1].large_page?1:0;
+}
+
 int npt_map_page(npt_mgr_t*m,uint64_t g,uint64_t spa,uint64_t flags){
     npt_entry_t *pd, *pt;
     uint32_t p4=(uint32_t)NPT_PML4_INDEX(g),p2=(uint32_t)NPT_PDPT_INDEX(g),p1=(uint32_t)NPT_PD_INDEX(g),p0=(uint32_t)NPT_PT_INDEX(g);

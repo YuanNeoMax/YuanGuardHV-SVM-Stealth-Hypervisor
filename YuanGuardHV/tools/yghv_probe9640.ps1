@@ -16,6 +16,15 @@ IT CHANGES MACHINE STATE
   -Deploy    copy the image over the target before starting (hash-checked)
   -NoStart   only print the plan and the current state, touch nothing
   -Teardown  after the readings, run 'vprobe teardown' (driver stays loaded)
+  -TargetPid a pid to hash with 'integrity image' (9.657); 0 = skip. Use a
+             quiet process you do not mind measuring (notepad is ideal: its
+             EXECUTE pages do not move while it sits there).
+
+  9.658 extended the evidence list: the 271 probe is still first, but the same
+  one start also pulls every reading that 9.649-9.657 added (channel queue,
+  kernel tables, CI state, syscall entry, another process's pages). One
+  deployment, every judge already in the script -- because after the 9.637
+  hang, "run it again to get the other six numbers" is not a plan.
 
 WHAT IT PRINTS, AND HOW TO READ IT
   Three lines decide 271's premise:
@@ -34,7 +43,8 @@ param(
     [string]$Client = 'D:\yuanguard\YuanGuardHV\tools\yghv_ctl.ps1',
     [switch]$Deploy,
     [switch]$NoStart,
-    [switch]$Teardown
+    [switch]$Teardown,
+    [int]$TargetPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -143,6 +153,29 @@ Invoke-Client @('mem-view','vprobe','status')
 Invoke-Client @('mem-view','observers')
 Invoke-Client @('mem-view','storm')
 
+# 9.658: everything below is a reading we already know how to take, collected
+# while the driver is up -- a second deployment to fetch them is exactly what
+# this runbook exists to avoid.
+Show-Head 'evidence (9.649-9.657)'
+Invoke-Client @('mem-view','chan-selftest')
+Invoke-Client @('mem-view','integrity','status')
+Invoke-Client @('mem-view','integrity','baseline')
+Invoke-Client @('mem-view','integrity','selft')
+Invoke-Client @('mem-view','integrity','baseline','sys')
+Invoke-Client @('mem-view','integrity','selft','sys')
+Invoke-Client @('mem-view','integrity','idt')
+Invoke-Client @('mem-view','integrity','major','0')
+Invoke-Client @('mem-view','integrity','ci')
+Invoke-Client @('mem-view','integrity','syscall','capture')
+Invoke-Client @('mem-view','integrity','syscall','check')
+if ($TargetPid -gt 0) {
+    Invoke-Client @('mem-view','integrity','image',[string]$TargetPid,'capture')
+    Invoke-Client @('mem-view','integrity','image',[string]$TargetPid,'check')
+} else {
+    Write-Host ''
+    Write-Host '> (integrity image skipped: pass -TargetPid <pid> to hash a process)'
+}
+
 if ($Teardown) {
     Show-Head 'teardown'
     Invoke-Client @('mem-view','vprobe','teardown')
@@ -156,5 +189,13 @@ Write-Host ''
 Write-Host 'forced+decoy     -> the per-CR3 view is visible; fix the pick input only'
 Write-Host 'forced, no decoy -> the switch is invisible (TLB/NCr3); the pick is moot'
 Write-Host 'no forced        -> prepare did not honour it; this run proves nothing'
+Write-Host ''
+Write-Host '9.658 readings, in the same language:'
+Write-Host 'chan-selftest  = the frame was drained -- queued and drained must both be > 0'
+Write-Host 'selft / selft sys         -> identical is the expected line; a difference means we watched it change'
+Write-Host 'selft sys with [0]=3      -> the baseline is about another image; re-capture, do not read it as a patch'
+Write-Host 'major 0 ..                -> follow the continuation until it says 0; any non-image slot is a finding'
+Write-Host 'syscall capture/check     -> both hashes equal and LSTAR unchanged; a moved LSTAR is not a patch'
+Write-Host 'image capture/check       -> identical; a difference on a process that did nothing is a bug in us'
 Write-Host ''
 Write-Host ('driver is still loaded (' + $ServiceName + '); stop it with: sc.exe stop ' + $ServiceName)

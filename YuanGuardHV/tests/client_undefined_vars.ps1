@@ -59,6 +59,16 @@ foreach ($m in [regex]::Matches($text, '(?m)foreach\s*\(\s*\$([A-Za-z_][A-Za-z0-
 foreach ($m in [regex]::Matches($text, '(?m)function\s+[A-Za-z0-9_-]+\s*\(\s*\$\s*([A-Za-z_][A-Za-z0-9_]*)')) {
     $assigned[$m.Groups[1].Value] = $true
 }
+# 9.670: THE SAME 9.491 BUG, ONE LEVEL OUT. The rule above captures an UNTYPED
+# first parameter only, so `function Show-InjX([string]$who, [byte[]]$o)` left both
+# names looking undefined -- they were invisible only because the comment-strip
+# above had swallowed their reads. Every typed parameter of every inline
+# signature is a declaration; collect them all.
+foreach ($m in [regex]::Matches($text, '(?s)function\s+[A-Za-z0-9_-]+\s*\(([\s\S]{0,900}?)\)')) {
+    foreach ($p in [regex]::Matches($m.Groups[1].Value, '\[\s*[A-Za-z0-9_.]+\s*(?:\[\s*\])?\s*\]\s*\$\s*([A-Za-z_][A-Za-z0-9_]*)')) {
+        $assigned[$p.Groups[1].Value] = $true
+    }
+}
 # 9.491: `param()` declares EVERY parameter, not just the first - and the first
 # version of this parser only captured one, so `param([int]$Type, [string]$Value)`
 # left $Value looking undefined. A checker that reports a correct tree is worse
@@ -77,7 +87,34 @@ if ($assigned.Keys.Count -eq 0) {
 # comments. Stripping strings/comments matters: a `$name` inside a message would
 # otherwise look like a read and produce noise.
 $stripped = $text -replace '(?s)<#.*?#>', ''
-$stripped = ($stripped -split "`n" | ForEach-Object { ($_ -replace '#.*$', '') }) -join "`n"
+# 9.670: STRIP A COMMENT ONLY WHEN THE '#' IS OUTSIDE A STRING.
+#
+# MEASURED: this line used to be a plain `-replace '#.*$'`, and five lines of the
+# client carry a '#' inside a quoted message ('#BP exits are ours', 'no #VMEXIT',
+# '#{0} {1} pid=', 'KDU #{1}', ...). Cutting at that '#' left an unmatched quote,
+# and the string-strip below then swallowed everything up to the next quote --
+# 51,000 characters in the current file, i.e. about 1,200 variable reads that were
+# never checked. Whether the six findings appeared at all depended on where the
+# stray quotes happened to balance, which is not a property anyone can reason
+# about: the same edit that fixed a message could make this checker go green.
+function Remove-Comment([string]$line) {
+    $inS = $false
+    $inD = $false
+    for ($i = 0; $i -lt $line.Length; $i++) {
+        $c = $line[$i]
+        if ($c -eq "'" -and -not $inD) {
+            # '' inside a single-quoted string is an escaped quote, not a close.
+            if ($inS -and ($i + 1) -lt $line.Length -and $line[$i + 1] -eq "'") { $i++; continue }
+            $inS = -not $inS
+        } elseif ($c -eq '"' -and -not $inS) {
+            $inD = -not $inD
+        } elseif ($c -eq '#' -and -not $inS -and -not $inD) {
+            return $line.Substring(0, $i)
+        }
+    }
+    return $line
+}
+$stripped = ($stripped -split "`n" | ForEach-Object { Remove-Comment $_ }) -join "`n"
 $stripped = $stripped -replace '(?s)"[^"]*"', '""' -replace "(?s)'(?:[^']|'')*'", "''"
 
 $findings = @()

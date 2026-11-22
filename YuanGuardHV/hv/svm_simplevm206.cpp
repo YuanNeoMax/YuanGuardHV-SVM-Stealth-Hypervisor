@@ -135,6 +135,8 @@ void SvInvlpgaByVa(UINT64 gva, UINT32 asid);         // asm helper
 UINT64 yghv_protect_fake_alt_pa(void);
 /* Tier 4.1: split-view NPT selection (island-safe, no calls). */
 extern UINT64 yghv_view_pick_ncr3(UINT64 guest_cr3);
+extern UINT64 yghv_view_alt_pa(void);
+extern UINT64 yghv_view_main_pa(void);
 /* Tier 4.6: NPF watchpoints (island-safe). */
 extern int  yghv_watch_match(UINT64 gpa, UINT32 kind);
 extern void yghv_watch_record(UINT64 cr3, UINT64 rip, UINT64 gpa, UINT32 kind, UINT32 cpl);
@@ -188,13 +190,25 @@ extern UINT64 yghv_guard_decoy_pa(void);
 extern int yghv_protect_npt_remap_flags(UINT64 gpa, UINT64 spa, int use_alt, UINT64 flags);
 /* Tier 4.4: re-arm an instruction-level breakpoint page (PASSIVE). */
 extern int yghv_bp_rearm_bare(UINT64 gpa);
+/* 9.672: the re-arm path asks the breakpoint table whether it still owns the
+ * page before revoking WRITE on it (see mem_bp.c's yghv_bp_owns_page). */
+extern int yghv_bp_owns_page(UINT64 gpa);
 /* Tier 4.4: change one page's NPT permission (PASSIVE). */
 extern int yghv_protect_npt_set_perm(UINT64 gpa, UINT64 perm);
 /* Tier 4.4 (9.327, INT3 mode): #BP handling + the byte we displaced. */
-extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3);
+extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3, UINT64 gpa_seen);
 extern int yghv_bp_int3_orig(UINT64 va, UINT8 *out);
 /* 9.373: island-safe shadow switch (leaf write only). */
 extern int yghv_bp_shadow_switch(UINT64 gpa, int to_shadow);
+/*
+ * 9.676: one integer per step, so a crash inside the island still says where.
+ * Nothing in here can write a file: the trace log is flushed from PASSIVE and
+ * the machine is gone first. Kernel memory is not lost, though - a bugcheck
+ * writes all of it to MEMORY.DMP, and mem_bp.c keeps the value at a fixed
+ * symbol. After a hang, read it with cdb: image base + (symbol RVA). Stage
+ * numbers are spelled out where they are set, below.
+ */
+extern void yghv_bp_island_stage(int stage);
 /* Tier 4.4 (9.327, DR mode): which breakpoint fired, per DR6. */
 extern int yghv_bp_on_dr(UINT64 dr6, UINT64 rip, UINT32 cpl, UINT64 cr3);
 /* 9.588: the DR7 + addresses mem_bp wants programmed (see mem_bp.c). */
@@ -213,6 +227,8 @@ extern int yghv_pa_write_u64(uint64_t pa, uint64_t value);
 extern "C" ULONG yghv_s206_force_devirtualize(VOID);
 extern UINT64 yghv_protect_fake_main_pa(void);
 extern void yghv_protect_reopen_page_bare(UINT64 gpa);
+/* 9.673: heal without asking a subsystem that does not own the page. */
+extern void yghv_protect_heal_page_bare(UINT64 gpa);
 extern UINT64 yghv_protect_guest_va_to_pa(UINT64 cr3, UINT64 va);
 extern UINT64 yghv_protect_control_walk_gpa(void);
 /* 9.297 (A'): runtime TLB-flush strategy for the fake path (see protect.c).
@@ -943,6 +959,26 @@ static volatile LONG   g_TscInterceptArmed = 0;      /* is the intercept bit set
  */
 static volatile LONG   g_BpInt3Intercept = 0;
 
+/* 9.671: WHETHER THE POLICY REACHED THE CORES, COUNTED WHERE IT IS APPLIED.
+ *
+ * 9.670 moved the #BP policy bit out of the (dead) cross-core walk and into the
+ * per-core VMRUN preamble. That fixed the mechanism, but it left the same blind
+ * spot that hid the bug for four revisions: the only evidence available was the
+ * policy FLAG, which says what was ASKED for, not what any core actually has.
+ * The two numbers below are produced by the code that flips the bit, so they can
+ * only be non-zero if a core really did align:
+ *
+ *   aligns    - how many (core, flip) pairs have happened since load
+ *   core_mask - bit K set when core K has flipped its own bit at least once
+ *
+ * Read through yghv_s206_bp_int3_align_stats(). A mask with all live cores set
+ * is the shape of "every core picked it up"; a zero mask after the runtime
+ * switch was turned on, with traffic present, is the shape of "the policy never
+ * reached a VMRUN".
+ */
+static volatile LONG64 g_BpInt3Aligns = 0;
+static volatile LONG64 g_BpInt3CoreMask = 0;
+
 /* 9.588 (P1-1): DR-mode breakpoints.
  *
  * Two populations are counted, because they answer different questions. The
@@ -1165,8 +1201,17 @@ static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
         /* 9.638: CR3 belongs to the mechanism, not to performance. Padding1 is
          * only maintained while the CR3 write exits, and the exit is also where
          * the alt view is abandoned; clearing this bit would silently freeze the
-         * guest CR3 the view pick reads. */
-        if (code == SVM_EXIT_CR3_WRITE)
+         * guest CR3 the view pick reads.
+         *
+         * 9.660: CR4 is the same story and was left out. Prepare arms 0x0018 --
+         * CR3 AND CR4 -- because KiSwapContext does mov cr4 / mov cr3 / mov cr4
+         * for PCIDE and that dance "must run entirely in-emulation" (see the
+         * case label at VMEXIT_CR4_WRITE). With the CR4 bit cleared, the first
+         * and third writes of that dance execute natively while the middle one
+         * is still emulated with an INVLPGA and an NCr3 switch -- half a context
+         * switch in hardware and half in our code. Same class as 9.637: a
+         * mechanism bit mistaken for a performance bit. Recorded, never cleared. */
+        if (code == SVM_EXIT_CR3_WRITE || code == SVM_EXIT_CR4_WRITE)
             return 2;
         UINT32 bit = (UINT32)(code - SVM_EXIT_CR0_WRITE);
         VpData->GuestVmcb.ControlArea.InterceptCrWrite &= ~(1u << bit);
@@ -2666,6 +2711,21 @@ extern "C" LONG yghv_s206_guest_state(UINT64 *out)
 extern "C" int yghv_s206_bp_int3_intercept_get(VOID)
 {
     return (int)InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0);
+}
+
+/*
+ * 9.671: what the per-core alignment actually did. [0] flips, [1] core mask.
+ * Both are written only on the VMRUN path that owns the bit, so a non-zero mask
+ * is proof that at least that many cores run with the policy applied - unlike
+ * the policy flag, which is proof of nothing.
+ */
+extern "C" int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)
+{
+    if (aligns)
+        *aligns = (UINT64)InterlockedCompareExchange64(&g_BpInt3Aligns, 0, 0);
+    if (mask)
+        *mask = (UINT64)InterlockedCompareExchange64(&g_BpInt3CoreMask, 0, 0);
+    return 1;
 }
 
 /* Real-TSC ticks per millisecond, measured once. Used only for the freeze
@@ -4728,7 +4788,18 @@ tsc_policy_done:;
                  * writable and let the write re-execute (RIP kept); TlbControl
                  * heals this core immediately and every CR3-write exit (which
                  * already sets TlbControl=1) propagates to the others. */
-                yghv_protect_reopen_page_bare(gpa);
+                /*
+                 * 9.673: heal through the precondition-free door.
+                 *
+                 * reopen_page_bare() is gated on g_protect.active; the page
+                 * that got here was write-protected by whoever wanted it,
+                 * and mem_bp never consults that flag. With the protection
+                 * subsystem quiesced the old call returned silently, the
+                 * guest retried the store, and the machine span in #NPF with
+                 * GIF=0 - the shape that shows up as a starved core rather
+                 * than as a bugcheck with a usable stack.
+                 */
+                yghv_protect_heal_page_bare(gpa);
                 VpData->GuestVmcb.ControlArea.TlbControl = 1;
                 break;
             }
@@ -4905,12 +4976,35 @@ tsc_policy_done:;
             UINT64 bpVa = VpData->GuestVmcb.StateSaveArea.Rip;
             UINT8 origByte = 0;
 
+            /* 9.676 stage 1: we are in #BP. Everything below is island work and
+             * may not allocate. A dump that says 1 never got past the lookup. */
+            yghv_bp_island_stage(1);
+            /*
+             * 9.669: TRANSLATE FIRST, THEN LOOK UP.
+             *
+             * The handler used to translate AFTER the lookup, so a #BP whose
+             * page could not be translated and a #BP that simply matched no
+             * slot produced the same two readings: one hit, no leaf flip, no
+             * ring record. On a machine where every such run costs a load, that
+             * ambiguity is the whole cost of the experiment.
+             *
+             * Passing the translation in makes the ring say which one happened:
+             * a recorded gpa of 0 next to a non-zero cr3 means the exit's CR3
+             * could not walk the RIP, and that is a different bug from "the
+             * split refused".
+             */
+            UINT64 bpCr3 = VpData->HostStackLayout.Padding1;
+
             if (yghv_bp_on_int3(bpVa,
                                 (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
-                                VpData->HostStackLayout.Padding1) &&
+                                bpCr3,
+                                yghv_protect_guest_va_to_pa(bpCr3, bpVa)) &&
                 yghv_bp_int3_orig(bpVa, &origByte)) {
-                UINT64 bpGpa = yghv_protect_guest_va_to_pa(
-                                   VpData->HostStackLayout.Padding1, bpVa);
+                UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
+
+                /* 9.676 stage 3: slot matched AND the original byte came back.
+                 * stage 4: the RIP translated (0 means the walk failed). */
+                yghv_bp_island_stage(bpGpa ? 4 : 8);
                 /*
                  * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
                  *
@@ -4930,12 +5024,21 @@ tsc_policy_done:;
                  * failed), the switch fails and the #BP is REFLECTED to the guest
                  * rather than silently pretending the instruction ran.
                  */
-                if (bpGpa && yghv_bp_shadow_switch(bpGpa, 1)) {
-                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
-                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
-                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
-                    break;
+                /* 9.676 stage 5: about to flip the leaf - the exact call that
+                 * took the machine down on 2026-11-22 10:02 by splitting a 2MB
+                 * entry in here. Stage 5 with shadow_switches still 0 is that
+                 * failure and nothing else. */
+                if (bpGpa) {
+                    yghv_bp_island_stage(5);
+                    if (yghv_bp_shadow_switch(bpGpa, 1)) {
+                        yghv_bp_island_stage(6);   /* leaf -> shadow frame */
+                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
+                        VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                        VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                        yghv_bp_island_stage(7);   /* TF + marker published */
+                        break;
+                    }
                 }
                 /* No shadow: fall through to the reflect branch below, so the
                  * guest still sees its own #BP semantics instead of a silently
@@ -4944,6 +5047,7 @@ tsc_policy_done:;
 
             /* No INT3 breakpoint here: this #BP is the guest's own.
              * Reflect it as a real #BP so Windows raises the usual exception. */
+            yghv_bp_island_stage(8);   /* 9.676: reflecting, no flip happened */
             VpData->GuestVmcb.ControlArea.EventInj =
                 (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
         }
@@ -5030,6 +5134,8 @@ tsc_policy_done:;
                      * slot is a plain GPA with bit0 clear).
                      */
                     UINT64 int3Va = slot & ~3ULL;
+                    /* 9.676 stage 10: our TF #DB arrived for an INT3 slot. */
+                    yghv_bp_island_stage(10);
                     UINT64 int3Gpa = yghv_protect_guest_va_to_pa(
                                          VpData->HostStackLayout.Padding1,
                                          int3Va);
@@ -5049,6 +5155,7 @@ tsc_policy_done:;
                      */
                     if (int3Gpa) {
                         (void)yghv_bp_shadow_switch(int3Gpa, 0);
+                        yghv_bp_island_stage(11);   /* 9.676: leaf back on real */
                     }
                     VpData->GuestVmcb.ControlArea.VmcbClean = 0;
                     VpData->GuestVmcb.ControlArea.TlbControl = 1;
@@ -5060,7 +5167,26 @@ tsc_policy_done:;
                      * table and need their own re-arm, or the page stays
                      * writable after the first hit.
                      */
-                    if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
+                    /*
+                     * 9.672: ASK WHO OWNS THE PAGE BEFORE PROTECTING IT.
+                     *
+                     * yghv_bp_rearm_bare() has no table of its own: it revokes
+                     * WRITE on whatever page it is handed. The marker in
+                     * GuestPaOfGhcb is cleared by the #DB that CONSUMES it, not
+                     * by the teardown, so a marker can outlive `mem-bp clear`
+                     * by one single-step. Re-arming then write-protected a page
+                     * nobody owned; the guest faulted on a page it believed
+                     * writable, no slot matched, and the generic path served the
+                     * fault. Measured 2026-11-22 08:52: 0x139 at
+                     * nt!KiFastFailDispatch on the first `mem-bp clear 1`
+                     * after 13 recorded NPF hits on that page.
+                     *
+                     * A page with no live slot is left alone: the stale marker
+                     * then costs exactly nothing, which is what a teardown is
+                     * supposed to cost.
+                     */
+                    if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL &&
+                        yghv_bp_owns_page(slot & ~1ULL))
                         yghv_bp_rearm_bare(slot & ~1ULL);
                 }
                 VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
@@ -5837,8 +5963,22 @@ tsc_policy_done:;
             LONG forced = *(volatile LONG *)&g_vp_force_view;
 
             if (forced >= 0) {
-                UINT64 wantPa = forced ? yghv_protect_fake_alt_pa()
-                                       : yghv_protect_fake_main_pa();
+                /*
+                 * 9.665: THE TABLE THAT WAS FORCED HERE WAS THE WRONG ONE.
+                 *
+                 * This asked yghv_protect_fake_alt_pa() / _main_pa() -- the
+                 * 9.2xx FAKE-PROTECTION tables, which are only allocated when
+                 * that separate feature is in use. The split view that
+                 * yghv_view_add() populates has its OWN pair of NPTs
+                 * (g_view_main / g_view_alt, published by yghv_view_main_pa()
+                 * and yghv_view_alt_pa()). With the protection tables absent,
+                 * wantPa was 0 on every exit, the force silently did nothing,
+                 * and 9.639 read that as "the table switch is not visible to
+                 * the guest". The hits counter is what exposes it: it stayed
+                 * at 0 while the flag said a force was armed.
+                 */
+                UINT64 wantPa = forced ? yghv_view_alt_pa()
+                                       : yghv_view_main_pa();
                 if (wantPa) {
                     viewNcr3 = wantPa;
                     InterlockedIncrement64((volatile LONG64 *)&g_vp_force_hits);
@@ -5861,6 +6001,54 @@ tsc_policy_done:;
              */
             VpData->GuestVmcb.ControlArea.TlbControl = 1;
             VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+        }
+    }
+
+    /*
+     * 9.670: THE #BP POLICY, APPLIED BY THE CORE THAT OWNS THE VMCB.
+     *
+     * The runtime switch `sys-bp-int3 on` reached yghv_s206_bp_int3_intercept()
+     * and then yghv_s206_bp_int3_apply_all(), which 9.374 disabled for good:
+     * walking the cores from PASSIVE and rewriting another core's intercept bits
+     * cost two machines (0x139 MISSING_GSFRAME_STACKPTR) while that core was
+     * executing the page the bit governed. With the walk disabled the flag alone
+     * changed nothing at runtime, and the INT3 path became unreachable. Measured
+     * on two images (9.665 and 9.669): `mem-bp int3` wrote the 0xCC, hits did
+     * not move (13 -> 13, refusals 0), no #BP ever arrived, and the target died
+     * on its own breakpoint byte.
+     *
+     * What 9.374 ruled out is the WALK, not the capability. This is the same bit
+     * applied WITHOUT a walk: the core that is about to VMRUN compares the
+     * policy against ITS OWN VMCB and fixes the difference here, in its own
+     * context, with nothing else running on that state. That is exactly how the
+     * RDTSC policy bits are maintained (9.369e), and it cannot repeat the 0x139
+     * because no other core's VMCB is ever touched.
+     *
+     * VmcbClean = 0 so the clean-bit hint cannot let VMRUN skip the rewrite.
+     */
+    {
+        UINT32 wantBp = (UINT32)(InterlockedCompareExchange(
+                            (volatile LONG *)&g_BpInt3Intercept, 0, 0) != 0) << 3;
+        UINT32 haveBp = VpData->GuestVmcb.ControlArea.InterceptException &
+                        (UINT32)(1u << 3);
+        if (wantBp != haveBp)
+        {
+            if (wantBp)
+                VpData->GuestVmcb.ControlArea.InterceptException |= (UINT32)(1u << 3);
+            else
+                /* YGHV-POLICY-CLEAR: #BP is a policy bit; this line follows the
+                 * INT3 policy (g_BpInt3Intercept), never a performance mask. */
+                VpData->GuestVmcb.ControlArea.InterceptException &= ~((UINT32)(1u << 3));
+            VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+
+            /* 9.671: count it where it happens, so "did the cores get it" is a
+             * measurement and not an assumption about the flag. */
+            InterlockedIncrement64(&g_BpInt3Aligns);
+            {
+                UINT32 core = KeGetCurrentProcessorNumber();
+                if (core < 64)
+                    InterlockedOr64(&g_BpInt3CoreMask, (LONG64)(1ULL << core));
+            }
         }
     }
 

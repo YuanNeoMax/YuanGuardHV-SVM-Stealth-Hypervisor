@@ -153,8 +153,8 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 | 偏移表结构与 magic | `common/yghv_nt.h:53`（`YGHV_OFF_MAGIC` 在 `common/yghv_nt.h:46`）|
 | IOCTL 总派发 | `control_device.c:631` |
 | 偏移派生（按导出名反汇编取 disp）| `yghv_offsets.c:89` |
-| 线程链表探针（唯一性判据）| `yghv_proc.c:317` |
-| 令牌探针（EX_FAST_REF 低 4 位）| `yghv_proc.c:255` |
+| 线程链表探针（唯一性判据）| `yghv_proc.c:387` |
+| 令牌探针（EX_FAST_REF 低 4 位）| `yghv_proc.c:600` |
 | 注入：分配 | `yghv_inject.c:157` |
 | 页表：逐层树 + 交叉校验 | `yghv_pt.c:82` |
 | 窗口：初始化（解析 win32kfull 导出）| `yghv_win.c:70` |
@@ -666,7 +666,7 @@ op14 的 hide 分支是"只读 + 拒绝"。
 
 ### 9.610 补上的「摘出」
 
-摘出的形态沿用 9.604 的判断，但加了三道保护（见 `yghv_proc.c:1298` 的
+摘出的形态沿用 9.604 的判断，但加了三道保护（见 `yghv_proc.c:1933` 的
 `yghv_thread_detach_locked`）：
 
 ```c
