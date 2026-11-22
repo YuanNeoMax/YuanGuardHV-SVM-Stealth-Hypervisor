@@ -169,6 +169,11 @@ int yghv_bp_int3_armed(uint64_t va);
 
 /* The original byte we displaced at `va` (valid only while armed). */
 int yghv_bp_int3_orig(uint64_t va, uint8_t *out);
+/* 9.680: the gpa the slot recorded at arm time, for when the live walk fails. */
+int yghv_bp_int3_gpa(uint64_t va, uint64_t *out);
+void yghv_bp_translate_miss(void);
+void yghv_bp_translate_arm_gpa(uint64_t gpa);
+int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa);
 
 /*
  * 9.327: called from the #DB handler for a DR-mode breakpoint. Returns the

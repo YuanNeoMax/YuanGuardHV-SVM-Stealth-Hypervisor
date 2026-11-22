@@ -2364,7 +2364,32 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 out[20] = drs[4];   /* walk aborted at index */
                 out[21] = drs[5];   /* which index           */
             }
-            info = 22 * sizeof(UINT64);
+            /*
+             * 9.680: the #BP exit's translation, which is the difference between
+             * "the breakpoint fired" and "the breakpoint fired somewhere we
+             * could not name".
+             *
+             *   [22] exits whose live walk returned 0
+             *   [23] the arm-time gpa
+             *
+             * A walk failure that is later serviced from the arm-time gpa is
+             * not an error - it is the fallback this version added; the pair
+             * only becomes a problem when [22] grows and the hits still do not.
+             */
+            {
+                UINT64 miss = 0, used = 0, lastGpa = 0;
+                extern int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa);
+                (void)yghv_bp_translate_stats(&miss, &used, &lastGpa);
+                out[22] = miss;
+                out[23] = lastGpa;
+                out[24] = used;
+            }
+            /* Clamp: the caller's buffer decides how much of this reply reaches
+             * user mode. A fixed "25 qwords" with a 160-byte request made the
+             * IO manager read past the end of the buffer (9.680). */
+            info = 25 * sizeof(UINT64);
+            if (info > out_len)
+                info = out_len;
             status = STATUS_SUCCESS;
             break;
         }

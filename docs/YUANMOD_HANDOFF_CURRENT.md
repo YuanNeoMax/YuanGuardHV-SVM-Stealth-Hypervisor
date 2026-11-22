@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.679 重新测量，61 条）
+## 记录索引（9.680 重新测量，62 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -130,6 +130,7 @@
 | 9.677 岛内不许分配：规则搬进原语，池子替掉上下文判断 | 44 |
 | 9.678 池子只出不进：补页这件事本身也有上下文 | 23 |
 | 9.679 补页函数自己不是队列 | 19 |
+| 9.680 反射一条 #BP 时多压了一个错误码 | 47 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3167,17 +3168,64 @@ $text = $c.Text.Replace('@@N@@', $nl)
 
 **未证**：① 闸门没有在真机上被并发打中过 —— 需要两个客户端同时发 IOCTL 并把 `npt: reserve refill skips` 打到 >0，才算了验证；② 「不等待」意味着极端并发下补页可能被连续跳过，池就停在低水位之上一点，这个取舍没有实测代价曲线；③ 泄漏那一条是推理（覆盖指针 ⇒ 无人引用），没有用池计数差值量过。
 
+#### 9.680 反射一条 #BP 时多压了一个错误码 —— 三次 0x139 里至少这一次是它
+
+**第四次非预期关机（2026-11-22 11:34:06）**
+跑 `tools/yghv_probe_membp.ps1` 的过程中宿主重启，minidump `112226-7125-01.dmp`（2,418,908 字节）、`MEMORY.DMP`（1,534,401,248 字节）；探针日志 `logs/membp_9679.log` 0 字节（输出被缓冲吞掉，什么都没留下）。minidump 的符号是错的（`PROCESS_NAME ntoskrnl.wrong.symbols.exe`、`FAILURE_BUCKET_ID WRONG_SYMBOLS_...`），只能报出 `0x139 / P1=4`，栈不可用。所以改用 `MEMORY.DMP` + 9.679 的 `.map` 直接读驱动的全局：驱动 base `fffff806`8a9b0000`，runtime = base + (symbol − 0x140000000)。
+
+| 符号 | RVA | 读数 | 含义 |
+|---|---|---|---|
+| `g_bp_island_stage` | 0x6a000 | **8** | 停在「反射给 guest」那一支，叶子一次没翻 |
+| `g_npt_res_free` | 0x52490 | **0x200（512）** | 9.677 的池一页都没被取走 ⇒ 本次没有任何 split |
+| `g_bp_region` slot0 | 0x6b000 | gpa 0x3ef971000 / va=rip 0x1a6ee720000 / kinds 4 / mode 2(INT3) / orig 0x31 / hits 1 | 断点是我们的，命中一次 |
+| `g_bp_shadow` | 0x6f000 | 0xc7732000 | 影子帧存在，翻叶本可以成功 |
+
+**读到 stage 8，就把那条语句翻出来看**
+
+`hv/svm_simplevm206.cpp` 的反射分支当时写的是：
+
+```
+EventInj = (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
+```
+
+向量 3（#BP）、type 3（exception）都对，但 **bit 11 是「error code valid」**，而 #BP 在架构上不压错误码。CPU 于是往 guest 栈上多压了 8 字节；guest 的 `RtlDispatchException` 按自己那套帧长解析，读到的栈范围是错的，随即 `KiRaiseSecurityCheckFailure` → `KiFastFailDispatch` → `0x139` 子码 4（`MISSING_GSFRAME_STACKPTR`，bucket `0x139_MISSING_GSFRAME_STACKPTR_ERROR_nt!KiFastFailDispatch`，PROCESS `powershell.exe`）。08:52 与 10:02 那两次同形，也都有「hits 涨了、shadow_switches 还是 0」这个签名。
+
+对照同文件里写对了的地方：`:5287` 的 #DB 反射是 `(1ULL << 31) | (3ULL << 8) | 0x01ULL`，注释写着 `#DB pushes none`；#PF 那五处（`:4479`、`:4514`、`:4564`、`:4724`、`:4812`）带 `(1ULL << 11) | 0x0EULL | (ec << 32)`，因为 #PF 真的压错误码。**只有这一处把「有错误码」当成了默认。**
+
+**第二处：walk 失败时不该只剩反射**
+
+同一次 dump 还说明 stage 8 的来路：arm 时 slot 里记着 `gpa 0x3ef971000`，而这次 exit 里的 live walk（`yghv_protect_guest_va_to_pa(bpCr3, bpVa)`，`bpCr3` 取 `HostStackLayout.Padding1`）返回 0。旧代码对这一种情况只有一条出路——反射，而页里还留着我们那颗 `0xCC`，guest 永远过不去这条指令。现在：walk 失败且 slot 记着 arm 时的 gpa，就用它翻叶（stage **9**），并把「walk 失败次数 / 用 arm gpa 服务次数 / 最后一次 arm gpa」记进三个计数器。arm 期间那一页和影子帧都是我们持有的，所以按它翻叶碰不到别人的帧；唯一的新风险是「arm 之后这页被重映射」，那正是这三个计数器要回答的问题。
+
+**处置**
+
+| 位置 | 改了什么 |
+|---|---|
+| `hv/svm_simplevm206.cpp` 的 #BP 反射 | 编码改成 `(1ULL << 31) \| (3ULL << 8) \| 0x03ULL`（去掉 bit 11 与错误码 3），注释写清三次 0x139 的来路 |
+| 同上，#BP 处理入口 | 先算 `bpGpa`；为 0 时 `yghv_bp_translate_miss()`，再问 slot 的 arm gpa，命中就 `yghv_bp_translate_arm_gpa()` 并用它；stage 4=live、9=arm gpa、8=都没有 |
+| `hv/mem_bp.c` | 新增 `int yghv_bp_int3_gpa(uint64_t va, uint64_t *out)`、`yghv_bp_translate_miss()`、`yghv_bp_translate_arm_gpa()`、`int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last)`；三个计数器 `g_bp_live_miss` / `g_bp_arm_gpa_used` / `g_bp_arm_gpa_last`（都是 Interlocked，岛内可写） |
+| `hv/control_device.c` 的 `IOCTL_YGHV_BP` 诊断 | 回复加 `out[22]`（walk 失败次数）、`out[23]`（最后一次 arm gpa）、`out[24]`（用 arm gpa 服务的次数）；并把 `info` 夹到 `out_len` 以内——此前固定写 22 个 qword 而客户端只请求 160 字节，IO 管理器按 Information 拷贝会越界 |
+| `tools/yghv_ctl.ps1` | `mem-bp` 诊断的 OutputLength 160 → 200，打印这条翻译读数与两条 VERDICT（walk 失败但没有 arm gpa ⇒ 那些 #BP 被反射了 / 用 arm gpa 服务过 ⇒ 没被反射） |
+| `tests/eventinj_encoding_check.ps1`（新） | 门禁：任何写 `EventInj` 的语句，只要置了 bit 11，就必须同时出现一个**真的压错误码**的向量（#DF 8 / #TS 10 / #NP 11 / #SS 12 / #GP 13 / #PF 14 / #AC 17 / #CP 21 / #VC 29 / #SX 30），否则 FAIL。自检 5 条（旧 #BP 形状被抓 / #PF 形状静默 / #DB 形状静默 / NMI 0x402 静默 / 注释里的旧形状静默——注释先被剥掉，否则本次新增的说明自己就会把门禁点亮）。树扫描 11 处 `EventInj` 写入全部合规 |
+| `tests/run_source_checks.ps1` | 把新门禁接在 `payload_after_clear_check.ps1` 之后；实测 `scripts=32 passes=96 selftests=60`，README/PLAN/INDEX/QUICKSTART 四处计数同步（README 的「检查器」脚本数 33 → 34） |
+
+**未证**
+
+1. 本镜像未上机。判据是：再跑一次 `mem-bp int3` 探针，机器不再因为「反射一条 #BP」重启，且 `mem-bp` 诊断里的 `live-walk misses` 与 `served from arm gpa` 能解释那一次命中。
+2. 用 arm 时的 gpa 翻叶，前提是 arm 之后那一页没有被重映射。这一条没有独立验证路径，只能靠计数器在下一次 dump 里说话。
+3. 门禁只判形状：如果哪天有人用计算出来的向量写 `EventInj`（不是字面量），它既抓不到也不会误报——那时得改成「先算出 vector，再判是否压错误码」的运行时检查。
+4. 08:52 与 10:02 那两次没有 stage 可读（9.676 才加的面包屑），只能凭「hits 涨、shadow_switches 0、0x139 子码 4、PROCESS powershell.exe」这四条与本次同形来认定同源；这是推断，不是证据。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.674 未部署）
+驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.680 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.679 构建，317,824 字节，B4698A1B…C002A，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
-部署          : C:\yghv_pa.sys == 9.674 的 C899EC01…D38（已上机；10:02 跑 mem-bp 的 INT3 段时 0x139 重启，现 STOPPED/1077）
-设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
+镜像          : 9.680 构建，318,336 字节，6781B1A7124CE5BBCD9E86C336196CCB10103C6120D6AE98280C648707AC62A8，已签名；未部署
+部署          : C:\yghv_pa.sys == 9.679 的 B4698A1B…C002A（已上机；11:34 跑 mem-bp 的 INT3 段时 0x139 重启，现 STOPPED/1077）
+设备名        : \\.\YuanGuardHV_cc92b9e3（9.679 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
 蓝屏          : 6 次真实 bugcheck（新增 2026-11-22 08:52 的 0x139；栈里无 yghv 帧，见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
@@ -3203,11 +3251,13 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 9.672 起重挂断点前先问 `yghv_bp_owns_page`，没有活槽位就不动页权限；
                 9.673 起 #NPF 的兜底放行不再问 `g_protect.active`（页可能是 mem_bp 撤的 WRITE，它从不看那个标志）；
                 9.674 起 INT3 的 clear 与 arm 失败也释放影子帧（三条死亡路径共用一个释放函数，此前只有 remove 会释放）；
-               9.676 起 #BP 的叶子翻转不再 split（岛内问粒度，要拆就拒绝），
+               9.676 起 #BP 的叶子翻转不再 split（岛内问粒度，要拆就拒绝）；
+               9.680 起反射一条 #BP 不再多压错误码（bit 11 只在真压码的向量上），
+               walk 失败时改用 arm 时的 gpa 翻叶并计数（live-walk misses / served from arm gpa），
                9.677 起岛内所有分配都从加载时预分配的池里取，池空即拒绝并计数（门禁 island_alloc_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 31 脚本 / 90 条 PASS（含 55 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（59 条记录）
-最新编号      : 9.679
+静态检查      : 32 脚本 / 96 条 PASS（含 60 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（62 条记录）
+最新编号      : 9.680
 ```
 

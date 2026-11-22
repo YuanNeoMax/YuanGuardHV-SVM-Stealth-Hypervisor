@@ -115,6 +115,13 @@ $scripts = @(
     # unless it carries YGHV-PAYLOAD-SAFE and says why. Verified to FAIL against
     # the pre-9.643 source (two findings) and to pass after the staging fix.
     'payload_after_clear_check.ps1',
+    # 9.680: reflecting a guest exception means encoding EventInj by hand, and
+    # the field that matters is bit 11 -- 'error code valid'. The #BP reflect had
+    # it set with a code 3, so the CPU pushed eight bytes the guest's frame does
+    # not have and the machine died in KiFastFailDispatch (0x139 subcode 4) three
+    # times on 2026-11-22. The rule: bit 11 only next to a vector that really
+    # pushes an error code (#DF/#TS/#NP/#SS/#GP/#PF/#AC/#CP/#VC/#SX).
+    'eventinj_encoding_check.ps1',
     # 9.648: the view dispatch ends with one line -- 'if (op != ...) out[0] = ok' --
     # and every op that fills the reply itself has to be named in it. That list was
     # forgotten once per generation of the view probe (op 8 in 9.634, op 9 in 9.636,

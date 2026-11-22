@@ -3990,7 +3990,9 @@ try {
             #   mem-bp drain [max]                     drain the hit ring
             # kinds: r (read), w (write), x (execute); default w for npf, x for int3/dr
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 160
+                # 9.680: 25 qwords - the last three are the #BP exit's
+                # translation counters (live-walk misses, arm-time gpa, uses).
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 200
                 Write-Host ("mem-bp: count={0}  hits={1} recorded={2} refusals={3} missed={4}" -f `
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
                     [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40),
@@ -4028,6 +4030,17 @@ try {
                 }
                 if ($out.Length -ge 152) {
                     Write-Host ("  dr7 apply: cores={0} unresolved={1} walk-failed={2}" -f [BitConverter]::ToUInt64($out,128), [BitConverter]::ToUInt64($out,136), [BitConverter]::ToUInt64($out,144))
+                }
+                if ($out.Length -ge 200) {
+                    $miss = [BitConverter]::ToUInt64($out,176)
+                    $armGpa = [BitConverter]::ToUInt64($out,184)
+                    $used = [BitConverter]::ToUInt64($out,192)
+                    Write-Host ("  #BP exit translation: live-walk misses={0}  served from arm gpa={1}  last arm gpa=0x{2:X}" -f $miss, $used, $armGpa)
+                    if ($miss -gt 0 -and $used -eq 0) {
+                        Write-Host '    VERDICT: the walk failed and there was no arm-time gpa to fall back on - those #BP were reflected.'
+                    } elseif ($used -gt 0) {
+                        Write-Host '    VERDICT: the walk failed but the slot remembered the page - those #BP were serviced, not reflected.'
+                    }
                 }
                 return
             }

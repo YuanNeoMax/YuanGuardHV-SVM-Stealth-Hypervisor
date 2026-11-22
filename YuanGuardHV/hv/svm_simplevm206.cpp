@@ -198,6 +198,10 @@ extern int yghv_protect_npt_set_perm(UINT64 gpa, UINT64 perm);
 /* Tier 4.4 (9.327, INT3 mode): #BP handling + the byte we displaced. */
 extern int yghv_bp_on_int3(UINT64 va, UINT32 cpl, UINT64 cr3, UINT64 gpa_seen);
 extern int yghv_bp_int3_orig(UINT64 va, UINT8 *out);
+/* 9.680: the arm-time gpa, used when the live walk in the exit fails. */
+extern int yghv_bp_int3_gpa(UINT64 va, UINT64 *out);
+extern void yghv_bp_translate_miss(void);
+extern void yghv_bp_translate_arm_gpa(UINT64 gpa);
 /* 9.373: island-safe shadow switch (leaf write only). */
 extern int yghv_bp_shadow_switch(UINT64 gpa, int to_shadow);
 /*
@@ -4994,17 +4998,48 @@ tsc_policy_done:;
              * split refused".
              */
             UINT64 bpCr3 = VpData->HostStackLayout.Padding1;
+            UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
+            int gpaFromArm = 0;
+
+            /*
+             * 9.680: WHEN THE LIVE WALK FAILS, THE SLOT STILL KNOWS.
+             *
+             * 2026-11-22 11:34, MEMORY.DMP: stage 8, slot0 armed at
+             * va/rip 0x1a6ee720000 with gpa 0x3ef971000 recorded at arm time,
+             * and the walk in this very exit returned 0. The handler then
+             * reflected a #BP for an address whose page still held our 0xCC -
+             * an instruction the guest can never get past - and the reflect
+             * encoding itself was illegal (see below), so the machine went
+             * down instead of the guest reporting anything.
+             *
+             * The arm-time gpa is not a guess: arm holds that page and its
+             * shadow frame for the breakpoint's whole life, so servicing the
+             * flip from it cannot touch a frame that is not ours. What it can
+             * be is out of date if the page was remapped after arm - the
+             * counters yghv_bp_translate_stats() exposes are there so the next
+             * dump says whether this ever happened, rather than having to
+             * guess from a reboot.
+             */
+            if (!bpGpa) {
+                UINT64 armGpa = 0;
+                yghv_bp_translate_miss();
+                if (yghv_bp_int3_gpa(bpVa, &armGpa) && armGpa) {
+                    bpGpa = armGpa;
+                    gpaFromArm = 1;
+                    yghv_bp_translate_arm_gpa(armGpa);
+                }
+            }
 
             if (yghv_bp_on_int3(bpVa,
                                 (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
                                 bpCr3,
-                                yghv_protect_guest_va_to_pa(bpCr3, bpVa)) &&
+                                bpGpa) &&
                 yghv_bp_int3_orig(bpVa, &origByte)) {
-                UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
-
                 /* 9.676 stage 3: slot matched AND the original byte came back.
-                 * stage 4: the RIP translated (0 means the walk failed). */
-                yghv_bp_island_stage(bpGpa ? 4 : 8);
+                 * stage 4: the live walk translated.
+                 * stage 9: the walk failed and the arm-time gpa is being used.
+                 * stage 8: neither - there is nothing to flip, reflect. */
+                yghv_bp_island_stage(bpGpa ? (gpaFromArm ? 9 : 4) : 8);
                 /*
                  * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
                  *
@@ -5046,10 +5081,26 @@ tsc_policy_done:;
             }
 
             /* No INT3 breakpoint here: this #BP is the guest's own.
-             * Reflect it as a real #BP so Windows raises the usual exception. */
+             * Reflect it as a real #BP so Windows raises the usual exception.
+             *
+             * 9.680: AND WITHOUT AN ERROR CODE.
+             *
+             * The old value was (1<<31)|(3<<8)|(1<<11)|0x03: vector 3, type 3,
+             * and bit 11 - "error code valid" - set with code 3. #BP does not
+             * push an error code, so the CPU pushed eight bytes too many onto
+             * the guest stack; the guest's dispatcher then read its own frame
+             * one qword off, RtlDispatchException saw a garbage stack range,
+             * and the whole machine died in KiFastFailDispatch with 0x139
+             * subcode 4 (MISSING_GSFRAME_STACKPTR). That is the 2026-11-22
+             * 10:02 and 11:34 crashes: a reflected breakpoint, not the NPT.
+             *
+             * The #DB reflect below (:5287) has always been written the legal
+             * way - vector 1, type 3, no error code - and #PF (:4479 and
+             * friends) keeps its error code because #PF really pushes one.
+             */
             yghv_bp_island_stage(8);   /* 9.676: reflecting, no flip happened */
             VpData->GuestVmcb.ControlArea.EventInj =
-                (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
+                (1ULL << 31) | (3ULL << 8) | 0x03ULL;
         }
         break;
     case VMEXIT_EXCEPTION_DB:
