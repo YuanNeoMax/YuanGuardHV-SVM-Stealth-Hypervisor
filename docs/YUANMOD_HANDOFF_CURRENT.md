@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.676 重新测量，58 条）
+## 记录索引（9.677 重新测量，59 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -127,6 +127,7 @@
 | 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答 | 30 |
 | 9.675 三个门禁的自检自己假绿了 | 28 |
 | 9.676 INT3 第一次命中就把机器打死：岛里做了一次分配 | 45 |
+| 9.677 岛内不许分配：规则搬进原语，池子替掉上下文判断 | 44 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3078,6 +3079,50 @@ $text = $c.Text.Replace('@@N@@', $nl)
 - arm 时预拆会让该页从 2MB 变 4KB 映射（512 个叶子），对 guest 的语义不变但 TLB 形态变了；本次没有测这对性能或其他断点的影响。
 - 面包屑只有一个整数，只保留最后一次；多核并发时最后写入者胜出，足够回答「哪一步不过」，不足以还原交错。
 
+#### 9.677 岛内不许分配：规则搬进原语，池子替掉上下文判断
+
+**动机**：9.676 只修掉了 #BP 那一个调用点（改成「先问粒度、要拆就拒绝」）。同一次分配还从另外六条岛内路径可达：`hv/yghv_guard.c` 的 `yghv_guard_remap_bare`、`yghv_guard_decoy_bare`、`yghv_guard_reopen_bare` 与 hide 路径，`hv/protect.c` 的 `yghv_protect_arm_page_bare` 与 `yghv_bp_rearm_bare`，再加上 `npt_map_page` 内部自己就会 split。它们至今没炸，只因为 arm 路径恰好都在 PASSIVE 先拆过页 —— 没有任何东西检查过这个前提，而漏拆一次就是 10:02 那种重启。
+
+**第一版修法被自家的门禁否掉，这一步本身是证据**：先在 `npt_split_4k_safe()` 里按 KeAreAllApcsDisabled() 判上下文，链接先失败（`npt_core.obj : error LNK2019: 无法解析的外部符号 __readcr8`，因为此工具链把 KeGetCurrentIrql 降成 __readcr8，WDK km 库不导出），换成 KeAreAllApcsDisabled() 之后 `tests/irql_contract_check.ps1` 直接点名：
+
+```
+[irql] FAIL: npt_split_4k_safe is reachable from a VMEXIT root but gates on KeAreAllApcsDisabled() (npt_core.c)
+```
+
+它给的理由正是 9.353 那条（15 号崩溃）：岛内这个判据恒为真，函数对「没事可做」和「做不了」回答同一个值。门禁是对的，机制是错的 —— 所以没有去改门禁。
+
+**正解：不要判上下文，让岛内根本没有可分配的东西。** 512 个页表页在加载时一次分配好（`hv/npt_core.c:110` `npt_reserve_init()`，上限 `#define YGHV_NPT_RESERVE_PAGES 512` 在 `hv/npt_core.c:106`），岛内 split 只从池里取一页（`hv/npt_core.c:137` `npt_reserve_take()`，InterlockedDecrement 抢槽，零分配、与 GIF/IRQL 无关），池空就是普通的错误返回 + 计数。两条 split 入口共享同一段填表逻辑 `npt_split_fill()`（`hv/npt_core.c:311`），差别只剩一件事：PT 页是刚分配的（`npt_split_2mb_to_4kb`，`hv/npt_core.c:325`，PASSIVE/加载期用）还是从池里取的（`npt_split_4k_safe`，`hv/npt_core.c:378`，岛内用）。差别只有一处，修补不会只到一个调用者。
+
+**清理**：被取走的页此刻已经是普通页表，由 `npt_cleanup` 的遍历释放；池里没被取走的页不属于任何表，卸载时由 `npt_reserve_release()`（`hv/npt_core.c:126`）释放，调用点在 `npt_cleanup(&g_npt)` 之后（`hv/main.c:5399`），所以不存在「释放一个还写在各核 NCr3 里的表」这种 9.283 式双重释放。
+
+**新门禁 `tests/island_alloc_check.ps1`**：把「岛内不许分配」变成可执行的规则，而不是这次改动里的一个好习惯。
+
+| 项 | 内容 |
+| --- | --- |
+| 岛集 | 从 `Sv*` 根按直接调用边求可达闭包（`-cmatch '^Sv'`，不是 `-match`），实测 123 个函数 |
+| 禁止 API | `MmAllocateContiguousMemory(SpecifyCache)`、`MmAllocatePagesForMdl(Ex)`、`ExAllocatePoolWithTag` 系列、`MmAllocateMappingAddress`、`IoAllocateMdl`、`npt_alloc_table`、`npt_split_2mb_to_4kb` |
+| 豁免 | 边级：调用行或上 3 行内有 `YGHV-ISLAND-ALLOC-OK`，且窗口不得越过所在函数起点 |
+| 自检 | 8 条（10:02 形状 caught / 标记后静默 / PASSIVE-only 静默 / 两跳 caught / 标记离得太远 caught / 同一分配另一条未标记路径 caught / 只读静默 / 注释里的 API 静默） |
+| 防盲门 | hv 源文件 <10 报错；岛集 <60 报错；树级分配站点 <3 报错 |
+
+**它先抓到了旧树**：把 `git archive HEAD YuanGuardHV/hv` 解到临时目录配上新检查器，报 11 处 —— `npt_alloc_table`×2、`npt_map_page`、`npt_split_2mb_to_4kb`×2、`yghv_bp_rearm_bare`、`yghv_guard_decoy_bare`、`yghv_guard_remap_bare`、`yghv_guard_reopen_bare`、`yghv_guard_unmap_bare`、`yghv_protect_arm_page_bare`。改完之后：
+
+```
+[PASS] island alloc: no allocation is reachable from a VMEXIT root (0 of 81 allocation call site(s) are inside the island; 123 function(s) in the island set)
+```
+
+0 站点是新状态，不是解析失败 —— 所以「证明解析没瞎」被交给了另一个数字（树级 81 个站点），并且自检里每条正例仍要求能被抓到。同一轮里 `[PASS] IRQL contract`（不再有岛内上下文判断）与 `[PASS] island write: 190 write-API call site(s) inspected, none reachable from a VMEXIT root`。
+
+**门禁自身踩的两个坑**（都写在文件里）：① `New-Files` 用 `return $files` 会被 PowerShell 管道展开，单文件用例退化成 hashtable、8 条自检里 4 条假静默 —— 改 `return ,$files`；② 豁免窗口只按行号算，下一个函数会继承上一个函数的标记 —— 加 `scopeStart` 边界，用例「同一分配的另一条未标记路径」就是抓这个的。
+
+**构建与检查**：`YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`，Build SUCCESS + 签名 + ALL MAP CHECKS PASS + page-layout PASS；镜像 **317,824 字节 / SHA256 370f2e37d054536a041040cdf8c407b568eda5c17fb78641bd62ee139a769d00**。静态检查 `scripts=31 passes=90 selftests=55`（原 30/81/47，多的那个脚本就是这个门禁）。
+
+**未证**：
+
+- 没有上机。判据是「INT3 段跑完不重启」；池空时的表现是可读的数字（`npt: island split refusals` 与 `npt: reserve pages left` 在卸载时落日志，`hv/protect.c:883`），不是崩溃。
+- 512 页够不够没有实测：一次 split 取一页，arm 与映射都会消耗。够不够的正确答案是「池空了就是拒绝」，但「多久会空」只有真机流量能回答。
+- 仍留在 `npt_split_2mb_to_4kb` 上的 PASSIVE 调用点（`hv/protect.c`、`hv/main.c`）没有搬进池子：它们不在岛内（新门禁实测 0 站点），一旦将来被岛内路径接上，门禁会先报，不用等一次重启。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3086,8 +3131,8 @@ $text = $c.Text.Replace('@@N@@', $nl)
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.674 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.676 构建，316,288 字节，9B8A8736…58EF，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
-部署          : C:\yghv_pa.sys == 9.671 的 DDC63E38…E2FE（已上机；08:52 跑 mem-bp 时 0x139 重启，现 STOPPED/1077）
+镜像          : 9.677 构建，317,824 字节，370F2E37…9D00，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
+部署          : C:\yghv_pa.sys == 9.674 的 C899EC01…D38（已上机；10:02 跑 mem-bp 的 INT3 段时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
 蓝屏          : 6 次真实 bugcheck（新增 2026-11-22 08:52 的 0x139；栈里无 yghv 帧，见 9.672）
@@ -3113,10 +3158,12 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 9.671 起 `sys-bp-int3` 另报「有几个核真的翻了位」（aligns / core mask），不再只报 flag；
                 9.672 起重挂断点前先问 `yghv_bp_owns_page`，没有活槽位就不动页权限；
                 9.673 起 #NPF 的兜底放行不再问 `g_protect.active`（页可能是 mem_bp 撤的 WRITE，它从不看那个标志）；
-                9.674 起 INT3 的 clear 与 arm 失败也释放影子帧（三条死亡路径共用一个释放函数，此前只有 remove 会释放）
+                9.674 起 INT3 的 clear 与 arm 失败也释放影子帧（三条死亡路径共用一个释放函数，此前只有 remove 会释放）；
+               9.676 起 #BP 的叶子翻转不再 split（岛内问粒度，要拆就拒绝），
+               9.677 起岛内所有分配都从加载时预分配的池里取，池空即拒绝并计数（门禁 island_alloc_check 常驻）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 30 脚本 / 81 条 PASS（含 47 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（58 条记录）
-最新编号      : 9.676
+静态检查      : 31 脚本 / 90 条 PASS（含 55 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（59 条记录）
+最新编号      : 9.677
 ```
 

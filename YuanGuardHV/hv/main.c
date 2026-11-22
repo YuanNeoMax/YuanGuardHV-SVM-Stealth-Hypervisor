@@ -5393,6 +5393,10 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
             yghv_ut_mark_val(53, 0);
             yghv_ut_mark(YGHV_UT_NPT_CLEANUP);
             npt_cleanup(&g_npt);
+            /* 9.677: pages still in the pool were never handed to a table, so the
+             * walk above did not see them. Taken ones are ordinary page tables by
+             * now and were freed there. */
+            npt_reserve_release();
             yghv_ut_mark(YGHV_UT_CORE_CLEANUP);
             svm_core_cleanup();
         }
@@ -5690,6 +5694,10 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     }
     LOG_INFO("npt_init ok");
     yghv_trace("npt_init ok");
+    /* 9.677: the pool the island splits from. Filled here, once, at PASSIVE, so
+     * no later split has to call the allocator with GIF=0. */
+    npt_reserve_init();
+    yghv_trace_u64("npt: reserve pages", (uint64_t)npt_reserve_free_count());
 
 #if YGHV_R1_NPT_UNIT_TEST
     sv = yghv_r1_npt_unit_test();

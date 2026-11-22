@@ -29,6 +29,11 @@ $scripts = @(
     # at DISPATCH with GIF=0, which 9.373 measured as 0x139 at 20 Hz. The channel
     # file's own header called it island-safe, which is why nothing looked wrong.
     'island_write_check.ps1',
+    # 9.677: 9.650 forbade WRITES on a VMEXIT path; 2026-11-22 10:02 measured the
+    # same 0x139 for an ALLOCATION there (npt_split_2mb_to_4kb from the #BP flip).
+    # 9.677 moved the rule into npt_split_4k_safe and this checker keeps it: no
+    # allocation API may be reachable from a VMEXIT root along an unmarked edge.
+    'island_alloc_check.ps1',
     # 9.469: every #VMEXIT case in SvHandleVmExit must satisfy its RIP contract.
     # VMMCALL violated it for a long time and nothing noticed, because the
     # violation has no failure mode - the machine boots, runs, unloads cleanly,

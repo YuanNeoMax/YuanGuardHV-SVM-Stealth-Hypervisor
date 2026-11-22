@@ -877,6 +877,10 @@ void yghv_protect_cleanup(void) {
     RtlZeroMemory(g_protect_hooks, sizeof(g_protect_hooks));
     RtlZeroMemory(g_protect_cr3_list, sizeof(g_protect_cr3_list));
     ExReleaseFastMutex(&g_protect_lock);
+    /* 9.677: how many island paths had to refuse a split. Non-zero means a hide
+     * or an arm silently did not take -- a bug to chase, not a crash. */
+    yghv_trace_u64("npt: island split refusals", (uint64_t)npt_split_refusal_count());
+    yghv_trace_u64("npt: reserve pages left", (uint64_t)npt_reserve_free_count());
     yghv_hook_diag_flush();
 }
 
@@ -1668,7 +1672,8 @@ int yghv_protect_arm_page_bare(uint64_t gpa) {
     pp = yghv_protect_find_page_locked(gpa);
     if (!pp || pp->armed)
         return 0;
-    st = npt_split_2mb_to_4kb(&g_npt, pp->gpa);
+    /* 9.677: island-safe -- refuse a 2MB page above PASSIVE instead of allocating */
+    st = npt_split_4k_safe(&g_npt, pp->gpa);
     if (st)
         return st;
     st = npt_set_page_perm(&g_npt, pp->gpa, NPT_PERM_PRESENT);
@@ -2914,7 +2919,8 @@ int yghv_bp_rearm_bare(uint64_t gpa) {
      * the 15th crash, which then caught a second instance of the same mistake
      * that had been latent in Tier 4.4 since it was written.
      */
-    st = npt_split_2mb_to_4kb(&g_npt, page);
+    /* 9.677: island-safe (see npt_split_4k_safe) */
+    st = npt_split_4k_safe(&g_npt, page);
     if (st)
         return st;
 
