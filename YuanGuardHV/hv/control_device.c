@@ -27,6 +27,7 @@
 #include "common/yghv_proc.h" /* 9.591: process / thread control policy */
 #include "common/yghv_inject.h" /* 9.592: injection primitives */
 #include "common/yghv_pt.h"
+#include "common/npt.h"      /* 9.678: the page-table pool refilled at PASSIVE */
 #include "common/yghv_win.h" /* 9.594: window capture suppression */     /* 9.593: CR3 decode + page-table analysis */
 #include "common/yghv_channel.h" /* 9.651: the doorbell's write queue, as numbers */
 #include "common/yghv_integrity.h" /* 9.653: IDT / MajorFunction / own .text */
@@ -650,6 +651,17 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         yghv_ctl_release(dev);
         return yghv_control_complete(irp, STATUS_ACCESS_DENIED, 0);
     }
+    /*
+     * 9.678: THE ONE PLACE THE POOL CAN BE REFILLED.
+     *
+     * An IOCTL arrives at PASSIVE_LEVEL, which is the only context in this
+     * driver where MmAllocateContiguousMemory may block. Every other caller of
+     * the NPT splitter is either load time or the VMEXIT island, so this entry
+     * is the whole refill surface. It returns immediately above the low-water
+     * mark, so the cost on an ordinary request is one interlocked read.
+     */
+    npt_reserve_topup();
+
     code = stack->Parameters.DeviceIoControl.IoControlCode;
     in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
     out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;

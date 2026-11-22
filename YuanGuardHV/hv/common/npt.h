@@ -74,6 +74,13 @@ int npt_split_refusal_count(void);
 int npt_reserve_free_count(void);
 void npt_reserve_init(void);
 void npt_reserve_release(void);
+/*
+ * 9.678: refill the pool, from PASSIVE only. Called at the IOCTL entry, so it
+ * stays outside the VMEXIT island (island_alloc_check enforces that).
+ */
+void npt_reserve_topup(void);
+int npt_reserve_refill_count(void);
+int npt_reserve_refill_fail_count(void);
 int npt_exclude_pa(npt_mgr_t*m,uint64_t g);
 int npt_exclude_range(npt_mgr_t*m,uint64_t g,uint64_t s);
 int npt_exclude_self(npt_mgr_t*m);

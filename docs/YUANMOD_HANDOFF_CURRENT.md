@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.677 重新测量，59 条）
+## 记录索引（9.678 重新测量，60 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -128,6 +128,7 @@
 | 9.675 三个门禁的自检自己假绿了 | 28 |
 | 9.676 INT3 第一次命中就把机器打死：岛里做了一次分配 | 45 |
 | 9.677 岛内不许分配：规则搬进原语，池子替掉上下文判断 | 44 |
+| 9.678 池子只出不进：补页这件事本身也有上下文 | 23 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3123,6 +3124,29 @@ $text = $c.Text.Replace('@@N@@', $nl)
 - 512 页够不够没有实测：一次 split 取一页，arm 与映射都会消耗。够不够的正确答案是「池空了就是拒绝」，但「多久会空」只有真机流量能回答。
 - 仍留在 `npt_split_2mb_to_4kb` 上的 PASSIVE 调用点（`hv/protect.c`、`hv/main.c`）没有搬进池子：它们不在岛内（新门禁实测 0 站点），一旦将来被岛内路径接上，门禁会先报，不用等一次重启。
 
+#### 9.678 池子只出不进：补页这件事本身也有上下文
+
+9.677 把岛内分配变成「从预分配池取」，代价是一个不会自我说明的失效模式：池里 512 页用完之后，**这一整个会话里每一次 split 都被拒绝**，而拒绝的理由码与「这次拆分本来就不该做」长得一模一样。一个隐藏或一次 arm 撑了一小时然后停住，比一开始就没做成更难查。
+
+**补页只有一处**：`hv/npt_core.c` 的 `npt_reserve_topup()`（在 `npt_reserve_free_count` 之后，约 :134），低水位 `#define YGHV_NPT_RESERVE_LOW 64`，低于水位才逐页 `MmAllocateContiguousMemory(HV_PAGE_SIZE, {0xFFFFFFFF})` + `RtlZeroMemory` 补到满，失败即时停止并计入 `g_npt_res_refill_fail`，每次补页计 `g_npt_res_refills`；两个计数器各有读取函数 `npt_reserve_refill_count()` / `npt_reserve_refill_fail_count()`（同文件，紧随其后）。它**不判上下文**：能安全调用是调用点的性质，不是函数自己猜出来的 —— 判上下文正是 9.677 被 `irql_contract_check` 否掉的那种写法。
+
+**唯一的调用点**在 IOCTL 总派发里（`hv/control_device.c:632` 的 `yghv_control_dispatch_ioctl`，取到 `stack` 之后、读 `code` 之前）：IOCTL 到达时是 PASSIVE，是这个驱动里唯一允许阻塞分配的入口；其他调用者不是加载期就是 VMEXIT 岛。高于水位时它只做一次 interlocked 读就返回，普通请求的成本可以忽略。`hv/common/npt.h` 加了三个原型（补页、两个计数），`hv/control_device.c` 为此新增 `#include "common/npt.h"`。
+
+**这是门禁而不是注释在保证它不在岛内**：`tests/island_alloc_check.ps1` 现在的读数是
+
+```
+[PASS] island alloc: no allocation is reachable from a VMEXIT root
+       (0 of 82 allocation call site(s) are inside the island; 123 function(s) in the island set)
+```
+
+81 → 82 就是这次新增的 `npt_reserve_topup` 自己那一处分配：门禁看见它、并且证明从 `Sv*` 走不到它。要是哪天有人把它挪进 exit 路径，这条读数会立刻变成 FAIL，而不是等一次重启。
+
+**卸载时的读数**（`hv/protect.c`，紧跟既有的 `npt: reserve pages left` 两行）：`npt: reserve refills` 与 `npt: reserve refill fails`。前者大于 0 说明会话里真的用完过一批页（池被消耗、又被补上），后者大于 0 说明补页本身曾经失败 —— 两者都为 0 时「池够用一辈子」才是实测结论，而不是假设。
+
+**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS；镜像 **317,824 字节，SHA256 `3ec88da3…0637d`**。第一次构建因 `source_citation_check` 失败中止：`RELEASE_0.4.3.md` 第 154 行引的那个行号（原写 631）因为我插了 10 行变成空行，实际派发现已下移到 632（同 9.651 / 9.664 的老毛病：往被引用的文件里插行，引用就假了）。`ALL SOURCE CHECKS PASS`，`scripts=31 passes=90 selftests=55`。
+
+**未证**：① 补页路径没有上机跑过 —— 需要一次部署并真的把 512 页耗尽（每拆一个 2MB 页取一页，理论上要几百次 arm/hide 才到低水位），部署前的唯一证据是源码与门禁；② 低水位 64 是估的，没有实测「一次 arm 最多要几页」，若某条路径一次要 40 页以上，64 这个数就偏小；③ `g_npt_res_refill_fail` 只说明「分配器那一刻不给页」，不区分是内存紧张还是碎片。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3131,7 +3155,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.674 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.677 构建，317,824 字节，370F2E37…9D00，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
+镜像          : 9.678 构建，317,824 字节，3EC88DA3…0637D，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
 部署          : C:\yghv_pa.sys == 9.674 的 C899EC01…D38（已上机；10:02 跑 mem-bp 的 INT3 段时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
@@ -3164,6 +3188,6 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 31 脚本 / 90 条 PASS（含 55 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（59 条记录）
-最新编号      : 9.677
+最新编号      : 9.678
 ```
 

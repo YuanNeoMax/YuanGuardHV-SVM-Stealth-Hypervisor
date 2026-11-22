@@ -881,6 +881,8 @@ void yghv_protect_cleanup(void) {
      * or an arm silently did not take -- a bug to chase, not a crash. */
     yghv_trace_u64("npt: island split refusals", (uint64_t)npt_split_refusal_count());
     yghv_trace_u64("npt: reserve pages left", (uint64_t)npt_reserve_free_count());
+    yghv_trace_u64("npt: reserve refills", (uint64_t)npt_reserve_refill_count());
+    yghv_trace_u64("npt: reserve refill fails", (uint64_t)npt_reserve_refill_fail_count());
     yghv_hook_diag_flush();
 }
 

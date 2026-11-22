@@ -123,6 +123,54 @@ int npt_reserve_free_count(void) {
     return (int)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
 }
 
+/*
+ * 9.678: THE POOL HAD NO WAY BACK UP.
+ *
+ * 9.677 made the island allocation-free by taking page-table pages off a pool
+ * filled once at load. That closed the reboot, and it left a slower failure in
+ * its place: every split that happens after the 512th one is REFUSED, for the
+ * rest of the session, with nothing to distinguish "we are out of pages" from
+ * "this split is illegal". A hide or an arm that keeps working for an hour and
+ * then stops is harder to explain than one that never worked.
+ *
+ * So there is a refill, and its shape is the whole point: it runs at PASSIVE,
+ * from the IOCTL entry, because that is the only context in this driver where
+ * waiting and allocating is allowed. It cannot be reached from a VMEXIT and
+ * island_alloc_check.ps1 would fail the build if it were.
+ *
+ * It only runs below a low-water mark. Refilling on every IOCTL would allocate
+ * 2MB of contiguous memory per call in the worst case for no reason: the pool is
+ * consumed in bursts (an arm splits the pages it needs), so the useful moment to
+ * refill is after a burst, not before each request.
+ */
+#define YGHV_NPT_RESERVE_LOW 64
+static volatile LONG64 g_npt_res_refills;
+static volatile LONG64 g_npt_res_refill_fail;
+
+void npt_reserve_topup(void) {
+    LONG have = (LONG)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
+    LONG i;
+    if (have < 0) have = 0;
+    if (have >= YGHV_NPT_RESERVE_LOW) return;
+    for (i = have; i < YGHV_NPT_RESERVE_PAGES; i++) {
+        npt_entry_t *p = (npt_entry_t *)MmAllocateContiguousMemory(HV_PAGE_SIZE,
+                            (PHYSICAL_ADDRESS){.QuadPart = 0xFFFFFFFF});
+        if (!p) { InterlockedIncrement64(&g_npt_res_refill_fail); break; }
+        RtlZeroMemory(p, HV_PAGE_SIZE);
+        g_npt_res_va[i] = p;
+        InterlockedIncrement(&g_npt_res_free);
+    }
+    InterlockedIncrement64(&g_npt_res_refills);
+}
+
+int npt_reserve_refill_count(void) {
+    return (int)InterlockedCompareExchange64(&g_npt_res_refills, 0, 0);
+}
+
+int npt_reserve_refill_fail_count(void) {
+    return (int)InterlockedCompareExchange64(&g_npt_res_refill_fail, 0, 0);
+}
+
 void npt_reserve_release(void) {
     LONG i, n = (LONG)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
     if (n < 0) n = 0;
