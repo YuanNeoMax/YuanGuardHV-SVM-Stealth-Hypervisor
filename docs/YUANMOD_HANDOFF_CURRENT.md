@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.672 重新测量，54 条）
+## 记录索引（9.673 重新测量，55 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -125,6 +125,7 @@
 | 9.668 重映射枚举者自己的缓冲区藏不住东西：写与读共用同一个翻译 ⇒ 271 改判 | 24 |
 | 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐 | 59 |
 | 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答 | 30 |
+| 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
 
 ---
@@ -2877,6 +2878,49 @@ PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转
 - 没上机。判据：部署后 `mem-bp int3` 的读数里出现 `aligns≥1` 与 `mask` 非零，且 `hits` 上涨、`leaf flips≥1`、环里出现这次 INT3。
 - `KeGetCurrentProcessorNumber()` 只到 64 位掩码；这台机 12 核，够用，但不是通用实现。
 - `aligns` 只增不清零：`on` → `off` → `on` 两轮会累积，读增量而不是读绝对值（status 里没做快照减法，因为跨轮比较本来就该由调用者记起点）。
+#### 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了
+
+2026-11-22 08:52 的 `0x139`（`nt!KiFastFailDispatch`，同轮 NPF 段读数全 PASS）之后，9.672 只堵了「替没人认领的页撤 WRITE」这一条入口。继续读那条路径的下游，发现第二个洞，而且它更靠近「整机不动」这个现象。
+
+##### 写保护是谁下的，和「允许写」的许可要不要问同一个人
+
+`yghv_protect_reopen_page_bare()` 的第一行是 `if (!g_protect.active) return;`。对自己的调用者这是对的：保护子系统在批量变更前后会把自己 quiesce（`active = FALSE`），window 里重开它 armed 的页正是破坏 arming。
+
+但 #NPF 分支里的那次「兜底放行」不是它的调用者。到这一步已经两问都答完了：`yghv_bp_on_npf` 说没有槽位匹配（`n <= 0` 首行返回），`yghv_protect_on_npf_write_bare` 答 `YGHV_NPF_NONE`（这页不归保护子系统）。页可能是**mem_bp 撤的 WRITE** —— 它走 `npt_set_page_perm`，全程不看 `g_protect.active`。
+
+于是窗口一对上就是静默的：heal 什么都没做 → guest 重试那条 store → 再 #NPF → 再做一次什么都没做的 heal。这个循环不产生 bugcheck 栈，产生的是「一颗核在 GIF=0 里转，别的核饿死」—— 与本项目 21:00 那次 `0x101 CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED`（`P4=0`，即 CPU0）是同一形态。
+
+判据是源码级的，不需要上机：**谁有这个页，谁才有资格拒绝放行；一个不拥有这页的子系统不能靠自己的 active 位替它回答。**
+
+##### 改法
+
+| 位置 | 改动 |
+|------|------|
+| `hv/protect.c` | 新增 `void yghv_protect_heal_page_bare(uint64_t gpa)`：唯一前置是 `if (!g_npt.pml4_pa) return;`，随后 `npt_set_page_perm(&g_npt, gpa & ~0xFFF, NPT_PERM_PRESENT \| NPT_PERM_WRITABLE)`。不看 `g_protect.active` |
+| `hv/svm_simplevm206.cpp` | NPF 的 `NONE + write` 兜底分支 `yghv_protect_reopen_page_bare(gpa)` → `yghv_protect_heal_page_bare(gpa)`，并把「为什么不问 active」写进注释 |
+| `hv/common/protect.h` | 原型 |
+
+`reopen_page_bare()` 本身一行没改 —— 它在自己的调用者下仍然是对的，改的是这次调用的**前提归属**。
+
+##### 门禁 `tests/heal_path_check.ps1`
+
+两条规则，都是「两处必须一致」的形状：
+
+- **A**：`hv/` 里任何一处 `yghv_protect_reopen_page_bare(` 调用语句都报 FAIL（声明/原型豁免）—— 出口路径不许再用那个带子系统前置的门。
+- **B**：`yghv_protect_heal_page_bare()` 的函数体不许出现 `g_protect.active`（按花括号配平取函数体，不按行猜）。
+
+另有两条存在性检查：树里必须有这个函数的定义，且必须有至少一处调用。自检 6 个用例（重新出现的 reopen 语句 / heal 语句 / reopen 声明 / 注释掉的 reopen / 函数体带 active 守卫 / 函数体只查 NPT）全部按预期。**对 9.672 的源码实测**（`git show` 出的同一份文件放进临时目录）：`[FAIL] svm_simplevm206.cpp:4777 rule A` → 1 finding，说明它抓得住这次改动之前的样子。
+
+##### 这条记录声称什么，不声称什么
+
+声称：`NONE + write` 的兜底放行此前在一个可枚举的窗口里是空操作，现在不是；并且这件事从此有门禁。
+
+不声称：`0x139` 已修。栈里没有 yghv 帧，异常上下文也拿不到；「heal 空转 → 死循环 → 别的核饿死」能解释「无 dump 的整机不动」和 `0x101`，但 `0x139` 是另一条栈，两者是否同因要等部署后的复现。
+
+##### 构建与检查
+
+- `Build SUCCESS`、签名成功、`ALL MAP CHECKS PASS`；镜像 **315,776 字节 / SHA256 f961b138fb6521c9d5214d1207de41930d6d8d939a090176e1a0edf105fcd1a2**（与 9.671 / 9.672 同尺寸，三份内容各不相同 —— 别用大小认镜像）。
+- 套件计数因新门禁变化：**28 个脚本 / 79 条 PASS / 46 条自检**（原 27/78/46），README、`docs/PLAN.md`、`docs/INDEX.md`、`docs/QUICKSTART.md` 四处按实测改。
 #### 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限
 
 **现场（2026-11-22 08:52，实测）**
@@ -2925,7 +2969,7 @@ if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.672 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 见 INDEX.md 的 bin == 行（9.672 构建，315,776 字节，A369D5AD…09B3，已签名；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.673 构建，315,776 字节，F961B138…D1A2，已签名；未部署）
 部署          : C:\yghv_pa.sys == 9.671 的 DDC63E38…E2FE（已上机；08:52 跑 mem-bp 时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
@@ -2950,10 +2994,11 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 并加 `$env:YGHV_TRACE_ARGS=1` 打印每次 IOCTL 的 op/a/b/c 与 8 qword 回复；
                 9.670 起 arm 一个 INT3 自动置 #BP 策略位（每核在 VMRUN 前自行对齐，不再依赖 9.374 禁用的走核），
                 9.671 起 `sys-bp-int3` 另报「有几个核真的翻了位」（aligns / core mask），不再只报 flag；
-                9.672 起重挂断点前先问 `yghv_bp_owns_page`，没有活槽位就不动页权限
+                9.672 起重挂断点前先问 `yghv_bp_owns_page`，没有活槽位就不动页权限；
+                9.673 起 #NPF 的兜底放行不再问 `g_protect.active`（页可能是 mem_bp 撤的 WRITE，它从不看那个标志）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 27 脚本 / 78 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（54 条记录）
-最新编号      : 9.672
+静态检查      : 28 脚本 / 79 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（55 条记录）
+最新编号      : 9.673
 ```
 

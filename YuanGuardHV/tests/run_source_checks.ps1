@@ -136,6 +136,11 @@ $scripts = @(
     # sit in a condition that also asks yghv_bp_owns_page(). Verified to FAIL
     # against the pre-9.672 svm_simplevm206.cpp (one finding, line 5122).
     'rearm_ownership_check.ps1',
+    # 9.673: the last-resort #NPF heal must not be gated on g_protect.active.
+    # The page may have been write-protected by mem_bp, which never consults
+    # that flag, and the protection subsystem quiesces itself around batch
+    # mutations - a silent no-op heal leaves the guest retrying the store.
+    'heal_path_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

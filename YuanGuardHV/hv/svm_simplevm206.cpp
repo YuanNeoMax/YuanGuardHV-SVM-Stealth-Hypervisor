@@ -218,6 +218,8 @@ extern int yghv_pa_write_u64(uint64_t pa, uint64_t value);
 extern "C" ULONG yghv_s206_force_devirtualize(VOID);
 extern UINT64 yghv_protect_fake_main_pa(void);
 extern void yghv_protect_reopen_page_bare(UINT64 gpa);
+/* 9.673: heal without asking a subsystem that does not own the page. */
+extern void yghv_protect_heal_page_bare(UINT64 gpa);
 extern UINT64 yghv_protect_guest_va_to_pa(UINT64 cr3, UINT64 va);
 extern UINT64 yghv_protect_control_walk_gpa(void);
 /* 9.297 (A'): runtime TLB-flush strategy for the fake path (see protect.c).
@@ -4777,7 +4779,18 @@ tsc_policy_done:;
                  * writable and let the write re-execute (RIP kept); TlbControl
                  * heals this core immediately and every CR3-write exit (which
                  * already sets TlbControl=1) propagates to the others. */
-                yghv_protect_reopen_page_bare(gpa);
+                /*
+                 * 9.673: heal through the precondition-free door.
+                 *
+                 * reopen_page_bare() is gated on g_protect.active; the page
+                 * that got here was write-protected by whoever wanted it,
+                 * and mem_bp never consults that flag. With the protection
+                 * subsystem quiesced the old call returned silently, the
+                 * guest retried the store, and the machine span in #NPF with
+                 * GIF=0 - the shape that shows up as a starved core rather
+                 * than as a bugcheck with a usable stack.
+                 */
+                yghv_protect_heal_page_bare(gpa);
                 VpData->GuestVmcb.ControlArea.TlbControl = 1;
                 break;
             }

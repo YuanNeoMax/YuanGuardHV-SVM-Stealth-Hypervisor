@@ -1284,6 +1284,32 @@ void yghv_protect_reopen_page_bare(uint64_t gpa) {
         NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
 }
 
+/*
+ * 9.673: THE HEAL MUST NOT ASK A SUBSYSTEM THAT DOES NOT OWN THE PAGE.
+ *
+ * reopen_page_bare() below starts with `if (!g_protect.active) return;`,
+ * and that guard is right for its own callers: while the protection
+ * subsystem is quiesced (it sets active=FALSE around batch mutations),
+ * reopening a page it armed would break the arming.
+ *
+ * But the #NPF handler's last-resort branch ("nobody claims this page,
+ * let the store through") is not one of those callers. The page may have
+ * been write-protected by mem_bp, which reaches npt_set_page_perm without
+ * ever consulting g_protect.active. In a quiesce window the heal then did
+ * nothing: the guest re-executed the store, took #NPF again, and stayed in
+ * that loop with GIF=0 - a starved machine, not a bugcheck with a stack.
+ *
+ * So the heal takes its own precondition: the identity NPT exists. Nothing
+ * else. Ownership was already settled by the caller (yghv_bp_on_npf
+ * miss + YGHV_NPF_NONE), so opening WRITE here cannot break an arming.
+ */
+void yghv_protect_heal_page_bare(uint64_t gpa) {
+    if (!g_npt.pml4_pa)
+        return;
+    (void)npt_set_page_perm(&g_npt, gpa & ~(uint64_t)0xFFFULL,
+        NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+}
+
 /* 9.258 (206-C3): target-exit watchdog. Registered via
  * PsSetCreateProcessNotifyRoutine (main.c); fires on process teardown.
  * Without this, a dead target's armed pages leak write-protected NPT state
