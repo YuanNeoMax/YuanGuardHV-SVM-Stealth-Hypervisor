@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.671 重新测量，53 条）
+## 记录索引（9.672 重新测量，54 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -125,6 +125,7 @@
 | 9.668 重映射枚举者自己的缓冲区藏不住东西：写与读共用同一个翻译 ⇒ 271 改判 | 24 |
 | 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐 | 59 |
 | 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答 | 30 |
+| 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
 
 ---
 
@@ -1651,7 +1652,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **四、这一条没有证明的**
 
-- 只在单机上验证；`docs_check` 的候选集合仍只有「部署副本」与「`bin\`」两个。别处的镜像（例如发布用 `f3b88948`）不在核对范围内。
+- 只在单机上验证；`docs_check` 的候选集合仍只有「部署副本」与「`bin`」两个。别处的镜像（例如发布用 `f3b88948`）不在核对范围内。
 - 第二遍仍受 `build.bat` 调用时机影响：构建**之后**才同步文档的那一轮，要等下一次套件才被检查。想更早发现，只能把 `docs_check` 加到构建尾部 —— 但那会把「文档滞后」变成「构建失败」，代价与收益不成比例，暂不做。
 - 没有动 `docs_check.ps1` 本身：它的 SKIP 分支仍然存在，因为构建前的确需要它。
 
@@ -2666,51 +2667,51 @@ static int integ_notify_pass(uint32_t *ex_hits, uint64_t *ex_first,
 
 #### 9.665 强制的表选错了那一对：force 从来没有进过链条
 
-**现场**：\`mem-view vprobe abtest force\` 在部署态（9.664、设备 \`0ecb29f4\`）回 \`flags=0x204AF\` —— bit17（forced run）有、bit18（prepare honoured the force）没有；\`status\` 里 \`atl_delta=0 main_delta=0\`。force 被写成「已武装」，却一次没有被执行过。
+**现场**：`mem-view vprobe abtest force` 在部署态（9.664、设备 `0ecb29f4`）回 `flags=0x204AF` —— bit17（forced run）有、bit18（prepare honoured the force）没有；`status` 里 `atl_delta=0 main_delta=0`。force 被写成「已武装」，却一次没有被执行过。
 
-**自证：所谓修法与原代码等价**。\`yghv_view_main_pa()\` / \`yghv_view_alt_pa()\` 定义在 \`hv/mem_view.c\` 的 \`yghv_view_main_pa\` 与 \`yghv_view_alt_pa\`，函数体各自只有一行，转发给 \`yghv_protect_fake_main_pa()\` / \`yghv_protect_fake_alt_pa()\`。也就是说 split view 与 9.2xx 假保护用的**是同一对 NPT**，把 \`wantPa\` 从 \`yghv_protect_fake_alt_pa()\` 改成 \`yghv_view_alt_pa()\` 一个字节都没变。9.665 当场写下的「表选错了那一对」是错的。
+**自证：所谓修法与原代码等价**。`yghv_view_main_pa()` / `yghv_view_alt_pa()` 定义在 `hv/mem_view.c` 的 `yghv_view_main_pa` 与 `yghv_view_alt_pa`，函数体各自只有一行，转发给 `yghv_protect_fake_main_pa()` / `yghv_protect_fake_alt_pa()`。也就是说 split view 与 9.2xx 假保护用的**是同一对 NPT**，把 `wantPa` 从 `yghv_protect_fake_alt_pa()` 改成 `yghv_view_alt_pa()` 一个字节都没变。9.665 当场写下的「表选错了那一对」是错的。
 
-**真正的意思**：\`wantPa\` 本来就非零，\`if (wantPa)\` 本来就成立，\`g_vp_force_hits\` 本该涨。它没涨，说明 prepare 的这段 view 代码在 abtest 的窗口里**一次都没跑到**。这一条 9.665 答不出来，9.666 答了：跑不到不是代码路径问题，是执行上下文问题。
+**真正的意思**：`wantPa` 本来就非零，`if (wantPa)` 本来就成立，`g_vp_force_hits` 本该涨。它没涨，说明 prepare 的这段 view 代码在 abtest 的窗口里**一次都没跑到**。这一条 9.665 答不出来，9.666 答了：跑不到不是代码路径问题，是执行上下文问题。
 
-**改动**：\`hv/svm_simplevm206.cpp\` 的 force 分支只留注释（写清这一对表究竟是哪一对、\`wantPa\` 为什么本该非零、9.639 为什么把它读成「表切换对 guest 不可见」），代码保持 \`yghv_view_alt_pa()\` / \`yghv_view_main_pa()\`。
+**改动**：`hv/svm_simplevm206.cpp` 的 force 分支只留注释（写清这一对表究竟是哪一对、`wantPa` 为什么本该非零、9.639 为什么把它读成「表切换对 guest 不可见」），代码保持 `yghv_view_alt_pa()` / `yghv_view_main_pa()`。
 
-**构建**：\`Build SUCCESS\` + 签名 + \`ALL MAP CHECKS PASS\` + page-layout PASS。镜像 \`bin/yuanguard_hv.sys\` **315,264 字节，SHA256 \`9ab50a40af00c25f8fe6a71b873c53c54e35b1bb2781a439045f6c0824ace2b2\`**；未部署。
+**构建**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS。镜像 `bin/yuanguard_hv.sys` **315,264 字节，SHA256 `9ab50a40af00c25f8fe6a71b873c53c54e35b1bb2781a439045f6c0824ace2b2`**；未部署。
 
 ##### 未证
 
 1. 「prepare 的 view 块在窗口内一次没跑」在 9.666 之前只是推断；9.666 给出的解释（驱动代码跑在 host）需要在另一台机器复验。
-2. 同尺寸（315,264）与 9.664 相同，只有 9.665 的注释与 \`wantPa\` 表达式变了；这一点由 hash 不同、字节数相同体现。
+2. 同尺寸（315,264）与 9.664 相同，只有 9.665 的注释与 `wantPa` 表达式变了；这一点由 hash 不同、字节数相同体现。
 
 #### 9.666 视图隐藏的前提，在 guest 里测出来了 —— 271–274 的判据从此成立
 
-**一句话**：9.636 / 9.639 / 9.665 三轮 \`vprobe abtest\` 读到的 REAL 都不是结论，因为那段代码跑在 **host**；把同样的观察搬到**用户态进程**，per-CR3 视图一次就测出「隐藏成立」。
+**一句话**：9.636 / 9.639 / 9.665 三轮 `vprobe abtest` 读到的 REAL 都不是结论，因为那段代码跑在 **host**；把同样的观察搬到**用户态进程**，per-CR3 视图一次就测出「隐藏成立」。
 
 ##### 一、之前的 abtest 为什么必然是空操作
 
-驱动就是 hypervisor，它自己的代码（IOCTL 派发、\`yghv_vprobe.c\` 里的读写）跑在 **host/root**：
+驱动就是 hypervisor，它自己的代码（IOCTL 派发、`yghv_vprobe.c` 里的读写）跑在 **host/root**：
 
 | 动作 | 在 host 里发生什么 | 对 abtest 的后果 |
 | --- | --- | --- |
-| \`__cpuidex\` | 硬件直接应答，**不产生 #VMEXIT** | prepare 的 pick 站点不执行 ⇒ \`main_delta=0\`、\`force_hits=0\` |
+| `__cpuidex` | 硬件直接应答，**不产生 #VMEXIT** | prepare 的 pick 站点不执行 ⇒ `main_delta=0`、`force_hits=0` |
 | 读被 split 的页 | guest 页表直达物理内存，**不经 NPT** | 永远读到 real 帧 ⇒ s2 恒 REAL、写入也落在 real 帧 |
 
-guest 是 Windows 这件事是可直接读的：用户态执行 CPUID leaf \`0x40000000\` 得到 \`max_leaf=0x40000001\`、厂商串 \`SimpleSvm   \`，leaf 1 的 ECX bit31 = 1；这三个答案只有 \`SvHandleCpuid\` 的 \`CPUID_HV_VENDOR_AND_MAX_FUNCTIONS\` 分支与 bit31 策略会给出来。所以：**观察必须由 guest 发起** —— 也就是由用户态进程读它自己的页。
+guest 是 Windows 这件事是可直接读的：用户态执行 CPUID leaf `0x40000000` 得到 `max_leaf=0x40000001`、厂商串 `SimpleSvm   `，leaf 1 的 ECX bit31 = 1；这三个答案只有 `SvHandleCpuid` 的 `CPUID_HV_VENDOR_AND_MAX_FUNCTIONS` 分支与 bit31 策略会给出来。所以：**观察必须由 guest 发起** —— 也就是由用户态进程读它自己的页。
 
-##### 二、新判据：\`tools/yghv_hide_check.ps1\`
+##### 二、新判据：`tools/yghv_hide_check.ps1`
 
-脚本两阶段，全程用户态读，全部经 IOCTL（VIEW op 2/3/4/5/10、PTE \`0x815\` 走页表拿 PA），结束时无条件 unobserver → unsplit → allow off。
+脚本两阶段，全程用户态读，全部经 IOCTL（VIEW op 2/3/4/5/10、PTE `0x815` 走页表拿 PA），结束时无条件 unobserver → unsplit → allow off。
 
 | 阶段 | 条件 | 实测 |
 | --- | --- | --- |
-| stage1 S0 | 无观察者，读自己的 real 页 | \`0x1111222233334444\` **REAL** |
-| stage1 S1 | 登记本进程 CR3，读**从未触碰过**的第二页 | \`0x777788889999AAAA\` **DECOY** |
-| stage1 S2 | 仍登记，重读 S0 那页（翻译已在 TLB 里） | \`0x777788889999AAAA\` **DECOY** |
+| stage1 S0 | 无观察者，读自己的 real 页 | `0x1111222233334444` **REAL** |
+| stage1 S1 | 登记本进程 CR3，读**从未触碰过**的第二页 | `0x777788889999AAAA` **DECOY** |
+| stage1 S2 | 仍登记，重读 S0 那页（翻译已在 TLB 里） | `0x777788889999AAAA` **DECOY** |
 | stage2 P0 | 共享页，无观察者：父读 | **REAL** |
 | stage2 C0 | 同上：子进程（另一个 CR3）读 | **REAL** |
 | stage2 P1 | 只登记父的 CR3：父读同一物理页 | **DECOY** |
 | stage2 C1 | 同上：子进程读同一物理页 | **REAL** |
 
-stage2 的两个进程映射的是**同一个物理页**（\`pa=0x2CC1ED000\`，父 CR3 \`0x18498B000\`），一方看到假内容、另一方看到真内容 —— 这就是 271–274 要的那个性质。S2 说明切换对**已经缓存过的翻译**同样立即生效（\`TlbControl=1\` 在换表这件事上是有效的，与 9.297/9.298 的「权限翻转不跟随」不是同一件事）。收尾后 \`mem-view diff\` 对被 split 过的页回 \`IDENTICAL\`，两表都还原成 identity。
+stage2 的两个进程映射的是**同一个物理页**（`pa=0x2CC1ED000`，父 CR3 `0x18498B000`），一方看到假内容、另一方看到真内容 —— 这就是 271–274 要的那个性质。S2 说明切换对**已经缓存过的翻译**同样立即生效（`TlbControl=1` 在换表这件事上是有效的，与 9.297/9.298 的「权限翻转不跟随」不是同一件事）。收尾后 `mem-view diff` 对被 split 过的页回 `IDENTICAL`，两表都还原成 identity。
 
 ##### 三、判据变动
 
@@ -2720,72 +2721,72 @@ stage2 的两个进程映射的是**同一个物理页**（\`pa=0x2CC1ED000\`，
 
 ##### 四、从「视图可见」到「枚举看不见」还差什么（诚实边界）
 
-NPT 只改 **guest 的翻译**。要藏住一个进程，被观察者读的那一页必须正好是被重映射的页。9.635 已经量过：\`NtQuerySystemInformation\` 的返回缓冲由**调用方分配**，内核往调用方的页里写枚举结果 —— 因此「重映射内核里的某个表」不行，得重映射**观察者自己的输出缓冲**，让内核写进去的那一份落在 decoy 上、观察者读到的是提前准备好的假快照。这条路径与 9.633/9.634 的两个判据（diff / cid）不冲突，但**一次都还没上机**，是本条之后的第一件事。
+NPT 只改 **guest 的翻译**。要藏住一个进程，被观察者读的那一页必须正好是被重映射的页。9.635 已经量过：`NtQuerySystemInformation` 的返回缓冲由**调用方分配**，内核往调用方的页里写枚举结果 —— 因此「重映射内核里的某个表」不行，得重映射**观察者自己的输出缓冲**，让内核写进去的那一份落在 decoy 上、观察者读到的是提前准备好的假快照。这条路径与 9.633/9.634 的两个判据（diff / cid）不冲突，但**一次都还没上机**，是本条之后的第一件事。
 
 ##### 五、两个坑（都踩了）
 
-1. **VIEW op 0 带输入 = \`yghv_view_init()\`，不是 stats**。stats 只在 \`in_len == 0\` 时才回（\`IOCTL_YGHV_VIEW\` 的第一段）。我先用 \`op 0\` 读计数，等于在 splits 还活着的时候重新 init，读到全零。
-2. **\`page_count\` 会漂移**。所有 split 都移除、两表经 \`diff\` 确认 identity 之后，stats 仍回 \`pages=1\`（两次独立运行都是 1）。pick 的门是 \`page_count <= 0\` 就回 main，所以 +1 的残留无害，但反向（漂到 0 而 splits 活着）会静默关掉选择 —— 这条按「计数器不是状态」记下来，未修。
+1. **VIEW op 0 带输入 = `yghv_view_init()`，不是 stats**。stats 只在 `in_len == 0` 时才回（`IOCTL_YGHV_VIEW` 的第一段）。我先用 `op 0` 读计数，等于在 splits 还活着的时候重新 init，读到全零。
+2. **`page_count` 会漂移**。所有 split 都移除、两表经 `diff` 确认 identity 之后，stats 仍回 `pages=1`（两次独立运行都是 1）。pick 的门是 `page_count <= 0` 就回 main，所以 +1 的残留无害，但反向（漂到 0 而 splits 活着）会静默关掉选择 —— 这条按「计数器不是状态」记下来，未修。
 
 ##### 六、未证
 
-1. 单机、单会话：stage2 用的是同一会话的命名节（\`Local\\yghv_hide_test\`），跨会话/跨用户未测。
-2. 观察者进程退出后的摘除（pid 生命周期）这次没有覆盖到，只覆盖了显式 \`unobserver\`。
-3. 「重映射观察者输出缓冲」这条路一行代码都还没有；它与 9.637 的框归属白名单（\`yghv_view_is_owned\`）会正面冲突，得先决定外来帧的放行策略。
-4. 本记录没有重建镜像：\`tools/yghv_hide_check.ps1\` 是脚本，判据用的是部署态的 9.664（\`0A587023\`）。
+1. 单机、单会话：stage2 用的是同一会话的命名节（`Local\\yghv_hide_test`），跨会话/跨用户未测。
+2. 观察者进程退出后的摘除（pid 生命周期）这次没有覆盖到，只覆盖了显式 `unobserver`。
+3. 「重映射观察者输出缓冲」这条路一行代码都还没有；它与 9.637 的框归属白名单（`yghv_view_is_owned`）会正面冲突，得先决定外来帧的放行策略。
+4. 本记录没有重建镜像：`tools/yghv_hide_check.ps1` 是脚本，判据用的是部署态的 9.664（`0A587023`）。
 
 #### 9.667 客户端的三个假阴性：位掩码读错语义，和 PowerShell 的负数
 
 **同一类事故的第三次**：驱动侧读数是正确的，客户端把它翻译错了。前两次是 9.651（op14 参数没接）与 9.657（act 7 参数错位），这次是三个 verdict 链。
 
-##### 一、\`integrity syscall\` / \`sysmsr\` / \`selfprot\` 两种模式各报一次假
+##### 一、`integrity syscall` / `sysmsr` / `selfprot` 两种模式各报一次假
 
-现象：\`capture\` 打 \`reported only\`、紧接着 \`check\` 打 \`no baseline yet\`，而基线哈希明明非零且相等。用原始 IOCTL 打同一组请求（\`C:/Windows/Temp/yghv_raw*.ps1\`）得到 act 6：\`b=1\` → flags \`0x8A0000\`（INIMAGE|BASE|GATE2E_OK）、\`b=2\` → \`0x920000\`（INIMAGE|SAME|GATE2E_OK）、\`b=0\` → \`0x820000\` —— 驱动一切正常。
+现象：`capture` 打 `reported only`、紧接着 `check` 打 `no baseline yet`，而基线哈希明明非零且相等。用原始 IOCTL 打同一组请求（`C:/Windows/Temp/yghv_raw*.ps1`）得到 act 6：`b=1` → flags `0x8A0000`（INIMAGE|BASE|GATE2E_OK）、`b=2` → `0x920000`（INIMAGE|SAME|GATE2E_OK）、`b=0` → `0x820000` —— 驱动一切正常。
 
-**定因**：verdict 链拿 \`BASE\` 位当「有没有基线」的判据，而 \`BASE\` 只在 **capture** 时置位；check 时驱动只置 \`SAME\`/\`DIFF\`。于是 capture 落到链尾的 else（「读不到」），check 落到第一个 if（「还没有基线」）—— 两种模式各错一次，且错的方向相反，看起来像驱动没工作。
+**定因**：verdict 链拿 `BASE` 位当「有没有基线」的判据，而 `BASE` 只在 **capture** 时置位；check 时驱动只置 `SAME`/`DIFF`。于是 capture 落到链尾的 else（「读不到」），check 落到第一个 if（「还没有基线」）—— 两种模式各错一次，且错的方向相反，看起来像驱动没工作。
 
-**修法**：三个 act 的链一律按 \`$b\`（调用者要的模式）分支 —— \`1\` 报 capture 结果（\`BASE\` 有/无），\`2\` 才看 \`MOVED\`/\`DIFF\`/\`SAME\`，\`0\` 报 reported only。act 9 的 check 分支原先还要求 \`BASE\` 才肯比对，已去掉（判据交回 \`SAME\`/\`DIFF\`）。实测：syscall capture → \`baseline captured\`、check → \`hashes exactly as captured\`；sysmsr 同；selfprot capture → \`pointer baseline captured\`、check → \`every slot still points where it pointed\`。
+**修法**：三个 act 的链一律按 `$b`（调用者要的模式）分支 —— `1` 报 capture 结果（`BASE` 有/无），`2` 才看 `MOVED`/`DIFF`/`SAME`，`0` 报 reported only。act 9 的 check 分支原先还要求 `BASE` 才肯比对，已去掉（判据交回 `SAME`/`DIFF`）。实测：syscall capture → `baseline captured`、check → `hashes exactly as captured`；sysmsr 同；selfprot capture → `pointer baseline captured`、check → `every slot still points where it pointed`。
 
-##### 二、\`[uint64](1 -shl N)\` 在 N ≥ 31 时是负数
+##### 二、`[uint64](1 -shl N)` 在 N ≥ 31 时是负数
 
-PowerShell 把 \`1 -shl 31\` 算成 Int32 \`-2147483648\`，再交给 \`[uint64]\` 转换就抛 \`Cannot convert value "-2147483648" to type "System.UInt64"\`。这就是 \`integrity status\` 只要某个标志落在 bit30 以上就整条解码崩掉的原因。全文件 31 处改成 \`([uint64]1 -shl N)\`（先转再移）。
+PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转换就抛 `Cannot convert value "-2147483648" to type "System.UInt64"`。这就是 `integrity status` 只要某个标志落在 bit30 以上就整条解码崩掉的原因。全文件 31 处改成 `([uint64]1 -shl N)`（先转再移）。
 
-##### 三、\`[uint64]0xFFFFD0F0\` 也抛
+##### 三、`[uint64]0xFFFFD0F0` 也抛
 
-十六进制字面量本身先被当成 Int32：「\`0xFFFFD0F0\`」是 \`-12048\`，所以 \`[uint32]\` 与 \`[uint64]\` 两种写法都抛同一个 \`Cannot convert value "-12048"\`。改成 \`[System.Convert]::ToUInt64('FFFFD0F0', 16)\` 才能过；\`integrity ci\` 的 raw-options 行此后能打（实测 \`0x00200000\`）。
+十六进制字面量本身先被当成 Int32：「`0xFFFFD0F0`」是 `-12048`，所以 `[uint32]` 与 `[uint64]` 两种写法都抛同一个 `Cannot convert value "-12048"`。改成 `[System.Convert]::ToUInt64('FFFFD0F0', 16)` 才能过；`integrity ci` 的 raw-options 行此后能打（实测 `0x00200000`）。
 
-##### 四、新诊断开关 \`$env:YGHV_TRACE_ARGS\`
+##### 四、新诊断开关 `$env:YGHV_TRACE_ARGS`
 
-设了就打印 \`[args] op= a= b= c=\` 与 \`[out] <8 qwords>\`，默认关。理由：\`9.651\`、\`9.657\`、\`9.665\` 三轮都栽在「我敲的数字不是驱动收到的数字」上，而每次都是靠重写临时脚本才发现；一个开关比三次重写便宜。
+设了就打印 `[args] op= a= b= c=` 与 `[out] <8 qwords>`，默认关。理由：`9.651`、`9.657`、`9.665` 三轮都栽在「我敲的数字不是驱动收到的数字」上，而每次都是靠重写临时脚本才发现；一个开关比三次重写便宜。
 
 ##### 五、未证
 
 1. 三条链只在部署态（9.664）各跑过一次 capture + check；9.665 行号位移之后没有重跑，但客户端不参与构建，镜像不受影响。
-2. \`TRACE_ARGS\` 的第一次落点插错了分支（\`$req = New-Object byte[] 32\` 在该文件里出现多次，replace 命中的是 mem-cache 那一处）—— 已移到 \`IoCtl(0x81F)\` 之前（该行唯一），但没有做过 AST 之外的行为验证。
+2. `TRACE_ARGS` 的第一次落点插错了分支（`$req = New-Object byte[] 32` 在该文件里出现多次，replace 命中的是 mem-cache 那一处）—— 已移到 `IoCtl(0x81F)` 之前（该行唯一），但没有做过 AST 之外的行为验证。
 
 #### 9.668 重映射枚举者自己的缓冲区藏不住东西：写与读共用同一个翻译
 
-**动机**：9.666 证明 per-CR3 视图对 guest 立即可见之后，271 的下一步看起来显然 —— 把观察者（作弊程序）\`NtQuerySystemInformation\` 的输出缓冲换成一页假快照。这一条在动手写实现之前先证伪了。
+**动机**：9.666 证明 per-CR3 视图对 guest 立即可见之后，271 的下一步看起来显然 —— 把观察者（作弊程序）`NtQuerySystemInformation` 的输出缓冲换成一页假快照。这一条在动手写实现之前先证伪了。
 
-**判据（\`tools/yghv_hide_check.ps1 -Stage 3\`）**：同一个进程里，对自己的缓冲页 split（real=自己、decoy=另一页写满 \`0x777788889999AAAA\`）、登记自己的 CR3，然后：
+**判据（`tools/yghv_hide_check.ps1 -Stage 3`）**：同一个进程里，对自己的缓冲页 split（real=自己、decoy=另一页写满 `0x777788889999AAAA`）、登记自己的 CR3，然后：
 
 | 步骤 | 实测 |
 | --- | --- |
-| 读缓冲（split 生效） | \`0x777788889999AAAA\` DECOY |
-| 自己往缓冲写 \`0x2222333344445555\` | — |
-| 再读缓冲 | \`0x2222333344445555\` —— 写入**可见** |
+| 读缓冲（split 生效） | `0x777788889999AAAA` DECOY |
+| 自己往缓冲写 `0x2222333344445555` | — |
+| 再读缓冲 | `0x2222333344445555` —— 写入**可见** |
 
-**含义**：写入方与读出方是同一个 CR3，走同一个翻译，所以写进去的东西读出来一定还在。内核在枚举者的上下文里往它的缓冲写结果，用的就是这个 CR3；无论我们把那一页换成什么假数据，内核一写、枚举者一读，看到的就是内核刚写的那份真数据。\`NtQuerySystemInformation\` 的输出缓冲这条路**在机制上就是死的**，不是难做。
+**含义**：写入方与读出方是同一个 CR3，走同一个翻译，所以写进去的东西读出来一定还在。内核在枚举者的上下文里往它的缓冲写结果，用的就是这个 CR3；无论我们把那一页换成什么假数据，内核一写、枚举者一读，看到的就是内核刚写的那份真数据。`NtQuerySystemInformation` 的输出缓冲这条路**在机制上就是死的**，不是难做。
 
 这条判据把 271 从「把缓冲区换成假快照」改判成两条候选，都不轻松：
 
-- **系统调用级过滤**（路线图二七 316–327）：\`LSTAR\` 或派发表层拦 \`NtQuerySystemInformation\`，自己写过滤后的结果，不依赖 NPT。作用面最大，但属于「改入口」，不是本节说的视图过滤。
-- **重映射内核被遍历的源结构**（272/273/274 本来的意思）：枚举走的是 \`ActiveProcessLinks\` / \`PspCidTable\` / \`KPRCB\` 线程列表。这些页在**观察者上下文**里同样经 NPT，所以可以只对这一方给一份「少了某个节点」的副本。**但这批页是内核也会写的页**（引用计数、链表增删），一个可写的共享页被 per-CR3 换成副本，等于让内核在观察者上下文里的写落在副本上、离开上下文后消失 —— 这正是 9.637 那三次 \`0x1C7\` 的形态。要做，必须先证明「枚举窗口内这一页不会被写」，而这一点 272–274 一条都还没证。
+- **系统调用级过滤**（路线图二七 316–327）：`LSTAR` 或派发表层拦 `NtQuerySystemInformation`，自己写过滤后的结果，不依赖 NPT。作用面最大，但属于「改入口」，不是本节说的视图过滤。
+- **重映射内核被遍历的源结构**（272/273/274 本来的意思）：枚举走的是 `ActiveProcessLinks` / `PspCidTable` / `KPRCB` 线程列表。这些页在**观察者上下文**里同样经 NPT，所以可以只对这一方给一份「少了某个节点」的副本。**但这批页是内核也会写的页**（引用计数、链表增删），一个可写的共享页被 per-CR3 换成副本，等于让内核在观察者上下文里的写落在副本上、离开上下文后消失 —— 这正是 9.637 那三次 `0x1C7` 的形态。要做，必须先证明「枚举窗口内这一页不会被写」，而这一点 272–274 一条都还没证。
 
 ##### 未证
 
 1. 只测了「自己写自己读」这一种组合。内核写、同上下文读，与它是同一件事（都是 CR3 上的翻译），但没有单独打一次内核写。
-2. 「可写共享页 per-CR3 换副本 = 掉写」在这台机器上**没有实测过**，是从 stage 3 与 \`0x1C7\` 的机理推的。要实测就得冒第三次 \`0x1C7\` 的风险，暂不做，先按红线记着。
+2. 「可写共享页 per-CR3 换副本 = 掉写」在这台机器上**没有实测过**，是从 stage 3 与 `0x1C7` 的机理推的。要实测就得冒第三次 `0x1C7` 的风险，暂不做，先按红线记着。
 
 #### 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐
 
@@ -2876,20 +2877,59 @@ PowerShell 把 \`1 -shl 31\` 算成 Int32 \`-2147483648\`，再交给 \`[uint64]
 - 没上机。判据：部署后 `mem-bp int3` 的读数里出现 `aligns≥1` 与 `mask` 非零，且 `hits` 上涨、`leaf flips≥1`、环里出现这次 INT3。
 - `KeGetCurrentProcessorNumber()` 只到 64 位掩码；这台机 12 核，够用，但不是通用实现。
 - `aligns` 只增不清零：`on` → `off` → `on` 两轮会累积，读增量而不是读绝对值（status 里没做快照减法，因为跨轮比较本来就该由调用者记起点）。
+#### 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限
+
+**现场（2026-11-22 08:52，实测）**
+
+9.671 部署后跑 mem-bp 探针，NPF 段全 PASS：`mem-bp add 0x151BD6000 0 w` → `count=1 hits=13 recorded=13 refusals=0 missed=0`，`by mode: npf=1 int3=0 dr=0`，`shadow leaf flips=0`，环里 8 条全是 `NPF W cpl=3 rip=0x7FFC3B515C82 gpa=0x151BD6000 cr3=0x322944000`（目标页属于 pid 13692 的一段用户态映射）。探针日志停在 `> yghv_ctl.ps1 mem-bp clear 1` 这一行的回显上，mtime 08:52:42；九秒后整机 bugcheck。
+
+崩溃取证：新 minidump `112226-5140-01.dmp`（2,745,804 字节，08:53）、`MEMORY.DMP`（1,924,476,847 字节，08:53）；事件 1001 的原文 `0x00000139 (0x0000000000000004, ...)`，无 1074。cdb 读数：`PROCESS_NAME powershell.exe`、`FAILURE_BUCKET_ID 0x139_MISSING_GSFRAME_STACKPTR_ERROR_nt!KiFastFailDispatch`、栈 `nt!KeBugCheckEx ← nt!KiBugCheckDispatch ← nt!KiFastFailDispatch ← nt!KiRaiseSecurityCheckFailure ← nt!RtlpGetStackLimitsEx ← nt!RtlDispatchException ← nt!KiDispatchException`。`.ecxr` 拿不到异常上下文（`HRESULT 0x8000FFFF`），栈上 80 个 qword 里没有 yghv 帧。
+
+**能静态证明的那一块**
+
+`mem-bp clear` 这一串 撤掉的是槽位和页权限，撤不掉 VMCB 里的单步标记：`ControlArea.GuestPaOfGhcb` 由**消费它的那次 #DB** 清零，不由拆除方清零。所以 clear 之后，某个核可以合法地还持有一个指向刚被清掉的页的标记。
+
+#DB 的处理里那条重挂分支原本是：
+
+```
+if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
+    yghv_bp_rearm_bare(slot & ~1ULL);
+```
+
+而 `yghv_bp_rearm_bare()` 自己没有表可查——它拿到哪个页就给哪个页撤 WRITE。于是链条是：clear → 残留标记 → 下一次 #DB 替一个**没人认领的页**撤掉写权限 → guest 写它 → #NPF → `yghv_bp_on_npf` 首行 `if (n <= 0) return 0;` 已无槽位 → 落到通用路径。一个页在 guest 眼里可写、在 NPT 里不可写，且没有任何子系统认领它——这正是 9.258 在注释里点过的「游客以为能写」的形状。
+
+**改法：重挂之前先问归属**
+
+- `hv/mem_bp.c` 新增 `int yghv_bp_owns_page(uint64_t gpa)`：锁自由扫注册表，有活槽位且 gpa 相同才返回 1。岛内安全（只读非分页数组，不分配、不调用）。
+- `hv/common/mem_bp.h` 声明，并写清用途：重挂路径在撤 WRITE 之前必须问。
+- `hv/svm_simplevm206.cpp` 的 #DB 分支改成 `if (yghv_protect_find_page_bare(...) == NULL && yghv_bp_owns_page(...)) yghv_bp_rearm_bare(...);`。不归我们的页就不碰，残留标记于是变成零成本的空操作——这正是拆除应有的代价。
+
+**这条记录声称什么，不声称什么**
+
+声称：重挂路径存在一个可证的错误所有权行为（对无主页撤写权限），已移除；移除后残留标记不再能改变任何页的权限。
+
+不声称：0x139 已修。崩溃栈里没有任何 yghv 帧，异常上下文也拿不到（`.ecxr` 失败），所以「残留标记 → 撤权限 → 无主 #NPF → 0x139」只是与本条修复相符的一条候选链，不是证据。要坐实需要下一轮：部署后重复同一串命令（add → drain → clear），若不再崩，也不能单独归功于本条（9.672 是这一串里唯一的改动，但仍需与 9.671 的读数分开看）。
+
+**未证**
+
+- 构建：本条落盘后重建成功（`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`），镜像 **315,776 字节 / SHA256 a369d5ad79305405689f4b71f02f6545105ed9de66a4c85df6ba651a6b3109b3**。字节数与 9.671 相同、内容不同（哈希不同），别用大小认镜像。
+- 门禁 `tests/rearm_ownership_check.ps1` 已注册进套件：树扫描 1 处重挂调用、有守卫；对 9.672 之前的源码（`git show` 出来的同一文件）实测报 1 个 FAIL，即它抓得住这次事故。
+- `yghv_bp_owns_page` 只看 gpa 不看 mode：INT3 槽的 gpa 也参与匹配。对 NPF 重挂来说这是宽了一点，但 INT3 槽同页时重挂写权限同样有害，方向正确。
+- 另一条同样可疑但未动的东西：`clear` 之后若该核 TF 仍在，guest 会多一次我们并不需要的 #DB。它现在是空操作，但「多一次 #DB」本身没有计数，所以看不见。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : RUNNING（yghvpa，STATE=4；9.664 部署后未再冻机）
+驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.672 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 见 INDEX.md 的 bin == 行（9.671 构建，315,776 字节，已签名，DDC63E38；未部署）
-部署          : C:\yghv_pa.sys == 9.669 的 544CABCD…6665（已上机，RUNNING）；9.670 未部署
+镜像          : 见 INDEX.md 的 bin == 行（9.672 构建，315,776 字节，A369D5AD…09B3，已签名；未部署）
+部署          : C:\yghv_pa.sys == 9.671 的 DDC63E38…E2FE（已上机；08:52 跑 mem-bp 时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
-boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
-蓝屏          : 5 次真实 bugcheck（0x139 / 0xCE / 0x34 / 两次 0x18），全部在 9.618 之前
-                 0x18 的写路径已删，之后两次加载均无异常
+boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
+蓝屏          : 6 次真实 bugcheck（新增 2026-11-22 08:52 的 0x139；栈里无 yghv 帧，见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
                 视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
                 op9 摘链为明确拒绝（带理由码），
@@ -2909,10 +2949,11 @@ boot          : 2026-11-21 16:00:29 —— 部署前后未变，无新 bugcheck
                 9.667 起 integrity 的 capture/check 各按模式报结论（此前 check 拿 BASE 位判基线、恒报 no baseline），
                 并加 `$env:YGHV_TRACE_ARGS=1` 打印每次 IOCTL 的 op/a/b/c 与 8 qword 回复；
                 9.670 起 arm 一个 INT3 自动置 #BP 策略位（每核在 VMRUN 前自行对齐，不再依赖 9.374 禁用的走核），
-                9.671 起 `sys-bp-int3` 另报「有几个核真的翻了位」（aligns / core mask），不再只报 flag
+                9.671 起 `sys-bp-int3` 另报「有几个核真的翻了位」（aligns / core mask），不再只报 flag；
+                9.672 起重挂断点前先问 `yghv_bp_owns_page`，没有活槽位就不动页权限
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 26 脚本 / 77 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（53 条记录）
-最新编号      : 9.671
+静态检查      : 27 脚本 / 78 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（54 条记录）
+最新编号      : 9.672
 ```
 

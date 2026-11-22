@@ -134,6 +134,17 @@ int yghv_bp_on_npf(uint64_t gpa, uint64_t rip, uint32_t kind, uint32_t cpl,
                    uint64_t cr3);
 
 /*
+ * 9.672: is this page still owned by a live breakpoint slot?
+ *
+ * The #DB re-arm path must ask before it revokes WRITE: yghv_bp_rearm_bare()
+ * protects whatever page it is handed, and a marker left pending across a
+ * `clear` names a page nobody owns any more.
+ *
+ * ISLAND-SAFE: one lock-free scan of the registry, no allocation, no calls.
+ */
+int yghv_bp_owns_page(uint64_t gpa);
+
+/*
  * 9.327: called from the #BP handler (INT3 mode). `va` is the faulting
  * instruction address — for #BP the saved RIP points AT the 0xCC, so the
  * original instruction is the one about to run. Returns 1 when a matching

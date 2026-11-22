@@ -1323,6 +1323,39 @@ int yghv_bp_clear_mode(uint32_t mode) {
 
     return n;
 }
+/*
+ * 9.672: "does any live breakpoint own this page?"
+ *
+ * The #DB path in the VMEXIT handler re-arms the page named by
+ * GuestPaOfGhcb by calling yghv_bp_rearm_bare(), and that function revokes
+ * WRITE on whatever page it is handed - it has no table of its own. The call
+ * was made without asking THIS table whether the page still had a slot.
+ *
+ * The marker is cleared by the #DB that consumes it, not by the teardown, so
+ * `mem-bp clear` can leave a core holding a marker for a page that is no
+ * longer armed. The next #DB then write-protects an unowned page: the guest
+ * faults on it, no slot matches, and the fault is served by the generic path
+ * while the guest believes the page is writable. Measured 2026-11-22 08:52:
+ * the machine bugchecked 0x139 (nt!KiFastFailDispatch) immediately on
+ * `mem-bp clear 1`, with the NPF ring holding 13 hits on the page that had
+ * just been cleared.
+ *
+ * Ownership is the question that has an answer, so the re-arm path asks it.
+ * Lock-free and island-safe: reads of a nonpaged array, nothing else.
+ */
+int yghv_bp_owns_page(uint64_t gpa) {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    int i;
+
+    for (i = 0; i < YGHV_BP_MAX; i++) {
+        if (!InterlockedCompareExchange(&g_bp[i].active, 0, 0))
+            continue;
+        if (g_bp[i].gpa == page)
+            return 1;
+    }
+    return 0;
+}
+
 /* ---------- fault handlers ---------- */
 
 int yghv_bp_on_npf(uint64_t gpa, uint64_t rip, uint32_t kind, uint32_t cpl,

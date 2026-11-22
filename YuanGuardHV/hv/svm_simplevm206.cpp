@@ -190,6 +190,9 @@ extern UINT64 yghv_guard_decoy_pa(void);
 extern int yghv_protect_npt_remap_flags(UINT64 gpa, UINT64 spa, int use_alt, UINT64 flags);
 /* Tier 4.4: re-arm an instruction-level breakpoint page (PASSIVE). */
 extern int yghv_bp_rearm_bare(UINT64 gpa);
+/* 9.672: the re-arm path asks the breakpoint table whether it still owns the
+ * page before revoking WRITE on it (see mem_bp.c's yghv_bp_owns_page). */
+extern int yghv_bp_owns_page(UINT64 gpa);
 /* Tier 4.4: change one page's NPT permission (PASSIVE). */
 extern int yghv_protect_npt_set_perm(UINT64 gpa, UINT64 perm);
 /* Tier 4.4 (9.327, INT3 mode): #BP handling + the byte we displaced. */
@@ -5121,7 +5124,26 @@ tsc_policy_done:;
                      * table and need their own re-arm, or the page stays
                      * writable after the first hit.
                      */
-                    if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
+                    /*
+                     * 9.672: ASK WHO OWNS THE PAGE BEFORE PROTECTING IT.
+                     *
+                     * yghv_bp_rearm_bare() has no table of its own: it revokes
+                     * WRITE on whatever page it is handed. The marker in
+                     * GuestPaOfGhcb is cleared by the #DB that CONSUMES it, not
+                     * by the teardown, so a marker can outlive `mem-bp clear`
+                     * by one single-step. Re-arming then write-protected a page
+                     * nobody owned; the guest faulted on a page it believed
+                     * writable, no slot matched, and the generic path served the
+                     * fault. Measured 2026-11-22 08:52: 0x139 at
+                     * nt!KiFastFailDispatch on the first `mem-bp clear 1`
+                     * after 13 recorded NPF hits on that page.
+                     *
+                     * A page with no live slot is left alone: the stale marker
+                     * then costs exactly nothing, which is what a teardown is
+                     * supposed to cost.
+                     */
+                    if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL &&
+                        yghv_bp_owns_page(slot & ~1ULL))
                         yghv_bp_rearm_bare(slot & ~1ULL);
                 }
                 VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;

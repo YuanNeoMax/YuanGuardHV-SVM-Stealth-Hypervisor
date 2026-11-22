@@ -127,6 +127,15 @@ $scripts = @(
     # shape must now carry an ARGUMENT MAPPING note in its body. Verified to
     # FAIL against the pre-9.659 yghv_vprobe.c (one finding) and to pass after.
     'shifted_arg_check.ps1',
+    # 9.672: the #DB path re-arms a page by calling yghv_bp_rearm_bare(),
+    # which revokes WRITE on whatever page it is handed. The marker naming that
+    # page is cleared by the #DB that consumes it, not by the teardown, so it can
+    # outlive 'mem-bp clear' by one single-step -- and an unguarded re-arm then
+    # write-protects a page nobody owns. Measured 2026-11-22 08:52: 0x139 at
+    # nt!KiFastFailDispatch on the first 'mem-bp clear 1'. Every call must now
+    # sit in a condition that also asks yghv_bp_owns_page(). Verified to FAIL
+    # against the pre-9.672 svm_simplevm206.cpp (one finding, line 5122).
+    'rearm_ownership_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round
