@@ -141,6 +141,10 @@ $scripts = @(
     # that flag, and the protection subsystem quiesces itself around batch
     # mutations - a silent no-op heal leaves the guest retrying the store.
     'heal_path_check.ps1',
+    # 9.674: a slot that dies must release its shadow frame, and clear/arm-failure
+    # were the two paths that forgot. The registry is capped at 24 frames, so the
+    # leak ends by refusing every later INT3 arm with -10.
+    'shadow_release_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.673 重新测量，55 条）
+## 记录索引（9.674 重新测量，56 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -125,6 +125,7 @@
 | 9.668 重映射枚举者自己的缓冲区藏不住东西：写与读共用同一个翻译 ⇒ 271 改判 | 24 |
 | 9.670 #BP 拦截位从来没开过：走核那条路是死的，所以每核在自己的 VMRUN 前自己对齐 | 59 |
 | 9.671 计分器必须住在翻位的地方：否则「策略到了核上吗」又只能靠一个 flag 回答 | 30 |
+| 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
 
@@ -2961,15 +2962,56 @@ if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
 - `yghv_bp_owns_page` 只看 gpa 不看 mode：INT3 槽的 gpa 也参与匹配。对 NPF 重挂来说这是宽了一点，但 INT3 槽同页时重挂写权限同样有害，方向正确。
 - 另一条同样可疑但未动的东西：`clear` 之后若该核 TF 仍在，guest 会多一次我们并不需要的 #DB。它现在是空操作，但「多一次 #DB」本身没有计数，所以看不见。
 
+#### 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它
+
+**发现（静态）**：`hv/mem_bp.c` 的 `int yghv_bp_remove(uint64_t gpa, uint64_t rip)` 在 INT3 分支里自 9.637 起有完整释放，四步一个不少：
+
+1. `npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS)` 把叶项指回原帧；
+2. `yghv_view_disown_frame(g_shadow_pa[slot])` 交还视图归属名额；
+3. `MmFreeContiguousMemory(g_bp_shadow_va[slot])` 释放影子帧；
+4. 清 `g_shadow_pa[slot]` 与 `g_bp_shadow_va[slot]`。
+
+同一个对象还有另外两个死亡路径，都没走这四步：
+
+| 路径 | 原行为 | 后果 |
+| --- | --- | --- |
+| `int yghv_bp_clear_mode(uint32_t mode)` 的 INT3 分支 | 回写 orig_byte → 清 active → 减计数 → `RtlZeroMemory(&g_bp[i], ...)` → `continue;` | 叶项仍指影子帧、名额仍被占、帧仍分配 |
+| arm 里 `yghv_pa_write(page + off, &cc, 1)` 失败 | `InterlockedIncrement64(&g_bp_fail_patch); return -9;` | 同上（影子帧已经建好又没人认领） |
+
+**后果是双重的**：每轮 INT3 arm/clear 漏 4 KB 连续内存，加**一个视图归属名额**。归属表上限是 `YGHV_VIEW_MAX_OWNED` = 24，用满后 `yghv_view_own_frame()` 一律拒绝，于是 `yghv_bp_arm` 恒返 -10 —— 漏到最后，被测功能自己变成坏功能，而且现象（arm 拒绝）与内存耗尽毫无表面关联。探针此前已经 arm 过 INT3 两次，也就是说这台机器上已经漏掉两个名额。
+
+**改法（全在 `hv/mem_bp.c`）**：
+
+| 位置 | 改动 |
+| --- | --- |
+| `/* ---------- remove ---------- */` 之前 | 新增 `static void yghv_bp_release_shadow(int slot)`：四步释放 + 首行 `if (!g_bp_shadow_va[slot]) return;`（NPF/DR 槽从没建过帧，必须能空转） |
+| `#define g_bp_shadow_va` 之后 | 前置声明（arm 路径在定义之前调用它） |
+| remove 的 INT3 分支 | 内联四步换成 `yghv_bp_release_shadow(slot);` |
+| clear_mode 的 INT3 分支 | `RtlZeroMemory` 之前插 `yghv_bp_release_shadow(i);` |
+| arm 的 pa_write 失败分支 | `return -9` 之前插 `yghv_bp_release_shadow(i);` |
+
+合法不释放的三处用标记豁免，写清理由而不是让检查器猜：两处 DR 认领回滚（`/* YGHV-SHADOW-FREE: a DR slot never builds a shadow frame (9.674). */`）、remove 尾部与 clear_mode 尾部（走到那里只剩 NPF 与 DR，INT3 已提前处理完）。
+
+**新门禁 `tests/shadow_release_check.ps1`**：hv/ 里每一处 `RtlZeroMemory(&g_bp[...])` 行，其上方 4 行窗口内必须有 `yghv_bp_release_shadow(` 或 `YGHV-SHADOW-FREE`；`$sites -lt 1` 视为盲门直接失败（一个站点都没扫到的检查器不是检查器）。自检 4 用例：no-release 期望 1、released 期望 0、released-wrapped 期望 0、far-away-call 期望 1。树扫描彼时 6 个清零点全部合规；把 `git show HEAD:YuanGuardHV/hv/mem_bp.c` 放进临时树实测报 **6 个 FAIL**，证明它抓得住改动前的形状。
+
+**顺手修掉两个门禁自己的假绿**：`shadow_release_check.ps1` 与 `tests/rearm_ownership_check.ps1` 的自检里写的是 `$nl = "@@N@@"`，于是 `.Replace('@@N@@', $nl)` 是空操作 —— 每个用例被压成一行，窗口算术从未被测过（shadow 的 far-away-call 期望 1 实得 0，就是这个假绿暴露的）。改成 `$nl = [string][char]10` 后两个门禁的真自检才第一次跑起来；rearm 另加第 6 个用例 `guard-too-far`（守卫落在窗口外，期望 1）。
+
+**构建与检查**：`YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`，Build SUCCESS + 签名 + ALL MAP CHECKS PASS + page-layout PASS；镜像 **315,776 字节 / SHA256 c899ec01a853cbb06bf400ec2c0ff71a5d62cfaec6c0dd3c9817be818b969d38**。静态门 29 脚本 / 80 PASS / 46 自检。
+
+**这条记录声称什么、不声称什么**：
+
+- 声称：两个死亡路径确实没释放影子帧（源码可读）；门禁能抓改动前的形状（历史源码实测）；修复后三个路径共用同一个释放函数。
+- 不声称：没有上机验证「漏满 24 个名额后 arm 恒返 -10」的实际现象，也没有跑过一轮 INT3 arm/clear 看名额数是否稳定。释放路径本身只在源码层与门禁层被验证过。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.672 未部署）
+驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.674 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 见 INDEX.md 的 bin == 行（9.673 构建，315,776 字节，F961B138…D1A2，已签名；未部署）
+镜像          : 见 INDEX.md 的 bin == 行（9.674 构建，315,776 字节，C899EC01…D38，已签名；未部署）
 部署          : C:\yghv_pa.sys == 9.671 的 DDC63E38…E2FE（已上机；08:52 跑 mem-bp 时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
@@ -2995,10 +3037,11 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 9.670 起 arm 一个 INT3 自动置 #BP 策略位（每核在 VMRUN 前自行对齐，不再依赖 9.374 禁用的走核），
                 9.671 起 `sys-bp-int3` 另报「有几个核真的翻了位」（aligns / core mask），不再只报 flag；
                 9.672 起重挂断点前先问 `yghv_bp_owns_page`，没有活槽位就不动页权限；
-                9.673 起 #NPF 的兜底放行不再问 `g_protect.active`（页可能是 mem_bp 撤的 WRITE，它从不看那个标志）
+                9.673 起 #NPF 的兜底放行不再问 `g_protect.active`（页可能是 mem_bp 撤的 WRITE，它从不看那个标志）；
+                9.674 起 INT3 的 clear 与 arm 失败也释放影子帧（三条死亡路径共用一个释放函数，此前只有 remove 会释放）
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 28 脚本 / 79 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（55 条记录）
-最新编号      : 9.673
+静态检查      : 29 脚本 / 80 条 PASS（含 46 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（56 条记录）
+最新编号      : 9.674
 ```
 

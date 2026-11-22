@@ -178,6 +178,8 @@ DECLSPEC_ALIGN(4096) static yghv_bp_shadowva_region_t g_bp_shadow_va;
 DECLSPEC_ALIGN(4096) static yghv_bp_shadowva_region_t g_bp_shadow_va_pad;
 
 #define g_bp_shadow_va (g_bp_shadow_va.va)
+/* 9.674: defined further down (one release path for every slot owner). */
+static void yghv_bp_release_shadow(int slot);
 
 YGHV_STATIC_ASSERT_BP(sizeof(yghv_bp_shadowva_region_t) == 4096,
                       bp_shadowva_is_exactly_one_page);
@@ -979,6 +981,9 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
                 if (!yghv_pa_write(page + off, &cc, 1)) {
                     InterlockedExchange(&g_bp[i].active, 0);
                     InterlockedDecrement(&g_bp_count);
+                    /* 9.674: the frame was built before the patch, so this
+                     * exit leaks it unless it is released here. */
+                    yghv_bp_release_shadow(i);
                     InterlockedIncrement64(&g_bp_fail_patch);
                     return -9;
                 }
@@ -1118,6 +1123,7 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
             if (InterlockedCompareExchange(&g_bp[claimed].active, 0, 0) != 1 ||
                 g_bp[claimed].va != va) {
                 InterlockedExchange(&g_bp[claimed].active, 0);
+                /* YGHV-SHADOW-FREE: a DR slot never builds a shadow frame (9.674). */
                 RtlZeroMemory(&g_bp[claimed], sizeof(g_bp[claimed]));
                 InterlockedIncrement64(&g_bp_fail_table);
                 return -11;
@@ -1132,6 +1138,7 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
                 g_dr_shadow[s] = 0;
                 InterlockedAnd(&g_dr_used, (LONG)~(1u << s));
                 InterlockedExchange(&g_bp[claimed].active, 0);
+                /* YGHV-SHADOW-FREE: a DR slot never builds a shadow frame (9.674). */
                 RtlZeroMemory(&g_bp[claimed], sizeof(g_bp[claimed]));
                 InterlockedIncrement64(&g_bp_fail_drslot);
                 return -13;
@@ -1148,6 +1155,43 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
     (void)slot;
     InterlockedIncrement64(&g_bp_fail_mode);
     return -6;
+}
+
+/*
+ * 9.674: RELEASING A SHADOW FRAME IS ONE OPERATION, SO IT IS ONE FUNCTION.
+ *
+ * 9.373 gave INT3 mode a per-slot shadow frame and 9.637 taught the release
+ * path to point the leaf back at the real page first (a freed frame with a
+ * live leaf naming it is the 0x1C7 mechanism). That release lived inside
+ * yghv_bp_remove(), and remove is not the only way a slot dies:
+ *
+ *   - yghv_bp_clear_mode() zeroes the slot in place and `continue`s, so it
+ *     never reached the release at all: 4 KB of contiguous memory plus one
+ *     24-entry ownership registration leaked per INT3 clear;
+ *   - the arm path itself, when the 0xCC write fails after the frame is
+ *     already built, returned straight out and leaked the same pair.
+ *
+ * The ownership registry is the part that bites: it holds YGHV_VIEW_MAX_OWNED
+ * frames, and when it is full yghv_view_own_frame() refuses -- which makes
+ * every later INT3 arm fail with -10, in the feature this project is trying
+ * to certify. A leak that eventually disables the thing being tested reads as
+ * a broken feature, which is exactly how it was found.
+ *
+ * So the four steps (leaf back to identity, disown, free, forget) live here
+ * and every path that finishes a slot calls it.
+ */
+static void yghv_bp_release_shadow(int slot) {
+    if (!g_bp_shadow_va[slot])
+        return;
+    {
+        uint64_t page = g_bp[slot].gpa & ~(uint64_t)0xFFFULL;
+        if (page)
+            (void)npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS);
+    }
+    (void)yghv_view_disown_frame(g_shadow_pa[slot]);
+    MmFreeContiguousMemory(g_bp_shadow_va[slot]);
+    g_bp_shadow_va[slot] = NULL;
+    g_shadow_pa[slot] = 0;
 }
 
 /* ---------- remove ---------- */
@@ -1211,27 +1255,7 @@ int yghv_bp_remove(uint64_t gpa, uint64_t rip) {
          * The page is freed here rather than in a sweep because this is the one
          * path that knows the slot is finished.
          */
-        if (g_bp_shadow_va[slot]) {
-            /*
-             * 9.637 (P0-c): POINT THE LEAF AT THE REAL PAGE BEFORE FREEING.
-             *
-             * The #BP path leaves the NPT leaf on the shadow frame until a #DB
-             * turns it back (yghv_bp_shadow_switch(..., 0)). Removing a
-             * breakpoint while it is in the shadow state -- or when the #DB never
-             * arrived -- freed the frame with a LIVE LEAF still naming it, and
-             * the next allocation of that frame handed the store's own data to
-             * the guest. That is the 0x1C7 mechanism, exactly.
-             *
-             * So: leaf back to identity first, then release, then forget.
-             */
-            uint64_t page = g_bp[slot].gpa & ~(uint64_t)0xFFFULL;
-            if (page)
-                (void)npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS);
-            (void)yghv_view_disown_frame(g_shadow_pa[slot]);
-            MmFreeContiguousMemory(g_bp_shadow_va[slot]);
-            g_bp_shadow_va[slot] = NULL;
-            g_shadow_pa[slot] = 0;
-        }
+        yghv_bp_release_shadow(slot);
         RtlZeroMemory(&g_bp[slot], sizeof(g_bp[slot]));
         /* 9.670: slot gone -- if it was the last INT3, the intercept goes too. */
         yghv_bp_int3_policy_sync();
@@ -1247,6 +1271,8 @@ int yghv_bp_remove(uint64_t gpa, uint64_t rip) {
 
     InterlockedExchange(&g_bp[slot].active, 0);
     InterlockedDecrement(&g_bp_count);
+    /* YGHV-SHADOW-FREE: only NPF and DR reach this tail - INT3 returned above
+     * with yghv_bp_release_shadow() (9.674). */
     RtlZeroMemory(&g_bp[slot], sizeof(g_bp[slot]));
 
     /*
@@ -1294,6 +1320,9 @@ int yghv_bp_clear_mode(uint32_t mode) {
             InterlockedExchange(&g_bp[i].active, 0);
             InterlockedDecrement(&g_bp_count);
             (void)yghv_pa_write(g_bp[i].gpa + off, &orig, 1);
+            /* 9.674: clear is a second way for a slot to die, and it used to be
+             * the one that forgot the shadow frame. Same release, one function. */
+            yghv_bp_release_shadow(i);
             RtlZeroMemory(&g_bp[i], sizeof(g_bp[i]));
             n++;
             continue;
@@ -1308,6 +1337,8 @@ int yghv_bp_clear_mode(uint32_t mode) {
 
         InterlockedExchange(&g_bp[i].active, 0);
         InterlockedDecrement(&g_bp_count);
+        /* YGHV-SHADOW-FREE: only NPF and DR reach this tail - the INT3 branch
+         * released its frame and continued (9.674). */
         RtlZeroMemory(&g_bp[i], sizeof(g_bp[i]));
         n++;
     }

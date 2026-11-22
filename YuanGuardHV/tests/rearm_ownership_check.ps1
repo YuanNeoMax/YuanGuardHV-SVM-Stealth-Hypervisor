@@ -67,13 +67,16 @@ function Get-SourceSet {
 }
 
 if ($SelfTest) {
-    $nl = "@@N@@"
+    # 9.674: a real newline. A literal @@N@@ left every case on ONE line, so the
+    # window arithmetic below was never exercised by the self-test.
+    $nl = [string][char]10
     $cases = @(
         @{ Name = 'unguarded-rearm'; Text = "if (x) {@@N@@    yghv_bp_rearm_bare(page);@@N@@}"; Want = 1 },
         @{ Name = 'guarded-same-line'; Text = 'if (own(page) && yghv_bp_owns_page(page)) yghv_bp_rearm_bare(page);'; Want = 0 },
         @{ Name = 'guarded-wrapped'; Text = "if (yghv_protect_find_page_bare(page) == NULL &&@@N@@    yghv_bp_owns_page(page))@@N@@    yghv_bp_rearm_bare(page);"; Want = 0 },
         @{ Name = 'commented-out'; Text = '// yghv_bp_rearm_bare(page);'; Want = 0 },
         @{ Name = 'declaration'; Text = 'int yghv_bp_rearm_bare(uint64_t gpa) {'; Want = 0 }
+        @{ Name = 'guard-too-far'; Text = "if (own(page))@@N@@    a;@@N@@    b;@@N@@    c;@@N@@    d;@@N@@    e;@@N@@    yghv_bp_rearm_bare(page);"; Want = 1 }
     )
     $bad = 0
     foreach ($c in $cases) {
