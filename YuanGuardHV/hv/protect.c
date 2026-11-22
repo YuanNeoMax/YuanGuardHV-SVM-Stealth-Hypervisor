@@ -883,6 +883,7 @@ void yghv_protect_cleanup(void) {
     yghv_trace_u64("npt: reserve pages left", (uint64_t)npt_reserve_free_count());
     yghv_trace_u64("npt: reserve refills", (uint64_t)npt_reserve_refill_count());
     yghv_trace_u64("npt: reserve refill fails", (uint64_t)npt_reserve_refill_fail_count());
+    yghv_trace_u64("npt: reserve refill skips", (uint64_t)npt_reserve_busy_skip_count());
     yghv_hook_diag_flush();
 }
 

@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.678 重新测量，60 条）
+## 记录索引（9.679 重新测量，61 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -129,6 +129,7 @@
 | 9.676 INT3 第一次命中就把机器打死：岛里做了一次分配 | 45 |
 | 9.677 岛内不许分配：规则搬进原语，池子替掉上下文判断 | 44 |
 | 9.678 池子只出不进：补页这件事本身也有上下文 | 23 |
+| 9.679 补页函数自己不是队列 | 19 |
 | 9.674 一条被两个使用者共享的释放路径，只有一个使用者走了它 | 41 |
 | 9.673 最后兜底的那一次「让写通过」，被一个并不拥有这一页的子系统挡住了 | 43 |
 | 9.672 解除断点时，重挂路径还在替一个已经没人认领的页撤写权限 | 40 |
@@ -3147,6 +3148,25 @@ $text = $c.Text.Replace('@@N@@', $nl)
 
 **未证**：① 补页路径没有上机跑过 —— 需要一次部署并真的把 512 页耗尽（每拆一个 2MB 页取一页，理论上要几百次 arm/hide 才到低水位），部署前的唯一证据是源码与门禁；② 低水位 64 是估的，没有实测「一次 arm 最多要几页」，若某条路径一次要 40 页以上，64 这个数就偏小；③ `g_npt_res_refill_fail` 只说明「分配器那一刻不给页」，不区分是内存紧张还是碎片。
 
+#### 9.679 补页函数自己不是队列
+
+9.678 给池加了补页，但没管「两个 IOCTL 同时到」。派发是不串行的：`yghv_control_dispatch_ioctl` 可以被两个线程同时进入，于是两个 `npt_reserve_topup` 会从**同一个空闲下标**开始往后填同一批槽：
+
+- 后写的那次把 `g_npt_res_va[i]` 覆盖成新页，**前一次分配的那 4 KB 连续内存再没人指得到**（泄漏，且 `npt_reserve_release` 只释放数组里还在的页）；
+- 两次都为同一个槽 `InterlockedIncrement(&g_npt_res_free)`，计数比实际存下的页多 —— 之后 `npt_reserve_take` 取到空槽返回 NULL，split 被**随机拒绝**，而池看上去是满的。
+
+这和池要消灭的那个 bug 是同一个形状：**拒绝的理由和真实情况不符**。
+
+**修法**：`hv/npt_core.c` 加 `static volatile LONG g_npt_res_busy`，`npt_reserve_topup` 首行 `InterlockedCompareExchange(&g_npt_res_busy, 1, 0) != 0` 即计入 `g_npt_res_busy_skips` 并返回（**不等待**：第二个线程在这里阻塞等于拿着一个 IRP 等在分配器里），填完再 `InterlockedExchange(&g_npt_res_busy, 0)`；拿到闸之后**重新读**空闲数（不是复用进函数时那个值），并显式处理 `have >= YGHV_NPT_RESERVE_PAGES`（不该发生，但发生就只释放闸、不填）。补页计数只在真的进了填充循环时加一，所以 `npt: reserve refills` 的含义变精确了：它数的是「填过」，不是「被调用过」。
+
+**可读性**：新增 `int npt_reserve_busy_skip_count(void)`（`hv/common/npt.h` 同步声明），卸载 trace 多一行 `npt: reserve refill skips`（`hv/protect.c`）。三个数字现在能分开读：**refills** = 真的补过几次，**refill fails** = 补的时候分配器不给页，**refill skips** = 撞上别人正在补。全为 0 才是「池够用一辈子」的实测形态。
+
+**为什么这类并发不是门禁能抓的**：静态检查看不出「两个线程会不会同时进来」，那要看调用点的串行性（这里已知不串行）。所以这一条的证据只能是源码审读 + 运行时计数，记录里把两个失效形态写清楚，比加一个只认字面的检查器有用。
+
+**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 **317,824 字节，SHA256 `b4698a1b…c002a`**；`island_alloc_check` 仍是 `0 of 82` 站点在岛内。`ALL SOURCE CHECKS PASS`，`scripts=31 passes=90 selftests=55`。
+
+**未证**：① 闸门没有在真机上被并发打中过 —— 需要两个客户端同时发 IOCTL 并把 `npt: reserve refill skips` 打到 >0，才算了验证；② 「不等待」意味着极端并发下补页可能被连续跳过，池就停在低水位之上一点，这个取舍没有实测代价曲线；③ 泄漏那一条是推理（覆盖指针 ⇒ 无人引用），没有用池计数差值量过。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3155,7 +3175,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 ```
 驱动          : STOPPED（yghvpa，STATE=1，WIN32_EXIT_CODE=1077；9.674 未部署）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.678 构建，317,824 字节，3EC88DA3…0637D，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
+镜像          : 9.679 构建，317,824 字节，B4698A1B…C002A，已签名；未部署（C:/yghv_pa.sys 仍是 9.674 的 C899EC01…D38）
 部署          : C:\yghv_pa.sys == 9.674 的 C899EC01…D38（已上机；10:02 跑 mem-bp 的 INT3 段时 0x139 重启，现 STOPPED/1077）
 设备名        : \\.\YuanGuardHV_da0cdadb（每次加载随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 后，PROCESS powershell.exe）
@@ -3188,6 +3208,6 @@ boot          : 2026-11-22 08:53:12 —— 08:52:51 一次 0x139（mem-bp clear 
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 31 脚本 / 90 条 PASS（含 55 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（59 条记录）
-最新编号      : 9.678
+最新编号      : 9.679
 ```
 

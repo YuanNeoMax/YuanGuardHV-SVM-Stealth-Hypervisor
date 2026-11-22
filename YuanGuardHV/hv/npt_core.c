@@ -146,21 +146,55 @@ int npt_reserve_free_count(void) {
 #define YGHV_NPT_RESERVE_LOW 64
 static volatile LONG64 g_npt_res_refills;
 static volatile LONG64 g_npt_res_refill_fail;
+static volatile LONG g_npt_res_busy;
+static volatile LONG64 g_npt_res_busy_skips;
 
+/*
+ * 9.679: TWO IOCTLS CAN ARRIVE AT THE SAME TIME, AND THIS IS NOT A QUEUE.
+ *
+ * Dispatch is not serialized - two threads can be inside npt_reserve_topup at
+ * once - and the 9.678 version had each of them start at the same free index and
+ * walk the same slots. The second writer overwrote g_npt_res_va[i] with a fresh
+ * page and dropped the first one (4 KB of contiguous memory leaked per overlap),
+ * and both incremented g_npt_res_free for the same slot, so the count claimed
+ * pages that were never stored. A caller then took a NULL slot - refused, at
+ * random, while the pool looked full. That is the same shape as the bug the pool
+ * was built to remove: a refusal whose reason does not match reality.
+ *
+ * One filler at a time, and the loser leaves immediately instead of waiting: a
+ * second thread that blocks here would be holding an IRP while the first one is
+ * inside the allocator. The skip is counted, so "the refill ran but found the
+ * pool already being filled" is a reading and not a guess.
+ */
 void npt_reserve_topup(void) {
-    LONG have = (LONG)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
+    LONG have;
     LONG i;
-    if (have < 0) have = 0;
-    if (have >= YGHV_NPT_RESERVE_LOW) return;
-    for (i = have; i < YGHV_NPT_RESERVE_PAGES; i++) {
-        npt_entry_t *p = (npt_entry_t *)MmAllocateContiguousMemory(HV_PAGE_SIZE,
-                            (PHYSICAL_ADDRESS){.QuadPart = 0xFFFFFFFF});
-        if (!p) { InterlockedIncrement64(&g_npt_res_refill_fail); break; }
-        RtlZeroMemory(p, HV_PAGE_SIZE);
-        g_npt_res_va[i] = p;
-        InterlockedIncrement(&g_npt_res_free);
+    if (InterlockedCompareExchange(&g_npt_res_busy, 1, 0) != 0) {
+        InterlockedIncrement64(&g_npt_res_busy_skips);
+        return;
     }
-    InterlockedIncrement64(&g_npt_res_refills);
+    have = (LONG)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
+    if (have < 0) have = 0;
+    if (have >= YGHV_NPT_RESERVE_PAGES) {
+        InterlockedExchange(&g_npt_res_busy, 0);
+        return;
+    }
+    if (have < YGHV_NPT_RESERVE_LOW) {
+        for (i = have; i < YGHV_NPT_RESERVE_PAGES; i++) {
+            npt_entry_t *p = (npt_entry_t *)MmAllocateContiguousMemory(HV_PAGE_SIZE,
+                                (PHYSICAL_ADDRESS){.QuadPart = 0xFFFFFFFF});
+            if (!p) { InterlockedIncrement64(&g_npt_res_refill_fail); break; }
+            RtlZeroMemory(p, HV_PAGE_SIZE);
+            g_npt_res_va[i] = p;
+            InterlockedIncrement(&g_npt_res_free);
+        }
+        InterlockedIncrement64(&g_npt_res_refills);
+    }
+    InterlockedExchange(&g_npt_res_busy, 0);
+}
+
+int npt_reserve_busy_skip_count(void) {
+    return (int)InterlockedCompareExchange64(&g_npt_res_busy_skips, 0, 0);
 }
 
 int npt_reserve_refill_count(void) {

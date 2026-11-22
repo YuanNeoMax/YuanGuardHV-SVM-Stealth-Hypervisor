@@ -81,6 +81,7 @@ void npt_reserve_release(void);
 void npt_reserve_topup(void);
 int npt_reserve_refill_count(void);
 int npt_reserve_refill_fail_count(void);
+int npt_reserve_busy_skip_count(void);
 int npt_exclude_pa(npt_mgr_t*m,uint64_t g);
 int npt_exclude_range(npt_mgr_t*m,uint64_t g,uint64_t s);
 int npt_exclude_self(npt_mgr_t*m);
