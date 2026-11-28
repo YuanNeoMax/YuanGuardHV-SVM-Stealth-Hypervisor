@@ -148,7 +148,7 @@
 | 9.692 物理页反查：给定一页，问出谁映射了它 | 49 |
 | 9.693 反查把请求发给了另一个设备函数：读数是别人的答案 | 58 |
 | 9.694 反查上机：带 pid 提示命中一条，不带提示预算在第一个地址空间里花光 | 44 |
-| 9.695 反查的顺序就是答案：内核半部一个人吃光预算，第二个地址空间从未进入 | 52 |
+| 9.695 反查的顺序就是答案：内核半部一个人吃光预算，第二个地址空间从未进入 | 96 |
 
 ---
 
@@ -4010,6 +4010,37 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 
 #### 9.695 反查的顺序就是答案：内核半部一个人吃光预算，第二个地址空间从未进入
 
+**部署（9.695 上机，2026-11-28 22:17）。** `C:\yghv_pa.sys` = 9.695 的
+`628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD`（323,456 字节），
+`sc stop` → 覆盖 → `sc start`，`STATE=4 RUNNING / WIN32_EXIT_CODE=0`，**无冻机、无 bugcheck**；
+设备名 **`YuanGuardHV_a3aca3dd`**（每次启动随机，从 `yghv_progress.log` 读），
+上一个 9.693 镜像备份在 `C:\yghv_pa.sys.9_693.bak`（`89B2CF7C…ABD8`，工作区另存一份
+`logs/yghv_pa.sys.9_693.bak`）。当时 boot 仍是 17:54:13（本 boot 内第四次 stop/start）；
+**随后宿主在 22:21:21 自行重启**，新 boot 里驱动从未加载过（`STATE=1` / `1077`），
+`C:\yghv_pa.sys` 已是 9.695 的 `628128CB…FCAD` —— 判据是那次加载里取到的，镜像文件在盘上没变。
+
+**判据一（这一轮要的就是它）：不带提示也必须进得去。** 同一镜像、同一台机器，
+9.694 的读数是「**1** 个地址空间 + 32768 张表」，9.695 是：
+
+    pt rev 0x2111C5E28 64   -> 0 hit(s) across 158 address space(s) entered, 32768 table(s)
+                               the kernel half (PML4 256..511) was not fully scanned: raise the budget or name a pid
+                               VERDICT: NOT FOUND, AND NOT FINISHED - the table budget ran out
+
+158 个地址空间真的被进入了，预算是在用户半部里花光的 —— 这正是 9.695 想换来的性质：
+预算耗尽现在长得像预算耗尽，而不是像「没人映射这一页」。三个状态互相分得开：
+进不去（`entered=158` 而非 1）、没看完（`KERNEL_SKIPPED` 那一行）、没命中（`0 hit(s)`）。
+
+**判据二与三：带提示仍命中，且命中的是提示的那个进程。**
+
+    mem-pte 19332 0x24A807A0E28 -> PA=0x2111C5E28（cr3=0x35244E000，kind 4K，attrs=PWUADNX）
+    pt rev 0x2111C5E28 64 0 19332 -> 1 hit(s) across 158 address space(s) entered, 32768 table(s)
+                                     pid=19332  va=0x0000024A807A0000  leaf=4K W  base=0x2111C5000
+
+命中那条的 `pid` 就是提示的那个进程，`base` 与 `mem-pte` 给出的 PA 同页（差页内偏移
+`0xE28`）。注意 B 组也是在 **158 个地址空间**里命中的：提示让它排在最前，但没有因此
+停掉用户半部 —— 9.693 的 `hint_pid` 与 9.695 的新顺序互不打架。
+
+
 **9.694 的读数被读成了两件事，而它只说了一件事。** 那两次「不带提示」的反查都是
 `0 hit(s) across 1 address space(s) entered, 32768 table(s)`：`procs` 的上限是 1024，
 机器上有 186 个进程，却只进了 **1** 个地址空间。9.692 的设计是「用户半部每进程一遍、
@@ -4047,18 +4078,31 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 当成规则，而客户端把两种结论写在**同一个格式串**里，位置根本不能承载这条规则。现在判的是
 「两种结论都存在、带 BUT 的那条真的提到 kernel half、普通那条也还在」，与措辞位置无关。
 
+**判据四（新 boot 复验，22:25）。** 22:21:21 重启后重新 `sc start`（设备名换成
+`YuanGuardHV_488451cb`，第 9.695 次加载），同一组探针再跑一遍 —— **不带提示这次直接命中了**：
+
+    mem-pte 12952 0x2DB8065AA00 -> PA=0x1F125BA00（cr3=0x275961000，4K）
+    pt rev 0x1F125BA00 64      -> 1 hit(s) across 119 address space(s) entered, 32768 table(s)
+                                  pid=12952  va=0x000002DB8065A000  base=0x1F125B000
+                                  the kernel half ... was not fully scanned（KERNEL_SKIPPED 仍置位）
+
+这一条把 9.694 的结论改了：那里写的是「本机不给提示的反查注定不算完，`hint_pid` 是可用性的
+那一半」。9.695 之后，预算耗尽的形态是**「进了 119 个地址空间、命中了、内核半部没看完」** ——
+任务确实做完了一半，而且答案里写着是哪一半。要不要提示变成了「省时间」而不是「能不能」。
+（`entered` 158 → 119 的差别是两次开机时进程数不同，不是回归：这个数现在数的是真的进去了几个。）
+
 **验证。** 构建 `Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS；
 镜像 `bin/yuanguard_hv.sys` = **323,456 字节**，SHA256
-`628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD`，**未部署**。
+`628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD`，**已部署**（22:17 上机，判据成立）。
 静态检查 **42 脚本 / 166 条 PASS / 120 条自检**，`ALL SOURCE CHECKS PASS`（两遍 docs_check，
 第二遍的计数比对真的执行了）；`docs_check` PASS（77 条记录，最高 9.695）。
-机器现状未动：`yghvpa` RUNNING、`C:\yghv_pa.sys` 仍是 9.693 的 `89B2CF7C…ABD8`。
 
-**未证四条。** ① 「内核半部最后扫一遍」在 KVA shadow 打开时是否够 —— 本机 `HypervisorPresent=True`
+**未证三条。** ① 「内核半部最后扫一遍」在 KVA shadow 打开时是否够 —— 本机 `HypervisorPresent=True`
 且 KVA shadow 关闭，所有地址空间共享同一批内核表，一遍即全部；打开 shadow 的机器上那张表
-按 CR3 不同，一遍就只答了一个地址空间。② `full` 模式的代价没量（逐进程重扫内核半部）。③ 预算
-抬高之后单次 IOCTL 的耗时没量。④ `KERNEL_SKIPPED` 与 `HIT_FULL` 同时出现的组合没有上机读数 ——
-两个位各自置位是静态可证的，但它们同时为真时调用方该怎么读，只有部署后跑到那一支才知道。
+按 CR3 不同，一遍就只答了一个地址空间（这一条本轮仍是推断，没有那台机器）。② `full` 模式的
+代价没量（逐进程重扫内核半部）。③ `KERNEL_SKIPPED` 与 `HIT_FULL` 同时出现的组合仍无读数 ——
+这次两条判据里只出现了 `KERNEL_SKIPPED + TABLE_FULL`（A 组）与 `KERNEL_SKIPPED`（B 组：命中在
+用户半部里拿到，内核半部仍没扫完），「命中列装满 + 内核半部没看完」那一支要 `max` 设小才跑得到。
 
 ## 本次会话结束时状态
 
@@ -4066,12 +4110,12 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 > **必须等于全文最高记录号**，落后一条就报错。
 
 ```
-驱动          : RUNNING（yghvpa；STATE=4 / WIN32_EXIT_CODE=0；9.693 部署时 stop→start 一次，此前 9.692 也被 stop→start 过一次，两次都没有冻机）
+驱动          : RUNNING（yghvpa；STATE=4 / WIN32_EXIT_CODE=0 —— 22:17 部署 9.695 后 stop→start 一次、22:21:21 宿主重启、22:25 再 start 一次，三次都没有冻机无 bugcheck；两组判据分别在 22:17 与 22:25 两次加载里取到）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.695 构建，323,456 字节，628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD，已签名；**未部署**（部署态仍是 9.693 的 89B2CF7C…ABD8，同 boot 内 stop/start 三次无冻机）
-部署          : C:\yghv_pa.sys == 9.693 的 89B2CF7C…ABD8（323,456 字节，11-28 20:53 落盘；sc start 后 RUNNING）；9.695（628128CB…FCAD）已构建未部署；上一个 9.692 备份在 C:\yghv_pa.sys.9_692.bak（BCECDD11…38D2），再上一个是 9.687 的 AF910E41…34C4D（9_687.bak）
-设备名        : \.\YuanGuardHV_14f465bd（9.693 那次加载；每次启动随机，从 yghv_progress.log 读）
-boot          : 2026-11-28 17:54:13 —— 11-22 15:33 那次 0xA 之后一直没重启；本 boot 里驱动被 stop/start 过三次（9.692 两次、9.693 一次），无冻机无 bugcheck（见 9.688 想做的「干净启动」与 9.694）
+镜像          : 9.695 构建，323,456 字节，628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD，已签名；**已部署**（部署态与构建产物同 hash），22:17 加载一次无冻机，22:21:21 宿主重启后未再加载
+部署          : C:\yghv_pa.sys == 9.695 的 628128CB…FCAD（323,456 字节，11-28 22:17 落盘；22:17 sc start 后 RUNNING，判据取完）；上一个 9.693 备份在 C:\yghv_pa.sys.9_693.bak（89B2CF7C…ABD8，工作区另存 logs/yghv_pa.sys.9_693.bak），再往前 9.692 在 C:\yghv_pa.sys.9_692.bak（BCECDD11…38D2）、9.687 在 9_687.bak（AF910E41…34C4D）
+设备名        : \.\YuanGuardHV_488451cb（22:25 那次加载；每次启动随机，从 yghv_progress.log 读。上一次是 9.695 的 a3aca3dd，22:17）
+boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱动被 stop/start 过四次（9.692 两次、9.693 一次、9.695 一次），本 boot 里又一次（22:25），五次都无冻机无 bugcheck；22:21 那次重启不是 bugcheck（9.695 判据取完之后才发生，事后镜像未变）
 蓝屏          : 8 次非预期关机（11-21 19:56 0x1C7 / 21:00 0x101 / 11-22 00:05 0x1C7 / 10:01 0x139-4 / 11:34 0x139-4 / 14:17 0x139-3 / 15:33 0xA，另 08:52 一次 0x139 见 9.672）
 控制面        : op0–op16 全部可达；注入面 op6–op11（映射六级）9.632 新增**并已上机取证**；
                 视图面 9.633 新增 `mem-view diff` 判据探针；9.634 新增 `mem-view cid`（按 pid 问 CID 表）；
