@@ -84,7 +84,7 @@ pause 失败时不清 `h->installed`，所以 `hook_count` 可残留 1。
 ## 4. 相关文件
 
 - `YuanGuardHV/hv/protect.c`：hook 状态、g_protect_lock、install/remove/clear
-- `YuanGuardHV/hv/svm_core.c`：`svm_core_pause_residents_for_patch`
+- `YuanGuardHV/hv/yghv_core.c`：`svm_core_pause_residents_for_patch`
 - `YuanGuardHV/hv/control_device.c`：IOCTL 分发、CreateFile 上下文
 - `YuanGuardHV/hv/npt_core.c`：2MB→4KB split 与页表分配
 - `YuanGuardHV/tools/yghv_ctl.ps1`：客户端错误呈现

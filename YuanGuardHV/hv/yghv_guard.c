@@ -192,7 +192,7 @@ int yghv_guard_add_va(const void *va, uint32_t len, const char *tag, int hide) {
      *
      * 9.337 refused because the fault was unrecoverable — hiding removed the
      * page from the driver too (13th crash). With the RIP-whitelist ALLOW loop
-     * in svm_simplevm206.cpp, our own access faults and is then served, so
+     * in yghv_hv.cpp, our own access faults and is then served, so
      * hiding is survivable. The refusal remains only as a fallback for when
      * the code range was never registered, i.e. the loop cannot recognise us.
      */
@@ -744,7 +744,7 @@ int yghv_guard_add_range(uint64_t gpa, uint32_t off, uint32_t len,
      *
      * 9.337 refused because the fault was unrecoverable — hiding removed the
      * page from the driver too (13th crash). With the RIP-whitelist ALLOW loop
-     * in svm_simplevm206.cpp, our own access faults and is then served, so
+     * in yghv_hv.cpp, our own access faults and is then served, so
      * hiding is survivable. The refusal remains only as a fallback for when
      * the code range was never registered, i.e. the loop cannot recognise us.
      */
@@ -1524,7 +1524,7 @@ int yghv_guard_hiding_armed(void) {
  * and then caught THIS — a second instance of the same mistake, latent in Tier
  * 4.4 since it was written:
  *
- *   svm_simplevm206.cpp:1457 and :1508 (inside SvHandleVmExit, i.e. the NPF
+ *   yghv_hv.cpp:1457 and :1508 (inside SvHandleVmExit, i.e. the NPF
  *   handler) called yghv_protect_npt_set_perm() to reopen a page after a
  *   breakpoint matched. That function starts with
  *

@@ -2,7 +2,7 @@
 
 > 范围：仓库根 D:\yuanguard，HEAD `c37dd2e`（docs 9.135）。
 > 方法：本人通读全部正式构建源码（main.c 4090 行 / protect.c 1298 行 /
-> svm_core.c / svm_trampoline.S / vmexit.c / npt_core.c / vmmcall.c /
+> yghv_core.c / yghv_trampoline.S / vmexit.c / npt_core.c / vmmcall.c /
 > control_device.c / multi_core.c / loader_stealth.c + 全部 common 头文件），
 > 5 个独立模块子代理并行深审并逐条核实，构建验证 + 文档-代码核对。
 > 只读审查，未修改任何代码；本机有硬冻结史，未实机加载驱动。
@@ -50,7 +50,7 @@
 ### 3.1 MAJOR（9 项）
 
 #### YGHV-REV-001【MAJOR】持 g_protect_lock 跨全核 pause 死锁（已知）
-- 位置：`hv/protect.c:1139`（install_hook_locked）、`protect.c:1254`（remove_hook_locked）、`hv/svm_core.c:760-790`（pause/resume）
+- 位置：`hv/protect.c:1139`（install_hook_locked）、`protect.c:1254`（remove_hook_locked）、`hv/yghv_core.c:760-790`（pause/resume）
 - 问题：install/remove/clear 在持 `g_protect_lock` 时调用 `svm_core_pause_residents_for_patch`；常驻核的 HEARTBEAT（vmmcall.c:71→protect.c:550）与 NPF 写路径（protect.c:497）取同一把锁。核心若已在 dispatch 内等锁，永不回到循环置 `pause_ack` → AB-BA 死锁窗口 → 本机观测为整机硬冻结，`INSTALL_HOOK/REMOVE_HOOK/CLEAR` 在本机不可用。
 - 影响：hook 路径实机硬冻结根因（文档 9.118/9.125 已记录）；本机已停止该族实验。
 - 建议修复：pause 移出锁外（pause 是"无核心在 guest 上下文"的屏障），再取锁修改；独立 patch 互斥（owner+generation）；保留超时但超时必须完整 resume 并返回 STATUS_TIMEOUT。详细方案见 `docs/YGHV_HOOK_LOCK_AND_0x5AA_REDESIGN_20260813.md`。
@@ -66,8 +66,8 @@
 - 状态：待处理
 
 #### YGHV-REV-003【MAJOR】svm_core_stop_all_residents 不唤醒暂停中的 resident
-- 位置：`hv/svm_core.c:749-758`
-- 问题：若某核正停在 pause 的 `KeWaitForSingleObject(&resume_event, ..., NULL)`（svm_core.c:642，无限等待），stop 只置 STOPPING、不 `KeSetEvent(resume_event)` → 该核永不醒来 → `svm_core_wait_all_stopped` 卸载死锁。
+- 位置：`hv/yghv_core.c:749-758`
+- 问题：若某核正停在 pause 的 `KeWaitForSingleObject(&resume_event, ..., NULL)`（yghv_core.c:642，无限等待），stop 只置 STOPPING、不 `KeSetEvent(resume_event)` → 该核永不醒来 → `svm_core_wait_all_stopped` 卸载死锁。
 - 影响：与 REV-001 的 pause 路径重叠时卸载挂死；触发条件为卸载与 install/remove/clear 的 pause 重叠。
 - 建议修复：stop 路径对 `pause_requested` 的 vcpu 补 `KeSetEvent(resume_event)`（一行级低风险）。
 - 验证：本机非 hook 路径（卸载时无 pause 在途）可安全验证不回归。
@@ -154,7 +154,7 @@
 | YGHV-REV-013 | `vmmcall.c:27` vs `58-60` | VMMCALL auth 用全值 `cr3==g_control_cr3`，target_matches_cr3 用 `~0xFFF` 掩码，不一致 | 统一掩码 |
 | YGHV-REV-014 | `vmmcall.c` 各控制命令 | 成功返回原生 NTSTATUS、认证失败返回 YGHV_STATUS_DENIED，状态协议不统一 | 统一映射 YGHV_STATUS_* |
 | YGHV-REV-015 | `vmmcall.c:157/169` | VMMCALL ADD_PAGE/REMOVE_PAGE 硬编码 targets[0]，与 IOCTL 按 CR3 选槽不一致（VMMCALL 仅驱动自用，风险低） | 与 IOCTL 对齐按 CR3 解析 |
-| YGHV-REV-016 | `svm_core.c:471-475` | `svm_core_init` 分配失败路径：vcpu 分配失败时 `g_vcpus[core]=NULL`，cleanup IPI 无法恢复该核 `EFER.SVME` | 失败路径按核恢复 EFER |
+| YGHV-REV-016 | `yghv_core.c:471-475` | `svm_core_init` 分配失败路径：vcpu 分配失败时 `g_vcpus[core]=NULL`，cleanup IPI 无法恢复该核 `EFER.SVME` | 失败路径按核恢复 EFER |
 | YGHV-REV-017 | `loader_stealth.c:40-57` | 无 LoaderLock 摘链（与并发加载/卸载竞态）；仅摘 `InLoadOrderLinks`、名字仅清指针未清内容（部分隐身）。门控默认关 | 持 LoaderLock；评估完整性；并入默认前需 kd `!driver` 复核 |
 | YGHV-REV-018 | `control_device.c:19-50` | 每 IOCTL 同步开/写/刷/关 `yghv_ioctl.log`（每次 2 次），性能开销 + 永久取证痕迹 | 内存缓冲/限频或删除 |
 | YGHV-REV-019 | `YghvCtl.java:282-325` + `README.md:28` | `protect <pid>` 仅当 pid==自身才生效（ADD_PAGE 按调用者 CR3 解析），README 未说明 | README 注明"仅能保护自身"或失败提前提示 |
@@ -175,8 +175,8 @@
 |---|---|---|
 | YGHV-REV-023 | `main.c:197` / `main.c:3522` / `pool/*` / `test_*.c` / `min_drv.c` / `stub.c` / `protect.c:51,97-103,124,172,374` | 死代码：`yghv_prepare_guest_code`、`yghv_make_guest_code_executable`（后者若被调会解引用 NULL `g_guest_code_page`）；pool/test/min_drv/stub 不进入正式构建；`g_protect_cr3_list` 只写不读（hook stub 已改 unrolled 遍历，不再依赖）、`yghv_protect_guest_va_to_pa`/`yghv_protect_find_page`/`yghv_protect_resolve_va` 无调用者（find_page 公共包装还返回锁外指针，若将来有调用者属不安全模式） |
 | YGHV-REV-024 | `main.c:3548-3549` | 重复 `if (g_guest_code_page)`（无害） |
-| YGHV-REV-025 | `svm_core.c:6` | 硬编码 `#define YGHV_DEBUG_LOG`（与 build.bat `/DYGHV_DEBUG_LOG` 重复，已知警告） |
-| YGHV-REV-026 | `debug.h:6` + `loader_stealth.c` + `svm_core.c:571` | `YGHV_TAG 'vhGY'` 注释"change to common pool tag before release"；`ponytail:` 代号残留 |
+| YGHV-REV-025 | `yghv_core.c:6` | 硬编码 `#define YGHV_DEBUG_LOG`（与 build.bat `/DYGHV_DEBUG_LOG` 重复，已知警告） |
+| YGHV-REV-026 | `debug.h:6` + `loader_stealth.c` + `yghv_core.c:571` | `YGHV_TAG 'vhGY'` 注释"change to common pool tag before release"；`ponytail:` 代号残留 |
 | YGHV-REV-027 | `docs/YUANMOD_HANDOFF_CURRENT.md` 9.125 + `tests/safety_checks.ps1` | 交接文档曾把 0x5AA 误标为 ERROR_BUSY（2026-08-14 已改正）；safety_checks 检查清单原未含该文档（已纳入） |
 | YGHV-REV-028 | `control_plane.h:16-21` | 6 个未实现 VMMCALL 命令 fail-closed 到 YGHV_STATUS_ERROR（正确行为，记录） |
 | YGHV-REV-029 | `control_device.c:353-354` | 设备对象无显式安全描述符（依赖驱动内 owner/SeDebug/CR3 检查，鲁棒） |
@@ -196,7 +196,7 @@
 > 记录到 `docs/YUANMOD_HANDOFF_CURRENT.md`；本机勿实机执行 hook 路径（REV-001）。
 
 ### P0 —— 低风险可本机验证
-- [x] **YGHV-REV-003** 修复 `svm_core_stop_all_residents` 对 `pause_requested` vcpu 补 `KeSetEvent(resume_event)`（svm_core.c）——2026-08-14 已修
+- [x] **YGHV-REV-003** 修复 `svm_core_stop_all_residents` 对 `pause_requested` vcpu 补 `KeSetEvent(resume_event)`（yghv_core.c）——2026-08-14 已修
 - [x] **YGHV-REV-004** 驱动 `get_pages_info` 改 `returned = min(total, cap)`；客户端循环收敛 `min(returned,count)`（protect.c + yghv_ctl.ps1 + YghvCtl.java）——2026-08-14 已修
 - [x] **YGHV-REV-005** 修复 `yghv_trace_u64` label 截断，杜绝栈溢出（main.c）——2026-08-14 已修
 - [x] **YGHV-REV-006** `check_target_exited` 捕获进程指针加 `ObReferenceObject/ObDereferenceObject`（protect.c）——2026-08-14 已修
@@ -223,7 +223,7 @@
 - [x] **YGHV-REV-008/009** MSR/CR 处理器实现正确模拟或 fail-closed（vmexit.c）——2026-08-14 已修（MSR 写不覆写寄存器；CR fail-closed return 1）
 - [x] **YGHV-REV-012** `SeSinglePrivilegeCheck` 加 `__try/__except` 或改 token 显式检查（control_device.c）——2026-08-14 已修（改 PreviousMode=KernelMode，返回 FALSE 不 raise）
 - [x] **YGHV-REV-014** VMMCALL 状态协议统一（vmmcall.c）——2026-08-14 已修（控制命令经 `yghv_vmmcall_status` 映射 YGHV_STATUS_OK/ERROR）
-- [x] **YGHV-REV-016** `svm_core_init` 失败路径恢复 EFER.SVME（svm_core.c）——2026-08-14 已修（svme_was_set 捕获 + 分配失败时恢复）
+- [x] **YGHV-REV-016** `svm_core_init` 失败路径恢复 EFER.SVME（yghv_core.c）——2026-08-14 已修（svme_was_set 捕获 + 分配失败时恢复）
 - [x] **YGHV-REV-017** loader_stealth 持 LoaderLock、完整性评估、并入默认前 kd `!driver` 复核——2026-08-14 部分：注释说明 DriverEntry 持 loader lock（无竞态）；完整性/启用仍待 kd（门控保持关闭）
 - [x] **YGHV-REV-018** IOCTL 日志内存缓冲/限频或删除（control_device.c）——2026-08-14 已修（仅错误时落盘，删 in 行）
 - [x] **YGHV-REV-019** README 注明 `protect` 仅能保护自身（或客户端提前提示）——2026-08-14 已修（README 增注 + list-java 指引）
@@ -241,7 +241,7 @@
 ### P4 —— 清理 / 文档
 - [x] **YGHV-REV-023** 清理死代码（yghv_prepare_guest_code / yghv_make_guest_code_executable；pool/test/min_drv/stub 归档说明）——2026-08-14 已移除三处死代码（main.c）；**构建验证通过，本机未加载**（P4 冻结已证实为平台间歇性，清理代码无因果，见 9.141/9.144/9.145）
 - [x] **YGHV-REV-024** 去重复 if（main.c）——2026-08-14 已修；构建验证，本机未加载
-- [x] **YGHV-REV-025** svm_core.c 去掉硬编码 YGHV_DEBUG_LOG——2026-08-14 已修（svm_core.c + npt_core.c，build.bat 全局传 /DYGHV_DEBUG_LOG）；构建验证，本机未加载
+- [x] **YGHV-REV-025** yghv_core.c 去掉硬编码 YGHV_DEBUG_LOG——2026-08-14 已修（yghv_core.c + npt_core.c，build.bat 全局传 /DYGHV_DEBUG_LOG）；构建验证，本机未加载
 - [x] **YGHV-REV-026** 更换 pool tag / 去 ponytail 代号——2026-08-14 已清理（debug.h tag 注释 + loader_stealth/svm_core 三处）；构建验证，本机未加载
 - [x] **YGHV-REV-027** 交接文档 ERROR_BUSY 标注改 0x5AA 正确命名；safety_checks 纳入交接文档——2026-08-14 已修（9.125 改 ERROR_NO_SYSTEM_RESOURCES；safety_checks 纳入并验证通过；纯文档/脚本）
 - [x] **YGHV-REV-032** *_info 结构体移入共享头；ioctl_parity 扩展完整编码/布局校验——2026-08-14 部分：ioctl_parity 已扩展完整编码常量校验（脚本）；*_info 移入共享头待定

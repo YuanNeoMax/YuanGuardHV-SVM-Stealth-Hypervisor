@@ -3161,7 +3161,7 @@ try {
                 # this command cannot see that flag, so it now names both meanings
                 # instead of asserting one.
                 Write-Host '  early-returns=0 -> the guest never returned into the C frame.'
-                Write-Host '  NORMAL in stub mode (Sv206GuestStub never returns by design).'
+                Write-Host '  NORMAL in stub mode (YghvHvGuestStub never returns by design).'
                 Write-Host '  In real-guest mode the same reading would mean the early-out never fired.'
             } else {
                 Write-Host ("  ratio early/entries = {0:N3}" -f ($early / [double]$entries))

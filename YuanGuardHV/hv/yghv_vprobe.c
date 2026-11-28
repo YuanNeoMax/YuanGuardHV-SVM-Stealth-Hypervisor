@@ -90,7 +90,7 @@ static uint64_t vp_cr3(void) {
 }
 
 /* Force one VMEXIT so the next VMRUN re-runs the NPT pick. CPUID is
- * intercepted unconditionally (svm_simplevm206.cpp:5752), and it has no side
+ * intercepted unconditionally (yghv_hv.cpp:5752), and it has no side
  * effects, unlike MOV CR3 (whose full emulation the KiSwapContext PCIDE
  * sequence already triple-faulted once). */
 static void vp_exit_trigger(void) {
@@ -524,7 +524,7 @@ static uint64_t vp_read_cr3(void) {
 }
 
 static int vp_source(uint32_t idx, uint64_t *out) {
-    extern int yghv_s206_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *padding1,
+    extern int yghv_hv_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *padding1,
                                         UINT64 *state_cr3);
     uint64_t cr3_now, vpd = 0, pad = 0, st = 0;
     uint64_t pad_hits = 0, st_hits = 0, flags = 0;
@@ -538,7 +538,7 @@ static int vp_source(uint32_t idx, uint64_t *out) {
 
     for (i = 0; i < VP_MAX_VPD; i++) {
         uint64_t v = 0, p = 0, s = 0;
-        if (!yghv_s206_vpd_cr3_sources(i, &v, &p, &s))
+        if (!yghv_hv_vpd_cr3_sources(i, &v, &p, &s))
             continue;
         live++;
         if ((p & VP_CR3_MASK) == (cr3_now & VP_CR3_MASK))

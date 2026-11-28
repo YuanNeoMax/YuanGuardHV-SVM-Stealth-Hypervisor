@@ -20,9 +20,9 @@ $ErrorActionPreference = 'Stop'
 #   3. the cited line is NOT BLANK
 #
 # (3) is the cheap half of drift detection, and it is not a guess: of the seven
-# drifted citations found in 9.587, four aimed at a blank line (svm_core.c:479 was
-# an empty line two below the real state->dr7 = 0x400; svm_simplevm206_x64.asm:406
-# was a blank comment line six above the real Sv206GuestStub). A citation to an
+# drifted citations found in 9.587, four aimed at a blank line (yghv_core.c:479 was
+# an empty line two below the real state->dr7 = 0x400; yghv_hv_x64.asm:406
+# was a blank comment line six above the real YghvHvGuestStub). A citation to an
 # empty line is never what the author meant -- if the line is blank, the target
 # moved and the number stayed.
 #
@@ -37,7 +37,7 @@ $ErrorActionPreference = 'Stop'
 #
 # THE RULE for a citation that legitimately cannot be checked (a file the reader
 # is told to fetch, a historical path): write the symbol name instead of a line
-# number. The audit's fixes did exactly that -- "find Sv206GuestStub by symbol"
+# number. The audit's fixes did exactly that -- "find YghvHvGuestStub by symbol"
 # cannot drift, and it is more useful to a reader than a number anyway.
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -121,7 +121,7 @@ $citePattern = '([A-Za-z0-9_][A-Za-z0-9_.\-]*\.(?:c|h|cpp|hpp|asm|s|ps1|psm1|cs|
 # own "a tree with no citations is fine" control (measured, 9.587). Testing the
 # pattern against a string it MUST match separates the two: a broken pattern is
 # loud here, and an empty document set is an honest SKIP further down.
-$probe = 'see main.c:12 and svm_core.c:475-479'
+$probe = 'see main.c:12 and yghv_core.c:475-479'
 if (@([regex]::Matches($probe, $citePattern)).Count -ne 2) {
     Write-Host ('[FAIL] the citation pattern no longer matches its own example: {0}' -f $probe)
     throw 'source_citation_check: the pattern is broken, so every result below would be vacuous'
@@ -266,7 +266,7 @@ if (-not $env:YGHV_CITE_SELFTEST_CHILD) {
         # read, so the mutations below rest on measured facts rather than on a guess
         # about which file is big enough.
         $probe = $null
-        foreach ($n in @('mem_bp.c', 'svm_simplevm206.cpp', 'main.c', 'protect.c')) {
+        foreach ($n in @('mem_bp.c', 'yghv_hv.cpp', 'main.c', 'protect.c')) {
             if ($byName.ContainsKey($n)) { $probe = $n; break }
         }
         if (-not $probe) { throw 'selftest: none of the probe files is in the tree' }

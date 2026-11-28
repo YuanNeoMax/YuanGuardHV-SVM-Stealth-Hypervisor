@@ -81,9 +81,9 @@
 
 ### 1.5 实际代码核对（2026-08-13 更新）
 
-- 正式构建编译链接 `main.c svm_core.c npt_core.c vmexit.c vmmcall.c
+- 正式构建编译链接 `main.c yghv_core.c npt_core.c vmexit.c vmmcall.c
   multi_core.c protect.c control_device.c loader_stealth.c
-  svm_trampoline.S`；`pool/*`、`test_*`、`min_drv.c` 不进入正式驱动。
+  yghv_trampoline.S`；`pool/*`、`test_*`、`min_drv.c` 不进入正式驱动。
 - 多核 resident、NPT/NPF、保护/hook 控制面、Java/JNI 客户端均已接入
   并实机回归（9.40/9.114/9.126/9.130）。
 - NPT perm/range/translate/split 已实现并单测 PASS（v25/9.22-9.24）。

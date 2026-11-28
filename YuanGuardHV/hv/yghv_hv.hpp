@@ -113,17 +113,17 @@
  *
  * 9.432 armed bit 2, which is VMLOAD - so the guest's vmmcall was still not
  * trapped and vmrun still never returned. The measurement that caught it: the
- * crash offset stayed at Sv206LaunchVm+0x14 (inside vmrun) instead of moving,
+ * crash offset stayed at YghvHvLaunchVm+0x14 (inside vmrun) instead of moving,
  * and g_inVmrunCount would still be 12.
  *
  * 9.432: VMMCALL, WHICH THE TEST GUEST USES AS ITS ONLY EXIT.
  *
- * svm_trampoline.asm is three instructions:
+ * yghv_trampoline.asm is three instructions:
  *
- *     svm_trampoline_test_guest:
+ *     yghv_tramp_test_guest:
  *         mov  rax, 1        ; YGHV_CMD_HEARTBEAT
  *         vmmcall            ; <-- the only thing that produces a #VMEXIT
- *         jmp  svm_trampoline_test_guest
+ *         jmp  yghv_tramp_test_guest
  *
  * Upstream SimpleSvm intercepts VMMCALL, because that is the whole mechanism its
  * test guest uses to hand control back. This tree armed VMRUN (bit 0) and left
@@ -132,7 +132,7 @@
  *
  * Measured consequence of the gap (9.430): the guest's vmmcall is not intercepted,
  * so no #VMEXIT happens, vmrun never returns, the in-vmrun counter never drops,
- * SvHandleVmExit never runs (g_S206VrLog was empty for a whole session), and
+ * SvHandleVmExit never runs (g_yghv_hvVrLog was empty for a whole session), and
  * DriverUnload hung on a counter that could not reach zero.
  *
  * Total bit 34 = Misc2 bit 2.
@@ -478,17 +478,17 @@ static_assert(sizeof(EVENTINJ) == 8,
  * past. If it was not included, the literal stands as before.
  */
 #if defined(SVM_EXIT_MSR) && (SVM_EXIT_MSR != 0x7C)
-#error "svm_defs.h SVM_EXIT_MSR disagrees with svm_simplevm206.hpp VMEXIT_MSR"
+#error "svm_defs.h SVM_EXIT_MSR disagrees with yghv_hv.hpp VMEXIT_MSR"
 #endif
 #if defined(SVM_EXIT_VMMCALL) && (SVM_EXIT_VMMCALL != 0x81)
-#error "svm_defs.h SVM_EXIT_VMMCALL disagrees with svm_simplevm206.hpp VMEXIT_VMMCALL"
+#error "svm_defs.h SVM_EXIT_VMMCALL disagrees with yghv_hv.hpp VMEXIT_VMMCALL"
 #endif
 #if defined(SVM_EXIT_NPF) && (SVM_EXIT_NPF != 0x400)
-#error "svm_defs.h SVM_EXIT_NPF disagrees with svm_simplevm206.hpp VMEXIT_NPF"
+#error "svm_defs.h SVM_EXIT_NPF disagrees with yghv_hv.hpp VMEXIT_NPF"
 #endif
 
 #if defined(SVM_EXIT_CPUID) && (SVM_EXIT_CPUID != 0x72)
-#error "svm_defs.h SVM_EXIT_CPUID disagrees with svm_simplevm206.hpp VMEXIT_CPUID"
+#error "svm_defs.h SVM_EXIT_CPUID disagrees with yghv_hv.hpp VMEXIT_CPUID"
 #endif
 
 #define VMEXIT_MSR                  0x007c

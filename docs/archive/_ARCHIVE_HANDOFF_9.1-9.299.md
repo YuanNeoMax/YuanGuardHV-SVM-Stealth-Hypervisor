@@ -106,16 +106,16 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 | 2026-08-09 | `docs/TASKS.md` | 创建任务清单 | - |
 | 2026-08-09 | 仓库 | git init + 首次提交 | git log |
 | 2026-08-09 | `YuanGuardHV/build.bat` | for 块改 `call :compile` 子程序；INCLUDES/LIBPATH 路径加引号 | 构建成功并签名 |
-| 2026-08-09 | `YuanGuardHV/svm_trampoline.asm` | 移除 clang 生成的中间汇编并加入 .gitignore | git 状态干净 |
+| 2026-08-09 | `YuanGuardHV/yghv_trampoline.asm` | 移除 clang 生成的中间汇编并加入 .gitignore | git 状态干净 |
 | 2026-08-11 | `YuanGuardHV/hv/{common/control_ioctl.h,common/control_device.h,control_device.c}`、`hv/main.c`、`build.bat`、`tools/yghv_ctl.ps1` | Phase 3 下一步 Task A：IOCTL 控制设备配置通道 v32 | 构建 SUCCESS + VM 验证通过 |
-| 2026-08-11 | `YuanGuardHV/hv/{svm_trampoline.S,main.c,vmmcall.c}` | Phase 3 下一步 Task B：常驻模式接入真实受保护页与真实 hook v33 | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | `YuanGuardHV/hv/{yghv_trampoline.S,main.c,vmmcall.c}` | Phase 3 下一步 Task B：常驻模式接入真实受保护页与真实 hook v33 | 构建 SUCCESS + VM 验证通过 |
 | 2026-08-11 | `YuanGuardHV/hv/{protect.c,vmexit.c,vmmcall.c,control_device.c,main.c,common/svm_vcpu.h,common/protect.h}`、`tools/yghv_ctl.ps1` | Phase 3 下一步 Task C：NPT 共享状态加锁 v34 | 构建 SUCCESS + VM 验证通过（含并发 selftest） |
 | 2026-08-11 | `YuanGuardHV/hv/{protect.c,main.c,vmmcall.c,common/protect.h}`、`tools/yghv_ctl.ps1` | Phase 3 下一步 Task D：目标进程生命周期（v35-v37，最终为 KeWaitForSingleObject 轮询判活） | 构建 SUCCESS + VM 验证通过（selftest + exit-test） |
-| 2026-08-11 | `YuanGuardHV/hv/{protect.c,main.c,svm_core.c,common/svm_vcpu.h,common/protect.h}` | Phase 3 下一步 Task E：hook 加固（页/指令边界校验 + 跨核 rendezvous）v38 | 构建 SUCCESS + VM 验证通过（boundary + rendezvous + selftest/exit-test） |
+| 2026-08-11 | `YuanGuardHV/hv/{protect.c,main.c,yghv_core.c,common/svm_vcpu.h,common/protect.h}` | Phase 3 下一步 Task E：hook 加固（页/指令边界校验 + 跨核 rendezvous）v38 | 构建 SUCCESS + VM 验证通过（boundary + rendezvous + selftest/exit-test） |
 | 2026-08-11 | `YuanGuardHV/hv/{control_device.c,vmmcall.c,main.c,common/control_plane.h}` | Phase 3 下一步 Task F：控制面安全（CPL/CR3）v39 | 构建 SUCCESS + VM 验证通过（selftest/exit-test 回归，无 unauthorized 拒绝） |
-| 2026-08-11 | `YuanGuardHV/hv/{svm_core.c,svm_trampoline.S,main.c}` | Phase 3 下一步 Task G：隐形基础（CPUID 隐身）v40 | 构建 SUCCESS + VM 验证通过（cpuid stealth PASS） |
-| 2026-08-11 | `YuanGuardHV/hv/{vmexit.c,svm_trampoline.S,main.c}` | Phase 3 下一步 Task G 扩展：resident guest 隐身矩阵（leaf1 hypervisor bit）v41 | 构建 SUCCESS + VM 验证通过 |
-| 2026-08-11 | 仓库整理（git mv 参考文档/lib、logs_archive、.gitignore）+ `hv/{svm_core.c,vmexit.c,svm_trampoline.S,main.c}` | Phase 3 Task G 收窄 v42：CPUID 隐身矩阵 + 仓库整理（MSR/IO 隐身留裸机/KVM） | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | `YuanGuardHV/hv/{yghv_core.c,yghv_trampoline.S,main.c}` | Phase 3 下一步 Task G：隐形基础（CPUID 隐身）v40 | 构建 SUCCESS + VM 验证通过（cpuid stealth PASS） |
+| 2026-08-11 | `YuanGuardHV/hv/{vmexit.c,yghv_trampoline.S,main.c}` | Phase 3 下一步 Task G 扩展：resident guest 隐身矩阵（leaf1 hypervisor bit）v41 | 构建 SUCCESS + VM 验证通过 |
+| 2026-08-11 | 仓库整理（git mv 参考文档/lib、logs_archive、.gitignore）+ `hv/{yghv_core.c,vmexit.c,yghv_trampoline.S,main.c}` | Phase 3 Task G 收窄 v42：CPUID 隐身矩阵 + 仓库整理（MSR/IO 隐身留裸机/KVM） | 构建 SUCCESS + VM 验证通过 |
 | 2026-08-11 | `docs/NEXT_WINDOW_PROMPT.md`、`docs/SESSION_20260811.md`、`PLAN.md` | 文档同步到 v42 状态（用户指示） | 进度快照/会话记录/计划状态已更新 |
 | 2026-08-11 | `YuanGuardHV/hv/main.c` | 实机适配 v43：r1 单测与 NPT 测试缓冲上限 0xFFFFFFFF → 0x400000000ULL（16GB identity 范围） | 构建 SUCCESS；实机测试进行中 |
 | 2026-08-11 | `YuanGuardHV/hv/main.c`、`build.bat` | 实机 v48-v50：r1 小分配/hex trace、NPT 全内存映射、`YGHV_BAREMETAL_NO_RESIDENT` 冒烟开关 | 裸机非 VMRUN 冒烟通过；VMRUN 裸机冻结留待 KD/换机 |
@@ -233,7 +233,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 现象：VMRUN 真实执行，但退出码为 `VMEXIT_INVALID`（`0xffffffffffffffff`），VMCB 段日志 `cs=10/9b/0 base=0x0`。
 - 根因（代码 bug）：`yg_read_seg_descriptor()` 用 `(lo >> 40) & 0xF0FF` 提取 VMCB 属性，把 GDT descriptor 的 bits 52-55（AVL/L/D/B/G）放到了 VMCB 属性 bits 12-15；AMD VMCB 要求这些位放在属性 bits 8-11，因此 64 位长模式代码段需要 `L=1`（GDT bit 53）时，属性应为 `0xA9B` 而非 `0x9B`，CS 缺少 L 标志导致 VMRUN 非法。
-- 修复：`svm_core.c` 属性编码改为 `((lo >> 40) & 0xFF) | (((lo >> 52) & 0xF) << 8)`；同时在 `yg_read_seg_descriptor()` 内为 CS/SS/DS/ES/TR 增加 `lo/hi` 原始值与 `attrib/limit/base` 提取结果的 `[YGHV] seg sel=...` 日志。
+- 修复：`yghv_core.c` 属性编码改为 `((lo >> 40) & 0xFF) | (((lo >> 52) & 0xF) << 8)`；同时在 `yg_read_seg_descriptor()` 内为 CS/SS/DS/ES/TR 增加 `lo/hi` 原始值与 `attrib/limit/base` 提取结果的 `[YGHV] seg sel=...` 日志。
 - 构建：`build.bat` SUCCESS，签名成功；新 SHA256 `e624c77e74b528d906530cda49344f2ad450a7b944a2b5ff09696bea43cb4363`。
 - 共享目录复制：首次因 Guest 仍映射旧驱动（文件被占用）失败，需 Guest 重启后由主机先覆盖 `D:\aaaaaavm\yuanguard_hv.sys` 再在 Guest 重载。
 - 待验证：重载后 KD 日志应看到 CS attrs `0xA9B`，VMRUN 不再以 `VMEXIT_INVALID` 退出；若通过，下一问题可能转移到 NPT/首个 VMEXIT（VMMCALL 已拦截）。
@@ -250,7 +250,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 验证：NPT 关闭（`np=0x0 ncr3=0x0`）后重载，VMRUN 仍 `VMEXIT_INVALID`，排除 NPT；段值仍为 Windows x64 正常值。
 - 新嫌疑：`tlb_control=0x01`（FlushByASID）在 VMware 嵌套 SVM 下可能未暴露 FLUSHBYASID（CPUID 0x8000000A.EDX bit1），保留编码触发 INVALID。
-- 修改（用户已确认）：`svm_core.c` `tlb_control` 改为 `0x03`（flush all，不依赖 FLUSHBYASID）；`yg_read_seg_descriptor` 诊断日志提为 ERROR；`svm_prepare_vcpu` 增加全量 VMCB 段/表寄存器 ERROR dump + CPUID 0x8000000A（NPT/FLUSHBYASID）打印；`svm_defs.h` 增加 `CPUID_NPT_FEATURE_FLUSHBYASID`。
+- 修改（用户已确认）：`yghv_core.c` `tlb_control` 改为 `0x03`（flush all，不依赖 FLUSHBYASID）；`yg_read_seg_descriptor` 诊断日志提为 ERROR；`svm_prepare_vcpu` 增加全量 VMCB 段/表寄存器 ERROR dump + CPUID 0x8000000A（NPT/FLUSHBYASID）打印；`svm_defs.h` 增加 `CPUID_NPT_FEATURE_FLUSHBYASID`。
 - 构建：`build.bat` SUCCESS，签名成功；新 SHA256 `e74349b59edf9ad0728305f3b872e7376f7d43d6c276a4b5e0bd23c0a4b044b2`。
 - 待验证：重载后先看 CPUID EDX 是否暴露 FLUSHBYASID，再确认 VMRUN 是否仍 INVALID；若仍 INVALID，靠新增 ERROR dump 直接定位剩余字段。
 
@@ -258,9 +258,9 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 现象：`tlb_control=0x03` 重载后 VMRUN 仍 `VMEXIT_INVALID`（exitcode `0xffffffffffffffff`），FS/GS 手工填为 selector/attrib/limit=0 且未走 VMLOAD/VMSAVE。
 - 决策（用户已确认，2026-08-10）：对照 SimpleSvm 参考实现，一次性修正最小 VMRUN 通路：
-  - `svm_trampoline.S`：VMRUN 前补 `VMLOAD guest VMCB`，VMEXIT 后补 `VMSAVE guest VMCB` + `VMLOAD host VMCB`；`stgi` 移到 guest GPR 全部落盘之后。
-  - `svm_trampoline.S`：修复 VMEXIT 后 vcpu 指针栈偏移 bug，`[rsp+0x18]` 改为 `[rsp+0x10]`（此前读写随机地址，是“执行完卡住”的最大嫌疑）。
-  - `svm_core.c`：`tlb_control` 从 `0x03` 改为 `0`；新增 `yg_svm_vmsave/vmload` 内联汇编；`svm_prepare_vcpu` 设置 `g_pat`（MSR 0x277）并调用 `vmsave(guest_vmcb_pa)`、`vmsave(host_vmcb_pa)` 填充隐藏段/MSR 状态。
+  - `yghv_trampoline.S`：VMRUN 前补 `VMLOAD guest VMCB`，VMEXIT 后补 `VMSAVE guest VMCB` + `VMLOAD host VMCB`；`stgi` 移到 guest GPR 全部落盘之后。
+  - `yghv_trampoline.S`：修复 VMEXIT 后 vcpu 指针栈偏移 bug，`[rsp+0x18]` 改为 `[rsp+0x10]`（此前读写随机地址，是“执行完卡住”的最大嫌疑）。
+  - `yghv_core.c`：`tlb_control` 从 `0x03` 改为 `0`；新增 `yg_svm_vmsave/vmload` 内联汇编；`svm_prepare_vcpu` 设置 `g_pat`（MSR 0x277）并调用 `vmsave(guest_vmcb_pa)`、`vmsave(host_vmcb_pa)` 填充隐藏段/MSR 状态。
   - `vmcb.h`：状态区 `+0x268` 增加 `g_pat` 字段，去掉伪 `gif` 字段。
   - `svm_defs.h`：`CPUID_NPT_FEATURE_FLUSHBYASID` 从 `1<<1` 改为 AMD 正确定义 `1<<6`。
 - 构建：`build.bat` SUCCESS，签名成功；最终（含 `stgi` 后移）SHA256 `84c097da525fef000d38a103651015820de36d30510858c484333f3db3f8378d`。
@@ -272,7 +272,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 现象：9.9 全量 VMLOAD/VMSAVE + G_PAT + TLB_CONTROL=0 后 VMRUN 仍 `VMEXIT_INVALID`（`0xffffffffffffffff`）；FS/GS/TR 已由 VMSAVE 填充真实值，CPUID FLUSHBYASID=1，排除此前各嫌疑。
 - 决策（用户已确认，2026-08-10）：AMD APM 嵌套 SVM 一致性检查/KVM nSVM/参考实现（SimpleSvm、back.engineering）均要求 VMCB `general2_intercepts` 置 `INTERCEPT_VMRUN`（bit0），当前只置 `INTERCEPT_VMMCALL`（bit1）。
-- 修改：`svm_core.c` `general2_intercepts` 改为 `INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL)`。
+- 修改：`yghv_core.c` `general2_intercepts` 改为 `INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL)`。
 - 待验证：重载后若 VMRUN 通过，首个出口应为 `SVM_EXIT_VMMCALL (0x81)`；若仍 INVALID，下一步打印 VMCB 控制区 `+0x000..+0x130` 原始字节，逐项对照 APM 一致性检查。
 
 ### 9.11 最小 VMRUN 通路打通 + 首次 STOP_INTERNAL（2026-08-10）
@@ -287,8 +287,8 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 决策（用户已确认，2026-08-10）：把最小测试升级为有界 resident 压力测试，验证 `VMRUN/VMMCALL` 连续循环稳定，同时保证 `sc start` 能返回。
 - 修改：
-  - `svm_trampoline.S`：`svm_trampoline_test_guest_resume` 从 `ud2` 改为 `jmp svm_trampoline_test_guest`，guest 在 VMMCALL 后回到 `vmmcall` 形成循环。
-  - `svm_core.c`：`svm_core_init` 首次命令恢复 `YGHV_CMD_HEARTBEAT`。
+  - `yghv_trampoline.S`：`svm_trampoline_test_guest_resume` 从 `ud2` 改为 `jmp svm_trampoline_test_guest`，guest 在 VMMCALL 后回到 `vmmcall` 形成循环。
+  - `yghv_core.c`：`svm_core_init` 首次命令恢复 `YGHV_CMD_HEARTBEAT`。
   - `vmmcall.c`：heartbeat 每 1000 次用 `LOG_ERROR` 打印 `heartbeat exits`，跑满 10000 次后调用 `svm_core_stop_all_residents()` 并返回停止，DriverEntry 正常结束。
 - 预期：KD 日志依次出现 `heartbeat exits=1000/2000/.../10000`、`heartbeat limit reached`；`sc start` 返回 `STATE RUNNING`。
 - 首轮测试发现并修复：HEARTBEAT 分发会把 RAX 写成 `YGHV_STATUS_OK(0)`，下一轮 guest 又以 0 发起 VMMCALL，导致大部分日志是 `Unknown VMMCALL cmd=0x0`。修复为 guest 测试代码在每次 `vmmcall` 前 `mov rax, 1`（HEARTBEAT），保证 10000 轮全部为正常心跳。
@@ -319,7 +319,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 修改：
   - `npt.h`：新增 `NPT_PERM_PRESENT/WRITABLE/NX` 权限标志。
   - `npt_core.c`：实现 `npt_set_page_perm()`，按 GPA 定位 2MB large-page 条目并切换 P/W/NX。
-  - `svm_trampoline.S`：新增 `svm_trampoline_test_npt_guest`，先 `mov rax,[rdi]` 访问受保护页触发 NPF，再 `mov rax,2`（STOP_INTERNAL）后 `vmmcall`。
+  - `yghv_trampoline.S`：新增 `svm_trampoline_test_npt_guest`，先 `mov rax,[rdi]` 访问受保护页触发 NPF，再 `mov rax,2`（STOP_INTERNAL）后 `vmmcall`。
   - `main.c`：分配 2 个 2MB 的连续测试页，取其中 2MB 对齐槽位；记录 GPA、清 P 位、把 guest RIP/RDI 指向测试入口；退出后释放。
   - `vmexit.c`：NPF 分支在 `g_npt_test_active` 时打印 `NPT test NPF`，恢复页面映射并重执行 guest，不注入 #PF。
 - 预期：KD 日志出现 `NPT test page: va/pa`、`NPT test NPF: GPA=0x...`，随后 guest 以 STOP_INTERNAL 退出，`sc start` 返回。
@@ -339,7 +339,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 ### 9.18 实际代码核对（2026-08-10 晚）
 
-- 正式构建只编译链接 `main.c svm_core.c npt_core.c vmexit.c vmmcall.c svm_trampoline.S`；`multi_core.c`、`loader_stealth.c`、`pool/*`、`test_*`、`min_drv.c` 不进入 `yuanguard_hv.sys`。
+- 正式构建只编译链接 `main.c yghv_core.c npt_core.c vmexit.c vmmcall.c yghv_trampoline.S`；`multi_core.c`、`loader_stealth.c`、`pool/*`、`test_*`、`min_drv.c` 不进入 `yuanguard_hv.sys`。
 - `main.c` 只初始化 CPU0 + 单 VCPU + NPT/NPF 测试；多核 API 存在但未调用，`multi_core.c` 未编译。
 - VMCB intercept 只开 `VMRUN|VMMCALL`；CPUID/MSR/CR handler 存在但当前不可达。
 - `vmmcall.c` 只实现 `HEARTBEAT/STOP_INTERNAL/VERSION/STATS`；`PROTECT_HANDLE/UNPROTECT/SCAN_PROCESS/READ_MEMORY/GET_CONFIG/SET_CONFIG/SHUTDOWN` 仅枚举。
@@ -395,7 +395,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 修改：
   - `build.bat`：编译/链接 `multi_core.c`。
   - `hv/multi_core.c`：重写为 `PsCreateSystemThread` + `KeSetSystemAffinityThread` 固定每核，线程在 PASSIVE_LEVEL 跑 `svm_core_enter_resident_current`；停止后 `KeWaitForSingleObject` join 并回收句柄/上下文，替代原 KDPC 写法。
-  - `hv/svm_core.c`：`svm_core_prepare_vcpu_other` 先保存每核 `old_hsave/old_efer`；新增 `svm_core_ipi_cleanup`，清理时用 `KeIpiGenericCall` 在每核恢复 MSR 并仅在“我们自己开启”时清除 `EFER.SVME`，再释放 VCPU。
+  - `hv/yghv_core.c`：`svm_core_prepare_vcpu_other` 先保存每核 `old_hsave/old_efer`；新增 `svm_core_ipi_cleanup`，清理时用 `KeIpiGenericCall` 在每核恢复 MSR 并仅在“我们自己开启”时清除 `EFER.SVME`，再释放 VCPU。
   - `hv/main.c`：DriverEntry 按 `KeQueryActiveProcessorCount` 为所有在线核分配 VCPU -> `KeIpiGenericCall(svm_core_ipi_prepare_vcpu)` 每核准备 -> 每核设置 NPT -> 先跑 CPU0 NPT 测试 -> 复位 CPU0 为心跳 guest -> `svm_core_start_remote_residents` -> CPU0 心跳 resident -> `svm_core_wait_all_stopped`。
   - `hv/common/svm_vcpu.h`：`svm_core_start_remote_residents` 改为返回 `NTSTATUS`。
 - 构建：SUCCESS，签名成功；SHA256 `671bb4b111e92d5e90e6e1ea41ab95c652740bd109b4256215e37b9e14af2082`。
@@ -433,10 +433,10 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 2026-08-11 Phase 3 Task 2：控制面扩展（VMMCALL 命令）完成，`control_plane.h` 新增 `SET_TARGET 0x20 / ADD_PAGE 0x21 / REMOVE_PAGE 0x22 / START_PROTECT 0x23 / STOP_PROTECT 0x24 / GET_STATE 0x25 / HOOK_QUERY 0x60 / STATUS_DENIED 2 / STATUS_INVALID 3`，`vmmcall.c` 接入六个保护命令（未认证返回 DENIED）；构建 SUCCESS（SHA256 `e100b6c49929f5b22086691850e9c7761917a606ffa42b47713257e0a10c1445`）；提交 `f87612c`（仅两个代码文件）。
 - 2026-08-11 Phase 3 Task 2 审查修复：`vmmcall.c` 的 `GET_STATE` 增加 cookie 认证（未认证返回 `YGHV_STATUS_DENIED`），`STOP_PROTECT` 改为返回 `yghv_protect_stop()` 的真实 `NTSTATUS`；构建 SUCCESS（SHA256 `99FDECD003F40F90B1EDBC0FCFA3F796CB023567DA10D8CEB3B1FA1A25EBA95F`）；提交仅含 `vmmcall.c`。
 - 2026-08-11 Phase 3 Task 3：NPF 写决策 + #DB 重新加锁 + 常驻心跳完成（`svm_vcpu.h` 尾部加 `rearm_gpa`；`vmexit.c` 新增 `SVM_EXIT_EXCEPTION_DB` 分支并在 NPF 分支加 protect 写决策；`vmmcall.c` 心跳在 `g_protect.active` 时常驻不停止）；构建 SUCCESS（SHA256 `667F458AFDAB053FD020F59FC0F479D34D25F798096B9CF68407EA2886B10E25`）；提交 `7bab812`（仅三个代码文件，docs/报告不提交）。
-- 2026-08-11 Phase 3 Task 3 审查修复：`svm_core.c` 的 `svm_prepare_vcpu()` 启用 #DB 异常拦截（`exception_intercepts = (1ULL << 1)`），使 `SVM_EXIT_EXCEPTION_DB` 单步重新加锁路径可到达，覆盖单核/多核常驻路径；构建 SUCCESS（SHA256 `79AE2085C2E0D8071A52451D7AA86F09978F698CFC247886AC6A7E93F0D96F46`）；提交 `620a5d4`（仅 `svm_core.c`，docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 3 审查修复：`yghv_core.c` 的 `svm_prepare_vcpu()` 启用 #DB 异常拦截（`exception_intercepts = (1ULL << 1)`），使 `SVM_EXIT_EXCEPTION_DB` 单步重新加锁路径可到达，覆盖单核/多核常驻路径；构建 SUCCESS（SHA256 `79AE2085C2E0D8071A52451D7AA86F09978F698CFC247886AC6A7E93F0D96F46`）；提交 `620a5d4`（仅 `yghv_core.c`，docs/报告不提交）。
 - 2026-08-11 Phase 3 Task 3 复审修复：`vmexit.c` 的 #DB 分支在 `rearm_gpa==0` 时重新注入 guest #DB（向量 1）；外来用户态写 #PF 错误码由 `NPF_INFO1_*` 派生（含 U 位）；`arm_page`/`disarm_page` 返回值检查并记录失败；构建 SUCCESS（SHA256 `8D2126E823EF581D2CCD67CF8078F3373F3F76EA841DA162C6687CE3245AFA4A`）；提交 `5a80208`（仅 `vmexit.c`，docs/报告不提交）。
 - 2026-08-11 Phase 3 Task 4 v27 VM 验证通过：`r1 unit: PASS`、`NPT test NPF`、`protect test: policy PASS`、`protect target pid=4 cr3=0x1ad000`、`protect: ring0 write allowed gpa=0xbf791000`、`protect test: real write PASS`、双核 `heartbeat limit reached`；完整验证内存页写保护 NPF→放行→单步→#DB 重新加锁链路。
-- 2026-08-11 Phase 3 Task 4：驱动内保护测试完成（`svm_trampoline.S` 新增 `svm_trampoline_test_prot_write` 写陷阱 guest；`main.c` 新增 `yghv_protect_test()` 策略矩阵 + 真实写陷阱，调用点位于 NPT 测试块后、`svm_core_prepare_vcpu_other(0)` 前）；构建 SUCCESS，sys SHA256 `904A03B195F7AC30B1EB412F780B7BA3A3C9BE07B09FA2C4AFA344A2766D4BC2`，已复制 `D:\aaaaaavm\yuanguard_hv_v27.sys`；提交 `feat: 阶段1 内存页写保护 + 驱动内测试 v27`（仅两个代码文件，docs/报告不提交）。
+- 2026-08-11 Phase 3 Task 4：驱动内保护测试完成（`yghv_trampoline.S` 新增 `svm_trampoline_test_prot_write` 写陷阱 guest；`main.c` 新增 `yghv_protect_test()` 策略矩阵 + 真实写陷阱，调用点位于 NPT 测试块后、`svm_core_prepare_vcpu_other(0)` 前）；构建 SUCCESS，sys SHA256 `904A03B195F7AC30B1EB412F780B7BA3A3C9BE07B09FA2C4AFA344A2766D4BC2`，已复制 `D:\aaaaaavm\yuanguard_hv_v27.sys`；提交 `feat: 阶段1 内存页写保护 + 驱动内测试 v27`（仅两个代码文件，docs/报告不提交）。
 
 ### 9.26 Phase 3 Task 4 审查修复：保护测试失败回滚与返回值检查（2026-08-11）
 
@@ -466,9 +466,9 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - `yghv_resident_thread` 在发 ready 事件前置 `resident_state = SVM_RESIDENT_ACTIVE`，缩小 stop 漏标窗口。
   - `DriverUnload` 先 stop+join 全部 resident，再钉 CPU0 做清理，最后恢复亲和。
   - `yghv_protect_start()` 常驻失败路径补调 `yghv_protect_cleanup()`。
-  - 验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功；新 v30 SHA256 `10D07DB871130E047AFACEB700F90E18434F0D2F9ED4F5E02669874015609B87`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。残余风险：`svm_core_enter_resident_current`（svm_core.c，范围外）无条件重写 ACTIVE，若 VM 卸载测试出现挂起需保留 STOPPING 标记。
-- 2026-08-11 Phase 3 Task 8 启动/停止竞态修复：仅改 `YuanGuardHV/hv/svm_core.c`，在 `svm_core_enter_resident_current()` 的 VCPU 空检查后若 `resident_state == SVM_RESIDENT_STOPPING` 则置 `SVM_RESIDENT_STOPPED` 并直接返回，不再进入 VMRUN 循环，避免 `svm_core_wait_all_stopped()` 在卸载时挂起；验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功，新 v30 SHA256 `150FDBA1F2094B79EFC9A0ABCE332921ACD3D0C268C2F00C085036F8E2E126EF`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
-- 2026-08-11 Phase 3 Task 8 复审修复：resident 状态原子化 + IPI 重准备 + 失败路径先等 ready（`svm_core.c` 的 `svm_core_stop_all_residents()` 用 `InterlockedExchange` 对所有已分配 VCPU 置 STOPPING，`svm_core_enter_resident_current()` 与 `multi_core.c` 的 resident 线程用 CAS 完成 OFF→ACTIVE，CAS 见 STOPPING 即置 STOPPED 退出；`main.c` 常驻重准备改 `KeIpiGenericCall(svm_core_ipi_prepare_vcpu, 0)` 每核保存自己的 MSR_VM_HSAVE/EFER，失败路径先 `svm_core_wait_remote_ready(online)` 再 stop/join）；验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功，新 v30 SHA256 `F4096564DC2E6F7CEDAED5D688D10805FB9CA97D451C5C2D4ECE9851CFDA867C`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
+  - 验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功；新 v30 SHA256 `10D07DB871130E047AFACEB700F90E18434F0D2F9ED4F5E02669874015609B87`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。残余风险：`svm_core_enter_resident_current`（yghv_core.c，范围外）无条件重写 ACTIVE，若 VM 卸载测试出现挂起需保留 STOPPING 标记。
+- 2026-08-11 Phase 3 Task 8 启动/停止竞态修复：仅改 `YuanGuardHV/hv/yghv_core.c`，在 `svm_core_enter_resident_current()` 的 VCPU 空检查后若 `resident_state == SVM_RESIDENT_STOPPING` 则置 `SVM_RESIDENT_STOPPED` 并直接返回，不再进入 VMRUN 循环，避免 `svm_core_wait_all_stopped()` 在卸载时挂起；验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功，新 v30 SHA256 `150FDBA1F2094B79EFC9A0ABCE332921ACD3D0C268C2F00C085036F8E2E126EF`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
+- 2026-08-11 Phase 3 Task 8 复审修复：resident 状态原子化 + IPI 重准备 + 失败路径先等 ready（`yghv_core.c` 的 `svm_core_stop_all_residents()` 用 `InterlockedExchange` 对所有已分配 VCPU 置 STOPPING，`svm_core_enter_resident_current()` 与 `multi_core.c` 的 resident 线程用 CAS 完成 OFF→ACTIVE，CAS 见 STOPPING 即置 STOPPED 退出；`main.c` 常驻重准备改 `KeIpiGenericCall(svm_core_ipi_prepare_vcpu, 0)` 每核保存自己的 MSR_VM_HSAVE/EFER，失败路径先 `svm_core_wait_remote_ready(online)` 再 stop/join）；验证：`cmd /c build.bat` → `Build SUCCESS`，签名成功，新 v30 SHA256 `F4096564DC2E6F7CEDAED5D688D10805FB9CA97D451C5C2D4ECE9851CFDA867C`，已复制 `D:\aaaaaavm\yuanguard_hv_v30.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告。
 - 2026-08-11 Phase 3 最终修复 v31 VM 验证通过：`protect test: real write PASS` → 第二次写再次 NPF → `protect test: real write #2 PASS`（TLB 刷新生效）；hook 0/1 PASS；`persistent protect mode active: 2 cores`，常驻心跳 621 万次以上；`unload_driver.ps1` 干净卸载回 `STOPPED`；无蓝屏。v31 SHA256 `2905F527236C544F3BAD25478ED9E43BB87B9FC5E9CE4968E22D70EFD09DE64A`（提交 `c5fee91`，含 TLB 刷新 + rearm 全页重锁 + 二次写测试）。
 
 ### 9.27 Phase 3 下一步 Task A：IOCTL 控制设备配置通道（2026-08-11）
@@ -490,12 +490,12 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 ### 9.28 Phase 3 下一步 Task B：常驻模式接入真实受保护页与真实 hook（2026-08-11）
 
 - 用户确认方案，实现：
-  - `YuanGuardHV/hv/svm_trampoline.S` 新增 `svm_trampoline_test_hook_guest`（`call rsi` → `mov rdx,rax` 捕获 stub 返回 → STOP_INTERNAL）与 `svm_trampoline_test_resident_guest`（`rdi!=0` 时写受保护页、`rsi!=0` 时调用已 hook 的 dummy 并把结果存 rdx、然后 HEARTBEAT 循环）。
+  - `YuanGuardHV/hv/yghv_trampoline.S` 新增 `svm_trampoline_test_hook_guest`（`call rsi` → `mov rdx,rax` 捕获 stub 返回 → STOP_INTERNAL）与 `svm_trampoline_test_resident_guest`（`rdi!=0` 时写受保护页、`rsi!=0` 时调用已 hook 的 dummy 并把结果存 rdx、然后 HEARTBEAT 循环）。
   - `YuanGuardHV/hv/main.c` 新增 `yghv_hook_resident_test()`：System 目标 + dummy hook，CPU0 resident guest 跑 allow（guest CR3=目标 CR3，期望 `rdx==0`）与 deny（guest CR3 保持有效，临时把 `g_protect.cr3` 偏移 0x1000 造成不匹配，期望 `rdx==0xC0000022`），跑完恢复并卸载 hook。
   - 常驻接入用 `YGHV_RESIDENT_WORKLOAD_TEST 1` 宏包住：持久化前配置 System 目标 + 驱动内 4KB 测试页 + dummy hook，再 `yghv_protect_start()`；CPU0 用 workload guest 常驻，其余核保持心跳；`vmmcall.c` HEARTBEAT 分支按 `g_protect` 刷新 `rdi/rsi`（仅当 guest CR3==目标时给 workload 值，否则给 0，保证外来目标下安全空转），每 10000 次退出日志 workload 状态与最后结果。
   - 清理：新增测试页在 DriverUnload 与相关失败路径释放；hook/页仍由 `yghv_protect_cleanup()` 统一清理。
 - 范围：仅 CPU0 访问受保护页，避免两核同时 disarm/rearm 同一页的跨核竞态；跨核加锁（第 3 项）与真实系统函数 hook（继续用驱动内 dummy）不在本次范围。
-- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v33 SHA256 `17E5F0BED100C9862476F7C45F85823B25BF6B7F1C190D36ADA336692BF3FE14`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v33.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v33.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`main.c`/`vmmcall.c`/`svm_trampoline.S` 无新增告警。
+- 构建：`cmd /c build.bat` → `Build SUCCESS`，签名成功；v33 SHA256 `17E5F0BED100C9862476F7C45F85823B25BF6B7F1C190D36ADA336692BF3FE14`（`Get-FileHash D:\aaaaaavm\yuanguard_hv_v33.sys`），已复制 `D:\aaaaaavm\yuanguard_hv_v33.sys`；仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 警告，`main.c`/`vmmcall.c`/`yghv_trampoline.S` 无新增告警。
 - 验证（2026-08-11，VM 双核）：`sc start yuanguard` → RUNNING；KD 日志 `hook resident test: allow rdx=0x0`、`hook resident test: deny rdx=0xc0000022`、`hook resident test: PASS`；`protect start: 2 pages armed`（workload 页 + hook 函数页）；`persistent protect mode active: 2 cores`；CPU0 workload 心跳滚动至 871 万次以上，日志 `heartbeat protect exits=... core=0 page=0xffffa4004f45c000 hook=0xfffff8049e832e00 last=0x0`，并出现 workload 页 NPF 放行 `protect: ring0 write allowed gpa=0xbf791000`；卸载时 `protect hook 0 removed`，服务回 `STOPPED`，无蓝屏。
 - 结论：常驻模式已接入真实受保护页与驱动内 dummy hook；hook stub 在 resident guest 中 allow/deny 两路径均验证通过，NPF 写保护放行→#DB 重锁在常驻 workload 中持续工作。
 
@@ -558,8 +558,8 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 ### 9.33 Phase 3 下一步 Task G：隐形基础（CPUID 隐身，2026-08-11）
 
 - 用户确认方案：
-  - `svm_core.c` 的 `svm_prepare_vcpu()` 启用 `INTERCEPT_CPUID`（general1 bit 18），使 guest 的 cpuid 全部进入现有 `svm_emulate_cpuid` 隐身逻辑。
-  - `svm_trampoline.S` 新增 `svm_trampoline_test_cpuid_guest`：依次执行 `cpuid 0x40000000 / 0x80000001 / 0x8000000A`，结果存入 r8-r13（cookie 先存 r15 防 cpuid 清 rcx），最后 STOP_INTERNAL。
+  - `yghv_core.c` 的 `svm_prepare_vcpu()` 启用 `INTERCEPT_CPUID`（general1 bit 18），使 guest 的 cpuid 全部进入现有 `svm_emulate_cpuid` 隐身逻辑。
+  - `yghv_trampoline.S` 新增 `svm_trampoline_test_cpuid_guest`：依次执行 `cpuid 0x40000000 / 0x80000001 / 0x8000000A`，结果存入 r8-r13（cookie 先存 r15 防 cpuid 清 rcx），最后 STOP_INTERNAL。
   - `main.c` 新增 `yghv_cpuid_stealth_test()`：CPU0 resident 跑该 guest，断言 r8-r11 全 0、r12 的 SVM bit 被清、r13 为 0，失败走现有回滚。
 - 范围：只覆盖合成 resident guest 的 CPUID 隐身路径；整机级隐形（内存特征/MSR 时序/真实 OS 拦截）与 R1（裸机/KVM）为后续项。
 - v41 扩展（用户确认）：`svm_emulate_cpuid` 增加 `cpuid 1` ECX 清 bit31（hypervisor present）；cpuid guest 增加 leaf 1 结果存 r14；`yghv_cpuid_stealth_test()` 断言矩阵扩展，VM 回归验证。
@@ -619,7 +619,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - `git mv`：`YuanGuardHV/reference_design.md`、`reference_tasks.md` → `docs/reference/`。
   - `git mv`：`YuanGuardHV/hv/SymbolicAccessKM.lib` → `reference/`（未使用、未审计，保守保留）。
   - 新建 `YuanGuardHV/logs_archive/`（加入 `.gitignore`），移入历史 `kd_stdout*/kd_stderr*/kd_test*/kd_auto/vmrun_start*` 等日志；`kd_ctl.log`/`kd_cmd.txt` 等运行文件留原位。
-  - 删除两个被忽略的 `svm_trampoline.asm`（clang 中间产物）。
+  - 删除两个被忽略的 `yghv_trampoline.asm`（clang 中间产物）。
   - `.gitignore` 追加 `YuanGuardHV/logs_archive/`。
 - 不动：核心代码、docs、脚本、证书、PLAN.md/HANDOFF.md/TECHNICAL_REVIEW.md。
 - 执行：`git mv` 参考文档到 `docs/reference/`、`SymbolicAccessKM.lib` 到 `reference/`；历史日志与中间 asm 移入 `YuanGuardHV/logs_archive/`（gitignore）；`.gitignore` 追加 logs_archive。
@@ -635,7 +635,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - 结论：有可修路径，优先验证 INTR/NMI/SHUTDOWN 拦截；若仍冻结再收集 WHEA/换 BIOS/换机/KVM 对照。
 - 无常驻 VMRUN 的后果：NPT/NPF 与 hook stub vmmcall 只在 guest mode 生效，无法持续保护真实目标；真实系统 hook 在非 resident 核会 #UD（已记录）；整机隐形不可行；没有等价替代架构，只能修稳常驻或换环境。
 - 修复（用户确认，v52）：
-  - `svm_core.c` 的 `svm_core_enter_resident_current()` 入口 OR 入 `INTERCEPT_INTR | INTERCEPT_NMI | INTERCEPT_SHUTDOWN`（所有 resident 路径统一生效；退出 devirtualize 仍清零）。
+  - `yghv_core.c` 的 `svm_core_enter_resident_current()` 入口 OR 入 `INTERCEPT_INTR | INTERCEPT_NMI | INTERCEPT_SHUTDOWN`（所有 resident 路径统一生效；退出 devirtualize 仍清零）。
   - `main.c` 新增 step 11 = 有界 2 核心跳 + 三拦截（把每核 `resident_interrupt_exits/exits` 写入进度日志）；step 10 保持 2 核非停止常驻纯心跳作为长跑测试。
 - 构建：step11 SHA256 `987FC1637E456D154137E0ECDEA79E861130388980DCDC46CE88A6EF0C0AA4F9`（归档 `D:\aaaaaavm\yuanguard_hv_v52_step11.sys`）；step10 SHA256 `91599A1FA6C77833ED17AE99C17036DDB0A049FD50FF696082B8B2BA76299405`（归档 `D:\aaaaaavm\yuanguard_hv_v52_step10.sys`）。仅预存 WDK intrinsic/`YGHV_DEBUG_LOG` 告警。
 - 裸机验证（Ryzen 5 5500）：
@@ -714,7 +714,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 用户确认进入整机（OS-as-guest）里程碑，按“直接实机测试”路线推进。
 - 设计文档：`docs/superpowers/plans/2026-08-11-os-as-guest.md`。
 - 实现（step 12，单核 core1 有界 OS guest）：
-  - `svm_trampoline.S` 新增 `svm_trampoline_os_enter`：保存当前线程上下文为 guest，
+  - `yghv_trampoline.S` 新增 `svm_trampoline_os_enter`：保存当前线程上下文为 guest，
     切专用 host 栈，trampoline 内自持 VMRUN/VMEXIT 循环；停止后跳转 C 收尾。
   - `main.c` 新增 `yghv_os_guest_main`（guest 内执行 5000 次 CPUID/RDTSC + 共享计数，
     结束置 stop 旗标并触发一次 CPUID）、`yghv_os_guest_host_done`（host 收尾）、
@@ -739,7 +739,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 第二次（修复 host_done 栈恢复后，v61 修正版 E8C97F0D）：实机硬冻结无 dump；
   同一 pop 顺序 bug 仍在（rcx 被破坏后 VMRUN 进入坏上下文 → 冻结）。
 - 修复：
-  - `svm_trampoline.S`：pop 顺序改为 `rcx → rdx → rax`（对应 push 逆序），
+  - `yghv_trampoline.S`：pop 顺序改为 `rcx → rdx → rax`（对应 push 逆序），
     `movq %rcx,0xe0(%rax)` / `movq %rax,0xe8(%rcx)` 已用 objdump 确认；
   - 保留“进入 C 收尾前恢复线程栈”（`vcpu->host_rsp`），避免内核 API 跑在专用 host 栈。
 - 构建：step12 v62 SHA256 `3975A99FDCA654136C826F9B9B938229721FC9864688CCEC065658164D8AB833`，
@@ -785,7 +785,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 根因（反汇编实锤）：trampoline 调用 `svm_dispatch_exit` 前用了
   **`mov ecx, edi`（32 位）**，把 64 位 vcpu 指针截断成低 32 位 → 无效地址读 →
   #PF；异常在专用 host 栈上分发 → Windows 安全检查 0x139。
-- 修复（`svm_trampoline.S`）：`mov ecx, edi` → `mov rcx, rdi`，
+- 修复（`yghv_trampoline.S`）：`mov ecx, edi` → `mov rcx, rdi`，
   objdump 确认 `movq %rdi,%rcx`。
 - 构建：step12 v65 SHA256 `6C5DCA647334463D0A63FFDEEB598C824F3EA882C640465A8D875D587E1505B0`，
   归档 `D:\aaaaaavm\yuanguard_hv_v65_step12.sys`。
@@ -895,7 +895,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 ### 9.57 step17a 冻结修复：GIF 隔离 + 存活日志（2026-08-12）
 
 - 首次 step17a 实机硬冻结（无 dump，00:18 重启），无法定位现场。
-- 修复一（`svm_trampoline.S`）：host 分发期间**保持 GIF=0**（去掉分发前 `stgi`），
+- 修复一（`yghv_trampoline.S`）：host 分发期间**保持 GIF=0**（去掉分发前 `stgi`），
   时钟中断不会落在专用 host 栈上；stop 路径才 `stgi` 再进 C 收尾。
 - 修复二（`main.c`）：新增 `yghv_resident_alive_thread`（core0 每 5 秒写并 flush
   `resident alive Ns`），冻结后可从 `C:\Windows\yghv_progress.log` 看存活时长。
@@ -1919,7 +1919,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 仓库清理（用户授权）：删除未跟踪/忽略的构建产物与临时文件
   （YuanGuardHV/bin、logs_archive、kd_cmd/kd_ctl_*.txt/log、
-  svm_trampoline.asm、.superpowers/、YghvCtl.class、Sleepy.class、
+  yghv_trampoline.asm、.superpowers/、YghvCtl.class、Sleepy.class、
   native/yghv_ctl_jni.dll/exp/lib）；`.gitignore` 覆盖项不变；
   `reference/` 等被跟踪参考代码保留；归档目录 `D:\aaaaaavm` 不受影响。
 - 文档核实：`docs/YUANMOD_HANDOFF_CURRENT.md` 主线记录到 9.126，
@@ -2077,7 +2077,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 背景：接管后首次完整全面审查。只读，未改任何代码，未实机加载驱动
   （本机硬冻结史，见 9.118/9.125）。
 - 方法：本人通读全部正式构建源码（main.c 4090 行 / protect.c 1298 行 /
-  svm_core.c / svm_trampoline.S / vmexit.c / npt_core.c / vmmcall.c /
+  yghv_core.c / yghv_trampoline.S / vmexit.c / npt_core.c / vmmcall.c /
   control_device.c / multi_core.c / loader_stealth.c + 全部 common 头文件）；
   5 个模块子代理（SVM 核心 / NPT+vmexit / 控制面 / 客户端+测试 / protect 层）
   并行深审，报告逐条对照源码核实；`cmd /c build.bat` 构建验证 SUCCESS
@@ -2109,7 +2109,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 ### 9.137 2026-08-14 P0 低风险修复 4 项（REV-003/004/005/006，已确认实施）
 
 - 用户确认按审查报告 P0 方案实施，仅改 5 个文件，未动 hook 路径：
-  - **REV-003** `hv/svm_core.c` `svm_core_stop_all_residents`：对 `pause_requested`
+  - **REV-003** `hv/yghv_core.c` `svm_core_stop_all_residents`：对 `pause_requested`
     vcpu 补 `KeSetEvent(resume_event)`，避免卸载时 `wait_all_stopped` 死锁。
   - **REV-004** `hv/protect.c` `get_pages_info`：`returned` 改为实际写入条数 `n`
     （原跨目标累加可到 256 超 64 项缓冲，客户端越界读）；`tools/yghv_ctl.ps1`
@@ -2125,7 +2125,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   （归档 `D:\aaaaaavm\yuanguard_hv_p0fix_20260814.sys` 待复制）。
 - 验证：尚未实机加载（本机加载需用户许可）；建议按 9.128 非 hook 回归清单
   （sc start → state/list-pages/selftest/exit-test → sc stop）。
-- 提交：本轮代码（svm_core.c、protect.c、main.c、yghv_ctl.ps1、YghvCtl.java）
+- 提交：本轮代码（yghv_core.c、protect.c、main.c、yghv_ctl.ps1、YghvCtl.java）
   + 审查文档勾选 + 本记录。
 
 ### 9.138 2026-08-14 P0 修复版实机回归（用户授权，全部 PASS）
@@ -2208,7 +2208,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **REV-014** `vmmcall.c` 新增 `yghv_vmmcall_status`，控制命令（SET_TARGET/
   ADD_PAGE/REMOVE_PAGE/START/STOP_PROTECT）RAX 统一映射 YGHV_STATUS_OK/ERROR，
   与认证失败 DENIED/ERROR 一致（无当前消费方，行为兼容）。
-- **REV-016** `svm_core.c` `svm_core_init`：捕获 `svme_was_set`，vcpu 分配失败时
+- **REV-016** `yghv_core.c` `svm_core_init`：捕获 `svme_was_set`，vcpu 分配失败时
   若 SVME 由本驱动设置则恢复清除（修 cleanup IPI 无法恢复该核 EFER.SVME）。
 - **REV-017** `loader_stealth.c`：注释说明 DriverEntry 在 loader lock 下执行，
   摘链无并发竞态；完整性/启用仍待 kd（门控保持关闭）。
@@ -2230,7 +2230,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 实机回归：部署 → RUNNING；自测全过；state/list-pages（双 armed=1）/config
   PASS；selftest PASS；exit-test PASS；`sc stop` 干净 STOPPED；C 盘恢复稳定
   默认版 `70888311...`。未执行 hook 路径。
-- 提交：5 驱动文件（vmexit.c / control_device.c / vmmcall.c / svm_core.c /
+- 提交：5 驱动文件（vmexit.c / control_device.c / vmmcall.c / yghv_core.c /
   loader_stealth.c）+ README + 审查文档 P2 勾选（9 项完成、4 项标注延后）+
   本记录。
 
@@ -2332,7 +2332,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   join 蓝屏（9.142，已修）无关。倾向平台级超载/时序（文档记载本机 hypervisor
   负载硬冻结史）。
 - c1-c3 单核 persistent 发现（9.143）根因未定位：`pause_residents_for_patch`
-  不置 STOPPING（已核实 svm_core.c:795-807）；`try_activate` 对 STOPPING 放弃
+  不置 STOPPING（已核实 yghv_core.c:795-807）；`try_activate` 对 STOPPING 放弃
   线程的语义与 persistent 启动前 vcpu 状态需进一步按核诊断（独立问题）。
 - 状态：C 盘稳定默认版 `70888311`，服务 STOPPED，机器安全。
 - 提交：本记录。
@@ -2364,19 +2364,19 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - REV-023 移除死代码（yghv_patch_rel_jump / yghv_prepare_guest_code /
     yghv_make_guest_code_executable，main.c）；
   - REV-024 去重复 if（main.c DriverUnload）；
-  - REV-025 去冗余 YGHV_DEBUG_LOG（svm_core.c / npt_core.c，build.bat 全局传）；
-  - REV-026 清 ponytail 注释（debug.h / loader_stealth.c×2 / svm_core.c）；
+  - REV-025 去冗余 YGHV_DEBUG_LOG（yghv_core.c / npt_core.c，build.bat 全局传）；
+  - REV-026 清 ponytail 注释（debug.h / loader_stealth.c×2 / yghv_core.c）；
   - REV-048 解码器拒绝 0x27/2F/9A/EA + hook.log 4096 行上限（protect.c）。
 - 构建：`cmd /c build.bat` SUCCESS（静态校验含扩展 ioctl_parity 全过），
   SHA `F428969F...`（归档 `D:\aaaaaavm\yuanguard_hv_p4reapply_20260814.sys`）。
 - **本机未加载**（本机 hypervisor 负载敏感，实机验证延后/换平台）。HEAD 现 =
   P2 + 看门狗 + P4 清理。
-- 提交：6 驱动文件（main.c / svm_core.c / npt_core.c / loader_stealth.c /
+- 提交：6 驱动文件（main.c / yghv_core.c / npt_core.c / loader_stealth.c /
   protect.c / common/debug.h）+ 审查文档 P4 勾选 + 本记录。
 
 ### 9.147 2026-08-14 逐项解决：B3 根因 + REV-038/007/042 + 看门狗扩展（构建验证）
 
-- **B3 根因定位并修复（svm_core.c）**：`svm_core_stop_all_residents()` 原先
+- **B3 根因定位并修复（yghv_core.c）**：`svm_core_stop_all_residents()` 原先
   无条件把**所有** vcpu（含空闲 STOPPED/OFF）置 STOPPING。空闲核无 resident
   循环消费 STOPPING→STOPPED，永久卡在 STOPPING → 之后任何 `try_activate`
   命中 STOPPING 分支而 bail → 单核 persistent（9.143 现象根因）。**修复：仅
@@ -2401,7 +2401,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - 仍延后（原因明确）：REV-001（锁序重构，大改+hook 路径本机不可测，方案在
   HOOK_LOCK 文档）、REV-029（设备 SD，DACL 风险）、REV-043/046（R1 族）、
   REV-035（kd）。
-- 提交：svm_core.c / protect.c / vmmcall.c / main.c + 本记录。
+- 提交：yghv_core.c / protect.c / vmmcall.c / main.c + 本记录。
 
 ### 9.148 2026-08-14 冻结已捕获（看门狗）——宿主级全核 CPU 锁死，判定平台级
 
@@ -2444,7 +2444,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   workload 写 + 每轮心跳），重建 SHA `F56535E6...`（归档
   `D:\aaaaaavm\yuanguard_hv_151_20260814.sys`）。
 - **状态**：C 盘稳定默认版 `70888311`，电源已恢复（C 状态启用），服务 STOPPED。
-- 提交：main.c / svm_trampoline.S 回退 + 本记录。
+- 提交：main.c / yghv_trampoline.S 回退 + 本记录。
 
 ### 9.152 2026-08-14 突破：独立 guest CR3（不再共享宿主内核 CR3）→ 冻结消除（5+ 分钟稳定）
 
@@ -2773,7 +2773,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - **SVM 拦截位无 SWAPGS**（svm_defs.h bit 0-46 无 swapgs）→ 无法直接拦截
     swapgs；但可拦截 **MSR_GS_BASE(0xC0000101)/MSR_KERNEL_GS_BASE(0xC0000102)
     的 rdmsr/wrmsr**（MSR_PROT + svm_handle_msr 已具备骨架），并确保 VMRUN 时
-    GS base 初始化正确（svm_core.c:335/382 目前取宿主当前值）。
+    GS base 初始化正确（yghv_core.c:335/382 目前取宿主当前值）。
 - **深挖价值**：把冻结从"纯平台级、需换平台"提升到"**可能通过 GS base / KPCR /
   exception-stack 虚拟化修复**"的具体方向——这是 9.84-9.102 与 9.149-9.163 都未
   触达的层（此前聚焦 CR3/TLB/ASID/中断，从未聚焦 GS base 虚拟化）。
@@ -2836,7 +2836,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 ### 9.168 2026-08-14 GS 处理链路深挖（D'）：定位 VMCB GS 初始化与 swapgs 语义疑点
 
-- **代码链路（svm_core.c / svm_trampoline.S）**：
+- **代码链路（yghv_core.c / yghv_trampoline.S）**：
   - `svm_prepare_vcpu`：`state->gs_selector=0`、`state->gs_base = MSR_GS_BASE(0xC0000101)`
     （宿主当前值）、`state->kernel_gs_base = MSR_KERNEL_GS_BASE(0xC0000102)`（宿主
     当前值）、`state->tr_* = 宿主 TR`；随后 `yg_svm_vmsave(vcpu->vmcb_pa)` +
@@ -2862,7 +2862,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 ### 9.170 2026-08-14 GS selector 修复实机负结果（step17/step100 仍冻结）
 
-- **修复**：`svm_core.c` 把 `state->gs_selector = 0` / `fs_selector = 0`（硬编码 null）
+- **修复**：`yghv_core.c` 把 `state->gs_selector = 0` / `fs_selector = 0`（硬编码 null）
   改为镜像宿主（新增 `yg_read_gs()`/`yg_read_fs()`，`gs_selector = 宿主当前值`，
   x64 内核态 GS selector 应为 0x2B）。依据：v100/v100b 转储 KTRAP_FRAME GsBase=0/
   SegGs=0 + Windows 内核处处用 GS 段（KPCR/exception stack），null selector 的
@@ -2880,7 +2880,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **本机可达成边界（最终）**：有界试点（12/14/16 全 PASS）+ step20 spin 常驻
   （可加载/稳定/干净卸载，9.163）。真 OS-as-guest 常驻需换平台。
 - **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
-- 提交：svm_core.c（GS/FS selector 镜像宿主）+ step100 quiet 恢复注释 + 本记录。
+- 提交：yghv_core.c（GS/FS selector 镜像宿主）+ step100 quiet 恢复注释 + 本记录。
 
 ### 9.171 2026-08-14 TSS 隔离修复实机负结果（step17 仍冻结）——驱动级假设穷尽
 
@@ -2902,7 +2902,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **剩余可选**：① 接硬件调试器观测冻结点；② 换平台实测（用户已否决）；③ 接受
   结论，本机维持有界试点 + step20 spin 常驻形态。
 - **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
-- 提交：svm_core.c / svm_vcpu.h / main.c（TSS 隔离）+ 本记录。
+- 提交：yghv_core.c / svm_vcpu.h / main.c（TSS 隔离）+ 本记录。
 
 ### 9.172 2026-08-14 FLUSH_ALL 变体实机负结果——TLB 级假设穷尽，冻结非 TLB 别名
 
@@ -2974,7 +2974,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   fail-closed 骨架），guest 内 Windows 进程切换写 CR3 完全裸直通——这是最后一
   个有理论依据的驱动级变量（KVM 也拦截 CR3 写）。
 - **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
-- 提交：svm_core.c / vmexit.c（GS base MSR 虚拟化）+ 本记录。
+- 提交：yghv_core.c / vmexit.c（GS base MSR 虚拟化）+ 本记录。
 
 ### 9.175 2026-08-14 CR3 写拦截实测负结果——驱动级假设全部穷尽，确认平台级
 
@@ -3006,7 +3006,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   （可加载/稳定/干净卸载，9.163 突破）。真 OS-as-guest 常驻需换平台或接硬件
   调试器。
 - **状态**：重启后 C 盘恢复稳定版 `70888311`，服务 STOPPED，机器安全。
-- 提交：svm_core.c / vmexit.c / main.c（CR3 写拦截）+ 本记录。
+- 提交：yghv_core.c / vmexit.c / main.c（CR3 写拦截）+ 本记录。
 
 ### 9.176 2026-08-14 KD 连接方案全面评估（官方文档实测）——硬件条件不满足
 
@@ -3135,7 +3135,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
     g_msv_helper_stop` 全局、`yghv_msv_helper_thread()`、step 200 分发（复用 step23
     编排 + 辅助线程）；`yghv_baremetal_step_test` 上限 102→200；
   - `vmexit.c`：`svm_handle_cr` 的 CR3 写分支加 MSV fail-close（extern `g_msv_test`）；
-  - `svm_core.c` / `svm_trampoline.S` / NPT / 控制面 / hook 路径**不动**；
+  - `yghv_core.c` / `yghv_trampoline.S` / NPT / 控制面 / hook 路径**不动**；
   - 门控用 `YGHV_BAREMETAL_STEP=200`（build.bat 已有传参）。
 - **风险**：加载有冻结风险（需重启预案 + 恢复 C 盘 `70888311`，已有备份
   `D:\yuanguard\backup_stable_70888311.sys`）；深拷贝内存几 MB 可接受。
@@ -3148,7 +3148,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   - `vmexit.c`：`svm_handle_cr` CR3 写分支加 MSV fail-close（首次 CR3 写 → 置
     `g_os_guest_stop_requested` + return 1，**VMEXIT 路径内零文件写**——v100b 0x139
     教训）；dispatch CR case 改为尊重 `svm_handle_cr` 返回值（fail-closed 语义，REV-009）。
-  - `svm_core.c`/`svm_trampoline.S`/NPT/控制面/hook 路径未动。
+  - `yghv_core.c`/`yghv_trampoline.S`/NPT/控制面/hook 路径未动。
 - **构建**：MSV 门控版（`YGHV_BAREMETAL_STEP=200`）SUCCESS，SHA256
   `27A9C34A512CD67A44F5589DC558E8E2BC48463D6ABCDC5C6F44DB5266029FD5`，归档
   `D:\aaaaaavm\yuanguard_hv_msv_20260815.sys`，MSV 字符串（bm msv start / msv deep
@@ -4487,11 +4487,11 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   `SvVirtualizeProcessor`/`SvPrepareForVirtualization`/`SvLaunchVm`(asm)/`SvHandleVmExit`
   与 YGHV trampoline diff 后确立 §7 规格（docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md）。
 - 产物：
-  - `hv/svm_simplevm_port.S`：忠实移植 `SvLaunchVm`——`mov rsp,&GuestVmcbPa`；环内
+  - `hv/yghv_port.S`：忠实移植 `SvLaunchVm`——`mov rsp,&GuestVmcbPa`；环内
     `VMLOAD guest; clgi; VMRUN`；VMEXIT 后 `VMSAVE guest` → 减 KTRAP_FRAME → PUSHAQ(16) →
     取 `[rsp+0x220]=self` 与 GuestRegisters → 存 XMM0-5 → `call yghv_sv_handle_vmexit` →
     还原 → POPAQ → 非零则 SvLV20（`mov rsp,rcx; mov ecx,'SVMP'; jmp rbx` 交还 bare-metal）。
-  - `hv/svm_simplevm_port.c`：`#if YGHV_BAREMETAL_STEP==205` 门控，否则空 TU+
+  - `hv/yghv_port.c`：`#if YGHV_BAREMETAL_STEP==205` 门控，否则空 TU+
     `yghv_sv_handle_vmexit` 桩（保证默认构建里被无条件编译的 asm obj 可链接）。
     自带 clang-cl 可用的 `p_read_msr/p_write_msr/p_cr*/p_tr/p_vmload/p_vmsave/p_stgi/
     p_writeeflags/p_capture`（避开 intrin.h/__readcr/RtlCaptureContext）。VpData 布局配
@@ -4502,7 +4502,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
     `p_run_on_each` 用 `KeSetSystemGroupAffinityThread` 逐核进入。NPT 复用 `g_npt`。VMEXIT 岛
     只处理 CPUID(installed/卸载后门/否则 `__cpuidex` 透传)/VMRUN(注 #GP)，零 NT 调用零 I/O。
   - `main.c`：上界改 `>205`；新增 `step==205`（`yghv_sv205_start(g_vcpu_count)` 后正常返回）。
-    `build.bat` 编译 `.c`+`.S`（→ `svm_simplevm_port_asm.obj`），**修了 .c/.S 同名 obj 覆盖坑**。
+    `build.bat` 编译 `.c`+`.S`（→ `yghv_port_asm.obj`），**修了 .c/.S 同名 obj 覆盖坑**。
 - 构建验证（离线，全绿）：默认构建成功且不含 `bm step 205`（0）；STEP=205 成功且含该 trace；
   step203-q 回归构建成功。205 镜像 `945f40e5...` 归档 `D:\aaaaaavm\yuanguard_hv_step205_20260918.sys`。
 - 实机脚本 `D:\aaaaaavm\run_c6_step205.ps1`：SVM 空闲时启动不耗重启；仅 ~200s 轻压测首测
@@ -4772,7 +4772,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 
 - 承 9.243 判决：手抄副本 = bug 源；正确做法 = **不再重写，编译上游原码进我方工程**。
 - **step206-A 集成（三个缝合点，vendored 代码逐字保留）**：
-  1. `hv/svm_simplevm206.cpp/.hpp/_x64.asm` = 上游 SimpleSvm master 的逐字拷贝
+  1. `hv/yghv_hv.cpp/.hpp/_x64.asm` = 上游 SimpleSvm master 的逐字拷贝
      （含 C0 的两处 ExAllocatePool 兼容补丁与 205k 无关；MIT (c) Satoshi Tanda，
      版权头原样保留）。缝合仅两处：`DriverEntry`→`Sv206Entry`（避免与 main.c 冲突）、
      asm 符号 `SvLaunchVm`→`Sv206LaunchVm`；其余零改动。
@@ -4842,7 +4842,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
      SvBuildNestedPageTables **完全同构**的 identity 覆盖（含 MMIO——上游是
      0-512GB 全映射，g_npt 原本只映射 RAM ranges，guest 碰 APIC/IOAPIC/PCIe MMIO
      会 NPF；map 函数对已有项幂等重写同值，安全）；
-  2. `svm_simplevm206.cpp`：GNPT 门控下 `NCr3 = g_npt.pml4_pa` + 旁路
+  2. `yghv_hv.cpp`：GNPT 门控下 `NCr3 = g_npt.pml4_pa` + 旁路
      `SvBuildNestedPageTables`（MSRPM 仍上游自建）；新增 `Sv206CoopUnload()`
      （注销电源回调 + `SvDevirtualizeAllProcessors` 逐核 CPUID 后门反虚拟化）；
      `#error` 强制 GNPT⊂COEXIST（早期分派时 g_npt 未初始化，NCr3=0 必炸）；
@@ -4921,7 +4921,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
      `yghv_protect_arm_page_bare(gpa)`——split+清 W+armed=1。锁free 正确性论证：
      表为非分页、IOCTL 侧 PASSIVE+锁变更 vs 岛内无锁读，撕裂最坏=一次误判（自愈于
      下次写）；206-C3 将在批量变更时 quiesce。
-  2. **vendored handler 桥接**（svm_simplevm206.cpp SvHandleVmExit 新增两 case）：
+  2. **vendored handler 桥接**（yghv_hv.cpp SvHandleVmExit 新增两 case）：
      `VMEXIT_NPF`——写故障时调 bare verdict：ALLOW（auto-disarm 开）→ 翻回 W +
      `TlbControl=1` + 置 TF + RIP=NRip（写重试，写完 #DB 触发）+
      `g_S206RearmGpa` 记录；DENY（外来写/auto_disarm 关）→ 注入 #PF（NPT 错误码
@@ -5321,7 +5321,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **206-C5a 遥测环扩容**（no-wrap 语义保留，cap 扩为条目数）：npf 8→32 条（24→96
   槽）、deny 8→32 组、vr 16→32 条（32→64 槽）、dbg 8→32 条（32→128 槽）；
   npf flush 的陈旧 `%24` 取模一并去除。长跑不再静默截断前 8 条。
-- **206-C5b DENY GVA 解码器**（svm_simplevm206.cpp `S206DecodeStoreGva`）：
+- **206-C5b DENY GVA 解码器**（yghv_hv.cpp `S206DecodeStoreGva`）：
   自取指（`yghv_protect_guest_va_to_pa(Padding1, rip)` + `MmGetVirtualForPhysical`
   直接映射读，CR 写路径同款）+ **紧 store-opcode 白名单**（88/89/86/87/C6/C7/
   80/81/83/F6/F7 + 0F B0/B1/C0/C1/AB/B3/BB/BA/A4/A5/AC/AD/11/7F/2B/E7/38/3A，
@@ -5569,7 +5569,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   交互问题）。WPM 旁路保持文档化已知限制（README 已记录），真实产品的反
   WPM 需求交给未来带 KD 的环境。
 - **回退执行**：源码级 checkout 到 aa4fba2（9.274 = C4/C5 全 PASS 稳定态）的
-  全部相关文件（npt_core/npt.h/protect.c/protect.h/svm_simplevm206.cpp/
+  全部相关文件（npt_core/npt.h/protect.c/protect.h/yghv_hv.cpp/
   control_ioctl.h/control_device.c/yghv_ctl.ps1/YghvCtl.java/README）——
   移除 C6 全部代码（fake 机制/0x812/diag/双 NPT/npt VA 重构），保留 C4/C5
   完整语义 + 环扩容 + 0x810/0x811 跨进程保护。重建 206c7a（SHA256
@@ -6189,7 +6189,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
   **结论固化：Zen3 的 NPT（GPA→HPA）TLB 无法通过任何已探索的软件机制即时冲刷。**
 - **结构性问题（本轮查证附带发现）**：206 模式下 **`npt_flush_pending` 是死标志** ——
   设置点 `protect.c:564/593/901/1741`（arm/disarm），**唯一消费点**
-  `svm_core.c:714` 位于 `svm_core_enter_resident_current()`，而 206 模式由
+  `yghv_core.c:714` 位于 `svm_core_enter_resident_current()`，而 206 模式由
   `Sv206Entry`（cpp:2818）接管 VMRUN 循环，**该函数不在该路径上**。
   故 arm/disarm 的 NPT 变更实际只靠 vendored cpp 里那些 `TlbControl=1`
   （cpp:1469/1591/1605/1633/1645）传递 —— **全是被证伪的机制**。
@@ -6225,7 +6225,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 - **取证**（`kd !analyze -v`，dump `101126-35031-01.dmp`）：
   ```
   BUGCHECK_CODE : e2  (MANUALLY_INITIATED_CRASH)
-  BUGCHECK_P1   : 20601   → svm_simplevm206.cpp:1669 KeBugCheckEx(0xE2,0x20601,VMEXIT_SHUTDOWN,..)
+  BUGCHECK_P1   : 20601   → yghv_hv.cpp:1669 KeBugCheckEx(0xE2,0x20601,VMEXIT_SHUTDOWN,..)
   BUGCHECK_P2   : 7f      → SVM_EXIT_SHUTDOWN（guest 三重故障）
   BUGCHECK_P3   : fffff80529c11803 → 符号化 = nt!KiSystemCall64+0x3（guest RIP）
   SYMBOL_NAME   : yghv_c_line+124bd
@@ -6522,7 +6522,7 @@ AMD-V SVM/NPT 隐形 Hypervisor（YuanGuardHV），替代原 YuanGuard 内核驱
 ```
 YuanGuardHV/hv/main.c                       缺陷C 修复（+10 行，9.292）
 YuanGuardHV/hv/protect.c                    A' 插桩 + C 线同步守卫（+~400 行）
-YuanGuardHV/hv/svm_simplevm206.cpp          A' 选择器接入 + 读路径 VmcbClean=0
+YuanGuardHV/hv/yghv_hv.cpp          A' 选择器接入 + 读路径 VmcbClean=0
 YuanGuardHV/hv/common/protect.h             新声明
 YuanGuardHV/hv/common/control_ioctl.h       0x813 / 0x814
 YuanGuardHV/hv/control_device.c             两个新 IOCTL 处理
@@ -7450,7 +7450,7 @@ P4 关键      : A after remap = 0xBBBBBBBBBBBBBBBB
 新增：
 - `hv/common/mem_view.h` + `hv/mem_view.c` —— 视图分裂 + 别名
 - IOCTL `0x81F` VIEW、命令 `mem-view`（命令数 44 → 45）
-- `svm_simplevm206.cpp` 在 **VMRUN 前**挂钩选择 NPT
+- `yghv_hv.cpp` 在 **VMRUN 前**挂钩选择 NPT
 
 镜像：`206k1_view`（md5 `3358D614`）
 
@@ -7470,7 +7470,7 @@ V4b          : 非 observer   -> ncr3=0xC7872000      其他人拿到 main
 - 复用已有的 `g_npt`（主）+ `g_npt_alt`（影子），不建第三套
 - `yghv_view_add()` 同时 program 两个表：主表=真实帧，alt=诱饵帧
 - **必须用 `NPT_4K_PAGE_FLAGS`（0x27）**，不能只传权限位（9.311 教训）
-- 选择发生在 **VMRUN 前**（`svm_simplevm206.cpp` L1744 之后），
+- 选择发生在 **VMRUN 前**（`yghv_hv.cpp` L1744 之后），
   每次 exit 一次 store，不是每次访问
 
 #### 9.312.3 ★ 4.3 跨进程别名：实测生效
@@ -8099,7 +8099,7 @@ byte after del: 0x00     ← 真的恢复了
 clear: 清除 4 个
 ```
 
-**#BP 处理链**（`svm_simplevm206.cpp` 新增 `VMEXIT_EXCEPTION_BP`）：
+**#BP 处理链**（`yghv_hv.cpp` 新增 `VMEXIT_EXCEPTION_BP`）：
 ```
 #BP → 记录 → 恢复原字节 → TF 单步 → #DB → 重新写 0xCC
 ```
@@ -8537,7 +8537,7 @@ int yghv_bp_rearm_bare(uint64_t gpa) {
 **缺陷 B：`SvHandleVmExit` 两处用错 API（与第 15 次崩溃同因）**
 
 ```
-svm_simplevm206.cpp:1457, :1508  (NPF 处理器内)
+yghv_hv.cpp:1457, :1508  (NPF 处理器内)
   → yghv_protect_npt_set_perm(...)      ← 带 PASSIVE 门槛，必然返回 0
 ```
 
@@ -8562,7 +8562,7 @@ return npt_set_page_perm(&g_npt, page, NPT_PERM_PRESENT);
 | 版本 | 缺陷 | 表现 |
 |---|---|---|
 | v1 | 单行正则匹配函数定义 | **漏掉 `SvHandleVmExit`**（声明跨行），对**故意注入的崩溃行报 PASS** |
-| v2 | 通用函数体解析 | `svm_simplevm206.cpp` 里只找到 13 个函数 |
+| v2 | 通用函数体解析 | `yghv_hv.cpp` 里只找到 13 个函数 |
 | v3 | 取**第一次出现** | 起点常落在**注释里**（`is_hidden` 在 :300 被讨论，:363 才定义）→ 报 BLIND |
 | v3.1 | 候选含**调用点/声明** | `hiding_armed` 的前向调用遮蔽了定义 → 把 `hidecore` 的身体算成它的 |
 | v3.2 | 只跳 `*`/`/*` 开头的注释行 | **块注释正文**里提到函数名 → 误报 |
@@ -9001,7 +9001,7 @@ G28  隐藏路径 10 分钟 soak STABLE      64 轮 / 0 hang / 0 失败
 **盲区是真实的**：`mem_engine.h` 声明了函数指针表，`yghv_mem_engine.c` 经它派发
 （`g_yghv_engine_pte.read(...)`）。可达性分析跟随**直接调用边**，看不到它。
 
-**核查后的事实**（不是假设）：`svm_simplevm206.cpp` 里**没有任何** `yghv_mem_read/write`
+**核查后的事实**（不是假设）：`yghv_hv.cpp` 里**没有任何** `yghv_mem_read/write`
 调用，所以当前岛内不经函数指针到达任何代码。
 
 **新增规则 7**：岛内函数中若出现经指针的调用（`x->read(` / `x.fn(` / `x.handler(` …），
@@ -9738,7 +9738,7 @@ G25 的 T3/T4 覆盖。判词与脚本头部都按这个措辞改过了。
 
 > 技术前提已核实：现有 VMEXIT 已实现 **35 种**，覆盖 Tier 5 全部所需基础
 
-**实测（`svm_simplevm206.cpp`）**：
+**实测（`yghv_hv.cpp`）**：
 
 ```
 实际设置的拦截位：
@@ -9758,7 +9758,7 @@ SvHandleVmExit 里真正有 case 的退出码：9 个
 
 #### 9.367.2 ★ 更正二：VMCB 结构体缺 `InterceptMisc3`，一部分拦截做不了
 
-拦截位编号与 VMCB 字段的对应（`svm_simplevm206.hpp`）：
+拦截位编号与 VMCB 字段的对应（`yghv_hv.hpp`）：
 
 ```
 0x00c InterceptMisc1  位 0-31    RDTSC(14) PAUSE(23) HLT(24) INVLPG(25) INVLPGA(26) ...
@@ -9784,7 +9784,7 @@ Tier 5.7 的一部分（WBINVD/MWAIT）需要先补 `InterceptMisc3` 字段。
 
 `InterceptException` 只设了 `bit 1`（#DB）。**#BP 是 vector 3 → bit 3，没有设。**
 
-于是 `VMEXIT_EXCEPTION_BP` 分支（`svm_simplevm206.cpp:1925`，含
+于是 `VMEXIT_EXCEPTION_BP` 分支（`yghv_hv.cpp:1925`，含
 「记录 → 恢复原字节 → TF 单步 → #DB 重写 0xCC」整条链）**只会在 guest 自己执行
 INT3 时到达**，而那时 `yghv_bp_on_int3()` 返回 0，代码走的是「反射为真 #BP」那条。
 
@@ -9858,7 +9858,7 @@ byte after del: 0x00     ← 字节真的恢复了
 | Tier 5.5 PMC/MSR 伪造 | **中** | `SvBuildMsrPermissionsMap` 只开了 EFER 一位；要自己填位图。位图错=每次 MSR 访问都 exit |
 | INT3 热路径补证（开 `#BP` 位）| **中** | 碰 `InterceptException`。历史：#GP 拦截曾导致 0xE2。但 #BP 只是 bit3，且反射分支已在 |
 | Tier 5.3 syscall/中断虚拟化 | **中高** | 碰异常注入与指令流 |
-| Tier 5.7 I/O 控制 | **高** | **`IOPM` 已分配但从未初始化**（`svm_simplevm_port.c:126` 只有声明，无 `RtlFillMemory`），IOIO 拦截位也没开。填错立刻崩 |
+| Tier 5.7 I/O 控制 | **高** | **`IOPM` 已分配但从未初始化**（`yghv_port.c:126` 只有声明，无 `RtlFillMemory`），IOIO 拦截位也没开。填错立刻崩 |
 | Tier 5.2 指令流重定向 | **高** | 改执行流本身 |
 | Tier 5.8 多核一致性 | **高** | 碰 TLB/缓存语义 |
 | Tier 5.9 观测面完全控制 | **极高** | 组合项，规划本身就排在 5.x 最后 |
@@ -9996,7 +9996,7 @@ G31:  hidecore: hid 3 page(s)
 **那天是对的。** 但清单和掩码是**两个文件里的两条语句**：新增一个拦截需要记得加一个
 名字，忘了就会产出一份"看起来完整、实际少报"的清单。
 
-改成：清单从掩码**扫描**出来。`SvArmSurfaceFromMask()` 放在 `svm_simplevm206.cpp`
+改成：清单从掩码**扫描**出来。`SvArmSurfaceFromMask()` 放在 `yghv_hv.cpp`
 （拥有 VMCB 的文件），逐行查表、按位置读掩码位、`armed` 才登记。`yghv_sentry.c`
 只剩存储，**不再对"VMCB 是什么"有任何意见**。
 
@@ -10120,7 +10120,7 @@ registers[2] |= CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT;
 
 **做了什么**
 
-`svm_simplevm206.cpp` 新增三档视图（`yghv_s206_cpuid_view_set/get/stats`）：
+`yghv_hv.cpp` 新增三档视图（`yghv_s206_cpuid_view_set/get/stats`）：
 
 | 档 | 名字 | leaf1 ECX.31 | leaf 0x40000000 |
 |---|---|---|---|
@@ -10880,7 +10880,7 @@ yghv_g43+0x363f  0f30                     ; wrmsr          ← 崩溃就是这�
 G43 日志停在 `2: ring the CPUID doorbell`，看起来像通道崩了。但崩溃点在**卸载路径**：
 
 ```
-svm_core_cleanup()                      svm_core.c:574
+svm_core_cleanup()                      yghv_core.c:574
   -> KeIpiGenericCall(svm_core_ipi_cleanup)
        -> yg_write_msr(MSR_EFER, efer & ~EFER_SVME)   ← wrmsr 在这里
 ```
@@ -11117,7 +11117,7 @@ AMD APM 关于 `EFER.SVME`（bit 12）的原文：
 > *The effect of turning off EFER.SVME **while a guest is running is undefined**;
 > therefore the VMM should ...*
 
-而本树**已经**有一处合法清除：`svm_simplevm206.cpp:3094`，在 `ExitVm` 路径里，
+而本树**已经**有一处合法清除：`yghv_hv.cpp:3094`，在 `ExitVm` 路径里，
 顺序是 `__svm_vmload`（退出 guest）→ `__svm_stgi`（设 GIF）→ `wrmsr` 清 SVME。
 这正是 APM 描述的窗口。
 
@@ -11236,7 +11236,7 @@ BUGCHECK_P3:    0000000000000008   (8-byte access)
 `yghv_g44+0x2405d` —— `.map` 把它归到 `Sv206LaunchVm+0xD`，但：
 
 1. `kd` 反汇编该地址返回 `Memory access error`：**这个地址在 dump 里不可读**
-2. `Sv206LaunchVm` 是一个 **VMRUN 汇编桩**（`svm_simplevm206.cpp` 里贴的是
+2. `Sv206LaunchVm` 是一个 **VMRUN 汇编桩**（`yghv_hv.cpp` 里贴的是
    `__svm_vmrun` 包装），`+0xD` 落进桩内部，不是 C 语句
 3. `.map` 里 `0x23D20` 之后的符号间隔只有 6 字节（`ZwWriteFile`、`ZwFlushBuffersFile`
    …）—— **那是 import thunk 表，不是函数体**。所以 `Sv206LaunchVm` 这个名字在这个
@@ -11398,7 +11398,7 @@ yghv_load+0x240a0:  ??  ??  ??  ??  ??  ??  ??
 
 `+0x240a0` 落在 `Sv206LaunchVm` 起、`SvInvlpgaByVa` 止的区间
 （0x24050–0x2410C，gap=188 字节，是**真实函数体**而不是 thunk）。那是
-`svm_simplevm206_x64.asm` 里的 VMRUN 桩，**是代码，本该可读**。
+`yghv_hv_x64.asm` 里的 VMRUN 桩，**是代码，本该可读**。
 
 代码页不可读只有一种解释：**驱动已经被 unmap 了，而栈还在它的代码上。**
 
@@ -12611,7 +12611,7 @@ kernel dump 只保存内核可用的、非页文件的页 —— 驱动 `.bss` �
 
 **① 我把 16 位字段当 64 位读了**
 
-`svm_simplevm206.hpp` 的定义是：
+`yghv_hv.hpp` 的定义是：
 
 ```
 +0x000 InterceptCrRead    UINT16
@@ -12791,7 +12791,7 @@ PROCESS_NAME: powershell.exe
 **所以 stop flag 的检查位置错了**：它应该在**每次 `vmsave` 之后、循环回跳之前**，
 即 ASM 桩里，而不是 C 的退出处理器里。
 
-**修法**：在 `svm_simplevm206_x64.asm` 的 `SvLV10` 回跳处加一条检查。
+**修法**：在 `yghv_hv_x64.asm` 的 `SvLV10` 回跳处加一条检查。
 这是第一次有一个**能被 `step` 验证**的修法（如果修对，`DONE` 之后不应再崩）。
 
 ---
@@ -13167,7 +13167,7 @@ PA 记录本身是成功的（`pa_cln1` 文件存在），但**如果那个物�
 
 **怎么确定的（纯代码，不需要 dump 含 .bss）**
 
-`svm_simplevm206_x64.asm` 桩的入口是确定的 5 条指令，按汇编长度推偏移：
+`yghv_hv_x64.asm` 桩的入口是确定的 5 条指令，按汇编长度推偏移：
 
 ```
 +0x000..+0x002  (3B)  mov rsp, rcx
@@ -13625,7 +13625,7 @@ Sv206Entry -> SvVirtualizeAllProcessors -> SvVirtualizeProcessor(每核)
 
 **验证这个判断的快速方法**
 
-`svm_trampoline_test_guest` 的代码在 `svm_core.c` 或 ASM 里，看它是不是"跑一下就走"。
+`svm_trampoline_test_guest` 的代码在 `yghv_core.c` 或 ASM 里，看它是不是"跑一下就走"。
 
 **这次不再改代码。先读那个 guest 的源码。**
 
@@ -13633,7 +13633,7 @@ Sv206Entry -> SvVirtualizeAllProcessors -> SvVirtualizeProcessor(每核)
 
 #### 9.431 ★★★★ 最终答案：guest 靠 `vmmcall` 退出，而 **VMMCALL 拦截位从未被武装**
 
-**guest 的真身（`svm_trampoline.asm`，20 行）**
+**guest 的真身（`yghv_trampoline.asm`，20 行）**
 
 ```asm
 svm_trampoline_test_guest:
@@ -13648,7 +13648,7 @@ svm_trampoline_test_guest_end:
 
 **而 VMMCALL 拦截位从未被武装**
 
-`svm_simplevm206.hpp` 里 `InterceptMisc2` 只定义了两个位：
+`yghv_hv.hpp` 里 `InterceptMisc2` 只定义了两个位：
 
 ```c
 #define SVM_INTERCEPT_MISC2_VMRUN       (1UL << 0)    /* 总 bit32 */
@@ -13759,7 +13759,7 @@ guest RIP = SvVirtualizeProcessor 的续行（不是 trampoline）
 **而 `svm_trampoline_test_guest` 那三条指令（`mov rax,1; vmmcall; jmp`），
 在 206 主线上从未被用作 guest 入口。**
 
-它属于**另一条路径**（`svm_core.c` 的 `svm_prepare_vcpu` + `svm_vmrun_trampoline`），
+它属于**另一条路径**（`yghv_core.c` 的 `svm_prepare_vcpu` + `svm_vmrun_trampoline`），
 那条路径本树也走，但 `g_resident_thread_count` 为 0 说明它没启动。
 
 **所以今晚的 29 次崩溃，根本原因是：206 主线的 guest 入口是"函数自己的续行"，
@@ -13916,7 +13916,7 @@ case VMEXIT_VMMCALL:
 
 **这一节做的是 RESUME_PROMPT 第 10 节那三步，不是新实验。**
 
-**改动（只碰 `svm_simplevm206.cpp`，两个位置）**
+**改动（只碰 `yghv_hv.cpp`，两个位置）**
 
 | 位置 | 之前（3690dba） | 现在 | 理由 |
 |---|---|---|---|
@@ -14027,7 +14027,7 @@ SHA256 251c600e935da466e03f0f948eb6aa437eaf474db626908d52c6151941f333da
 `RESUME_PROMPT` 4.1 与 9.434 都写：「`g_S206VrLog` 整场为空 ⇒ `SvHandleVmExit` 一次没跑
 ⇒ 没有 VMEXIT」。
 
-**读写入点**（`svm_simplevm206.cpp:2651`）：
+**读写入点**（`yghv_hv.cpp:2651`）：
 
 ```c
 vr = yghv_protect_on_npf_write_bare(curCr3, Cpl, gpa, &rearmGpa, &flip);
@@ -14053,7 +14053,7 @@ if (g_S206VrIdx + 2 <= 64) {
 
 **支点 2：`snap_vmrun_stopped = 0` —— 这是一个恒等式，不是测量**
 
-`g_VmrunStopped` 的**唯一递增点**在 `Sv206VmrunShouldExit()`（`svm_simplevm206.cpp:835`）：
+`g_VmrunStopped` 的**唯一递增点**在 `Sv206VmrunShouldExit()`（`yghv_hv.cpp:835`）：
 
 ```c
 extern "C" int Sv206VmrunShouldExit(VOID)
@@ -14067,11 +14067,11 @@ extern "C" int Sv206VmrunShouldExit(VOID)
 而 `Sv206VmrunShouldExit` **在产物里零引用**：
 
 ```
-map:   0001:00022340  Sv206VmrunShouldExit  0000000140023340  svm_simplevm206.obj
+map:   0001:00022340  Sv206VmrunShouldExit  0000000140023340  yghv_hv.obj
 产物:  dumpbin /disasm | grep -c "1400223340h"   ->   0
 ```
 
-因为 **9.419 把 ASM 循环里的检查整个删掉了**（`svm_simplevm206_x64.asm:130-145`：
+因为 **9.419 把 ASM 循环里的检查整个删掉了**（`yghv_hv_x64.asm:130-145`：
 「THE INLINE CHECK IS GONE - 9.417 PROVED IT DOES NOT HELP」），而 C 侧的函数和计数器
 **没有跟着删**。它现在是死代码，链接器 `/OPT:NOREF` 保留了符号，但没有任何 call/jmp 指向它。
 
@@ -14095,7 +14095,7 @@ resident 机制本来就没启用（`snap_resident_threads = 0` 也是恒等式�
 **支点 3：`snap_resident_threads = 0` 也不是测量**
 
 `svm_core_resident_threads_for_trace()` 读的是 `g_resident_thread_count`，
-而 `svm_core.c` 里 resident 机制在 206-B 模式下**根本没启动**
+而 `yghv_core.c` 里 resident 机制在 206-B 模式下**根本没启动**
 （`main.c:5521` 注释：「Residents are not started」）。
 
 所以 9.405 那条「snap_resident_threads = 0 ⇒ never started（not 'cleared here'）」是对的，
@@ -14141,7 +14141,7 @@ resident 机制本来就没启用（`snap_resident_threads = 0` 也是恒等式�
 
 **事实**
 
-`SvHandleVmExit` 的 ExitVm 出口（`svm_simplevm206.cpp:3372-3373`）设：
+`SvHandleVmExit` 的 ExitVm 出口（`yghv_hv.cpp:3372-3373`）设：
 
 ```c
 guestContext.VpRegs->Rax = (UINT64)VpData & MAXUINT32;
@@ -14150,7 +14150,7 @@ guestContext.VpRegs->Rcx = 'SSVM';        /* 9.383 改的，原来是 StateSaveA
 guestContext.VpRegs->Rdx = (UINT64)VpData >> 32;
 ```
 
-**ASM 侧（`svm_simplevm206_x64.asm:299-324`，SvLV20）**
+**ASM 侧（`yghv_hv_x64.asm:299-324`，SvLV20）**
 
 ```asm
 SvLV20:
@@ -14199,7 +14199,7 @@ SvLV20:
 
 上游原样是 `VpRegs->Rcx = StateSaveArea.Rsp`。`'SSVM'` 的用途是让
 `SvDevirtualizeProcessor` 的 `registers[2] != 'SSVM'` 检查通过 —— 但那个检查
-**已经在 CPUID leaf 自己的 `registers[2] = 'SSVM'` 里满足了**（`svm_simplevm206.cpp:1649`，
+**已经在 CPUID leaf 自己的 `registers[2] = 'SSVM'` 里满足了**（`yghv_hv.cpp:1649`，
 9.378 修的），根本不需要 ExitVm 出口再写一次。
 
 也就是说：**9.383 这一行既是栈损坏，又是冗余的。**
@@ -14228,7 +14228,7 @@ SvLV20:
 
 | # | 文件 | 改动 | 性质 |
 |---|---|---|---|
-| 1 | `svm_simplevm206.cpp` | `VpRegs->Rcx` 回滚为 `StateSaveArea.Rsp` | **修栈损坏** |
+| 1 | `yghv_hv.cpp` | `VpRegs->Rcx` 回滚为 `StateSaveArea.Rsp` | **修栈损坏** |
 | 2 | `main.c` | 反虚拟化遍历恢复为**无条件默认** | **恢复被误删的机制** |
 | 3 | `main.c` + cpp | 等待改等 `g_inVmrunCount`；新增 `g_S206Exits` | **补仪表** |
 
@@ -14237,7 +14237,7 @@ SvLV20:
 9.383 把 ExitVm 出口的 `VpRegs->Rcx` 从 guest RSP 改成 `'SSVM'`，
 为的是让 `SvDevirtualizeProcessor` 的 `registers[2] != 'SSVM'` 通过。
 
-**但 ASM 的顺序是这样的**（`svm_simplevm206_x64.asm`）：
+**但 ASM 的顺序是这样的**（`yghv_hv_x64.asm`）：
 
 ```asm
         test al, al
@@ -14802,7 +14802,7 @@ T6 sha tamper           True      T13 unload              True
 |---|---|
 | `svm_defs.h` | 定义 88 个 exit code |
 | `vmexit.c` | **35 个** ← 文档说的「35 种」指它 |
-| `svm_simplevm206.cpp` | **12 个** ← 206 主线 |
+| `yghv_hv.cpp` | **12 个** ← 206 主线 |
 
 本节把 206 主线补到 35 个。
 
@@ -16147,11 +16147,11 @@ __writemsr(EFER, __readmsr(EFER) & ~EFER_SVME);
 ##### 另外：宏重定义的隐患变成编译期错误
 
 构建一直有 4 个 `C4005` 宏重定义警告（`VMEXIT_CPUID/MSR/VMMCALL/NPF`），
-来自 `common/svm_defs.h`（`SVM_EXIT_*` 别名）与 `svm_simplevm206.hpp`（字面量）。
+来自 `common/svm_defs.h`（`SVM_EXIT_*` 别名）与 `yghv_hv.hpp`（字面量）。
 实测四个值都一致，所以**今天无害** —— 但宏重定义是「编译器报了、构建却照过」的
 那一类不一致，下一个人改一处就会静默分叉，且胜负取决于头包含顺序。
 
-在 `svm_simplevm206.hpp` 加了四个 `#if defined(SVM_EXIT_X) && (SVM_EXIT_X != 值)`
+在 `yghv_hv.hpp` 加了四个 `#if defined(SVM_EXIT_X) && (SVM_EXIT_X != 值)`
 `#error` 守卫：值一旦分叉就是**编译错误**，不再是滚动过去的警告。
 
 ##### 实测
@@ -16928,7 +16928,7 @@ SHUTDOWN 还要 r8 == auth_key -> 拒绝
 
 | 检查 | 结果 |
 |---|---|
-| `svm_simplevm206.cpp` 里出现 `svm_dispatch_exit` 的次数 | **0** |
+| `yghv_hv.cpp` 里出现 `svm_dispatch_exit` 的次数 | **0** |
 | 206 的 `case VMEXIT_VMMCALL` 做什么 | 计数、推进 RIP、检查停止标志 |
 | 谁调用 `vmmcall_dispatch` | 只有 `vmexit.c:579`（`svm_dispatch_exit` 内）|
 

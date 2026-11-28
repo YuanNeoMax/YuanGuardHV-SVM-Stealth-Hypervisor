@@ -252,7 +252,7 @@ typedef struct {
 
 /* Assembly trampoline entry points */
 uint64_t svm_vmrun_trampoline(svm_vcpu_t *vcpu);
-uint64_t svm_trampoline_os_enter(svm_vcpu_t *vcpu, int if1);
+uint64_t yghv_tramp_os_enter(svm_vcpu_t *vcpu, int if1);
 int  svm_vmrun_context_proof(svm_vcpu_t *vcpu);
 void svm_vmrun_trampoline_poisoned(svm_vcpu_t *vcpu);
 int  svm_resident_enter(svm_vcpu_t *vcpu);
@@ -263,9 +263,9 @@ int  svm_avic_start_timer(svm_vcpu_t *vcpu, uint32_t vector, uint32_t period_ms)
 int  svm_avic_update_timer(svm_vcpu_t *vcpu, uint32_t offset);
 
 /* Guest test labels (for determining guest code region bounds) */
-extern const uint8_t svm_trampoline_test_guest[];
-extern const uint8_t svm_trampoline_test_guest_resume[];
-extern const uint8_t svm_trampoline_test_guest_end[];
+extern const uint8_t yghv_tramp_test_guest[];
+extern const uint8_t yghv_tramp_test_guest_resume[];
+extern const uint8_t yghv_tramp_test_guest_end[];
 
 /* SVM core API */
 void svm_prepare_vcpu(svm_vcpu_t *vcpu, uint64_t guest_rip);

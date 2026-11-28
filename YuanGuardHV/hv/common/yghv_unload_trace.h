@@ -5,7 +5,7 @@
  *
  * Nineteen machine restarts. The last five all die on the unload path with the
  * same signature (0xD1 at IRQL 0xE), and the crash point is now known:
- * Sv206LaunchVm+0xD reads VpData->HostStackLayout while the VpData is already
+ * YghvHvLaunchVm+0xD reads VpData->HostStackLayout while the VpData is already
  * freed. The remaining question is not "where" but "how far did teardown get
  * before the free happened" - and nothing on the machine can answer it.
  *

@@ -60,7 +60,7 @@ processors"，卡 `ntoskrnl!KiIpiSendRequest` 后的 `PAUSE`，2021-01）：
   代码**"是这类设计明令回避的反模式。
 
 **对照 YGHV**：此前全部裸机常驻系都命中该反模式——
-`svm_core.c` 裸机路径强制 `INTR|NMI|SHUTDOWN` 拦截；step17/99/变体 E/F/M 保留
+`yghv_core.c` 裸机路径强制 `INTR|NMI|SHUTDOWN` 拦截；step17/99/变体 E/F/M 保留
 宿主 ISR（在 GIF=0 窗口里跑完整 Windows ISR 派发，含 DPC/定时器/IPI）；拦截集
 另有 RDTSC、MSR_PROT(VM_CR + KERNEL_GS_BASE——Windows 每次线程切换都 WRMSR
 KERNEL_GS_BASE → 每次切换一次退出)、`ZwYieldExecution()`/KeSetEvent/文件 trace

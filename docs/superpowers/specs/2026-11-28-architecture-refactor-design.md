@@ -46,7 +46,7 @@
 | 4.3 | `control_device.c` | 4,481 | `dispatch_ioctl` 的每个 case 抽 `static NTSTATUS handle_opNN(...)`，再按域分文件 | 中 |
 | 4.4 | `protect.c` / `yghv_proc.c` | 3,132 / 2,997 | arm / NPF / watchdog；walk / token / mem | 中 |
 | 4.5 | 目录重排 | — | `arch/ vmexit/(island/) mem/ features/ control/ loader/ common/` | 中 |
-| 4.6 | `svm_simplevm206.cpp` | 8,594 | 按 VMEXIT code 分 TU；岛内代码独立目录 | **高** |
+| 4.6 | `yghv_hv.cpp` | 8,594 | 按 VMEXIT code 分 TU；岛内代码独立目录 | **高** |
 
 纪律（每个拆分提交都必须满足）：
 - 一次只动一个文件，提交内**零逻辑改动**；

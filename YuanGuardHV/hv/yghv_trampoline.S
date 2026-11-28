@@ -1,4 +1,4 @@
-# svm_trampoline.S — AMD SVM VMRUN trampoline for YuanGuardHV
+# yghv_trampoline.S — AMD SVM VMRUN trampoline for YuanGuardHV
 # Resident-mode: full guest GPR save/restore via vcpu->regs each cycle.
 # On entry: RCX = vcpu pointer. Returns VMCB exitcode in RAX.
 #
@@ -16,64 +16,64 @@
     .text
 
 # --- Guest test code ---
-    .globl svm_trampoline_test_guest
-    .globl svm_trampoline_test_guest_resume
-    .globl svm_trampoline_test_guest_end
+    .globl yghv_tramp_test_guest
+    .globl yghv_tramp_test_guest_resume
+    .globl yghv_tramp_test_guest_end
 
-svm_trampoline_test_guest:
+yghv_tramp_test_guest:
     mov     rax, 1                  # YGHV_CMD_HEARTBEAT
     vmmcall
-svm_trampoline_test_guest_resume:
-    jmp svm_trampoline_test_guest
-svm_trampoline_test_guest_end:
+yghv_tramp_test_guest_resume:
+    jmp yghv_tramp_test_guest
+yghv_tramp_test_guest_end:
 
 # --- NPT permission test guest ---
-    .globl svm_trampoline_test_npt_guest
-    .globl svm_trampoline_test_npt_guest_resume
-    .globl svm_trampoline_test_npt_guest_end
+    .globl yghv_tramp_test_npt_guest
+    .globl yghv_tramp_test_npt_guest_resume
+    .globl yghv_tramp_test_npt_guest_end
 
-svm_trampoline_test_npt_guest:
+yghv_tramp_test_npt_guest:
     mov     rax, qword ptr [rdi]    # access protected page -> NPF
     mov     rax, 2                  # YGHV_CMD_STOP_INTERNAL
     vmmcall
-svm_trampoline_test_npt_guest_resume:
-    jmp svm_trampoline_test_npt_guest
-svm_trampoline_test_npt_guest_end:
+yghv_tramp_test_npt_guest_resume:
+    jmp yghv_tramp_test_npt_guest
+yghv_tramp_test_npt_guest_end:
 
 # --- Protect write test guest ---
-    .globl svm_trampoline_test_prot_write
-    .globl svm_trampoline_test_prot_write_resume
-    .globl svm_trampoline_test_prot_write_end
-svm_trampoline_test_prot_write:
+    .globl yghv_tramp_test_prot_write
+    .globl yghv_tramp_test_prot_write_resume
+    .globl yghv_tramp_test_prot_write_end
+yghv_tramp_test_prot_write:
     mov     qword ptr [rdi], 1      # write protected page -> NPF
     mov     rax, 2                  # YGHV_CMD_STOP_INTERNAL
     vmmcall
-svm_trampoline_test_prot_write_resume:
-    jmp svm_trampoline_test_prot_write
-svm_trampoline_test_prot_write_end:
+yghv_tramp_test_prot_write_resume:
+    jmp yghv_tramp_test_prot_write
+yghv_tramp_test_prot_write_end:
 
 # --- Resident hook guest: call hooked dummy, capture stub result ---
-    .globl svm_trampoline_test_hook_guest
-    .globl svm_trampoline_test_hook_guest_end
-svm_trampoline_test_hook_guest:
+    .globl yghv_tramp_test_hook_guest
+    .globl yghv_tramp_test_hook_guest_end
+yghv_tramp_test_hook_guest:
     call    rsi
     mov     rdx, rax
     mov     rax, 2                  # YGHV_CMD_STOP_INTERNAL
     vmmcall
-svm_trampoline_test_hook_guest_end:
+yghv_tramp_test_hook_guest_end:
 
 # --- Minimal bare-metal bring-up guest: STOP_INTERNAL only ---
-    .globl svm_trampoline_test_min_guest
-    .globl svm_trampoline_test_min_guest_end
-svm_trampoline_test_min_guest:
+    .globl yghv_tramp_test_min_guest
+    .globl yghv_tramp_test_min_guest_end
+yghv_tramp_test_min_guest:
     mov     rax, 2                  # YGHV_CMD_STOP_INTERNAL
     vmmcall
-svm_trampoline_test_min_guest_end:
+yghv_tramp_test_min_guest_end:
 
 # --- Resident CPUID stealth guest ---
-    .globl svm_trampoline_test_cpuid_guest
-    .globl svm_trampoline_test_cpuid_guest_end
-svm_trampoline_test_cpuid_guest:
+    .globl yghv_tramp_test_cpuid_guest
+    .globl yghv_tramp_test_cpuid_guest_end
+yghv_tramp_test_cpuid_guest:
     mov     r15, rcx                # save cookie; cpuid clobbers rcx
     mov     rax, 1
     cpuid
@@ -93,12 +93,12 @@ svm_trampoline_test_cpuid_guest:
     mov     rax, 2                  # YGHV_CMD_STOP_INTERNAL
     mov     rcx, r15
     vmmcall
-svm_trampoline_test_cpuid_guest_end:
+yghv_tramp_test_cpuid_guest_end:
 
 # --- Resident workload guest: protected write + hooked call + heartbeat ---
-    .globl svm_trampoline_test_resident_guest
-    .globl svm_trampoline_test_resident_guest_end
-svm_trampoline_test_resident_guest:
+    .globl yghv_tramp_test_resident_guest
+    .globl yghv_tramp_test_resident_guest_end
+yghv_tramp_test_resident_guest:
     test    rdi, rdi
     jz      1f
     mov     qword ptr [rdi], 0x1234
@@ -110,8 +110,8 @@ svm_trampoline_test_resident_guest:
 2:
     mov     rax, 1                  # YGHV_CMD_HEARTBEAT
     vmmcall
-    jmp     svm_trampoline_test_resident_guest
-svm_trampoline_test_resident_guest_end:
+    jmp     yghv_tramp_test_resident_guest
+yghv_tramp_test_resident_guest_end:
 
 # --- Minimal host EOI interrupt handler (step32) ---
 # Only acknowledges the physical APIC; the guest handles the virtual interrupt
@@ -249,15 +249,15 @@ svm_vmrun_trampoline:
     ret
 
 # ============================================================
-# uint64_t svm_trampoline_os_enter(svm_vcpu_t *vcpu)
+# uint64_t yghv_tramp_os_enter(svm_vcpu_t *vcpu)
 #   Seamless OS-as-guest entry: capture the current thread context
 #   as the guest, switch to the dedicated host stack, then run the
 #   resident loop inside this trampoline.  On final stop the
 #   trampoline returns to yghv_os_guest_host_done via a planted
 #   return address.
 # ============================================================
-    .globl svm_trampoline_os_enter
-svm_trampoline_os_enter:
+    .globl yghv_tramp_os_enter
+yghv_tramp_os_enter:
     push    rax
     push    rdx
     push    rcx
@@ -513,7 +513,7 @@ svm_os_guest_host_done:
 
 # --- Seamless guest continuation ---
 # When entered with this RIP, the guest simply returns to the caller of
-# svm_trampoline_os_enter, so that caller's code continues in guest mode.
+# yghv_tramp_os_enter, so that caller's code continues in guest mode.
     .globl svm_os_seamless_cont
 svm_os_seamless_cont:
     ret

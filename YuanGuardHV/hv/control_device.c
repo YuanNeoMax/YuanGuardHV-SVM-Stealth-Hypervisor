@@ -34,32 +34,32 @@
 #include "debug.h"
 
 /*
- * 9.368 (A4, Tier 5.4): the CPUID view policy lives in svm_simplevm206.cpp —
+ * 9.368 (A4, Tier 5.4): the CPUID view policy lives in yghv_hv.cpp —
  * the module that owns the CPUID handler. PASSIVE setters, island-safe getters.
  */
-extern int    yghv_s206_cpuid_view_set(UINT32 level);
-extern UINT32 yghv_s206_cpuid_view_get(void);
-extern void   yghv_s206_cpuid_view_stats(UINT64 *out);
+extern int    yghv_hv_cpuid_view_set(UINT32 level);
+extern UINT32 yghv_hv_cpuid_view_get(void);
+extern void   yghv_hv_cpuid_view_stats(UINT64 *out);
 
 /*
  * 9.372 (C1): the #BP exception intercept, opt-in. Default off, because an
  * exception intercept that was never measured is how the 205k #GP block produced
- * a 0xE2 (9.244). See the arming site in svm_simplevm206.cpp.
+ * a 0xE2 (9.244). See the arming site in yghv_hv.cpp.
  */
-extern int    yghv_s206_bp_int3_intercept(UINT32 on);
-extern int    yghv_s206_bp_int3_intercept_get(void);
-extern int    yghv_s206_bp_int3_apply_all(void);
+extern int    yghv_hv_bp_int3_intercept(UINT32 on);
+extern int    yghv_hv_bp_int3_intercept_get(void);
+extern int    yghv_hv_bp_int3_apply_all(void);
 
 /*
  * 9.368 (B1/B2, Tier 5.1): the guest's clock, controlled from the same place —
  * what the guest observes is one subject, and 7.6 already owns that subject.
  */
-extern int    yghv_s206_tsc_offset_set(UINT64 offset);
-extern UINT64 yghv_s206_tsc_offset_get(void);
-extern int    yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms);
-extern void   yghv_s206_tsc_stats(UINT64 *out);
-extern int    yghv_s206_tsc_armed(void);
-extern void   yghv_s206_tsc_probe(UINT64 *out);
+extern int    yghv_hv_tsc_offset_set(UINT64 offset);
+extern UINT64 yghv_hv_tsc_offset_get(void);
+extern int    yghv_hv_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms);
+extern void   yghv_hv_tsc_stats(UINT64 *out);
+extern int    yghv_hv_tsc_armed(void);
+extern void   yghv_hv_tsc_probe(UINT64 *out);
 /* 9.384: the NPT page inventory, so a bugcheck's faulting address can be checked
  * arithmetically instead of guessed from a symbol. */
 extern void     yghv_npt_pa_range(UINT64 *lo, UINT64 *hi);
@@ -784,7 +784,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             status = STATUS_BUFFER_TOO_SMALL;
             break;
         }
-        { extern UINT64 yghv_s206_last_hit(void); *out = yghv_s206_last_hit(); }
+        { extern UINT64 yghv_hv_last_hit(void); *out = yghv_hv_last_hit(); }
         info = sizeof(*out);
         break;
     }
@@ -1534,7 +1534,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          */
         if (op == 3 && out_len >= 3 * sizeof(UINT64)) {
             UINT64 st[3];
-            yghv_s206_cpuid_view_stats(st);
+            yghv_hv_cpuid_view_stats(st);
             out[0] = st[0];
             out[1] = st[1];
             out[2] = st[2];
@@ -1544,7 +1544,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         }
         if (op == 4 && in_len >= 32) {
             UINT64 lvl = ((UINT64 *)buf)[1];
-            out[0] = (UINT64)(INT64)yghv_s206_cpuid_view_set((UINT32)lvl);
+            out[0] = (UINT64)(INT64)yghv_hv_cpuid_view_set((UINT32)lvl);
             info = 8;
             status = STATUS_SUCCESS;
             break;
@@ -1566,7 +1566,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          */
         if (op == 5 && out_len >= 17 * sizeof(UINT64)) {
             UINT64 st[17];
-            yghv_s206_tsc_stats(st);
+            yghv_hv_tsc_stats(st);
             out[0]  = st[0];  out[1]  = st[1];  out[2]  = st[2];
             out[3]  = st[3];  out[4]  = st[4];  out[5]  = st[5];
             out[6]  = st[6];  out[7]  = st[7];  out[8]  = st[8];
@@ -1579,7 +1579,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         }
         if (op == 6 && in_len >= 32) {
             UINT64 v = ((UINT64 *)buf)[1];
-            out[0] = (UINT64)(INT64)yghv_s206_tsc_offset_set(v);
+            out[0] = (UINT64)(INT64)yghv_hv_tsc_offset_set(v);
             info = 8;
             status = STATUS_SUCCESS;
             break;
@@ -1590,7 +1590,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          *   op 10 write <- in[1]=1 on / 0 off
          */
         if (op == 9 && out_len >= sizeof(UINT64)) {
-            out[0] = (UINT64)yghv_s206_bp_int3_intercept_get();
+            out[0] = (UINT64)yghv_hv_bp_int3_intercept_get();
             info = 8;
             /*
              * 9.683: the read used to answer with the flag alone, so the only
@@ -1603,9 +1603,9 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * offers room for them.
              */
             if (out_len >= 4 * sizeof(UINT64)) {
-                extern int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
+                extern int yghv_hv_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
                 UINT64 aligns = 0, mask = 0;
-                (void)yghv_s206_bp_int3_align_stats(&aligns, &mask);
+                (void)yghv_hv_bp_int3_align_stats(&aligns, &mask);
                 out[2] = aligns;
                 out[3] = mask;
                 info = 32;
@@ -1615,11 +1615,11 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         }
         if (op == 10 && in_len >= 32) {
             UINT64 onv = ((UINT64 *)buf)[1];
-            int ok = yghv_s206_bp_int3_intercept((UINT32)(onv ? 1 : 0));
+            int ok = yghv_hv_bp_int3_intercept((UINT32)(onv ? 1 : 0));
             /*
              * 9.670: THE FLAG IS THE WHOLE OPERATION NOW.
              *
-             * This used to also call yghv_s206_bp_int3_apply_all() and report
+             * This used to also call yghv_hv_bp_int3_apply_all() and report
              * success only if that walk worked. The walk has been disabled since
              * 9.374 (two 0x139s), so this path reported 0 for a request that had
              * in fact been recorded -- and the INT3 breakpoint could never fire
@@ -1627,9 +1627,9 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * its own VMCB before its next VMRUN, so setting it is complete:
              * out[1] reports the flag rather than a walk that does not happen.
              */
-            (void)yghv_s206_bp_int3_apply_all();
+            (void)yghv_hv_bp_int3_apply_all();
             out[0] = (UINT64)(ok ? 1 : 0);
-            out[1] = (UINT64)yghv_s206_bp_int3_intercept_get();
+            out[1] = (UINT64)yghv_hv_bp_int3_intercept_get();
             /*
              * 9.671: the flag says what was ASKED; these say what the cores DID.
              * out[2] counts (core, flip) pairs, out[3] is the bitmap of cores that
@@ -1638,9 +1638,9 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * -- the exact failure that hid for four revisions behind a green flag.
              */
             {
-                extern int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
+                extern int yghv_hv_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
                 UINT64 aligns = 0, mask = 0;
-                (void)yghv_s206_bp_int3_align_stats(&aligns, &mask);
+                (void)yghv_hv_bp_int3_align_stats(&aligns, &mask);
                 out[2] = aligns;
                 out[3] = mask;
             }
@@ -1653,7 +1653,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * The previous attempt at this walk faulted at +0x36 because the
              * handshake returned a physical address that the caller dereferenced. */
             UINT64 pr[3];
-            yghv_s206_tsc_probe(pr);
+            yghv_hv_tsc_probe(pr);
             out[0] = pr[0]; out[1] = pr[1]; out[2] = pr[2];
             info = 3 * sizeof(UINT64);
             status = STATUS_SUCCESS;
@@ -1668,7 +1668,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             UINT64 on    = ((UINT64 *)buf)[1];
             UINT64 cr3   = ((UINT64 *)buf)[2];
             UINT64 maxms = ((UINT64 *)buf)[3];
-            out[0] = (UINT64)(INT64)yghv_s206_tsc_freeze((UINT32)(on ? 1 : 0),
+            out[0] = (UINT64)(INT64)yghv_hv_tsc_freeze((UINT32)(on ? 1 : 0),
                                                          cr3, (UINT32)maxms);
             info = 8;
             status = STATUS_SUCCESS;
@@ -1800,10 +1800,10 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         /*
          * 9.546: where the guest really started. Read-only record, first core wins.
          */
-        extern void yghv_s206_guest_start_record(UINT64 *ripSet, UINT64 *rspSet,
+        extern void yghv_hv_guest_start_record(UINT64 *ripSet, UINT64 *rspSet,
                                                   UINT64 *firstExitRip, UINT64 *realMode,
                                                   UINT64 *writers, UINT64 *exitTaken);
-        extern void yghv_s206_guest_start_reset(VOID);
+        extern void yghv_hv_guest_start_reset(VOID);
 
         if (out_len < YGHV_GUEST_START_OUT_QWORDS * sizeof(UINT64)) {
             status = STATUS_BUFFER_TOO_SMALL;
@@ -1818,13 +1818,13 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
 
             if (in_len >= sizeof(UINT64)) op = *(UINT64 *)buf;
 
-            yghv_s206_guest_start_record(&ripSet, &rspSet, &firstExit, &realMode,
+            yghv_hv_guest_start_record(&ripSet, &rspSet, &firstExit, &realMode,
                                          &writers, &exitTaken);
 
             out[0] = ripSet;    out[1] = rspSet;   out[2] = firstExit;
             out[3] = realMode;  out[4] = writers;  out[5] = exitTaken;
 
-            if (op == 1) yghv_s206_guest_start_reset();
+            if (op == 1) yghv_hv_guest_start_reset();
 
             info = YGHV_GUEST_START_OUT_QWORDS * sizeof(UINT64);
             status = STATUS_SUCCESS;
@@ -1839,7 +1839,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          * RtlCaptureContext + early-return shape. Whether it is REACHED is what
          * decides if iretq can be safe here, so it is counted rather than assumed.
          */
-        extern void yghv_s206_virtualize_counts(UINT64 *entries, UINT64 *early,
+        extern void yghv_hv_virtualize_counts(UINT64 *entries, UINT64 *early,
                                               UINT64 *secondPass, UINT64 *disagrees);
 
         if (out_len < YGHV_VIRT_COUNTS_OUT_QWORDS * sizeof(UINT64)) {
@@ -1850,7 +1850,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         {
             UINT64 *out = (UINT64 *)buf;
             UINT64 entries = 0, early = 0, secondPass = 0, disagrees = 0;
-            yghv_s206_virtualize_counts(&entries, &early, &secondPass, &disagrees);
+            yghv_hv_virtualize_counts(&entries, &early, &secondPass, &disagrees);
             out[2] = secondPass;
             out[3] = disagrees;
             out[0] = entries;
@@ -1868,8 +1868,8 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          * values from BEFORE the reset, so a caller can report a window and
          * start the next one without a gap where samples are lost.
          */
-        extern void yghv_s206_handler_tsc_read(UINT64 *total, UINT64 *count);
-        extern void yghv_s206_handler_tsc_reset(VOID);
+        extern void yghv_hv_handler_tsc_read(UINT64 *total, UINT64 *count);
+        extern void yghv_hv_handler_tsc_reset(VOID);
 
         if (out_len < YGHV_HANDLER_COST_OUT_QWORDS * sizeof(UINT64)) {
             status = STATUS_BUFFER_TOO_SMALL;
@@ -1885,13 +1885,13 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 op = *(UINT64 *)buf;
             }
 
-            yghv_s206_handler_tsc_read(&total, &count);
+            yghv_hv_handler_tsc_read(&total, &count);
             out[0] = total;
             out[1] = count;
             out[2] = __rdtsc();
 
             if (op == 1) {
-                yghv_s206_handler_tsc_reset();
+                yghv_hv_handler_tsc_reset();
             }
             info = YGHV_HANDLER_COST_OUT_QWORDS * sizeof(UINT64);
             status = STATUS_SUCCESS;
@@ -1911,7 +1911,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          * the counters have been in the kernel since 9.448 and simply had no
          * command. Read-only: nothing here changes a mask or a VMCB.
          */
-        extern LONG64 yghv_s206_exit_count_of(UINT64 code);
+        extern LONG64 yghv_hv_exit_count_of(UINT64 code);
 
         if (out_len < YGHV_EXIT_CODES_HDR_QWORDS * sizeof(UINT64)) {
             status = STATUS_BUFFER_TOO_SMALL;
@@ -1927,7 +1927,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
 
             for (i = 0; i < span && n < cap; i++) {
                 out[YGHV_EXIT_CODES_HDR_QWORDS + n] =
-                    (UINT64)yghv_s206_exit_count_of(base + i);
+                    (UINT64)yghv_hv_exit_count_of(base + i);
                 n++;
             }
 
@@ -1947,19 +1947,19 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
          * change that set or to read back what fired. See the definition in
          * control_ioctl.h for the wire layout.
          */
-        extern void  yghv_s206_set_extra_intercepts(UINT32 m1, UINT32 m2);
-        extern void  yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2);
-        extern LONG  yghv_s206_apply_extra_intercepts(void);
-        extern LONG  yghv_s206_exit_codes_observed(void);
-        extern LONG64 yghv_s206_exits_count(void);
-        extern UINT32 yghv_s206_preset_quiet_m1(void);
-        extern UINT32 yghv_s206_preset_quiet_m2(void);
-        extern UINT32 yghv_s206_preset_full_m1(void);
-        extern UINT32 yghv_s206_preset_full_m2(void);
-        extern UINT32 yghv_s206_preset_events_m1(void);
-        extern UINT32 yghv_s206_preset_events_m2(void);
-        extern UINT32 yghv_s206_preset_host_m1(void);
-        extern UINT32 yghv_s206_preset_host_m2(void);
+        extern void  yghv_hv_set_extra_intercepts(UINT32 m1, UINT32 m2);
+        extern void  yghv_hv_get_extra_intercepts(UINT32 *m1, UINT32 *m2);
+        extern LONG  yghv_hv_apply_extra_intercepts(void);
+        extern LONG  yghv_hv_exit_codes_observed(void);
+        extern LONG64 yghv_hv_exits_count(void);
+        extern UINT32 yghv_hv_preset_quiet_m1(void);
+        extern UINT32 yghv_hv_preset_quiet_m2(void);
+        extern UINT32 yghv_hv_preset_full_m1(void);
+        extern UINT32 yghv_hv_preset_full_m2(void);
+        extern UINT32 yghv_hv_preset_events_m1(void);
+        extern UINT32 yghv_hv_preset_events_m2(void);
+        extern UINT32 yghv_hv_preset_host_m1(void);
+        extern UINT32 yghv_hv_preset_host_m2(void);
 
         ULONG op = 0;
         ULONG m1 = 0, m2 = 0;
@@ -1974,26 +1974,26 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
 
         switch (op) {
         case 1:   /* set explicit mask */
-            yghv_s206_set_extra_intercepts(m1, m2);
+            yghv_hv_set_extra_intercepts(m1, m2);
             break;
         case 2:   /* clear back to the default set */
-            yghv_s206_set_extra_intercepts(0, 0);
+            yghv_hv_set_extra_intercepts(0, 0);
             break;
         case 3:   /* quiet preset: HLT + PAUSE */
-            yghv_s206_set_extra_intercepts(yghv_s206_preset_quiet_m1(),
-                                           yghv_s206_preset_quiet_m2());
+            yghv_hv_set_extra_intercepts(yghv_hv_preset_quiet_m1(),
+                                           yghv_hv_preset_quiet_m2());
             break;
         case 4:   /* full preset: every bit a GUEST can execute */
-            yghv_s206_set_extra_intercepts(yghv_s206_preset_full_m1(),
-                                           yghv_s206_preset_full_m2());
+            yghv_hv_set_extra_intercepts(yghv_hv_preset_full_m1(),
+                                           yghv_hv_preset_full_m2());
             break;
         case 5:   /* events preset: hardware event re-delivery. EXPERIMENTAL. */
-            yghv_s206_set_extra_intercepts(yghv_s206_preset_events_m1(),
-                                           yghv_s206_preset_events_m2());
+            yghv_hv_set_extra_intercepts(yghv_hv_preset_events_m1(),
+                                           yghv_hv_preset_events_m2());
             break;
         case 6:   /* host-insn preset: traps our own VMSAVE/STGI. Self-inflicted. */
-            yghv_s206_set_extra_intercepts(yghv_s206_preset_host_m1(),
-                                           yghv_s206_preset_host_m2());
+            yghv_hv_set_extra_intercepts(yghv_hv_preset_host_m1(),
+                                           yghv_hv_preset_host_m2());
             break;
         case 0:
         default:
@@ -2001,17 +2001,17 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         }
 
         if (op >= 1 && op <= 6) {
-            applied = yghv_s206_apply_extra_intercepts();
+            applied = yghv_hv_apply_extra_intercepts();
         }
 
         if (out_len >= YGHV_EXITMASK_OUT_QWORDS * sizeof(UINT64)) {
             UINT64 *out = (UINT64 *)buf;
             UINT32 rm1 = 0, rm2 = 0;
-            yghv_s206_get_extra_intercepts(&rm1, &rm2);
+            yghv_hv_get_extra_intercepts(&rm1, &rm2);
             out[0] = (UINT64)rm1;
             out[1] = (UINT64)rm2;
-            out[2] = (UINT64)(INT64)yghv_s206_exit_codes_observed();
-            out[3] = (UINT64)yghv_s206_exits_count();
+            out[2] = (UINT64)(INT64)yghv_hv_exit_codes_observed();
+            out[3] = (UINT64)yghv_hv_exits_count();
             /*
              * 9.448b: HOW MANY LIVE VMCBs THE CHANGE REACHED.
              *
@@ -2040,21 +2040,21 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              * or pause inside it is irrelevant.
              */
             {
-                extern LONG64 yghv_s206_vmmcalls_count(VOID);
-                out[5] = (UINT64)yghv_s206_vmmcalls_count();
+                extern LONG64 yghv_hv_vmmcalls_count(VOID);
+                out[5] = (UINT64)yghv_hv_vmmcalls_count();
             }
 
             /*
              * 9.464: the live guest state of one core, because "hlt does nothing"
              * has three causes and they need different fixes. See
-             * yghv_s206_guest_state in svm_simplevm206.cpp for what each field
+             * yghv_hv_guest_state in yghv_hv.cpp for what each field
              * rules out.
              */
             {
-                extern LONG yghv_s206_guest_state(UINT64 *out);
+                extern LONG yghv_hv_guest_state(UINT64 *out);
                 UINT64 gs[5] = { 0, 0, 0, 0, 0 };
 
-                if (yghv_s206_guest_state(gs) && out_len >= 11 * sizeof(UINT64)) {
+                if (yghv_hv_guest_state(gs) && out_len >= 11 * sizeof(UINT64)) {
                     out[6] = gs[0];   /* Rflags */
                     out[7] = gs[1];   /* VIntr */
                     out[8] = gs[2];   /* InterruptShadow */
@@ -2385,8 +2385,8 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              */
             {
                 UINT64 drs[6];
-                extern VOID yghv_s206_dr7_apply_stats(UINT64 *out);
-                yghv_s206_dr7_apply_stats(drs);
+                extern VOID yghv_hv_dr7_apply_stats(UINT64 *out);
+                yghv_hv_dr7_apply_stats(drs);
                 out[16] = drs[0];   /* cores programmed      */
                 out[17] = drs[1];   /* cores that said no    */
                 out[18] = drs[2];   /* walk failed outright  */
@@ -2914,7 +2914,7 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             /*
              * 9.637 op 12: THE EXIT-STORM WATCHDOG, AS NUMBERS.
              *
-             * The watchdog lives in the #VMEXIT path (svm_simplevm206.cpp) and
+             * The watchdog lives in the #VMEXIT path (yghv_hv.cpp) and
              * cannot log from there: yghv_trace performs blocking I/O and is
              * PASSIVE-only. So it records, and this op reads the record.
              *
@@ -2923,8 +2923,8 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              *   out[5] core      out[6] same-RIP best streak
              */
             case 12: {
-                extern void yghv_s206_storm_stats(UINT64 *out16);
-                yghv_s206_storm_stats(out);
+                extern void yghv_hv_storm_stats(UINT64 *out16);
+                yghv_hv_storm_stats(out);
                 ok = 1;
                 break;
             }
@@ -2938,13 +2938,13 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              *   out[0] armed   out[1] essential storms seen   out[2] firings
              */
             case 13: {
-                extern int yghv_s206_storm_state(UINT64 *armed, UINT64 *essential, UINT64 *fires);
-                extern int yghv_s206_storm_arm(UINT64 on);
+                extern int yghv_hv_storm_state(UINT64 *armed, UINT64 *essential, UINT64 *fires);
+                extern int yghv_hv_storm_arm(UINT64 on);
                 if (a == 1)
-                    (void)yghv_s206_storm_arm(1);
+                    (void)yghv_hv_storm_arm(1);
                 else if (a == 2)
-                    (void)yghv_s206_storm_arm(0);
-                ok = yghv_s206_storm_state(&out[0], &out[1], &out[2]);
+                    (void)yghv_hv_storm_arm(0);
+                ok = yghv_hv_storm_state(&out[0], &out[1], &out[2]);
                 break;
             }
             /*
@@ -3762,8 +3762,8 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              *   out[3] bits 32..47 = how many cores were flushed
              */
             if (wantFlush) {
-                extern LONG yghv_s206_flush_npt_tlb(VOID);
-                LONG flushed = yghv_s206_flush_npt_tlb();
+                extern LONG yghv_hv_flush_npt_tlb(VOID);
+                LONG flushed = yghv_hv_flush_npt_tlb();
                 out[3] |= (UINT64)YGHV_NPT_FLUSH_TLB;
                 out[3] |= ((UINT64)(ULONG)flushed & 0xFFFFULL) << 32;
             }

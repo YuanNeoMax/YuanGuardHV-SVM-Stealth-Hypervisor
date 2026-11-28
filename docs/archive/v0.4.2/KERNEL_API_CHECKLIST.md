@@ -209,7 +209,7 @@ kd -z C:\Windows\Minidump\<newest>.dmp -y srv*C:\symbols*https://msdl.microsoft.
 ```
 
 **`BUGCHECK_P1` 往往直接编码了原因**：
-- `0xE2 P1=0x20601` → `svm_simplevm206.cpp` 的 SHUTDOWN 路径（guest 三重故障）
+- `0xE2 P1=0x20601` → `yghv_hv.cpp` 的 SHUTDOWN 路径（guest 三重故障）
 - `0x3B/0x7E P1=0xc0000005` → 访问违规
 - `0xD1 P1=0` → 空指针
 
@@ -646,7 +646,7 @@ yghv_bp_on_npf() 读 g_bp ⇒ 它是断点的热路径，每次 fault 都读
 可达性分析跟随**直接调用边**；经函数指针的调用看不见。代码库确实有这种表
 （`mem_engine.h` 的 read/write 指针，`yghv_mem_engine.c` 经它派发）。
 
-**核查后的事实**（不是假设）：`svm_simplevm206.cpp` 无任何 `yghv_mem_read/write` 调用，
+**核查后的事实**（不是假设）：`yghv_hv.cpp` 无任何 `yghv_mem_read/write` 调用，
 故当前岛内不经指针到达代码。
 
 **规则 7**：岛内函数出现经指针调用 ⇒ 报 NOTE 并指名，要求人工确认。

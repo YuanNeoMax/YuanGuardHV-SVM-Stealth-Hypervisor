@@ -329,7 +329,7 @@ uint32_t yghv_watch_drain(yghv_watch_event_t *out, uint32_t max) {
  * asked", and the wrong shape for a trace, where the question is "show me the
  * whole window again so I can look at a different part of it".
  *
- * Measured cost of not having both: the four S206 rings
+ * Measured cost of not having both: the four hv rings
  * (npf/deny/vr/dbg) flush to progress.log through yghv_trace_u64 and then zero
  * their indices, so a second look is impossible and the trace exists only as a
  * one-shot side effect of unload. A trace you can only read once is a log line,

@@ -1,5 +1,5 @@
 <!-- 9.367 CORRECTION: the paragraph below said "35 VMEXITs already implemented". -->
-<!-- Measured (svm_simplevm206.cpp, 2026-10-18): 5 intercept groups are armed and  -->
+<!-- Measured (yghv_hv.cpp, 2026-10-18): 5 intercept groups are armed and  -->
 <!-- SvHandleVmExit has 9 cases. 35 is AMD's exit-code count, not this build's.     -->
 <!-- See docs/YUANMOD_HANDOFF_CURRENT.md 9.367.1 before using this file to order    -->
 <!-- work by risk.                                                                 -->
@@ -210,7 +210,7 @@ Tier 9：**完全没有设备对象**，控制通过**共享内存 + CPUID** 之
 
 **现有基础（已核实）**：
 ```
-✅ SSV1 CPUID leaf (0x41414142) 已实现（svm_simplevm206.cpp）
+✅ SSV1 CPUID leaf (0x41414142) 已实现（yghv_hv.cpp）
    → 这是"不需要设备就能通信"的雏形！
 ✅ 共享页机制（g_s206_addlog 等）
 ```

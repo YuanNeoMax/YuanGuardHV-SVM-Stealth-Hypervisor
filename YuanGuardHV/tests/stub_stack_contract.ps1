@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 # WHY THIS EXISTS
 #
 # The remaining path for Windows-as-Guest is "after the early return, jump into
-# Sv206GuestStub instead of finishing SvVirtualizeProcessor and terminating the
+# YghvHvGuestStub instead of finishing SvVirtualizeProcessor and terminating the
 # thread" (WINDOWS_AS_GUEST_FINDINGS.md section 5). Four bugchecks have already
 # been spent on that neighbourhood, and the most expensive of them (9.444, 0x1E
 # STACKPTR_ERROR / #GP inside KiSwapContext) was not a bad offset -- it was
@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 #
 # This check makes it a rule the build can test:
 #
-#     inside Sv206GuestStub, no instruction may move RSP
+#     inside YghvHvGuestStub, no instruction may move RSP
 #
 # Forbidden: push, pop, call, ret, leave, enter, add/sub rsp, mov rsp, and the
 # rsp-relative forms that a stack frame would need. Allowed: everything else -
@@ -38,7 +38,7 @@ $ErrorActionPreference = 'Stop'
 # FAIL. A checker whose pattern cannot reach its own target is worthless (9.466).
 
 $root = Split-Path -Parent $PSScriptRoot
-$asm = Join-Path $root 'hv\svm_simplevm206_x64.asm'
+$asm = Join-Path $root 'hv\yghv_hv_x64.asm'
 
 if (-not (Test-Path -LiteralPath $asm)) {
     throw "stub_stack_contract: cannot find $asm"
@@ -63,8 +63,8 @@ function Get-StubBody {
     $start = -1
     $end = -1
     for ($i = 0; $i -lt $Lines.Count; $i++) {
-        if ($Lines[$i] -match '^\s*Sv206GuestStub\s+proc\b') { $start = $i; continue }
-        if ($start -ge 0 -and $Lines[$i] -match '^\s*Sv206GuestStub\s+endp\b') { $end = $i; break }
+        if ($Lines[$i] -match '^\s*YghvHvGuestStub\s+proc\b') { $start = $i; continue }
+        if ($start -ge 0 -and $Lines[$i] -match '^\s*YghvHvGuestStub\s+endp\b') { $end = $i; break }
     }
     return @{ Start = $start; End = $end }
 }
@@ -92,7 +92,7 @@ function Test-Stub {
     $body = Get-StubBody $code
 
     if ($body.Start -lt 0 -or $body.End -lt 0) {
-        $problems.Add("cannot locate the Sv206GuestStub proc/endp pair in $AsmPath")
+        $problems.Add("cannot locate the YghvHvGuestStub proc/endp pair in $AsmPath")
         return $problems
     }
 
@@ -137,7 +137,7 @@ function Invoke-SelfTest {
 
         $found = @(Test-Stub $tmp)
         if ($found.Count -eq 0) {
-            throw 'self-test FAILED: planted `push rbx` in Sv206GuestStub was not detected'
+            throw 'self-test FAILED: planted `push rbx` in YghvHvGuestStub was not detected'
         }
         if (-not ($found[0] -match 'push moves RSP')) {
             throw "self-test FAILED: mutation detected but not for the reason: $($found[0])"
@@ -152,11 +152,11 @@ function Invoke-SelfTest {
 $problems = Test-Stub $asm
 if ($problems.Count -gt 0) {
     foreach ($p in $problems) { Write-Output "[FAIL] $p" }
-    throw "stub_stack_contract: $($problems.Count) stack-touching instruction(s) inside Sv206GuestStub"
+    throw "stub_stack_contract: $($problems.Count) stack-touching instruction(s) inside YghvHvGuestStub"
 }
 
 Invoke-SelfTest $asm
 
 $lines = Get-Content -LiteralPath $asm
 $body = Get-StubBody (Get-CodeOnly $lines)
-Write-Host ("[PASS] stub stack contract: Sv206GuestStub (lines {0}-{1}) moves no RSP and still ticks" -f ($body.Start + 1), ($body.End + 1))
+Write-Host ("[PASS] stub stack contract: YghvHvGuestStub (lines {0}-{1}) moves no RSP and still ticks" -f ($body.Start + 1), ($body.End + 1))

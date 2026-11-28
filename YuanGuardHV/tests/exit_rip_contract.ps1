@@ -35,7 +35,7 @@ $ErrorActionPreference = 'Stop'
 # hole, and it was invisible because nothing enumerated the cases.
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$svm = Join-Path $repoRoot 'hv\svm_simplevm206.cpp'
+$svm = Join-Path $repoRoot 'hv\yghv_hv.cpp'
 
 # 9.470: the self-test at the end of this file plants a defect in a COPY and
 # re-runs this script against it through this variable. Reading the path from an
@@ -81,7 +81,7 @@ $injectCases = @(
 #   stable AccessViolationException both selftest rounds died on". A trap case
 #   must therefore assert the OPPOSITE of an instruction case.
 #
-#   SHUTDOWN never resumes at all: S206RecordFatal + yghv_fail_degrade, then break.
+#   SHUTDOWN never resumes at all: HvRecordFatal + yghv_fail_degrade, then break.
 #   Asking it "does it inject" or "does it advance" are both the wrong question.
 #
 # Three categories, three different assertions. Collapsing them was how the first
@@ -315,7 +315,7 @@ for ($k = 0; $k -lt $groups.Count; $k++) {
         # FATAL cases do not inject: they record and degrade, and the guest never
         # resumes, so RIP is irrelevant. Recognise them explicitly rather than
         # asking an injection question they cannot answer.
-        $fatal = ($body -match 'S206RecordFatal|svm_fail_degrade|yghv_fail_degrade')
+        $fatal = ($body -match 'HvRecordFatal|svm_fail_degrade|yghv_fail_degrade')
 
         if (-not $injects -and -not $fatal) {
             # Follow each handler called from this body and look inside it.

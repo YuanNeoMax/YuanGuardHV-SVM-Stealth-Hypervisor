@@ -1011,7 +1011,7 @@ proc offsets probe: best_good=137 best_closed=0 reason=10 best_off=0x350
 1. **`cmd //c build.bat` 在 MSYS bash 里什么都不做** —— 它只回一行 `Microsoft Windows [Version ...]` 加一个提示符，
    退出码 0。看起来像「构建成功」，实际一个字节都没编译。必须 `MSYS2_ARG_CONV_EXCL='*' cmd.exe /c build.bat`。
 2. **不带 206 开关的构建在链接期炸 36 个符号**：`control_device.obj : error LNK2019: 无法解析的外部符号 yghv_s206_cpuid_view_for_trace`。
-   因为 `build.bat:133` 是 `if not "%YGHV_BAREMETAL_STEP%"=="206" goto :no206`，开关不在时 `svm_simplevm206.obj` 根本不参与链接，
+   因为 `build.bat:133` 是 `if not "%YGHV_BAREMETAL_STEP%"=="206" goto :no206`，开关不在时 `yghv_hv.obj` 根本不参与链接，
    而 `control_device.c` 无条件引用那 36 个函数。三条环境变量是**构建前提**，不是可选项。
 3. **`PROCESS_VM_OPERATION` / `PROCESS_CREATE_THREAD` 不在内核头里**：`hv/yghv_map.c(238,12): error: use of undeclared identifier`。
    这几个是 winnt.h 的常量，驱动不 include winnt.h —— 与 `yghv_inject.c:85` 是同一个坑，第二次踩。现在五个都补了 `#ifndef`。
@@ -1339,7 +1339,7 @@ QSI 的输出缓冲是**调用方在用户态分配的**，物理页每次调用
 | P0-a 帧归属白名单 | `hv/mem_view.c` `yghv_view_own_frame` / `disown_frame` / `is_owned`（24 槽，页精确 4 KB）| `yghv_view_add` 在 IRQL 守卫之后加闸：decoy 不是本驱动自己登记的帧就 `g_view_fail++` 并返回 0；`yghv_view_allow_foreign(1)` 才放行（默认关）|
 | P0-b 观察者绑 pid | `yghv_view_add_observer_pid` / `yghv_view_pid_exit` / `yghv_view_observer_at` + `hv/yghv_proc.c` 进程退出通知 | 槽位结构从 `uint64_t cr3` 改成 `{cr3, pid, dead}`；**先置 dead 再清 cr3**，pick 的匹配循环跳过 dead 槽；进程退出时由 notify 摘除该 pid 的全部槽 |
 | P0-c decoy 帧改连续内存 | `hv/mem_bp.c` 影子帧、`hv/yghv_vprobe.c` 两帧 | `MmAllocateContiguousMemory(0x1000, {0xFFFFFFFF})` 取页对齐单页并登记归属；释放路径改为**先把 NPT 叶还原 identity**、再 disown、再 `MmFreeContiguousMemory`（原来的顺序是反的）|
-| P1 exit 风暴看门狗 | `hv/svm_simplevm206.cpp` `S206StormWatch` / `S206StormDisarmCore` | 同一核上同一 `(ExitCode, RIP)` 连击到 200000 次就清掉该核对应的拦截位，机制退化为原生行为而不是把机器挂死；CPUID/MSR/RDTSC/RDPMC/IOIO/HLT/PAUSE/INVD/INVLPG/INVLPGA/IRET/VMMCALL 与 CR 写、非 #DB 异常在表内，VMRUN/VMLOAD/VMSAVE/SHUTDOWN/中断注入位/#DB 一律不碰 |
+| P1 exit 风暴看门狗 | `hv/yghv_hv.cpp` `S206StormWatch` / `S206StormDisarmCore` | 同一核上同一 `(ExitCode, RIP)` 连击到 200000 次就清掉该核对应的拦截位，机制退化为原生行为而不是把机器挂死；CPUID/MSR/RDTSC/RDPMC/IOIO/HLT/PAUSE/INVD/INVLPG/INVLPGA/IRET/VMMCALL 与 CR 写、非 #DB 异常在表内，VMRUN/VMLOAD/VMSAVE/SHUTDOWN/中断注入位/#DB 一律不碰 |
 
 判据从三个新子 op 读，不再需要重新构建探针：
 
@@ -1364,7 +1364,7 @@ mem-view storm              exit 风暴看门狗的 8 个计数
 - 新镜像 `bin/yuanguard_hv.sys` = **293,760 字节**，SHA256 **3cabfea7a6276078765119c401bf4f213030ef3c37e10831afbe4454a1aabe1e**。
 - 部署副本 `C:\yghv_pa.sys` 仍是 9.636 的 `e0ba143b…0ce4`；宿主 00:07 重启后驱动 `yghvpa` 处于 `STOPPED`（`WIN32_EXIT_CODE=1077`），即当前没有 hypervisor 在跑。**换镜像需要显式确认后再做。**
 
-**位置**：`hv/mem_view.c`、`hv/common/mem_view.h`、`hv/mem_bp.c`、`hv/yghv_proc.c`、`hv/yghv_vprobe.c`、`hv/common/yghv_vprobe.h`、`hv/svm_simplevm206.cpp`、`hv/control_device.c`（`IOCTL_YGHV_VIEW` op 10/11/12 + `out[0]` 豁免）、`hv/main.c`（卸载顺序）、`build.bat`、`tools/yghv_ctl.ps1`。
+**位置**：`hv/mem_view.c`、`hv/common/mem_view.h`、`hv/mem_bp.c`、`hv/yghv_proc.c`、`hv/yghv_vprobe.c`、`hv/common/yghv_vprobe.h`、`hv/yghv_hv.cpp`、`hv/control_device.c`（`IOCTL_YGHV_VIEW` op 10/11/12 + `out[0]` 豁免）、`hv/main.c`（卸载顺序）、`build.bat`、`tools/yghv_ctl.ps1`。
 
 #### 9.638 9.637 一加载就把整机挂死：看门狗把 guest 回来的路清掉了
 
@@ -1385,7 +1385,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 
 **二、9.637 在热路径上只加了一样东西**
 
-`git show HEAD` 复核 9.637 版 `svm_simplevm206.cpp` 的 `g_S206StormBits`：`CPUID(M1:18)`、`MSR(M1:28)`、`VMMCALL(M2:1)`、`IRET(M1:20)` 与性能位**并列**，没有任何豁免；`S206StormWatch` 在每次 exit 顶部无条件执行；阈值 200000。
+`git show HEAD` 复核 9.637 版 `yghv_hv.cpp` 的 `g_S206StormBits`：`CPUID(M1:18)`、`MSR(M1:28)`、`VMMCALL(M2:1)`、`IRET(M1:20)` 与性能位**并列**，没有任何豁免；`S206StormWatch` 在每次 exit 顶部无条件执行；阈值 200000。
 
 这四个位被清掉的后果都不是「退化为原生行为」：`VMMCALL` 是 guest stub 唯一的回程（本文件注释原话：the guest stub needs VMMCALL to ever return），`CPUID` 是握手，`MSR_PROT` 是权限图，`IRET` 是中断投递。而百万 exit/秒的量级下，同一 `(code, RIP)` 连击 20 万次不到一秒 —— 与「加载后一秒内」的现场吻合。
 
@@ -1393,7 +1393,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 
 | # | 改动 | 位置 | 判据 |
 |---|---|---|---|
-| 1 | 默认关闭 | `svm_simplevm206.cpp`：`g_S206StormArmed = 0`；`S206StormWatch` 首行 `if (!g_S206StormArmed) return;` | armed=0 时 exit 路径与 9.637 之前逐字节一致；只有 `mem-view storm-arm on` 才启用 |
+| 1 | 默认关闭 | `yghv_hv.cpp`：`g_S206StormArmed = 0`；`S206StormWatch` 首行 `if (!g_S206StormArmed) return;` | armed=0 时 exit 路径与 9.637 之前逐字节一致；只有 `mem-view storm-arm on` 才启用 |
 | 2 | essential 位只记录、绝不清位 | 表加第 4 字段 `essential`；CPUID/MSR/VMMCALL/IRET 标 1；`S206StormDisarmCore` 返回 2 且不动 VMCB；`SVM_EXIT_CR3_WRITE` 同样返回 2（`Padding1` 与 alt 视图都靠 CR3 写 exit 维护） | `mem-view storm` 的 `last_disarmed=2` 与 `essential_storms` 计数 |
 | 3 | 热路径不调 ntoskrnl | 槽位 = `(VpData >> 12) & 63`，槽内保存 VpData 指针本身，指针不符即视为新核重置；去掉 `KeGetCurrentProcessorNumber()` | 同结构、无锁、无调用 |
 
@@ -1421,7 +1421,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 - 死因没有 dump 栈支撑：没有 dump，就只能是「唯一新增热路径改动 + 表内容 + 无 dump 的形态」这条推断链。`essential_storms` 是否真的非零，只能在 9.638 上 arm 之后才测得到。
 - 观察者槽位（9.636 的 `to_alt` 对已退出进程继续涨到 2400）：9.637 已把 `vprobe obs-on` 改成 `yghv_view_add_observer_pid(cr3, PsGetCurrentProcessId())`，并在每次 obs-on 时用 `vp_cr3()` 刷新过期登记（`yghv_vprobe.c:271-287`）。**这条同样没有上机** —— 9.637 一启动就冻机，「退出即摘槽」目前只是代码事实，不是实测事实。
 
-**位置**：`hv/svm_simplevm206.cpp`（看门狗重写 + `yghv_s206_vpd_cr3_sources` 访问器）、`hv/yghv_vprobe.c` + `hv/common/yghv_vprobe.h`（action 6）、`hv/control_device.c`（op 13 + `out[0]` 豁免）、`tools/yghv_ctl.ps1`（`storm-arm`、`vprobe source`）。
+**位置**：`hv/yghv_hv.cpp`（看门狗重写 + `yghv_s206_vpd_cr3_sources` 访问器）、`hv/yghv_vprobe.c` + `hv/common/yghv_vprobe.h`（action 6）、`hv/control_device.c`（op 13 + `out[0]` 豁免）、`tools/yghv_ctl.ps1`（`storm-arm`、`vprobe source`）。
 
 #### 9.639 把 pick 从链条里摘掉：强制表，让「选不中」和「切了看不见」不再是一个读数
 
@@ -1429,7 +1429,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 
 **一、s2 REAL 为什么有两种含义**
 
-- pick 在 prepare 末尾执行，每次 exit 都重选（`svm_simplevm206.cpp` 的 view 块），所以 s2 之前那次 CPUID 一定触发过一次选择 —— 若仍 REAL，可能只是输入不对（`Padding1` 是不是活值）。
+- pick 在 prepare 末尾执行，每次 exit 都重选（`yghv_hv.cpp` 的 view 块），所以 s2 之前那次 CPUID 一定触发过一次选择 —— 若仍 REAL，可能只是输入不对（`Padding1` 是不是活值）。
 - 同一 VA 在 s0 已经读过，NPT 翻译进了 TLB；`TlbControl=1` 在 Zen3 上对**权限翻转**无效（9.297/9.298），对**换表**是否有效没有单独测过。于是「表换了但读命中旧翻译」同样给出 REAL。
 - 9.636 的手工对照只证明「同一个 CR3 手问 pick 会答 ALT」—— 那是选择函数，不是可见性。两条都指向同一件事：s2 REAL 无法定性。
 
@@ -1438,7 +1438,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 | # | 位置 | 内容 |
 |---|---|---|
 | 1 | `hv/common/yghv_vprobe.h` | `ACT_FORCE=7`、`F_FORCE`(bit17)、`F_FORCE_HIT`(bit18)，导出 `g_vp_force_view`（-1 释放 / 0 MAIN / 1 ALT）与 `g_vp_force_hits` |
-| 2 | `hv/svm_simplevm206.cpp` prepare 的 view 块 | pick 之后读一次 `g_vp_force_view`，`>=0` 时用 `yghv_protect_fake_alt_pa()` / `main_pa()` 覆盖 `viewNcr3` 并计数；之后仍走原有的 NCr3 比较 + `TlbControl=1` + `VmcbClean=0` |
+| 2 | `hv/yghv_hv.cpp` prepare 的 view 块 | pick 之后读一次 `g_vp_force_view`，`>=0` 时用 `yghv_protect_fake_alt_pa()` / `main_pa()` 覆盖 `viewNcr3` 并计数；之后仍走原有的 NCr3 比较 + `TlbControl=1` + `VmcbClean=0` |
 | 3 | `hv/yghv_vprobe.c` | `vp_abtest(int forced, ...)`：forced 时不登记观察者，s1 前置 force=alt、s4 置回 -1、收尾无条件释放；新增 `vp_force()`（b=1 alt / 2 main / 其它释放），dispatch 用 `b != 0` 选 forced |
 
 客户端：`mem-view vprobe abtest force`、`mem-view vprobe force alt|main|off`；abtest 打印新增 bit17/18，两条新 VERDICT 直接写明该往哪里修。
@@ -1463,7 +1463,7 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 - 强制是**全局**的（所有核跑同一张表），不是 per-core。实验期无害（ALT 除探针页外是 identity 克隆），但它不是给 271 用的形态。
 - 若 `honoured` 出现而 s2 仍 REAL，还需要一层「绕开 TLB」的实验；那一步没有别的选择，只能回到 9.297 的结论重新设计。
 
-**位置**：`hv/common/yghv_vprobe.h`、`hv/yghv_vprobe.c`、`hv/svm_simplevm206.cpp`（prepare view 块）、`tools/yghv_ctl.ps1`。
+**位置**：`hv/common/yghv_vprobe.h`、`hv/yghv_vprobe.c`、`hv/yghv_hv.cpp`（prepare view 块）、`tools/yghv_ctl.ps1`。
 
 #### 9.640 看门狗还会清掉 #BP：INT3 策略的位被当成性能位
 
@@ -1473,9 +1473,9 @@ dump 写不出来只有两种可能：崩溃发生在写 dump 的路径之前（
 
 | 事实 | 位置 |
 |---|---|
-| 异常分支只跳 `bit == 1`，其余一律 `InterceptException &= ~(1u << bit)` | `hv/svm_simplevm206.cpp` 的 `S206StormDisarmCore` 异常分支 |
-| #BP 是策略位：prepare 默认清、按 `g_BpInt3Intercept` 打开 | `hv/svm_simplevm206.cpp` 的 prepare 段：`InterceptException &= ~((UINT32)(1u << 3))` 与随后的 `if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0)) InterceptException \|= (1u << 3)`（9.640 记的时候在 6127/6160，行号随之后每次插行都会漂，故按代码形态引用） |
-| 运行期策略开关同样只动 bit 3 | `hv/svm_simplevm206.cpp` 的 mem-bp arm 段：先 `\|= (1u << 3)`，disarm 时同址 `&= ~((UINT32)(1u << 3))`（9.640 记的时候在 6994/6996） |
+| 异常分支只跳 `bit == 1`，其余一律 `InterceptException &= ~(1u << bit)` | `hv/yghv_hv.cpp` 的 `S206StormDisarmCore` 异常分支 |
+| #BP 是策略位：prepare 默认清、按 `g_BpInt3Intercept` 打开 | `hv/yghv_hv.cpp` 的 prepare 段：`InterceptException &= ~((UINT32)(1u << 3))` 与随后的 `if (InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0)) InterceptException \|= (1u << 3)`（9.640 记的时候在 6127/6160，行号随之后每次插行都会漂，故按代码形态引用） |
+| 运行期策略开关同样只动 bit 3 | `hv/yghv_hv.cpp` 的 mem-bp arm 段：先 `\|= (1u << 3)`，disarm 时同址 `&= ~((UINT32)(1u << 3))`（9.640 记的时候在 6994/6996） |
 | mem_bp 的 INT3 依赖该位（`g_BpInt3Intercept` 关闭时 0xCC 无人接管） | `hv/mem_bp.c` 的 INT3 路径 |
 
 **二、改动（一处，落在异常分支）**
@@ -1498,7 +1498,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 - **未上机**：`last_disarmed=2` 是否真的在 #BP 上出现，只有 arm 之后跑 INT3 断点才看得到；部署仍是状态变更。
 - 异常分支的**其余向量**（#UD、#GP、#NP……）仍按「性能位」处理。目前没有机制依赖它们，但这是同一类判断，将来新增策略位要同步进这张豁免名单。
 
-**位置**：`hv/svm_simplevm206.cpp`（`S206StormDisarmCore` 异常分支）。
+**位置**：`hv/yghv_hv.cpp`（`S206StormDisarmCore` 异常分支）。
 
 #### 9.641 部署一次就把六条判据一起取回来：探针运行手册
 
@@ -1564,7 +1564,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 
 **四、树扫描实测：14 处清零点，全部有归属**
 
-首轮把两处**合法**的策略位当场抓了出来 —— `hv/svm_simplevm206.cpp:6208`（prepare 默认关 #BP，理由见上方注释：VMCB 位跨驱动重载存活，不写不等于关）与 `:7079`（运行期 `0xFFFFFFFE` 按 `g_BpInt3Intercept` 开关）。两处补上 `YGHV-POLICY-CLEAR` 及理由后复跑：
+首轮把两处**合法**的策略位当场抓了出来 —— `hv/yghv_hv.cpp:6208`（prepare 默认关 #BP，理由见上方注释：VMCB 位跨驱动重载存活，不写不等于关）与 `:7079`（运行期 `0xFFFFFFFE` 按 `g_BpInt3Intercept` 开关）。两处补上 `YGHV-POLICY-CLEAR` 及理由后复跑：
 
 ```
 [PASS] intercept clears: 14 clear site(s), every one performance-only, policy-marked, or inside the guarded storm path
@@ -1586,7 +1586,7 @@ if (bit == 3) return 2;   /* 9.640 #BP: INT3 policy owns it -- recorded, never c
 - 只覆盖 `Intercept*` 的 `&= ~`。直接赋值（`ControlArea.InterceptMisc1 = x`）与异常向量表里的其余位（#UD/#GP/#NP…）仍是盲区；9.640 已记下这一点。
 - 镜像**没有重建**：本条只加注释与检查脚本，行为零变化，`bin` 仍是 9.640 的 `55f26bd6…`。
 
-**位置**：`tests/intercept_clear_check.ps1`（新增）；`hv/svm_simplevm206.cpp`（两处注释）；`tests/run_source_checks.ps1`（`$scripts` 一项）。
+**位置**：`tests/intercept_clear_check.ps1`（新增）；`hv/yghv_hv.cpp`（两处注释）；`tests/run_source_checks.ps1`（`$scripts` 一项）。
 
 #### 9.643 注入写的 payload 一直缺了前 24 字节，而且没人能看出来
 
@@ -2502,7 +2502,7 @@ prepare 里 arm 的是 `InterceptCrWrite |= 0x0018` —— `0x0018` 是 **bit3 +
 
 **顺带核过的两条（都不需要改）**：CR0 与 CR8 写从未被 arm（`0x0018` 只有 bit3/bit4），清一个没置位的位是无害的，因此那两个分支保留原样；异常分支里除 #DB(1)、#BP(3) 之外的向量我们都没有 arm，同理。
 
-**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **309,120 字节，SHA256 `b9a6950a3e3ac7ba94ed50b7845dbdf40f93708f42f715bd41b36795fd434a8d`**（未部署）。检查 `scripts=26 passes=77 selftests=46`（门禁多了一条自检用例，故自检 45 → 46、PASS 76 → 77）。三次构建才成功，两次都是文档滞后而不是代码：① 9.640 的记录把 `#BP` 的四处清零点写成 `svm_simplevm206.cpp:6208/6241/7075/7079`，我这次在同一个文件里插了九行，`source_citation_check` 立刻报 6994 是空行 —— 改法是**按代码形态引用而不是按行号**（插行必然漂，写行号就是埋一个假陈述）；② README/QUICKSTART 写着 76 PASS，而新门禁让实测变成 77，构建第二遍 docs_check 抓到了。
+**构建与检查**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；镜像 `bin/yuanguard_hv.sys` **309,120 字节，SHA256 `b9a6950a3e3ac7ba94ed50b7845dbdf40f93708f42f715bd41b36795fd434a8d`**（未部署）。检查 `scripts=26 passes=77 selftests=46`（门禁多了一条自检用例，故自检 45 → 46、PASS 76 → 77）。三次构建才成功，两次都是文档滞后而不是代码：① 9.640 的记录把 `#BP` 的四处清零点写成 `yghv_hv.cpp:6208/6241/7075/7079`，我这次在同一个文件里插了九行，`source_citation_check` 立刻报 6994 是空行 —— 改法是**按代码形态引用而不是按行号**（插行必然漂，写行号就是埋一个假陈述）；② README/QUICKSTART 写着 76 PASS，而新门禁让实测变成 77，构建第二遍 docs_check 抓到了。
 
 **未证**
 
@@ -2696,7 +2696,7 @@ static int integ_notify_pass(uint32_t *ex_hits, uint64_t *ex_first,
 
 **真正的意思**：`wantPa` 本来就非零，`if (wantPa)` 本来就成立，`g_vp_force_hits` 本该涨。它没涨，说明 prepare 的这段 view 代码在 abtest 的窗口里**一次都没跑到**。这一条 9.665 答不出来，9.666 答了：跑不到不是代码路径问题，是执行上下文问题。
 
-**改动**：`hv/svm_simplevm206.cpp` 的 force 分支只留注释（写清这一对表究竟是哪一对、`wantPa` 为什么本该非零、9.639 为什么把它读成「表切换对 guest 不可见」），代码保持 `yghv_view_alt_pa()` / `yghv_view_main_pa()`。
+**改动**：`hv/yghv_hv.cpp` 的 force 分支只留注释（写清这一对表究竟是哪一对、`wantPa` 为什么本该非零、9.639 为什么把它读成「表切换对 guest 不可见」），代码保持 `yghv_view_alt_pa()` / `yghv_view_main_pa()`。
 
 **构建**：`Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS。镜像 `bin/yuanguard_hv.sys` **315,264 字节，SHA256 `9ab50a40af00c25f8fe6a71b873c53c54e35b1bb2781a439045f6c0824ace2b2`**；未部署。
 
@@ -2842,7 +2842,7 @@ PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转
 
 9.374 否掉的是**走核**，不是这个能力。同一个位换成“每核在自己的 exit 上下文里对齐”，就没有第二个核的 VMCB 被碰过：
 
-- `hv/svm_simplevm206.cpp:6008` 起，在每次 VMRUN 前的 split-view 块之后加一段：读策略位、与本核自己 VMCB 的 `InterceptException` bit3 比、不同则改位并 `VmcbClean = 0`。清位那行带 `YGHV-POLICY-CLEAR` 标记（`tests/intercept_clear_check.ps1` 的门禁要求，见 9.642）。实测该门禁现在报 15 处清零点，全部合规。
+- `hv/yghv_hv.cpp:6008` 起，在每次 VMRUN 前的 split-view 块之后加一段：读策略位、与本核自己 VMCB 的 `InterceptException` bit3 比、不同则改位并 `VmcbClean = 0`。清位那行带 `YGHV-POLICY-CLEAR` 标记（`tests/intercept_clear_check.ps1` 的门禁要求，见 9.642）。实测该门禁现在报 15 处清零点，全部合规。
 - `hv/mem_bp.c:677` 新增 `yghv_bp_int3_policy_sync()`：扫全表看还有没有活着的 INT3 槽，有就置位、没有就清位。arm 在发布槽位并写进 0xCC 之后调一次，remove 释放槽位之后调一次，`clear_mode` 扫完之后调一次 —— “最后一个走的人关灯”不需要额外簿记。
 - `hv/control_device.c:1578` 的 op10 不再把 apply_all 的返回值当成功判据：它现在是尽力而为，`out[1]` 报策略位本身。
 - 客户端 `tools/yghv_ctl.ps1:2973` 同步改文案，不再说“takes effect at next load”。
@@ -2878,7 +2878,7 @@ PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转
 
 | 文件 | 改动 | 为什么在这个位置 |
 |---|---|---|
-| `hv/svm_simplevm206.cpp` 定义区 | 新增 `g_BpInt3Aligns`（(core, flip) 对数）与 `g_BpInt3CoreMask`（第 K 位 = 核 K 翻过自己的位） | 只有翻位的那段代码能写它，别处拿不到这个事实 |
+| `hv/yghv_hv.cpp` 定义区 | 新增 `g_BpInt3Aligns`（(core, flip) 对数）与 `g_BpInt3CoreMask`（第 K 位 = 核 K 翻过自己的位） | 只有翻位的那段代码能写它，别处拿不到这个事实 |
 | 同文件 VMRUN 前奏 | 翻位成功后 `InterlockedIncrement64` + `InterlockedOr64(1ULL << KeGetCurrentProcessorNumber())` | 在 owner 核的上下文里、翻完之后立刻记，中间没有窗口 |
 | 同文件 `extern "C" yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)` | 两个 `InterlockedCompareExchange64` 读 | 与 `yghv_s206_bp_int3_intercept_get` 同风格 |
 | `hv/control_device.c:1594` | op10 的 `info` 16 → 32，`out[2]=aligns`、`out[3]=mask` | 同一个 IOCTL 顺手带走，不新增 op（9.648 的豁免名单不必再动） |
@@ -2919,7 +2919,7 @@ PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转
 | 位置 | 改动 |
 |------|------|
 | `hv/protect.c` | 新增 `void yghv_protect_heal_page_bare(uint64_t gpa)`：唯一前置是 `if (!g_npt.pml4_pa) return;`，随后 `npt_set_page_perm(&g_npt, gpa & ~0xFFF, NPT_PERM_PRESENT \| NPT_PERM_WRITABLE)`。不看 `g_protect.active` |
-| `hv/svm_simplevm206.cpp` | NPF 的 `NONE + write` 兜底分支 `yghv_protect_reopen_page_bare(gpa)` → `yghv_protect_heal_page_bare(gpa)`，并把「为什么不问 active」写进注释 |
+| `hv/yghv_hv.cpp` | NPF 的 `NONE + write` 兜底分支 `yghv_protect_reopen_page_bare(gpa)` → `yghv_protect_heal_page_bare(gpa)`，并把「为什么不问 active」写进注释 |
 | `hv/common/protect.h` | 原型 |
 
 `reopen_page_bare()` 本身一行没改 —— 它在自己的调用者下仍然是对的，改的是这次调用的**前提归属**。
@@ -2931,7 +2931,7 @@ PowerShell 把 `1 -shl 31` 算成 Int32 `-2147483648`，再交给 `[uint64]` 转
 - **A**：`hv/` 里任何一处 `yghv_protect_reopen_page_bare(` 调用语句都报 FAIL（声明/原型豁免）—— 出口路径不许再用那个带子系统前置的门。
 - **B**：`yghv_protect_heal_page_bare()` 的函数体不许出现 `g_protect.active`（按花括号配平取函数体，不按行猜）。
 
-另有两条存在性检查：树里必须有这个函数的定义，且必须有至少一处调用。自检 6 个用例（重新出现的 reopen 语句 / heal 语句 / reopen 声明 / 注释掉的 reopen / 函数体带 active 守卫 / 函数体只查 NPT）全部按预期。**对 9.672 的源码实测**（`git show` 出的同一份文件放进临时目录）：`[FAIL] svm_simplevm206.cpp:4777 rule A` → 1 finding，说明它抓得住这次改动之前的样子。
+另有两条存在性检查：树里必须有这个函数的定义，且必须有至少一处调用。自检 6 个用例（重新出现的 reopen 语句 / heal 语句 / reopen 声明 / 注释掉的 reopen / 函数体带 active 守卫 / 函数体只查 NPT）全部按预期。**对 9.672 的源码实测**（`git show` 出的同一份文件放进临时目录）：`[FAIL] yghv_hv.cpp:4777 rule A` → 1 finding，说明它抓得住这次改动之前的样子。
 
 ##### 这条记录声称什么，不声称什么
 
@@ -2968,7 +2968,7 @@ if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL)
 
 - `hv/mem_bp.c` 新增 `int yghv_bp_owns_page(uint64_t gpa)`：锁自由扫注册表，有活槽位且 gpa 相同才返回 1。岛内安全（只读非分页数组，不分配、不调用）。
 - `hv/common/mem_bp.h` 声明，并写清用途：重挂路径在撤 WRITE 之前必须问。
-- `hv/svm_simplevm206.cpp` 的 #DB 分支改成 `if (yghv_protect_find_page_bare(...) == NULL && yghv_bp_owns_page(...)) yghv_bp_rearm_bare(...);`。不归我们的页就不碰，残留标记于是变成零成本的空操作——这正是拆除应有的代价。
+- `hv/yghv_hv.cpp` 的 #DB 分支改成 `if (yghv_protect_find_page_bare(...) == NULL && yghv_bp_owns_page(...)) yghv_bp_rearm_bare(...);`。不归我们的页就不碰，残留标记于是变成零成本的空操作——这正是拆除应有的代价。
 
 **这条记录声称什么，不声称什么**
 
@@ -3067,7 +3067,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 | g_view_hot / g_view_region | 全 0 | 崩溃时没有 split view 在用，与 271 无关 |
 | g_BpInt3Intercept / g_BpInt3Aligns / g_BpInt3CoreMask | 1 / 0xc / 0xfff | 9.670/9.671 的每核策略对齐工作正常，不是它 |
 
-**机制（一次解释全部读数）**：`#BP` 处理在 `hv/svm_simplevm206.cpp` 的 `VMEXIT_EXCEPTION_BP` 分支里调 `yghv_bp_shadow_switch(bpGpa, 1)`。这个函数的职责从 9.373 起就是「只做叶子算术」，而它内部**第一个动作是 `npt_split_2mb_to_4kb`**：页还在 2MB 身份映射下时，这个调用会 `npt_alloc_table()` → `MmAllocateContiguousMemory`（`hv/npt_core.c`）。也就是说 9.373 想从 #BP 里赶走的那类「可能阻塞的调用」，被 split 自己又请了回来 —— 在 DISPATCH、GIF=0 的岛内分配，异常抛出后展开用线程栈，FAST_FAIL_INCORRECT_STACK，整机重启。NPF 分支早在 arm 时就 `yghv_protect_npt_split_4k` 预拆了（`hv/mem_bp.c:764`），INT3 从来没有，所以它第一次命中就直接踩：hits=1、shadow_switches=0、槽位未清、影子未释放，四条读数彼此吻合。
+**机制（一次解释全部读数）**：`#BP` 处理在 `hv/yghv_hv.cpp` 的 `VMEXIT_EXCEPTION_BP` 分支里调 `yghv_bp_shadow_switch(bpGpa, 1)`。这个函数的职责从 9.373 起就是「只做叶子算术」，而它内部**第一个动作是 `npt_split_2mb_to_4kb`**：页还在 2MB 身份映射下时，这个调用会 `npt_alloc_table()` → `MmAllocateContiguousMemory`（`hv/npt_core.c`）。也就是说 9.373 想从 #BP 里赶走的那类「可能阻塞的调用」，被 split 自己又请了回来 —— 在 DISPATCH、GIF=0 的岛内分配，异常抛出后展开用线程栈，FAST_FAIL_INCORRECT_STACK，整机重启。NPF 分支早在 arm 时就 `yghv_protect_npt_split_4k` 预拆了（`hv/mem_bp.c:764`），INT3 从来没有，所以它第一次命中就直接踩：hits=1、shadow_switches=0、槽位未清、影子未释放，四条读数彼此吻合。
 
 **三处改动**：
 
@@ -3077,7 +3077,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 | `hv/mem_bp.c:905` | INT3 arm 在 `yghv_pa_read` 之前调 `yghv_protect_npt_split_4k(page)`，失败 `g_bp_fail_split++` 并返回 -3 | 拆分放到 PASSIVE，这是本文件里唯一允许分配的地方；失败必须是可见的拒绝，不是岛内的一次赌博 |
 | `hv/mem_bp.c:1533` | `yghv_bp_shadow_switch` 不再调 `npt_split_2mb_to_4kb`，改成 `if (npt_page_is_large(...)) { BP_SHADOW_REFUSE(4); return 0; }` | 纵深：即使有人绕过 arm 去翻一个没预拆的页，岛内也只拒绝，不分配 |
 
-另加**岛内面包屑** `hv/mem_bp.c:390` 的 `static volatile LONG g_bp_island_stage`（`yghv_bp_island_stage()` 写、`yghv_bp_island_stage_get()` 读，Interlocked 一对，任何 IRQL 可用）：崩溃前岛内写不了文件，但内核内存会整份进 MEMORY.DMP，所以每一步写一个整数，事后按 .map 读回「它停在哪个阶段」。调用点从 `hv/svm_simplevm206.cpp:4981` 起。
+另加**岛内面包屑** `hv/mem_bp.c:390` 的 `static volatile LONG g_bp_island_stage`（`yghv_bp_island_stage()` 写、`yghv_bp_island_stage_get()` 读，Interlocked 一对，任何 IRQL 可用）：崩溃前岛内写不了文件，但内核内存会整份进 MEMORY.DMP，所以每一步写一个整数，事后按 .map 读回「它停在哪个阶段」。调用点从 `hv/yghv_hv.cpp:4981` 起。
 
 | 阶段 | 含义 |
 | --- | --- |
@@ -3197,7 +3197,7 @@ $text = $c.Text.Replace('@@N@@', $nl)
 
 **读到 stage 8，就把那条语句翻出来看**
 
-`hv/svm_simplevm206.cpp` 的反射分支当时写的是：
+`hv/yghv_hv.cpp` 的反射分支当时写的是：
 
 ```
 EventInj = (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
@@ -3215,7 +3215,7 @@ EventInj = (1ULL << 31) | (3ULL << 8) | (1ULL << 11) | 0x03ULL;
 
 | 位置 | 改了什么 |
 |---|---|
-| `hv/svm_simplevm206.cpp` 的 #BP 反射 | 编码改成 `(1ULL << 31) \| (3ULL << 8) \| 0x03ULL`（去掉 bit 11 与错误码 3），注释写清三次 0x139 的来路 |
+| `hv/yghv_hv.cpp` 的 #BP 反射 | 编码改成 `(1ULL << 31) \| (3ULL << 8) \| 0x03ULL`（去掉 bit 11 与错误码 3），注释写清三次 0x139 的来路 |
 | 同上，#BP 处理入口 | 先算 `bpGpa`；为 0 时 `yghv_bp_translate_miss()`，再问 slot 的 arm gpa，命中就 `yghv_bp_translate_arm_gpa()` 并用它；stage 4=live、9=arm gpa、8=都没有 |
 | `hv/mem_bp.c` | 新增 `int yghv_bp_int3_gpa(uint64_t va, uint64_t *out)`、`yghv_bp_translate_miss()`、`yghv_bp_translate_arm_gpa()`、`int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last)`；三个计数器 `g_bp_live_miss` / `g_bp_arm_gpa_used` / `g_bp_arm_gpa_last`（都是 Interlocked，岛内可写） |
 | `hv/control_device.c` 的 `IOCTL_YGHV_BP` 诊断 | 回复加 `out[22]`（walk 失败次数）、`out[23]`（最后一次 arm gpa）、`out[24]`（用 arm gpa 服务的次数）；并把 `info` 夹到 `out_len` 以内——此前固定写 22 个 qword 而客户端只请求 160 字节，IO 管理器按 Information 拷贝会越界 |
@@ -3806,7 +3806,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 另有两处**有意保留**，已加 `YGHV-UNLOAD-KEEP:` 标记写在分配行上方：
 
 - `g_ut_page`（`hv/yghv_unload_trace.c`）：卸载记录页本身。释放它等于在记录「我卸载了」的同一刻擦掉证据。
-- `g_svp_rec_page`（`hv/svm_simplevm_port.c`）：它的物理地址在启动时就打进日志，dump 里靠 `SVPRCD1` 魔术字搜。释放之后那帧会被复用，搜出来的东西就不是记录了。
+- `g_svp_rec_page`（`hv/yghv_port.c`）：它的物理地址在启动时就打进日志，dump 里靠 `SVPRCD1` 魔术字搜。释放之后那帧会被复用，搜出来的东西就不是记录了。
 
 ##### 修法
 
@@ -3836,7 +3836,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 
 自检 11 条，盲门三道 throw：hv 源文件少于 10 个、闭包少于 20 个函数、站点数为 0，一律拒绝报绿。
 
-**它先抓到了旧树**：把 HEAD 的 `main.c` / `mem_selfmap.c` / `yghv_unload_trace.c` / `svm_simplevm_port.c` 覆盖到临时副本，配上新门禁实测 **7 条 FAIL** —— `g_v96_apic_tpr_va`(iospace)、`g_v98_apic_shadow_va`(contiguous)、`g_v98_real_apic_va`(iospace)、`g_window_mdl`(mdl)、`g_window_locked`(locked mapping)，外加两个还没打 KEEP 的记录页。改完之后的读数：
+**它先抓到了旧树**：把 HEAD 的 `main.c` / `mem_selfmap.c` / `yghv_unload_trace.c` / `yghv_port.c` 覆盖到临时副本，配上新门禁实测 **7 条 FAIL** —— `g_v96_apic_tpr_va`(iospace)、`g_v98_apic_shadow_va`(contiguous)、`g_v98_real_apic_va`(iospace)、`g_window_mdl`(mdl)、`g_window_locked`(locked mapping)，外加两个还没打 KEEP 的记录页。改完之后的读数：
 
 ```
 [PASS] unload resources: 18 allocation site(s) in module-level variables,

@@ -126,7 +126,7 @@ int yghv_watch_on_npf(uint64_t cr3, uint64_t rip, uint64_t gpa,
 
 **必须检查返回值**：如果恢复权限失败，**不能**返回 1（否则又是无限循环）。
 
-### 4.2 `svm_simplevm206.cpp` 需要改
+### 4.2 `yghv_hv.cpp` 需要改
 
 在 `VMEXIT_NPF` 分支里，**在现有 `on_npf_write_bare` 调用之前**插入：
 

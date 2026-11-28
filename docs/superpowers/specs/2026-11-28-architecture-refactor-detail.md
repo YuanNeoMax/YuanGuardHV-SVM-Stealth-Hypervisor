@@ -1,7 +1,7 @@
 # 架构细化设计（v0.4.17 · 补充第 1 轮）
 
 > 依据实测：dispatch_ioctl 61 个 case / 约 3,650 行 / 0 个 goto / 129 处 info= / 241 处 break；
-> protect.c 149 个顶层符号；svm_simplevm206.cpp 224 个 static|extern / 66 个顶层函数 / 33 处 island 标记；
+> protect.c 149 个顶层符号；yghv_hv.cpp 224 个 static|extern / 66 个顶层函数 / 33 处 island 标记；
 > main.c 自测只依赖 yghv_trace() 与同文件 static。
 
 ## 1. 控制面：ctx 契约（先把契约定死，再搬代码）
@@ -79,12 +79,12 @@ vmexit/npf.c exception.c cpuid.c msr.c io.c hlt.c
 `island_alloc_check` 的扫描面从「全树 123 个岛函数」缩到「island/ 目录 + 显式标注入口」，判定更快也更严。
 新增 `island_entry_check`：island/ 下的函数不得被非 VMEXIT 路径调用，反之亦然。
 
-## 5. svm_simplevm206.cpp（8,594 行 / 单 TU）的四步拆分
+## 5. yghv_hv.cpp（8,594 行 / 单 TU）的四步拆分
 
 1. **抽表**：只读数据表、字符串表、exit 名表搬到 `svm_tables.c`（无行为变化）。
 2. **抽记录/统计**：`S206RecordFatal` / `S206ExitCount` / `S206StormWatch` / `yghv_s206_tsc_per_ms` 这类低耦合辅助搬走。
 3. **按 exit code 拆 handler**：`S206HandleNpf` / `...Exception` / `...Cpuid` / `...Msr` / `...Io`，各自一个 TU，统一签名 `S206Status fn(S206Ctx *c)`；`S206Ctx` 是 `PVIRTUAL_PROCESSOR_DATA` 的窄视图，只暴露 handler 真需要的字段。
-4. **asm stub 与岛内**：最后动。`svm_simplevm206_x64.asm` 与 `svm_trampoline.S` 引用的符号集中进 `svm_simplevm206_internal.h`，新门禁 `tu_export_check` 判「头文件声明数 == .c 中非 static 定义数」。
+4. **asm stub 与岛内**：最后动。`yghv_hv_x64.asm` 与 `yghv_trampoline.S` 引用的符号集中进 `svm_simplevm206_internal.h`，新门禁 `tu_export_check` 判「头文件声明数 == .c 中非 static 定义数」。
 
 **packing 陷阱（最高危）**：该文件第 476–484 行有 `#include <pshpack1.h>` … `#include <poppack.h>` 包着结构体。拆 TU 时 pragma 必须随结构体一起走，否则结构体布局会**静默**变化（编译通过、运行时字段错位）。判据写进 `tu_export_check`：pshpack1 与 poppack 必须成对出现在同一文件内。
 

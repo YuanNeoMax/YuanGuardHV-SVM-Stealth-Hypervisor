@@ -1,4 +1,4 @@
-# svm_simplevm_port.S — faithful port of SimpleSvm SvLaunchVm (x64.asm) for step205.
+# yghv_port.S — faithful port of SimpleSvm SvLaunchVm (x64.asm) for step205.
 # Only compiled-in meaningfully when YGHV_BAREMETAL_STEP==205 (the C caller is gated).
 # Mirrors SimpleSvm control flow exactly: enter host loop on the VpData-embedded
 # host stack; guest resumes at the RIP captured before VMRUN and, on re-execution,

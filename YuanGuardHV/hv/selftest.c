@@ -20,13 +20,13 @@
 
 /* The trampoline entry points the self-tests jump into (main.c declares the same); */
 
-extern const uint8_t svm_trampoline_test_prot_write[];
-extern const uint8_t svm_trampoline_test_prot_write_resume[];
-extern const uint8_t svm_trampoline_test_prot_write_end[];
-extern const uint8_t svm_trampoline_test_hook_guest[];
-extern const uint8_t svm_trampoline_test_hook_guest_end[];
-extern const uint8_t svm_trampoline_test_cpuid_guest[];
-extern const uint8_t svm_trampoline_test_cpuid_guest_end[];
+extern const uint8_t yghv_tramp_test_prot_write[];
+extern const uint8_t yghv_tramp_test_prot_write_resume[];
+extern const uint8_t yghv_tramp_test_prot_write_end[];
+extern const uint8_t yghv_tramp_test_hook_guest[];
+extern const uint8_t yghv_tramp_test_hook_guest_end[];
+extern const uint8_t yghv_tramp_test_cpuid_guest[];
+extern const uint8_t yghv_tramp_test_cpuid_guest_end[];
 extern npt_mgr_t g_npt;
 extern uint64_t g_vmmcall_auth_cookie;
 extern yghv_protect_state_t g_protect;
@@ -86,7 +86,7 @@ NTSTATUS yghv_protect_test(void) {
     v = svm_core_get_vcpu(0);
     v->regs.rdi = buf_va;
     v->regs.rcx = g_vmmcall_auth_cookie;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
+    v->vmcb->state.rip = (uint64_t)yghv_tramp_test_prot_write;
     v->vmcb->state.rax = 0;
     /* Resident exit from the NPT test clears intercepts + NPT; restore them
        so the write is trapped and STOP_INTERNAL VMMCALL can stop the loop. */
@@ -110,7 +110,7 @@ NTSTATUS yghv_protect_test(void) {
     /* Second write to the same page: TLB flush + re-arm must keep trapping. */
     v->regs.rdi = buf_va;
     v->regs.rcx = g_vmmcall_auth_cookie;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
+    v->vmcb->state.rip = (uint64_t)yghv_tramp_test_prot_write;
     v->vmcb->state.rax = 0;
     v->vmcb->control.general2_intercepts =
         INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
@@ -249,7 +249,7 @@ NTSTATUS yghv_hook_resident_test(void) {
     v->regs.rsi = dummy;
     v->regs.rcx = g_vmmcall_auth_cookie;
     v->vmcb->state.cr3 = real_cr3;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
+    v->vmcb->state.rip = (uint64_t)yghv_tramp_test_hook_guest;
     v->vmcb->state.rax = 0;
     v->regs.rax = 0;
     v->vmcb->control.general2_intercepts =
@@ -270,7 +270,7 @@ NTSTATUS yghv_hook_resident_test(void) {
     v->regs.rsi = dummy;
     v->regs.rcx = g_vmmcall_auth_cookie;
     v->vmcb->state.cr3 = real_cr3;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
+    v->vmcb->state.rip = (uint64_t)yghv_tramp_test_hook_guest;
     v->vmcb->state.rax = 0;
     v->regs.rax = 0;
     v->vmcb->control.general2_intercepts =
@@ -491,7 +491,7 @@ NTSTATUS yghv_cpuid_stealth_test(void) {
     v = svm_core_get_vcpu(0);
     v->regs.rcx = g_vmmcall_auth_cookie;
     v->regs.rax = 0;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_cpuid_guest;
+    v->vmcb->state.rip = (uint64_t)yghv_tramp_test_cpuid_guest;
     v->vmcb->state.rax = 0;
     v->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
     v->vmcb->control.general2_intercepts =

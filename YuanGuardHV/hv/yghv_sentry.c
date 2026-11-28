@@ -301,7 +301,7 @@ void yghv_sentry_reset(void) {
  *
  * The "arm from a hand-written list" function that used to live here is gone:
  * the module that owns the VMCB now scans its own mask (SvArmSurfaceFromMask in
- * svm_simplevm206.cpp) and calls add() once per armed bit. Keeping the list here
+ * yghv_hv.cpp) and calls add() once per armed bit. Keeping the list here
  * would have made this file the second place that must know what a control area
  * arms — the exact two-places-must-agree shape that produced 9.366.5.
  *

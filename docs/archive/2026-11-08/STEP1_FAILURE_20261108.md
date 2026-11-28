@@ -43,7 +43,7 @@
 `VIRTUAL_PROCESSOR_DATA` 是 per-core 的，**它的地址被硬编码进汇编**：
 
 ```asm
-; svm_simplevm206_x64.asm
+; yghv_hv_x64.asm
 mov qword ptr [rcx - 5FD0h + 6110h], rax   ; HostExitRsp
 mov rcx, [rsp + 8 * 18 + KTRAP_FRAME_SIZE] ; VpData
 ```

@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，7 条）
+## 记录索引（9.691 起，8 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -71,6 +71,7 @@
 | 9.695 反查的顺序就是答案：内核半部一个人吃光预算，第二个地址空间从未进入 | 97 |
 | 9.696 七份文档互相指着对方：入口只剩一份，历史进归档，门禁跟着换锚点 | 47 |
 | 9.697 那 486 行自测坐在加载路径中间：搬出去之后镜像大了 6 KB，而这正是它在说话的证明 | 32 |
+| 9.698 simplevm206 这个名字从仓库里消失：文件、符号、全局、宏一次改到位 | 41 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -96,7 +97,7 @@
 另有两处**有意保留**，已加 `YGHV-UNLOAD-KEEP:` 标记写在分配行上方：
 
 - `g_ut_page`（`hv/yghv_unload_trace.c`）：卸载记录页本身。释放它等于在记录「我卸载了」的同一刻擦掉证据。
-- `g_svp_rec_page`（`hv/svm_simplevm_port.c`）：它的物理地址在启动时就打进日志，dump 里靠 `SVPRCD1` 魔术字搜。释放之后那帧会被复用，搜出来的东西就不是记录了。
+- `g_svp_rec_page`（`hv/yghv_port.c`）：它的物理地址在启动时就打进日志，dump 里靠 `SVPRCD1` 魔术字搜。释放之后那帧会被复用，搜出来的东西就不是记录了。
 
 ##### 修法
 
@@ -126,7 +127,7 @@
 
 自检 11 条，盲门三道 throw：hv 源文件少于 10 个、闭包少于 20 个函数、站点数为 0，一律拒绝报绿。
 
-**它先抓到了旧树**：把 HEAD 的 `main.c` / `mem_selfmap.c` / `yghv_unload_trace.c` / `svm_simplevm_port.c` 覆盖到临时副本，配上新门禁实测 **7 条 FAIL** —— `g_v96_apic_tpr_va`(iospace)、`g_v98_apic_shadow_va`(contiguous)、`g_v98_real_apic_va`(iospace)、`g_window_mdl`(mdl)、`g_window_locked`(locked mapping)，外加两个还没打 KEEP 的记录页。改完之后的读数：
+**它先抓到了旧树**：把 HEAD 的 `main.c` / `mem_selfmap.c` / `yghv_unload_trace.c` / `yghv_port.c` 覆盖到临时副本，配上新门禁实测 **7 条 FAIL** —— `g_v96_apic_tpr_va`(iospace)、`g_v98_apic_shadow_va`(contiguous)、`g_v98_real_apic_va`(iospace)、`g_window_mdl`(mdl)、`g_window_locked`(locked mapping)，外加两个还没打 KEEP 的记录页。改完之后的读数：
 
 ```
 [PASS] unload resources: 18 allocation site(s) in module-level variables,
@@ -457,7 +458,7 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 |---|---|---|---|
 | 1 | `svm_trampoline_test_*` 五个符号未声明 | 这些汇编入口的 `extern` 声明写在 **main.c 的函数区**，不在任何头文件里 | 在 selftest.c 里按同样的形态重新声明（它们本来就是汇编标签，不是 C 符号） |
 | 2 | `ntifs.h` 与 `ntddk.h` 同时包含报 typedef 重定义 | clang-cl 下 `PEPROCESS`/`PETHREAD` 在前者里是 `_KPROCESS*`/`_KTHREAD*`、在后者里是 `_EPROCESS*`/`_ETHREAD*`，**这是 error 不是 warning** | selftest.c 只包含 `ntddk.h`（它用不到 ntifs 的额外声明） |
-| 3 | 链接 47 个 `yghv_s206_*` 未解析 | **`svm_simplevm206.cpp` 只有在 `YGHV_BAREMETAL_STEP=206` 时才编译**；不带这个变量构建，`main`/`control_device`/`vprobe` 里那些 `extern "C"` 引用全部悬空。出货参数是 `YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`（`docs/PLAN.md:15` 记着）| 用出货参数重建。这条记下来是因为它看起来像「拆分把链接搞坏了」，实际与拆分无关 |
+| 3 | 链接 47 个 `yghv_s206_*` 未解析 | **`yghv_hv.cpp` 只有在 `YGHV_BAREMETAL_STEP=206` 时才编译**；不带这个变量构建，`main`/`control_device`/`vprobe` 里那些 `extern "C"` 引用全部悬空。出货参数是 `YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`（`docs/PLAN.md:15` 记着）| 用出货参数重建。这条记下来是因为它看起来像「拆分把链接搞坏了」，实际与拆分无关 |
 | 4 | `selftest.obj` 编译了却没进链接列表 | `build.bat` 的链接对象是**手写清单**，不是通配 | 加进清单 —— 而这一步让镜像从 323,456 变成 **329,600 字节** |
 
 **第 4 条是这一轮最值得记的事实。** 之前 `bin/yuanguard_hv.sys` 里**从来没有这些自测的代码**：它们在 `main.c` 里，
@@ -471,6 +472,47 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 **未证**：① 这 6 KB 的代码在新镜像里是否真的可执行（自测只在特定编译门与 `DriverEntry` 分支下跑，默认不上机）；
 ② 搬移是否改变了任何 static 的对齐/内联决策 —— 体积变化是这个问题的唯一信号，而它已经发生了，所以下一次部署时可以顺手比对
 `handler-cost` 与开机日志。
+
+---
+
+#### 9.698 simplevm206 这个名字从仓库里消失：文件、符号、全局、宏一次改到位
+
+**起由**（operator 明确要求）：`svm_simplevm206*.cpp/.hpp/_x64.asm`、`svm_core.c`、`svm_trampoline.S`、
+`svm_simplevm_port.*` 这一串名字把上游 vendored 项目的代号留在了我们自己的源码面上。它们出现在
+`build.bat`、7 个门禁脚本、以及 22 个源文件的 include 里 —— 于是「这个文件是我们的还是别人的」这个问题，
+每读一次就要重新判断一次。
+
+**命名规则（本轮定下，此后照此执行）**
+
+| 层 | 旧 | 新 |
+|---|---|---|
+| 翻译单元 | `svm_simplevm206.cpp/.hpp` | `yghv_hv.cpp/.hpp` |
+| 汇编 | `svm_simplevm206_x64.asm` | `yghv_hv_x64.asm` |
+| 端口层 | `svm_simplevm_port.c/.S` | `yghv_port.c/.S` |
+| 核心 | `svm_core.c` | `yghv_core.c` |
+| 蹦床 | `svm_trampoline.S` | `yghv_trampoline.S` |
+| 导出符号 | `yghv_s206_*` | `yghv_hv_*`（247 处）|
+| 内部符号 | `S206*` / `Sv206*` | `Hv*` / `YghvHv*` |
+| 全局 | `g_S206*` | `g_yghv_hv*` |
+| 宏 | `S206_*` / `SS206_DEFS` / `SVP206_OBJS` | `YGHV_HV_*` / `YGHV_HV_DEFS` / `YGHV_HV_OBJS` |
+| 蹦床入口 | `svm_trampoline_test_*` / `svm_trampoline_os_enter` | `yghv_tramp_test_*` / `yghv_tramp_os_enter` |
+
+**保留不动的两类，理由是它们不是代号**
+
+- `svm_vcpu_t` / `svm_defs.h` / `svm_prepare_vcpu` 这一类：**SVM 是 AMD 的架构名**（Secure Virtual Machine），
+  改掉等于把「这东西跑在 AMD 虚拟化上」这句话翻译掉。真正的上游代号是 `SimpleSvm`/`simplevm206`，
+  它只出现在 `thirdparty/SimpleSvm/`（不参与构建）与一句注明出处的注释里。
+- `YGHV_BAREMETAL_STEP=206` / `YGHV_206B_COEXIST` / `YGHV_206B_GNPT`：这是**实验编号**，不是文件名。
+  出货构建命令写在 `docs/PLAN.md:15`，改它会让历史记录与 operator 的手工命令同时失效。
+
+**做法**：`git mv` 保住文件历史 → 先换文件名与 include（53 个文件）→ 编译验证 → 再换符号（247 处）→ 再编译。
+分两步是因为这两类错误的形态不同：文件名错是「找不到文件」，符号错是「未解析的外部符号」，混在一次提交里分不清。
+
+**验证**：出货参数构建 `Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS`（42 / 166 / 120）+ `ALL MAP CHECKS PASS`；
+镜像 **329,600 字节 / `7229CFD8…9FB078`** —— 与 9.697 **逐位相同**，这是「纯改名、零行为变化」的证据。
+
+**留下的边界**：`main.c` / `vmexit.c` / `vmmcall.c` / `multi_core.c` / `npt_core.c` / `protect.c` / `mem_*.c`
+仍是裸名。它们不是代号、而是通用词，改名收益低于风险；等到目录分层（阶段 4.5）时随目录一起动。
 
 ---
 
@@ -499,7 +541,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–697 | `HANDOFF.md` | 7 |
+| 691–698 | `HANDOFF.md` | 8 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -563,7 +605,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.697
+最新编号      : 9.698
 ```
 
 ---
