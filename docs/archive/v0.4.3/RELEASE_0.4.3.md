@@ -14,7 +14,7 @@ YuanGuardHV 是基于 AMD SVM/NPT 的裸机 hypervisor，Windows 自身作为 gu
 
 **出货构建参数**：`YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`
 
-**真实处理 VMEXIT 的路径**：`hv/svm_simplevm206.cpp` 的 `SvHandleVmExit`（不是 `svm_core.c` 的 resident loop）。
+**真实处理 VMEXIT 的路径**：`hv/yghv_hv.cpp` 的 `SvHandleVmExit`（不是 `yghv_core.c` 的 resident loop）。
 
 ---
 
@@ -114,7 +114,7 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
-| 核心 | svm_simplevm206.cpp | VMEXIT 处理（真路径） |
+| 核心 | yghv_hv.cpp | VMEXIT 处理（真路径） |
 | 偏移表 | yghv_offsets.c | 自动派生 EPROCESS/ETHREAD 偏移 |
 | 字符串 | yghv_str.h + yghv_strtab.h | 编译期加密 |
 | 特征码 | yghv_sig.c | 未导出函数定位 + 导出解析 |

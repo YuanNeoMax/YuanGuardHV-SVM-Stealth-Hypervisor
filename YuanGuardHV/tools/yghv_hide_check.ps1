@@ -8,7 +8,7 @@
   and the reason is not subtle once stated: the driver is the hypervisor. Its own
   code runs in HOST mode, where
     - a CPUID is answered by the hardware and never exits (no VMEXIT, so the pick
-      site in svm_simplevm206.cpp never runs during the window),
+      site in yghv_hv.cpp never runs during the window),
     - a page read is translated by the guest's page tables only, never by the NPT,
   so s2 could read REAL no matter how correct the mechanism was. 9.636, 9.639 and
   9.665 all measured that null.

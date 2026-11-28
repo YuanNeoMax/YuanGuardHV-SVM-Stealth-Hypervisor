@@ -67,3 +67,14 @@ tools/selfwrite_hold.exe
 # do not ship a binary -- the source is the artifact, the exe is the result of running it)
 YuanGuardHV/tools/sigtest/sigtest.exe
 YuanGuardHV/tools/strtabtest/strtabtest.exe
+
+logs/
+thirdparty/legacy/*.sys
+# thirdparty/ is not tracked at all: SimpleSvm is re-fetched (see the comment above).
+# legacy/ holds backups of old images kept on THIS machine only -- the root used to
+# carry backup_stable_70888311.sys (71 KB, 2026-08-13) untracked and unexplained.
+# clang-cl writes this one beside the CWD, not into hv/
+/svm_simplevm_port.asm
+# the same two, under their new names
+/yghv_port.asm
+/yghv_trampoline.asm

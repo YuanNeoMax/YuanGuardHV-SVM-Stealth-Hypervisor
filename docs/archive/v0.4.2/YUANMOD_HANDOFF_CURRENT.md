@@ -364,12 +364,12 @@ del 0x0 0xA541018000（DR 槽，在上方）      -> del OK (1)，count=1
 
 | 层 | 应该发生什么 | 实际 |
 |---|---|---|
-| **1 武装** | 把地址写进 DR0-DR3，并在 DR7 里置 L0-L3 使能位 | 只写了内核数组 `g_dr_shadow[s] = va` 与 `g_dr_used`。**VMCB 的 `StateSaveArea.Dr7` 全树无写入点**（`svm_core.c:475` 那行 `state->dr7 = 0x400` 属于旧 resident 路径） |
+| **1 武装** | 把地址写进 DR0-DR3，并在 DR7 里置 L0-L3 使能位 | 只写了内核数组 `g_dr_shadow[s] = va` 与 `g_dr_used`。**VMCB 的 `StateSaveArea.Dr7` 全树无写入点**（`yghv_core.c:475` 那行 `state->dr7 = 0x400` 属于旧 resident 路径） |
 | **2 硬件** | L0-L3 使能后，访问该地址产生 B0-B3 的 #DB | DR7 没使能 -> **硬件根本不产生这个 #DB** |
 | **3 消费** | `case VMEXIT_EXCEPTION_DB` 读 `Dr6` 的 B0-B3，调 `yghv_bp_on_dr` 匹配槽 | 该 case 体内 **`on_dr` 出现 0 次**（`Dr6` 只出现 1 次，是写进 `g_S206DbgLog` 遥测）。产物里对 `14001D230` 的 `call` **计 0** |
 
 **源码侧**：`yghv_bp_on_dr` 全树只有 1 个定义（`mem_bp.c` 里的 `int yghv_bp_on_dr(...)`）+ 1 个 `extern`
-（`svm_simplevm206.cpp` 顶部），**零调用**。
+（`yghv_hv.cpp` 顶部），**零调用**。
 
 **所以 9.498 修的那个函数，在实机上没有任何路径能走到它。**
 9.498 的修复是对的（扫全表、每槽判 `active`），但它修的是死代码 —— 而我上一轮
@@ -1006,7 +1006,7 @@ map 的 `0003:` 段（`.bss`，54 页）开头就是我们自己的状态：
 
 ##### 根因：`pause` 循环用空转抵消了 `hlt` 的休眠
 
-`Sv206GuestStub`（`svm_simplevm206_x64.asm`，按符号名找）当时的循环是：
+`Sv206GuestStub`（`yghv_hv_x64.asm`，按符号名找）当时的循环是：
 
 ```asm
 Sv206Spin:
@@ -1328,7 +1328,7 @@ C（每轮固定成本）= 529 µs
 本 build 打的是 `s206b coexist dispatch`，**根本没进那条分支**。实测 CPU 仍是 12×100%，
 读数没变不是「假设错了」，而是**改动没生效**。
 
-真实位置有两处（`svm_simplevm206.cpp`）：
+真实位置有两处（`yghv_hv.cpp`）：
 
 - **5362**：prepare 循环的 `numOfProcessors`
 - **6184**：**线程创建循环的** `numOfProcessors`
@@ -1518,7 +1518,7 @@ handler-cost: total=6,020,131,890 ticks  samples=5,290,725
 
 ##### 9.524：★★ 决定性的核数实验 —— 单核几乎无损
 
-把 `svm_simplevm206.cpp` 里**两处** `numOfProcessors` 改成 1（prepare 循环 + 线程创建循环，
+把 `yghv_hv.cpp` 里**两处** `numOfProcessors` 改成 1（prepare 循环 + 线程创建循环，
 少改一处不生效）：
 
 | 配置 | 吞吐 | 相对卸载 | 增量 |
@@ -2618,12 +2618,12 @@ HEAD            : main @ 31568c8        <- 实际 aebcc33
 
 | # | 位置 | 注释说 | 实际 | 处置 |
 |---|---|---|---|---|
-| 1 | `svm_simplevm206.cpp:66` | "this file keeps using `g_S206CoresExited`" | 已不用 | 9.557 已改 |
+| 1 | `yghv_hv.cpp:66` | "this file keeps using `g_S206CoresExited`" | 已不用 | 9.557 已改 |
 | 2 | `main.c:5164` | "woke and left increments `g_S206CoresExited`" | 递增的是 `_Asm` 别名；该名字自 9.555 起**零写入点** | **9.565 改** |
 | 3 | `main.c:5173` | "9.555 made `g_S206CoresExited` honest" | 被弄诚实的对象是 `_Asm` 别名 | **9.565 改** |
 
 **为什么第 2 条不是抠字眼**：它就写在卸载等待循环的注释里，是读者推理那段循环时
-唯一会信的一句话。按它去找写入点，会落到 `svm_simplevm206.cpp:62` 的
+唯一会信的一句话。按它去找写入点，会落到 `yghv_hv.cpp:62` 的
 `static volatile LONG g_S206CoresExited = 0;` —— **一个从未被写过的变量**。
 
 `active=12` 那次（条件不可满足、每次卸载空转 2–4 秒）是同一个家族：**名字对了，对象错了。**
@@ -3004,7 +3004,7 @@ handler 单次   : 1,394 ticks ≈ 0.4 us
 | NPT / 页隐藏 / DECOY | 未改任何逻辑 |
 | `sys-guard` / `protect` / `mem-*` | 未改 |
 | 通道、认证、隐蔽性 | 未改 |
-| 改的只有 | `svm_simplevm206.cpp` 的两处：真 guest 尾部循环（9.573）、循环内阻塞（9.574） |
+| 改的只有 | `yghv_hv.cpp` 的两处：真 guest 尾部循环（9.573）、循环内阻塞（9.574） |
 
 **"优化"这一轮没有改任何性能关键路径** —— 因为量出来发现根本没有可优化的
 hypervisor 侧热点：handler 单次 0.4 µs，全核退出总量 3 万次，
@@ -3153,11 +3153,11 @@ sys-health  : degraded=0 total=0 fatal=0
 | `hv/protect.c` | `yghv_protect_resolve_va` | 只是 `_for` 版本的包装，`_for` 仍活跃 |
 | `hv/main.c` | `yghv_exclude_driver` | 从未调用 |
 | `hv/main.c` | `yghv_avic_load_idtr` | `read_idtr` 在用，`load_idtr` 没有 |
-| `hv/svm_core.c` | `yg_svm_vmload` | 从未调用 |
+| `hv/yghv_core.c` | `yg_svm_vmload` | 从未调用 |
 | `hv/yghv_channel.c` | `ch_wr32` | `ch_rd32` 在用，写侧没有 |
 | `hv/mem_time.c` | `yghv_time_readcr3` | 从未调用 |
 | `hv/yghv_sentry.c` | `yghv_sentry_find_name` | `surface_add` 自己内联了那段比较 |
-| `hv/svm_simplevm206.cpp` | `Sv206IretSlot` + `S206_IRET_SLOT` | iretq 实验已死，无人读取 |
+| `hv/yghv_hv.cpp` | `Sv206IretSlot` + `S206_IRET_SLOT` | iretq 实验已死，无人读取 |
 
 **保留（不是漏掉）**
 
@@ -3801,13 +3801,13 @@ VA 那一步。补上 `set-target <pid>` 后，同一页同一 pid 立即 `OK`�
 
 1. `vmexit.c` 新增的 `yghv_bp_on_dr()` 调用在 `svm_dispatch_exit()` 的
    `case SVM_EXIT_EXCEPTION_DB` 里。而 `svm_dispatch_exit` 只被
-   `svm_core.c`（resident loop）和 `svm_trampoline.S` 调用。
+   `yghv_core.c`（resident loop）和 `yghv_trampoline.S` 调用。
 2. 出货构建是 `YGHV_BAREMETAL_STEP=206 YGHV_206B_COEXIST=1 YGHV_206B_GNPT=1`，
    `main.c` 明写此模式下 resident/hook 测试序列**必须跳过**，改由 `Sv206Entry`
-   走 `Sv206LaunchVm`；真正处理 VMEXIT 的是 `svm_simplevm206.cpp` 的
+   走 `Sv206LaunchVm`；真正处理 VMEXIT 的是 `yghv_hv.cpp` 的
    `case VMEXIT_EXCEPTION_DB`，它没有调 `yghv_bp_on_dr`。
 3. `mem_bp.c` 写的是 `g_vcpus[vi]->vmcb->state.dr7`，而 206 路径用自己的
-   `VpData->GuestVmcb`；`g_vcpus` 在 `svm_simplevm206.cpp` 里 **0 引用**。
+   `VpData->GuestVmcb`；`g_vcpus` 在 `yghv_hv.cpp` 里 **0 引用**。
    所以 Dr7 写进了另一套 VMCB。
 
 镜像也印证了这一点：`bin/yuanguard_hv.sys` 里 `yghv_write_dr` 与 `yghv_bp_on_dr`
@@ -3827,12 +3827,12 @@ VA 那一步。补上 `set-target <pid>` 后，同一页同一 pid 立即 `OK`�
 `bin/yuanguard_hv.sys` 里 `yghv_write_dr` 与 `yghv_bp_on_dr` 的符号计数**都是 0**。
 改动连编译产物都没进去过 —— 之前三轮「实测 hits 恒为 0」，测的是一个不含该代码的镜像。
 
-三处改动（`mem_bp.c` / `vmexit.c` / `svm_simplevm206_x64.asm`）已 `git stash`，
+三处改动（`mem_bp.c` / `vmexit.c` / `yghv_hv_x64.asm`）已 `git stash`，
 可随时 pop；工作区回到与 HEAD 一致的状态。
 
 ##### 二、行尾：+37 行的改动被撑成 1301 行 diff
 
-`hv/svm_simplevm206_x64.asm` 的 `yghv_write_dr` 只加了 37 行，diff 却是 1301 行 ——
+`hv/yghv_hv_x64.asm` 的 `yghv_write_dr` 只加了 37 行，diff 却是 1301 行 ——
 编辑器存盘时把文件里 632 行 LF 全改成了 CRLF，669 行是纯 churn。
 `git diff --ignore-all-space` 一屏能看完真实改动，但**没人会先跑它**。
 
@@ -3844,7 +3844,7 @@ VA 那一步。补上 `set-target <pid>` 后，同一页同一 pid 立即 `OK`�
 
 新增 `tests/eol_check.ps1`：任何被跟踪文本文件不得同时含 CRLF 与裸 LF，也不得有孤立 CR。
 CRLF 还是 LF 由各文件自决，**文件内部一致**才是判据。首次运行就抓到真缺陷：
-`svm_simplevm206.hpp` offset 22270 / line 489 有一个 `\r` 后面缺 `\n`
+`yghv_hv.hpp` offset 22270 / line 489 有一个 `\r` 后面缺 `\n`
 （`#endif\r\n\r#if defined(SVM_EXIT_CPUID)...`），已修。
 
 ##### 三、更值钱的那个：`run_source_checks.ps1` 一直在报告上一轮
@@ -3908,18 +3908,18 @@ ALL MAP CHECKS PASS
 
 | 原引用 | 真实情况 | 处置 |
 |---|---|---|
-| `[HIST] svm_simplevm206_x64.asm:406` | 406 是空注释行；`Sv206GuestStub` 在 412 | 改成「按符号名找」（符号名不会漂）|
+| `[HIST] yghv_hv_x64.asm:406` | 406 是空注释行；`Sv206GuestStub` 在 412 | 改成「按符号名找」（符号名不会漂）|
 | `[HIST] control_device.c:1747`（两处）| 那句话在 1890 | 改行号 |
 | `[HIST] main.c:4329` 的 `bm_cores` | 4329 是 `g_s203_lean = TRUE;`；`bm_cores` 在 2728 | 改成「s203 分支那一段」|
 | `[HIST] main.c:5123-5151` | 区间末端已漂 | 改成「卸载等待循环每轮都 kick」|
 | `[HIST] mem_bp.c:1102`（`yghv_bp_on_dr` 定义）| 1102 是 `uint32_t kind = YGHV_BP_EXEC;`；定义在 1139 | 去掉行号，改符号名 |
-| `[HIST] svm_simplevm206.cpp:170`（extern）| 170 是无关注释；extern 在 187 | 去掉行号 |
+| `[HIST] yghv_hv.cpp:170`（extern）| 170 是无关注释；extern 在 187 | 去掉行号 |
 | `[HIST] mem_bp.c:445-456` | 起始对，末端已漂 | 去掉行号 |
-| `[HIST] svm_core.c:479` | 479 是空行；`state->dr7 = 0x400;` 在 475 | 改行号 |
+| `[HIST] yghv_core.c:479` | 479 是空行；`state->dr7 = 0x400;` 在 475 | 改行号 |
 
 修完复扫：12 条引用，逐条对过内容，全部正确。
 留下的 12 条：`protect.c:1099`、`protect.c:390`、`main.c:5173`、`main.c:5135`、
-`main.c:5164`、`svm_simplevm206.cpp:62`、`svm_simplevm206.cpp:66`、`svm_core.c:475`、
+`main.c:5164`、`yghv_hv.cpp:62`、`yghv_hv.cpp:66`、`yghv_core.c:475`、
 `control_device.c:1890`×2。
 
 **7 条里有 4 条指向空行。** 这不是巧合：行号是相对**旧内容**量的，内容加上/删掉一行，
@@ -3950,7 +3950,7 @@ ALL MAP CHECKS PASS
 
 ```
 [FAIL] YUANMOD_HANDOFF_CURRENT.md line 3883 cites control_device.c:1747 - line 1747 of control_device.c is BLANK - the target moved and the number did not
-[FAIL] YUANMOD_HANDOFF_CURRENT.md line 3889 cites svm_core.c:479 - line 479 of svm_core.c is BLANK - the target moved and the number did not
+[FAIL] YUANMOD_HANDOFF_CURRENT.md line 3889 cites yghv_core.c:479 - line 479 of yghv_core.c is BLANK - the target moved and the number did not
 ```
 
 这不是误报。那条记录里有一张表，逐条列出「哪几处引用是错的」，而**列出错误引用唯一的方法就是把那个错的数字打出来**，
@@ -4005,7 +4005,7 @@ if ($inFence) { if ($rawLine -match $citePattern) { $quoted++ }; continue }
    修法：进 self-test 块时立刻置位，出块时清除，子调用**不清**。
 2. **「没找到引用」有两种原因，原版分不开**：文档真的没有引用，还是正则失效了。
    原版一律判 FAIL，结果把自己的「空文档集应静默」对照项也判死了（EXIT=1）。
-   修法：先用一个必须匹配的样例串验证正则本身（`see main.c:12 and svm_core.c:475-479` 必须命中 2 条），
+   修法：先用一个必须匹配的样例串验证正则本身（`see main.c:12 and yghv_core.c:475-479` 必须命中 2 条），
    正则坏了在这里响亮失败；文档集为空则是 `[SKIP]` + exit 0。
 
 两个都是「检查器坏了，而不是被检查物坏了」，和 9.586 那两个睡着的变异同类。
@@ -4046,9 +4046,9 @@ ALL MAP CHECKS PASS
 ##### 一、三个缺口，三条证据
 
 1. **VMCB Dr7 全树无写者**。`grep -rn Dr7 YuanGuardHV/hv/` 只命中注释、
-   字段声明与 `svm_core.c` 的 `state->dr7 = 0x400;`；`svm_simplevm206.cpp`
+   字段声明与 `yghv_core.c` 的 `state->dr7 = 0x400;`；`yghv_hv.cpp`
    里 `Dr7` 出现 **0 次**。所以 L0-L3 从来没被置起过。
-2. **#DB 从不调 `yghv_bp_on_dr`**。声明在 `svm_simplevm206.cpp` 顶部，
+2. **#DB 从不调 `yghv_bp_on_dr`**。声明在 `yghv_hv.cpp` 顶部，
    调用点计数 0。所以即使命中也不会被记录。
 3. **地址半根本放不进 VMCB**。SVM 的 `StateSaveArea` 只有 `Dr7 (+0x160)`
    与 `Dr6 (+0x168)`，**没有 Dr0-Dr3**，VMRUN/VMLOAD/VMSAVE 都不搬运它们。
@@ -4071,10 +4071,10 @@ ALL MAP CHECKS PASS
 
 | 文件 | 改动 |
 |---|---|
-| `svm_simplevm206_x64.asm` | 新增 `Sv206WriteDr` leaf：`ecx`=槽号 0-3、`rdx`=地址，`mov drN, rdx` |
+| `yghv_hv_x64.asm` | 新增 `Sv206WriteDr` leaf：`ecx`=槽号 0-3、`rdx`=地址，`mov drN, rdx` |
 | `common/mem_bp.h` | 新增 `yghv_bp_dr_snapshot` / `yghv_bp_dr_slot_at` / `yghv_bp_dr_kinds_at` |
 | `mem_bp.c` | 实现 snapshot；把 `return -12` 与 `if (0 && ...)` 死体换成真实实现；remove/clear 之后重新编程硬件 |
-| `svm_simplevm206.cpp` | 新增 `SvDrApplyOnCore` + `yghv_s206_dr7_apply_all`；#DB case 加 Dr6 B0-B3 分流与异常注入 |
+| `yghv_hv.cpp` | 新增 `SvDrApplyOnCore` + `yghv_s206_dr7_apply_all`；#DB case 加 Dr6 B0-B3 分流与异常注入 |
 | `tools/yghv_ctl.ps1` | 撤掉 `-12` 的「机制不可用」文案，新增 `-13`（编程失败），dr 帮助文字改正 |
 
 **为什么地址必须写物理寄存器**：MSVC 没有调试寄存器 intrinsic

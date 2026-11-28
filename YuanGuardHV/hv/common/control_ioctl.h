@@ -253,7 +253,7 @@ typedef struct {
  *     [0] armed Misc1 mask
  *     [1] armed Misc2 mask
  *     [2] distinct exit codes observed so far (of 0x60..0x8D)
- *     [3] total exits counted (g_S206Exits)
+ *     [3] total exits counted (g_yghv_hvExits)
  *
  * 16-byte input {ULONG op, pad, ULONG m1, ULONG m2}:
  *     op 0 = read back (same as zero-length)
@@ -529,8 +529,8 @@ typedef struct {
  * not a measurement, and it became load-bearing the moment 9.514 changed the
  * stub and the exit rate rose 45x.
  *
- * The counters already existed (g_S206ExitByCode over [0x40, 0x8D], reachable
- * via yghv_s206_exit_count_of). They had no command. This is that command.
+ * The counters already existed (g_yghv_hvExitByCode over [0x40, 0x8D], reachable
+ * via yghv_hv_exit_count_of). They had no command. This is that command.
  *
  * Output: 2 header qwords, then ONE qword per code in [0x40, 0x8D]:
  *   [0] base code (0x40)   [1] number of entries that followed

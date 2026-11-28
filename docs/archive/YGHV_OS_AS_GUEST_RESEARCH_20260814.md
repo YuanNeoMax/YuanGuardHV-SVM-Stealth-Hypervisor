@@ -33,7 +33,7 @@
 
 - 入口：`yghv_baremetal_step_test(YGHV_BAREMETAL_STEP)` → `yghv_os_guest_*_thread`
   → `svm_prepare_vcpu` + `svm_trampoline_os_enter`。
-- `svm_prepare_vcpu`（svm_core.c:281-419）关键设置：
+- `svm_prepare_vcpu`（yghv_core.c:281-419）关键设置：
   - `ctrl->np_enable = 0`（初始关闭，随后线程各自 `svm_core_set_npt` 开启）
   - `state->cr3 = yg_read_cr3()`（**宿主当前 CR3**）
   - `ctrl->guest_asid = 1`（**所有核固定 1**）

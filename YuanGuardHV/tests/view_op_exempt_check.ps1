@@ -44,6 +44,9 @@ function Get-Findings([string]$text) {
     $found = New-Object 'System.Collections.Generic.List[string]'
     $lines = $text -split "\r?\n"
 
+    # 9.700: the case body may now be a single call into yghv_ctl_op_view(), with the
+    # switch living in that function instead of inside the case. Look for the case
+    # first; if its body is empty of a switch, look in the handler it names.
     $iView = -1
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match [regex]::Escape($viewCase)) { $iView = $i; break }
@@ -57,6 +60,26 @@ function Get-Findings([string]$text) {
     $iEnd = $lines.Count
     for ($i = $iView + 1; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match '^\s*case IOCTL_') { $iEnd = $i; break }
+    }
+
+    # 9.700: no switch in the case body -> follow the handler call it names.
+    $hasSwitchHere = $false
+    for ($i = $iView; $i -lt $iEnd; $i++) {
+        if ($lines[$i] -match 'switch\s*\(\s*op\s*\)') { $hasSwitchHere = $true; break }
+    }
+    if (-not $hasSwitchHere) {
+        for ($i = $iView; $i -lt $iEnd; $i++) {
+            if ($lines[$i] -match 'yghv_ctl_op_(\w+)\s*\(') {
+                $fn = 'yghv_ctl_op_' + $Matches[1]
+                for ($j = 0; $j -lt $lines.Count; $j++) {
+                    if ($lines[$j] -match ('^\s*static\s+NTSTATUS\s+' + [regex]::Escape($fn) + '\s*\(')) { $iView = $j; }
+                }
+                if ($iView -ge 0 -and $lines[$iView] -match ('^\s*static\s+NTSTATUS\s+' + [regex]::Escape($fn))) {
+                    $iEnd = $lines.Count
+                    break
+                }
+            }
+        }
     }
 
     $iSwitch = -1

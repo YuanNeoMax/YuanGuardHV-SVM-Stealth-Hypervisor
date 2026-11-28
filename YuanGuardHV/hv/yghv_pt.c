@@ -370,6 +370,15 @@ uint32_t yghv_pt_pages(uint64_t cr3, uint64_t start_va, uint64_t end_va,
  *   per process would multiply the budget by the process count and add no
  *   information; the hits they produce are attributed to the first process
  *   scanned, and flags bit0 asks for the exhaustive per-process walk instead.
+ *
+ * 9.694 TAUGHT THE ORDER
+ *   Measured on the machine: the kernel half alone asks for more than the whole
+ *   32768-table budget (the caller saw "1 address space entered, 32768 tables,
+ *   0 hits"), so scanning it inside the first process meant the second process
+ *   was never entered at all. The user halves now run first and the kernel half
+ *   once at the end; when the budget is gone before that pass -- or runs out
+ *   inside it -- status says KERNEL_SKIPPED, so a zero cannot quietly stand for
+ *   "nobody maps it" when the kernel half was never looked at.
  */
 
 static uint32_t yghv_pt_rev_pt(uint64_t pid, uint64_t pt_pa, uint64_t va_prefix,
@@ -556,7 +565,8 @@ int yghv_pt_reverse(uint64_t target_pa, uint32_t flags, uint32_t hint_pid,
     uint32_t procs = 0, tables = 0, status = 0, walked = 0, scanned = 0;
     uint32_t n = 0, k;
     uint64_t want = target_pa & YGHV_PTE_ADDR_MASK;
-    int kernel_done = 0;
+    uint64_t last_pid = 0, last_pml4 = 0;
+    int have_last = 0;
 
     if (procs_out) *procs_out = 0;
     if (tables_out) *tables_out = 0;
@@ -593,13 +603,13 @@ int yghv_pt_reverse(uint64_t target_pa, uint32_t flags, uint32_t hint_pid,
         }
     }
 
+    /* 9.695: every user half first, the kernel half once at the end. The budget
+     * is spent across address spaces, so once it is gone every further call
+     * would return without reading: stop and count only what was entered. */
     for (k = 0; k < procs && n < max; k++) {
         yghv_pt_cr3_t c;
         uint64_t pml4_pa;
 
-        /* The budget is spent across address spaces, so once it is gone every
-         * further call would return without reading: stop and count only what
-         * was really entered. */
         if (status & YGHV_PT_REV_S_TABLE_FULL)
             break;
         if (!yghv_pt_cr3_of((unsigned long)pids[k], &c))
@@ -608,22 +618,46 @@ int yghv_pt_reverse(uint64_t target_pa, uint32_t flags, uint32_t hint_pid,
         if (!pml4_pa)
             continue;
         scanned++;
+        last_pid = pids[k];
+        last_pml4 = pml4_pa;
+        have_last = 1;
 
         n += yghv_pt_rev_pml4(pids[k], pml4_pa, 0, 255, want, pool,
                               hits + n, max - n, &tables, &status);
+    }
 
-        /* The kernel half once (or per process when the caller asked for it). */
-        if ((flags & 1u) || !kernel_done) {
-            n += yghv_pt_rev_pml4(pids[k], pml4_pa, 256, 511, want, pool,
+    /* The kernel half: the same tables in every address space here, so one pass
+     * answers it -- unless the caller asked for the exhaustive per-process walk.
+     * Whatever happens, the answer says whether this pass actually ran. */
+    if (n < max && procs > 0 && have_last &&
+        !(status & YGHV_PT_REV_S_TABLE_FULL)) {
+        if (flags & 1u) {
+            for (k = 0; k < procs && n < max; k++) {
+                yghv_pt_cr3_t c;
+                uint64_t pml4_pa;
+
+                if (status & YGHV_PT_REV_S_TABLE_FULL)
+                    break;
+                if (!yghv_pt_cr3_of((unsigned long)pids[k], &c))
+                    continue;
+                pml4_pa = c.dtb & YGHV_PTE_ADDR_MASK;
+                if (!pml4_pa)
+                    continue;
+                n += yghv_pt_rev_pml4(pids[k], pml4_pa, 256, 511, want, pool,
+                                      hits + n, max - n, &tables, &status);
+            }
+        } else {
+            n += yghv_pt_rev_pml4(last_pid, last_pml4, 256, 511, want, pool,
                                   hits + n, max - n, &tables, &status);
-            kernel_done = 1;
         }
 
         if (status & YGHV_PT_REV_S_TABLE_FULL)
-            break;
+            status |= YGHV_PT_REV_S_KERNEL_SKIPPED;
+    } else {
+        status |= YGHV_PT_REV_S_KERNEL_SKIPPED;
     }
 
-    if (n >= max && k < procs)
+    if (n >= max)
         status |= YGHV_PT_REV_S_HIT_FULL;
 
     ExFreePoolWithTag(pool, 'PTRV');

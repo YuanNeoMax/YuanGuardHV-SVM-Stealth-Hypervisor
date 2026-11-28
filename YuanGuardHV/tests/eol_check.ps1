@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 #
 # The mixed six are the problem, and one of them cost a whole review:
 #
-#   hv/svm_simplevm206_x64.asm   a +37 line change (yghv_write_dr) arrived as a
+#   hv/yghv_hv_x64.asm   a +37 line change (yghv_write_dr) arrived as a
 #                                1301 line diff, because the editor rewrote the
 #                                file's 632 LF lines to CRLF on save. 669 of those
 #                                1301 lines were pure churn. "git diff

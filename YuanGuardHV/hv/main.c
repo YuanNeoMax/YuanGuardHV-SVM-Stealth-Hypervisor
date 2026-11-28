@@ -10,7 +10,8 @@
 #include "yghv_unload_trace.h"   /* 9.390: unload progress record */
 #include "common/yghv_nt.h"     /* 9.589: native offsets + accessors */
 #include "common/yghv_sig.h"    /* 9.589: signature / accessor scan */
-#include "common/yghv_proc.h"   /* 9.591: process / thread control */
+#include "common/yghv_proc.h"
+#include "common/yghv_selftest.h"   /* 9.697: self-tests moved to selftest.c */
 #include "common/yghv_inject.h"
 #include "common/yghv_win.h"   /* 9.594: window capture suppression */ /* 9.592: injection primitives */
 
@@ -326,24 +327,24 @@ volatile ULONG g_r1_entry_seq = 0;
 static KEVENT g_os_guest_done_events[SVM_MAX_CORES];
 static KEVENT g_os_resident_stop_event;
 
-extern const uint8_t svm_trampoline_test_guest[];
-extern const uint8_t svm_trampoline_test_guest_resume[];
-extern const uint8_t svm_trampoline_test_guest_end[];
+extern const uint8_t yghv_tramp_test_guest[];
+extern const uint8_t yghv_tramp_test_guest_resume[];
+extern const uint8_t yghv_tramp_test_guest_end[];
 extern const uint8_t svm_os_seamless_cont[];
-extern const uint8_t svm_trampoline_test_npt_guest[];
-extern const uint8_t svm_trampoline_test_npt_guest_resume[];
-extern const uint8_t svm_trampoline_test_npt_guest_end[];
-extern const uint8_t svm_trampoline_test_prot_write[];
-extern const uint8_t svm_trampoline_test_prot_write_resume[];
-extern const uint8_t svm_trampoline_test_prot_write_end[];
-extern const uint8_t svm_trampoline_test_hook_guest[];
-extern const uint8_t svm_trampoline_test_hook_guest_end[];
-extern const uint8_t svm_trampoline_test_min_guest[];
-extern const uint8_t svm_trampoline_test_min_guest_end[];
-extern const uint8_t svm_trampoline_test_cpuid_guest[];
-extern const uint8_t svm_trampoline_test_cpuid_guest_end[];
-extern const uint8_t svm_trampoline_test_resident_guest[];
-extern const uint8_t svm_trampoline_test_resident_guest_end[];
+extern const uint8_t yghv_tramp_test_npt_guest[];
+extern const uint8_t yghv_tramp_test_npt_guest_resume[];
+extern const uint8_t yghv_tramp_test_npt_guest_end[];
+extern const uint8_t yghv_tramp_test_prot_write[];
+extern const uint8_t yghv_tramp_test_prot_write_resume[];
+extern const uint8_t yghv_tramp_test_prot_write_end[];
+extern const uint8_t yghv_tramp_test_hook_guest[];
+extern const uint8_t yghv_tramp_test_hook_guest_end[];
+extern const uint8_t yghv_tramp_test_min_guest[];
+extern const uint8_t yghv_tramp_test_min_guest_end[];
+extern const uint8_t yghv_tramp_test_cpuid_guest[];
+extern const uint8_t yghv_tramp_test_cpuid_guest_end[];
+extern const uint8_t yghv_tramp_test_resident_guest[];
+extern const uint8_t yghv_tramp_test_resident_guest_end[];
 extern const uint8_t yghv_avic_eoi_isr[];
 
 DRIVER_INITIALIZE DriverEntry;
@@ -503,7 +504,7 @@ static NTSTATUS yghv_r1_exclude_check(void) {
         return STATUS_UNSUCCESSFUL;
     }
 
-    pa = MmGetPhysicalAddress((PVOID)(uintptr_t)svm_trampoline_test_guest).QuadPart;
+    pa = MmGetPhysicalAddress((PVOID)(uintptr_t)yghv_tramp_test_guest).QuadPart;
     pa = npt_read_entry(&g_npt, pa);
     if (!(pa & NPT_PERM_PRESENT)) {
         LOG_ERROR("r1 exclude: guest code page missing entry=0x%llx", pa);
@@ -619,492 +620,6 @@ static NTSTATUS yghv_r1_npt_unit_test(void) {
 done:
     if (buf) ExFreePoolWithTag(buf, YGHV_TAG);
     return st;
-}
-
-static NTSTATUS yghv_protect_test(void) {
-    void *buf;
-    uint64_t buf_pa, buf_va;
-    uint64_t entry_after;
-    svm_vcpu_t *v;
-    NTSTATUS st;
-    int ok = 1;
-
-    /* Phase B: policy matrix (synthetic) */
-    g_protect.targets[0].cr3 = 0x1000ULL;   /* fake target CR3 */
-    if (!yghv_protect_is_target_cr3(0x1000ULL)) ok = 0;
-    if (yghv_protect_is_target_cr3(0x2000ULL)) ok = 0;
-    LOG_ERROR("protect test: policy %s", ok ? "PASS" : "FAIL");
-    if (!ok) return STATUS_UNSUCCESSFUL;
-
-    /* Phase C: real write trap, target = System (current process) */
-    st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("protect test: set_target FAILED 0x%x", st);
-        g_protect.targets[0].cr3 = 0;   /* don't leave the synthetic policy CR3 behind */
-        return st;
-    }
-    buf = MmAllocateContiguousMemory(HV_PAGE_SIZE,
-        (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
-    if (!buf) {
-        yghv_protect_cleanup();
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlZeroMemory(buf, HV_PAGE_SIZE);
-    buf_va = (uint64_t)buf;
-    buf_pa = MmGetPhysicalAddress(buf).QuadPart;
-    st = yghv_protect_add_page(buf_va);
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("protect test: setup FAILED 0x%x", st);
-        MmFreeContiguousMemory(buf);
-        return st;
-    }
-    st = yghv_protect_start();
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("protect test: setup FAILED 0x%x", st);
-        yghv_protect_stop();
-        yghv_protect_remove_page(buf_va);
-        MmFreeContiguousMemory(buf);
-        return st;
-    }
-    entry_after = npt_read_entry(&g_npt, buf_pa);
-    if (entry_after & NPT_PERM_WRITABLE) {
-        LOG_ERROR("protect test: page still writable after arm");
-        ok = 0;
-    }
-
-    v = svm_core_get_vcpu(0);
-    v->regs.rdi = buf_va;
-    v->regs.rcx = g_vmmcall_auth_cookie;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
-    v->vmcb->state.rax = 0;
-    /* Resident exit from the NPT test clears intercepts + NPT; restore them
-       so the write is trapped and STOP_INTERNAL VMMCALL can stop the loop. */
-    v->vmcb->control.general2_intercepts =
-        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
-        LOG_ERROR("protect test: npt restore FAILED");
-        yghv_protect_stop();
-        yghv_protect_remove_page(buf_va);
-        MmFreeContiguousMemory(buf);
-        return STATUS_UNSUCCESSFUL;
-    }
-    svm_core_enter_resident_current(0);
-    entry_after = npt_read_entry(&g_npt, buf_pa);
-    if (entry_after & NPT_PERM_WRITABLE) {
-        LOG_ERROR("protect test: page not re-armed after write");
-        ok = 0;
-    }
-    LOG_ERROR("protect test: real write %s", ok ? "PASS" : "FAIL");
-
-    /* Second write to the same page: TLB flush + re-arm must keep trapping. */
-    v->regs.rdi = buf_va;
-    v->regs.rcx = g_vmmcall_auth_cookie;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
-    v->vmcb->state.rax = 0;
-    v->vmcb->control.general2_intercepts =
-        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
-        LOG_ERROR("protect test: npt restore #2 FAILED");
-        yghv_protect_stop();
-        yghv_protect_remove_page(buf_va);
-        MmFreeContiguousMemory(buf);
-        return STATUS_UNSUCCESSFUL;
-    }
-    svm_core_enter_resident_current(0);
-    entry_after = npt_read_entry(&g_npt, buf_pa);
-    if (entry_after & NPT_PERM_WRITABLE) {
-        LOG_ERROR("protect test: page not re-armed after second write");
-        ok = 0;
-    }
-    LOG_ERROR("protect test: real write #2 %s", ok ? "PASS" : "FAIL");
-    st = yghv_protect_stop();
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("protect test: stop FAILED 0x%x", st);
-        yghv_protect_remove_page(buf_va);
-        MmFreeContiguousMemory(buf);
-        return st;
-    }
-    st = yghv_protect_remove_page(buf_va);
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("protect test: remove_page FAILED 0x%x", st);
-        MmFreeContiguousMemory(buf);
-        return st;
-    }
-    MmFreeContiguousMemory(buf);
-    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-
-__attribute__((naked, noinline)) static void yghv_hook_test_dummy(void) {
-    __asm__ volatile(
-        "nop; nop; nop; nop; nop; nop; nop; nop;"
-        "nop; nop; nop; nop; nop; nop; nop; nop;"
-        "ret");
-}
-
-__attribute__((naked, noinline)) static void yghv_hook_test_dummy2(void) {
-    __asm__ volatile(
-        "nop; nop; nop; nop; nop; nop; nop; nop;"
-        "nop; nop; nop; nop; nop; nop; nop; nop;"
-        "ret");
-}
-
-static NTSTATUS yghv_hook_test(void) {
-    uint64_t term;
-    uint64_t open;
-    uint64_t dummy;
-    uint64_t dummy2;
-    uint64_t dummy_page_va;
-    uint64_t dummy2_page_va;
-    uint64_t gpa;
-    uint64_t gpa2;
-    uint64_t entry_before, entry_after;
-    int ok = 1;
-
-    yghv_trace("hook test start");
-    term = yghv_protect_find_func_pattern(L"ZwTerminateProcess", NULL, 0);
-    LOG_ERROR("protect hook test: [api]=0x%llx", term);
-    open = yghv_protect_find_func_pattern(L"NtOpenProcess", NULL, 0);
-    LOG_ERROR("protect hook test: NtOpenProcess=0x%llx", open);
-    dummy = (uint64_t)yghv_hook_test_dummy;
-    dummy_page_va = dummy & ~(HV_PAGE_SIZE - 1);
-    gpa = MmGetPhysicalAddress((PVOID)dummy_page_va).QuadPart;
-    if (yghv_protect_install_hook(0, (uint64_t)yghv_hook_test_dummy)) {
-        LOG_ERROR("protect hook test: install FAILED");
-        return STATUS_UNSUCCESSFUL;
-    }
-    entry_before = npt_read_entry(&g_npt, gpa);
-    if (entry_before & NPT_PERM_WRITABLE) ok = 0;
-
-    if (yghv_protect_on_hook_query(0, g_protect.targets[0].cr3) != YGHV_STATUS_OK) ok = 0;
-    if (yghv_protect_on_hook_query(0, g_protect.targets[0].cr3 + 0x1000) != YGHV_STATUS_DENIED) ok = 0;
-
-    if (!NT_SUCCESS(yghv_protect_remove_hook(0))) {
-        LOG_ERROR("protect hook test: remove FAILED");
-        ok = 0;
-    }
-    entry_after = npt_read_entry(&g_npt, gpa);
-    if (!(entry_after & NPT_PERM_WRITABLE)) ok = 0;
-    if (memcmp((void *)dummy, &g_protect_hooks[0].original,
-               g_protect_hooks[0].patch_len) != 0) ok = 0;
-
-    dummy2 = (uint64_t)yghv_hook_test_dummy2;
-    dummy2_page_va = dummy2 & ~(HV_PAGE_SIZE - 1);
-    gpa2 = MmGetPhysicalAddress((PVOID)dummy2_page_va).QuadPart;
-    if (yghv_protect_install_hook(1, (uint64_t)yghv_hook_test_dummy2)) {
-        LOG_ERROR("protect hook test: install1 FAILED");
-        ok = 0;
-    } else {
-        entry_before = npt_read_entry(&g_npt, gpa2);
-        if (entry_before & NPT_PERM_WRITABLE) ok = 0;
-
-        if (yghv_protect_on_hook_query(1, g_protect.targets[0].cr3) != YGHV_STATUS_OK) ok = 0;
-        if (yghv_protect_on_hook_query(1, g_protect.targets[0].cr3 + 0x1000) != YGHV_STATUS_DENIED) ok = 0;
-
-        if (!NT_SUCCESS(yghv_protect_remove_hook(1))) {
-            LOG_ERROR("protect hook test: remove1 FAILED");
-            ok = 0;
-        }
-        entry_after = npt_read_entry(&g_npt, gpa2);
-        if (!(entry_after & NPT_PERM_WRITABLE)) ok = 0;
-        if (memcmp((void *)dummy2, &g_protect_hooks[1].original,
-                   g_protect_hooks[1].patch_len) != 0) ok = 0;
-    }
-
-    LOG_ERROR("protect hook test: %s", ok ? "PASS" : "FAIL");
-    yghv_trace(ok ? "hook test pass" : "hook test fail");
-    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-
-static NTSTATUS yghv_hook_resident_test(void) {
-    uint64_t dummy = (uint64_t)yghv_hook_test_dummy;
-    uint64_t real_cr3;
-    svm_vcpu_t *v;
-    NTSTATUS st;
-    int ok = 1;
-
-    yghv_trace("hook resident start");
-    st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("hook resident test: set_target FAILED 0x%x", st);
-        return st;
-    }
-    if (yghv_protect_install_hook(0, dummy)) {
-        LOG_ERROR("hook resident test: install FAILED");
-        return STATUS_UNSUCCESSFUL;
-    }
-    real_cr3 = g_protect.targets[0].cr3;
-
-    v = svm_core_get_vcpu(0);
-    v->regs.rsi = dummy;
-    v->regs.rcx = g_vmmcall_auth_cookie;
-    v->vmcb->state.cr3 = real_cr3;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
-    v->vmcb->state.rax = 0;
-    v->regs.rax = 0;
-    v->vmcb->control.general2_intercepts =
-        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
-        LOG_ERROR("hook resident test: npt restore FAILED");
-        yghv_protect_remove_hook(0);
-        return STATUS_UNSUCCESSFUL;
-    }
-    svm_core_enter_resident_current(0);
-    LOG_ERROR("hook resident test: allow rdx=0x%llx", v->regs.rdx);
-    yghv_trace_u64("hook resident allow", v->regs.rdx);
-    if (v->regs.rdx == 0xC0000022ULL)
-        ok = 0;
-
-    /* Deny: keep guest CR3 valid, shift g_protect.targets[0].cr3 out of match. */
-    g_protect.targets[0].cr3 = real_cr3 + 0x1000;
-    v->regs.rsi = dummy;
-    v->regs.rcx = g_vmmcall_auth_cookie;
-    v->vmcb->state.cr3 = real_cr3;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
-    v->vmcb->state.rax = 0;
-    v->regs.rax = 0;
-    v->vmcb->control.general2_intercepts =
-        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
-        LOG_ERROR("hook resident test: npt restore #2 FAILED");
-        g_protect.targets[0].cr3 = real_cr3;
-        yghv_protect_remove_hook(0);
-        return STATUS_UNSUCCESSFUL;
-    }
-#ifdef YGHV_R1_EXCLUDE_PRIVATE
-    v->vmcb->control.exception_intercepts = 0xFFFFFFFFULL;
-    v->vmcb->control.general1_intercepts |= INTR_GEN1(SVM_INTERCEPT_HLT);
-    g_v102_catchall = TRUE;
-#endif
-    svm_core_enter_resident_current(0);
-#ifdef YGHV_R1_EXCLUDE_PRIVATE
-    g_v102_catchall = FALSE;
-#endif
-    LOG_ERROR("hook resident test: deny rdx=0x%llx", v->regs.rdx);
-    yghv_trace_u64("hook resident deny", v->regs.rdx);
-    if (v->regs.rdx != 0xC0000022ULL)
-        ok = 0;
-    g_protect.targets[0].cr3 = real_cr3;
-
-    st = yghv_protect_remove_hook(0);
-    yghv_trace_u64("hook resident remove", (uint64_t)st);
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("hook resident test: remove FAILED 0x%x", st);
-        ok = 0;
-    }
-    LOG_ERROR("hook resident test: %s", ok ? "PASS" : "FAIL");
-    yghv_trace(ok ? "hook resident pass" : "hook resident fail");
-    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-
-static NTSTATUS yghv_hook_boundary_test(void) {
-    void *buf;
-    uint64_t va;
-    int ok = 1;
-    int i;
-
-    yghv_trace("hook boundary start");
-    buf = MmAllocateContiguousMemory(
-        HV_PAGE_SIZE * 2, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
-    if (!buf)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(buf, HV_PAGE_SIZE * 2);
-    va = ((uint64_t)buf + HV_PAGE_SIZE - 1) & ~(uint64_t)(HV_PAGE_SIZE - 1);
-
-    /* valid target: 16 NOPs then ret -> 12-byte patch */
-    RtlFillMemory((void *)va, 16, 0x90);
-    *(uint8_t *)(va + 16) = 0xC3;
-    if (yghv_protect_validate_hook_target(va) != YGHV_PROTECT_PATCH_MIN)
-        ok = 0;
-
-    /* variable boundary: 11 NOPs + ret -> resume at offset 12 */
-    RtlZeroMemory((void *)va, 32);
-    RtlFillMemory((void *)va, 11, 0x90);
-    *(uint8_t *)(va + 11) = 0xC3;
-    if (yghv_protect_validate_hook_target(va) != YGHV_PROTECT_PATCH_MIN)
-        ok = 0;
-
-    /* patch region crossing the 4KB page boundary must be rejected */
-    if (yghv_protect_validate_hook_target(va + HV_PAGE_SIZE - 8) != -1)
-        ok = 0;
-
-    /* relative branch inside the copied region (11 NOPs + E9 rel32) rejected */
-    RtlZeroMemory((void *)va, 32);
-    RtlFillMemory((void *)va, 11, 0x90);
-    *(uint8_t *)(va + 11) = 0xE9;
-    *(uint8_t *)(va + 15) = 0x01;
-    if (yghv_protect_validate_hook_target(va) != -1)
-        ok = 0;
-
-    /* RIP-relative first instruction rejected */
-    RtlZeroMemory((void *)va, 32);
-    ((uint8_t *)va)[0] = 0x48; ((uint8_t *)va)[1] = 0x8D;
-    ((uint8_t *)va)[2] = 0x05; ((uint8_t *)va)[3] = 0x01;
-    ((uint8_t *)va)[4] = 0x00; ((uint8_t *)va)[5] = 0x00;
-    ((uint8_t *)va)[6] = 0x00;
-    if (yghv_protect_validate_hook_target(va) != -1)
-        ok = 0;
-
-    /* REV-037 decoder regression cases (all must decode to boundary 12): */
-
-    /* B8 imm32 (no REX, mov eax,imm32, 5 bytes) + mov [rsp+8],rbx (5) +
-       ret (1) + nop -> boundaries 5,10,11,12 */
-    RtlZeroMemory((void *)va, 32);
-    ((uint8_t *)va)[0] = 0xB8;
-    ((uint8_t *)va)[1] = 0x34; ((uint8_t *)va)[2] = 0x12;
-    ((uint8_t *)va)[3] = 0x00; ((uint8_t *)va)[4] = 0x00;
-    ((uint8_t *)va)[5] = 0x48; ((uint8_t *)va)[6] = 0x89;
-    ((uint8_t *)va)[7] = 0x5C; ((uint8_t *)va)[8] = 0x24;
-    ((uint8_t *)va)[9] = 0x08;
-    ((uint8_t *)va)[10] = 0xC3;
-    ((uint8_t *)va)[11] = 0x90;
-    if (yghv_protect_validate_hook_target(va) != 12)
-        ok = 0;
-
-    /* 48 B8 imm64 (movabs rax,imm64, 10 bytes) + ret + nop -> 12 */
-    RtlZeroMemory((void *)va, 32);
-    ((uint8_t *)va)[0] = 0x48; ((uint8_t *)va)[1] = 0xB8;
-    for (i = 2; i < 10; i++)
-        ((uint8_t *)va)[i] = 0xAA;
-    ((uint8_t *)va)[10] = 0xC3;
-    ((uint8_t *)va)[11] = 0x90;
-    if (yghv_protect_validate_hook_target(va) != 12)
-        ok = 0;
-
-    /* 0F 38 F0 C0 (pshufb xmm0,xmm0, 4 bytes) + 8 NOPs -> 12 */
-    RtlZeroMemory((void *)va, 32);
-    ((uint8_t *)va)[0] = 0x0F; ((uint8_t *)va)[1] = 0x38;
-    ((uint8_t *)va)[2] = 0xF0; ((uint8_t *)va)[3] = 0xC0;
-    RtlFillMemory((void *)(va + 4), 8, 0x90);
-    if (yghv_protect_validate_hook_target(va) != 12)
-        ok = 0;
-
-    /* F6 /0 (test byte [rdi],imm8, 3 bytes) + 9 NOPs -> 12 */
-    RtlZeroMemory((void *)va, 32);
-    ((uint8_t *)va)[0] = 0xF6; ((uint8_t *)va)[1] = 0x07;
-    ((uint8_t *)va)[2] = 0x01;
-    RtlFillMemory((void *)(va + 3), 9, 0x90);
-    if (yghv_protect_validate_hook_target(va) != 12)
-        ok = 0;
-
-    /* F7 /2 (not qword ptr [rdi], no immediate, 3 bytes) + 9 NOPs -> 12 */
-    RtlZeroMemory((void *)va, 32);
-    ((uint8_t *)va)[0] = 0x48; ((uint8_t *)va)[1] = 0xF7;
-    ((uint8_t *)va)[2] = 0x17;
-    RtlFillMemory((void *)(va + 3), 9, 0x90);
-    if (yghv_protect_validate_hook_target(va) != 12)
-        ok = 0;
-
-    LOG_ERROR("hook boundary test: %s", ok ? "PASS" : "FAIL");
-    yghv_trace(ok ? "hook boundary pass" : "hook boundary fail");
-    MmFreeContiguousMemory(buf);
-    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-
-#if YGHV_REAL_HOOK_TEST
-static NTSTATUS yghv_real_hook_test(void) {
-    uint64_t term, open;
-    uint64_t real_cr3;
-    NTSTATUS st, deny_st;
-    int ok = 1;
-
-    yghv_trace("real hook start");
-    term = yghv_protect_find_func_pattern(L"ZwTerminateProcess", NULL, 0);
-    open = yghv_protect_find_func_pattern(L"ZwOpenProcess", NULL, 0);
-    LOG_ERROR("real hook test: [api]=0x%llx [api]=0x%llx",
-        term, open);
-    if (!term || !open) {
-        LOG_ERROR("real hook test: exported functions not found");
-        return STATUS_NOT_FOUND;
-    }
-
-    st = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
-    if (!NT_SUCCESS(st)) {
-        LOG_ERROR("real hook test: set_target FAILED 0x%x", st);
-        return st;
-    }
-    real_cr3 = g_protect.targets[0].cr3;
-
-    /* install/remove validation on the handle-open function first. */
-    if (yghv_protect_install_hook(1, open)) {
-        LOG_ERROR("real hook test: install [api] FAILED");
-        ok = 0;
-    } else {
-        st = yghv_protect_remove_hook(1);
-        yghv_trace("real hook open ok");
-        if (!NT_SUCCESS(st)) {
-            LOG_ERROR("real hook test: remove [api] FAILED 0x%x", st);
-            ok = 0;
-        }
-    }
-
-    if (yghv_protect_install_hook(0, term)) {
-        LOG_ERROR("real hook test: install [api] FAILED");
-        ok = 0;
-    } else {
-        NTSTATUS (*fn)(HANDLE) = (NTSTATUS (*)(HANDLE))term;
-
-        /* Allow: current process CR3 matches the protected target. */
-        st = fn((HANDLE)(ULONG_PTR)0xDEADBEEFULL);
-        LOG_ERROR("real hook test: allow st=0x%x", st);
-        yghv_trace_u64("real hook allow", (uint64_t)st);
-        if (st == 0xC0000022L)
-            ok = 0;
-
-        /* Deny: shift g_protect.targets[0].cr3 out of match, guest CR3 stays real. */
-        g_protect.targets[0].cr3 = real_cr3 + 0x1000;
-        deny_st = fn((HANDLE)(ULONG_PTR)0xDEADBEEFULL);
-        LOG_ERROR("real hook test: deny st=0x%x", deny_st);
-        yghv_trace_u64("real hook deny", (uint64_t)deny_st);
-        if (deny_st != 0xC0000022L)
-            ok = 0;
-        g_protect.targets[0].cr3 = real_cr3;
-
-        st = yghv_protect_remove_hook(0);
-        if (!NT_SUCCESS(st)) {
-            LOG_ERROR("real hook test: remove [api] FAILED 0x%x",
-                st);
-            ok = 0;
-        }
-    }
-
-    LOG_ERROR("real hook test: %s", ok ? "PASS" : "FAIL");
-    yghv_trace(ok ? "real hook pass" : "real hook fail");
-    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-#endif
-
-static NTSTATUS yghv_cpuid_stealth_test(void) {
-    svm_vcpu_t *v;
-    int ok = 1;
-
-    v = svm_core_get_vcpu(0);
-    v->regs.rcx = g_vmmcall_auth_cookie;
-    v->regs.rax = 0;
-    v->vmcb->state.rip = (uint64_t)svm_trampoline_test_cpuid_guest;
-    v->vmcb->state.rax = 0;
-    v->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
-    v->vmcb->control.general2_intercepts =
-        INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-    if (!NT_SUCCESS(svm_core_set_npt(0, g_npt.pml4_pa))) {
-        LOG_ERROR("cpuid stealth test: npt restore FAILED");
-        return STATUS_UNSUCCESSFUL;
-    }
-    svm_core_enter_resident_current(0);
-    LOG_ERROR("cpuid stealth test: leaf1_ecx=0x%llx hyper=0x%llx/0x%llx/0x%llx/0x%llx svm_ecx=0x%llx svm_leaf_eax=0x%llx",
-        v->regs.r14,
-        v->regs.r8, v->regs.r9, v->regs.r10, v->regs.r11,
-        v->regs.r12, v->regs.r13);
-    if (v->regs.r14 & (1ULL << 31))
-        ok = 0;
-    if (v->regs.r8 != 0 || v->regs.r9 != 0 || v->regs.r10 != 0 ||
-        v->regs.r11 != 0)
-        ok = 0;
-    if (v->regs.r12 & (1ULL << 2))
-        ok = 0;
-    if (v->regs.r13 != 0)
-        ok = 0;
-    LOG_ERROR("cpuid stealth test: %s", ok ? "PASS" : "FAIL");
-    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 static __declspec(noinline) void yghv_os_guest_main(void) {
@@ -1250,7 +765,7 @@ static VOID yghv_os_guest_thread(PVOID ctx) {
     yghv_os_guest_cr3_intercept_apply(v);
     yghv_os_guest_clone_cr3_apply(v);
     yghv_trace_u64("os guest thread enter", core);
-    svm_trampoline_os_enter(v, 0);
+    yghv_tramp_os_enter(v, 0);
     /* Trampoline exits via yghv_os_guest_host_done; this is a fallback. */
     if (core < SVM_MAX_CORES)
         KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
@@ -1289,7 +804,7 @@ static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
     yghv_os_guest_cr3_intercept_apply(v);
     yghv_os_guest_clone_cr3_apply(v);
     yghv_trace_u64("os seamless enter", core);
-    svm_trampoline_os_enter(v, 0);
+    yghv_tramp_os_enter(v, 0);
     /* Seamless continuation: this caller now runs in guest mode. */
     for (i = 0; i < 5000; i++) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
@@ -1400,7 +915,7 @@ static VOID yghv_os_guest_resident_thread(PVOID ctx) {
     yghv_trace_u64("os resident enter", core);
     if (core < SVM_MAX_CORES)
         KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
-    svm_trampoline_os_enter(v, 1);
+    yghv_tramp_os_enter(v, 1);
     /* Guest continuation: block forever so the scheduler keeps this core
        running the rest of Windows in guest mode. */
     KeWaitForSingleObject(&g_os_resident_stop_event, Executive,
@@ -1759,7 +1274,7 @@ static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     yghv_trace_u64("os resident spin enter", core);
     if (core < SVM_MAX_CORES)
         KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
-    svm_trampoline_os_enter(v, 1);
+    yghv_tramp_os_enter(v, 1);
     /* Guest continuation: spin without blocking so the scheduler never
        switches this core to another thread while in guest mode. */
     for (;;) {
@@ -1836,7 +1351,7 @@ static VOID yghv_os_guest_allcore_thread(PVOID ctx) {
     yghv_trace_u64("allcore enter", core);
     if (core < SVM_MAX_CORES)
         KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
-    svm_trampoline_os_enter(v, 1);
+    yghv_tramp_os_enter(v, 1);
     /* Guest continuation: block so the scheduler switches threads on this core. */
     KeWaitForSingleObject(&g_os_resident_stop_event, Executive,
                           KernelMode, FALSE, NULL);
@@ -1897,7 +1412,7 @@ static VOID yghv_s203_observer_thread(PVOID ctx) {
  *   异常/CR/DR 全 0。MSR_PROT 位为 0 时 MSRPM 内容（VM_CR/GS_BASE 位）惰性，
  *   所有 MSR 直通。
  * - 不做 tlb hygiene / TSS 隔离 / CR3 拦截 / CR3 克隆 / APIC 影子。
- * - svm_trampoline_os_enter(v,1) 保留 IF → 物理中断由 guest（真实 Windows）
+ * - yghv_tramp_os_enter(v,1) 保留 IF → 物理中断由 guest（真实 Windows）
  *   的 IDT 直接服务，VMM 不介入（与 B/D 系"宿主 ISR 代服务"路线分道）。
  * - guest 延续体只做 ~10ms 节流的 CPUID(1) 心跳轮询：空闲时每核每 10ms 一次
  *   VMEXIT，处理路径（svm_dispatch_exit CPUID 分支）为纯内存 + __cpuidex，
@@ -1971,12 +1486,12 @@ static VOID yghv_os_guest_simplevm_thread(PVOID ctx) {
         yghv_trace_u64("s203 VMCB efer", v->vmcb->state.efer);
         yghv_trace_u64("s203 VMCB rflags", v->vmcb->state.rflags);
     }
-    svm_trampoline_os_enter(v, 1);   /* IF=1: guest services interrupts natively */
+    yghv_tramp_os_enter(v, 1);   /* IF=1: guest services interrupts natively */
 
     /* ---- from here on this code executes in GUEST mode on this core ---- */
     if (g_s204_ret_immediately) {
         /* 9.231 step204: hand this core straight back to the guest OS. The
-         * per-core host loop inside svm_trampoline_os_enter persists and
+         * per-core host loop inside yghv_tramp_os_enter persists and
          * services only synchronous CPUID/VMRUN VMEXITs; nothing of ours runs
          * continuously on the core and no core stays in host mode — the exact
          * shape C0's SimpleSvm has and that survives on this silicon. The guest
@@ -2074,7 +1589,7 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
     g_v100_guest_entered = TRUE;
     if (core < SVM_MAX_CORES)
         KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
-    svm_trampoline_os_enter(v, 1);
+    yghv_tramp_os_enter(v, 1);
     /* Guest continuation: block once so the scheduler performs at least one
        real context switch inside guest mode, then return to the proven spin
        shape with the host-ISR path. */
@@ -2145,7 +1660,7 @@ static void yghv_avic_cleanup(svm_vcpu_t *vcpu) {
 }
 
 /*
- * 9.388b: a NON-STATIC alias for yghv_avic_cleanup, so svm_core.c can call it from
+ * 9.388b: a NON-STATIC alias for yghv_avic_cleanup, so yghv_core.c can call it from
  * the unload teardown. The function above is static and that file is a separate
  * translation unit, so the release path had no way to reach it - which is exactly
  * why the AVIC pages were leaked on every unload.
@@ -2649,7 +2164,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             svm_vcpu_t *cv = g_vcpus[i];
             if (!cv) continue;
             cv->regs.rcx = g_vmmcall_auth_cookie;
-            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->vmcb->state.rip = (uint64_t)yghv_tramp_test_guest;
             cv->vmcb->state.rax = 0;
             cv->vmcb->control.general2_intercepts =
                 INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
@@ -2696,11 +2211,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             cv->vmcb->control.general2_intercepts =
                 INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
             if (i == 0) {
-                cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_resident_guest;
+                cv->vmcb->state.rip = (uint64_t)yghv_tramp_test_resident_guest;
                 cv->regs.rdi = (uint64_t)g_resident_workload_page;
                 cv->regs.rsi = (uint64_t)yghv_hook_test_dummy;
             } else {
-                cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+                cv->vmcb->state.rip = (uint64_t)yghv_tramp_test_guest;
                 cv->regs.rdi = 0;
                 cv->regs.rsi = 0;
             }
@@ -2738,7 +2253,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             cv->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
             cv->vmcb->control.general2_intercepts =
                 INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->vmcb->state.rip = (uint64_t)yghv_tramp_test_guest;
             cv->regs.rdi = 0;
             cv->regs.rsi = 0;
             cv->vmcb->state.rax = 0;
@@ -2774,7 +2289,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             cv->vmcb->control.general1_intercepts = INTERCEPT_CPUID;
             cv->vmcb->control.general2_intercepts =
                 INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->vmcb->state.rip = (uint64_t)yghv_tramp_test_guest;
             cv->regs.rdi = 0;
             cv->regs.rsi = 0;
             cv->vmcb->state.rax = 0;
@@ -2805,7 +2320,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
                 INTR_GEN1(SVM_INTERCEPT_SHUTDOWN);
             cv->vmcb->control.general2_intercepts =
                 INTR_GEN2(SVM_INTERCEPT_VMRUN) | INTR_GEN2(SVM_INTERCEPT_VMMCALL);
-            cv->vmcb->state.rip = (uint64_t)svm_trampoline_test_guest;
+            cv->vmcb->state.rip = (uint64_t)yghv_tramp_test_guest;
             cv->regs.rdi = 0;
             cv->regs.rsi = 0;
             cv->vmcb->state.rax = 0;
@@ -4323,7 +3838,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
     }
 
     /* 9.232 step205: faithful SimpleSvm port (independent launch/VpData model,
-     * see svm_simplevm_port.c). Runs after svm_core_init has enabled SVM + built
+     * see yghv_port.c). Runs after svm_core_init has enabled SVM + built
      * g_npt. Virtualizes every core sequentially via affinity; each core's host
      * loop persists in its own VpData-embedded stack. No observer, no poll thread,
      * zero NT calls in the VMEXIT island. Reboot to unload (no stop channel yet). */
@@ -4564,7 +4079,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         g_npt_test_pa = npf_pa;
         g_npt_test_active = 1;
         v->regs.rdi = (uint64_t)npf_page;
-        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_npt_guest;
+        v->vmcb->state.rip = (uint64_t)yghv_tramp_test_npt_guest;
         yghv_trace_u64("bm npf pa", npf_pa);
     } else if (step == 7) {
         uint64_t dummy = (uint64_t)yghv_hook_test_dummy;
@@ -4576,7 +4091,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st;
         }
         v->regs.rsi = dummy;
-        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_hook_guest;
+        v->vmcb->state.rip = (uint64_t)yghv_tramp_test_hook_guest;
         yghv_trace_u64("bm hook va", dummy);
     } else if (step == 5) {
         prot_page = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE, YGHV_TAG);
@@ -4596,12 +4111,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st;
         }
         v->regs.rdi = (uint64_t)prot_page;
-        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_prot_write;
+        v->vmcb->state.rip = (uint64_t)yghv_tramp_test_prot_write;
         yghv_trace_u64("bm prot va", (uint64_t)prot_page);
     } else if (step == 1 || step == 2) {
-        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_min_guest;
+        v->vmcb->state.rip = (uint64_t)yghv_tramp_test_min_guest;
     } else if (step >= 3) {
-        v->vmcb->state.rip = (uint64_t)svm_trampoline_test_cpuid_guest;
+        v->vmcb->state.rip = (uint64_t)yghv_tramp_test_cpuid_guest;
     }
     v->vmcb->state.rax = 0;
 
@@ -4700,7 +4215,7 @@ static void yghv_init_auth_cookie(void) {
 /* 9.258 (206-C3): process-create/destroy notification. Create=FALSE fires on
  * process teardown — forward to the protect-engine watchdog (disarm + free
  * the dead target's pages). Non-Ex variant: (ParentId, ProcessId, Create). */
-static void yghv_s206_process_notify(HANDLE parent_id, HANDLE process_id,
+static void yghv_hv_process_notify(HANDLE parent_id, HANDLE process_id,
                                      BOOLEAN create) {
     (void)parent_id;
     if (!create)
@@ -4933,7 +4448,7 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      *
      * Every source below is destroyed by this function: g_resident_thread_count
      * goes to 0 in svm_core_stop_all_residents, g_PowerCallbackRegistration goes
-     * to NULL in Sv206CoopUnload. Reading them after a crash therefore cannot
+     * to NULL in YghvHvCoopUnload. Reading them after a crash therefore cannot
      * distinguish "never set" from "set, then cleared here" - which is why the
      * 9.401/9.402 readouts were ambiguous despite being correct.
      *
@@ -4954,10 +4469,10 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     {
         extern ULONG g_vcpu_count;
         extern volatile LONG g_s203_online;
-        extern ULONG_PTR yghv_s206_power_cb_for_trace(void);
+        extern ULONG_PTR yghv_hv_power_cb_for_trace(void);
         extern ULONG_PTR svm_core_resident_threads_for_trace(void);
-        extern ULONG_PTR yghv_s206_vmrun_stopped_for_trace(void);
-        extern LONG yghv_s206_cpuid_view_for_trace(void);
+        extern ULONG_PTR yghv_hv_vmrun_stopped_for_trace(void);
+        extern LONG yghv_hv_cpuid_view_for_trace(void);
 
         resident_threads_at_entry = svm_core_resident_threads_for_trace();
 
@@ -5003,16 +4518,16 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
 
     yghv_ut_snapshot_pre_unload(
             (UINT64)resident_threads_at_entry,
-            (UINT64)yghv_s206_power_cb_for_trace(),
+            (UINT64)yghv_hv_power_cb_for_trace(),
             (UINT64)g_vcpu_count,
             (UINT64)g_s203_online,
-            (UINT64)yghv_s206_vmrun_stopped_for_trace(),
-            (UINT64)yghv_s206_cpuid_view_for_trace());
+            (UINT64)yghv_hv_vmrun_stopped_for_trace(),
+            (UINT64)yghv_hv_cpuid_view_for_trace());
     }
 #if YGHV_BAREMETAL_STEP == 206 && defined(YGHV_206B_COEXIST)
     /* 9.258: unregister the target-exit watchdog BEFORE any teardown so no
      * callback fires into a half-dismantled protect engine. */
-    (void)PsSetCreateProcessNotifyRoutine(yghv_s206_process_notify, TRUE);
+    (void)PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify, TRUE);
     /*
      * 9.608b -- THE THREAD NOTIFY MUST BE UNREGISTERED HERE, AND I FORGOT.
      *
@@ -5039,7 +4554,7 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      *
      * 9.397 waited for `g_VmrunStopped` to reach the core count. 9.440 proved that
      * counter has NO WRITER in this build: its only incrementer is
-     * Sv206VmrunShouldExit, and 9.419 left that function with zero callers when it
+     * YghvHvVmrunShouldExit, and 9.419 left that function with zero callers when it
      * deleted the ASM loop's check. So the wait below could not succeed - it could
      * only burn its full 2000 iterations and fall through, every single time,
      * looking exactly like "the loops refused to stop".
@@ -5056,20 +4571,20 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * both, so it measures the effect of the thing that works.
      */
     {
-        extern void yghv_s206_vmrun_stop_request(void);
-        extern int  yghv_s206_vmrun_stopped_count(void);
+        extern void yghv_hv_vmrun_stop_request(void);
+        extern int  yghv_hv_vmrun_stopped_count(void);
 
         ULONG active = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
         int stopped;
 
-        yghv_s206_vmrun_stop_request();
+        yghv_hv_vmrun_stop_request();
 
         /*
          * 9.443: `stopped` IS READ AFTER THE WAIT BELOW, NOT HERE.
          *
          * It used to be read immediately after the request, which under the new
-         * protocol would always be 0: each core only increments g_S206CoresExited
-         * when its guest stub reaches Sv206GuestExited, and that takes one vmmcall
+         * protocol would always be 0: each core only increments g_yghv_hvCoresExited
+         * when its guest stub reaches YghvHvGuestExited, and that takes one vmmcall
          * tick per core. Reading it before giving the cores that tick would report
          * "0 of 12 stopped" on a perfectly healthy unload and make the trace
          * unreadable.
@@ -5082,7 +4597,7 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
          * 9.441/9.442: WHY THE WALK IS BACK AS THE DEFAULT - AND WHAT IT IS NOT.
          *
          * What the old dumps said (9.399/9.406 read them correctly):
-         *   - the last stamp was COOP_UNLOAD, so Sv206CoopUnload never returned;
+         *   - the last stamp was COOP_UNLOAD, so YghvHvCoopUnload never returned;
          *   - the bugcheck was 0x7F double fault at
          *     SvDevirtualizeAllProcessors+0xC0, i.e. inside the walk.
          *
@@ -5142,7 +4657,7 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
          * So the walk was skipped every single time - which mattered, because the
          * walk frees the VPDs. Skipping it leaked every VPD on every unload.
          *
-         * (9.443: g_S206CoresExited now has exactly one writer - Sv206GuestExited -
+         * (9.443: g_yghv_hvCoresExited now has exactly one writer - YghvHvGuestExited -
          * and it is incremented once per core after SvLV20 has taken that core out
          * of the guest for good. So it is a real reading, and it is read AFTER the
          * wait below. An earlier version of this comment said it would read 0 here;
@@ -5153,12 +4668,12 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
          * into an unloaded image.
          */
         {
-            extern int yghv_s206_power_callback_release(void);
-            (void)yghv_s206_power_callback_release();
+            extern int yghv_hv_power_callback_release(void);
+            (void)yghv_hv_power_callback_release();
         }
         yghv_ut_mark(21);
         yghv_ut_mark(YGHV_UT_COOP_UNLOAD);
-        { extern void Sv206CoopUnload(void); Sv206CoopUnload(); }
+        { extern void YghvHvCoopUnload(void); YghvHvCoopUnload(); }
         yghv_ut_mark(YGHV_UT_COOP_UNLOAD + 5);
         yghv_ut_mark_val(22, 1);   /* 22/1 = walk ran (was: 22/0 = skipped) */
 
@@ -5170,8 +4685,8 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
          * thread's stack forever, so `lock dec` never runs for it. Waiting on it was
          * guaranteed to burn the whole budget on every single unload.
          *
-         * g_S206CoresExited is the number that means what this function needs: how
-         * many cores have reached Sv206GuestExited, i.e. have left the guest for
+         * g_yghv_hvCoresExited is the number that means what this function needs: how
+         * many cores have reached YghvHvGuestExited, i.e. have left the guest for
          * good and are no longer executing anything of ours. When it equals the
          * active core count, nothing of this driver is running anywhere, and the
          * image can be unmapped without a PAGED_IP.
@@ -5181,14 +4696,14 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
          * anything later in this function.
          */
         {
-            extern int yghv_s206_vmrun_stopped_count(void);
-            extern int yghv_s206_invmrun_count(void);
+            extern int yghv_hv_vmrun_stopped_count(void);
+            extern int yghv_hv_invmrun_count(void);
 
             ULONG waited = 0;
 
-            yghv_ut_mark_val(55, (uint64_t)yghv_s206_invmrun_count());
+            yghv_ut_mark_val(55, (uint64_t)yghv_hv_invmrun_count());
 
-            stopped = yghv_s206_vmrun_stopped_count();
+            stopped = yghv_hv_vmrun_stopped_count();
 
             /*
              * 9.556: WAIT FOR THE CORES THAT EXIST, NOT FOR EVERY LOGICAL CPU.
@@ -5209,8 +4724,8 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
              * loop then leaves at once - the outcome 9.442 already calls normal.
              */
             {
-                extern int yghv_s206_vpd_count(void);
-                int vpds = yghv_s206_vpd_count();
+                extern int yghv_hv_vpd_count(void);
+                int vpds = yghv_hv_vpd_count();
                 ULONG waitFor = (vpds > 0) ? (ULONG)vpds : 0;
                 yghv_ut_mark_val(58, (uint64_t)waitFor);
 
@@ -5226,16 +4741,16 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
                  * inside our guest. Measured without this loop: invmrun = 0xc after
                  * the stop, i.e. all twelve cores still parked; DriverUnload then
                  * returned, the image was unmapped, and the parked cores executed
-                 * `hlt` on dead code pages -> 0xD1 PAGED_IP at Sv206LaunchVm+0x1e
+                 * `hlt` on dead code pages -> 0xD1 PAGED_IP at YghvHvLaunchVm+0x1e
                  * with rcx = 0xa (the value `mov rsp, rcx` had written).
                  *
                  * A repeated injection is safe by construction: a core that already
-                 * woke and left increments g_S206CoresExitedAsm - the same object
-                 * yghv_s206_vmrun_stopped_count() reads - and is not in the
+                 * woke and left increments g_yghv_hvCoresExitedAsm - the same object
+                 * yghv_hv_vmrun_stopped_count() reads - and is not in the
                  * registry's parked set next pass, and a core that is still parked
                  * gets a fresh EventInj.
                  *
-                 * 9.565: this comment named g_S206CoresExited, which has had no
+                 * 9.565: this comment named g_yghv_hvCoresExited, which has had no
                  * writer since 9.555 (that name is now a dead static; the live one
                  * is the _Asm alias the ASM increments directly). Fixed here rather
                  * than left on the audit's list: it is one line, it is the exact
@@ -5243,13 +4758,13 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
                  * the same-name family already cost us the 4-second unload.
                  */
                 {
-                    extern LONG yghv_s206_kick_parked_cores(void);
-                    (void)yghv_s206_kick_parked_cores();
+                    extern LONG yghv_hv_kick_parked_cores(void);
+                    (void)yghv_hv_kick_parked_cores();
                 }
 
                 for (spin = 0; spin < 200000UL; spin++) { }
                 waited += 1;
-                stopped = yghv_s206_vmrun_stopped_count();
+                stopped = yghv_hv_vmrun_stopped_count();
             }
             }
 
@@ -5263,10 +4778,10 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     yghv_ut_mark(YGHV_UT_COOP_UNLOAD + 5);
     /* 9.251: flush the island's DENY telemetry (bare-metal now; file I/O safe).
      * The file handle must still be open — yghv_trace_close runs later. */
-    { extern void yghv_s206_flush_deny_log(void); yghv_s206_flush_deny_log(); }
+    { extern void yghv_hv_flush_deny_log(void); yghv_hv_flush_deny_log(); }
     /* 9.253: flush the armed-page ring (same bare-metal-now contract; the
      * runtime add-page path must not touch the file system, see run_c10). */
-    { extern void yghv_s206_flush_addlog(void); yghv_s206_flush_addlog(); }
+    { extern void yghv_hv_flush_addlog(void); yghv_hv_flush_addlog(); }
     /*
      * 9.441: DUMP THE EXIT COUNTERS BEFORE THE STOP REQUEST.
      *
@@ -5276,20 +4791,20 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * conflate "exits happen" with "the stop worked".
      *
      * Three numbers, three different facts:
-     *   s206 exits at unload  == 0  -> the guest never trapped at all
-     *   s206 exits at unload  > 0  -> it did trap; the problem is downstream
-     *   s206 vmmcall at unload      -> whether the VMMCALL bit ever fired
+     *   hv exits at unload  == 0  -> the guest never trapped at all
+     *   hv exits at unload  > 0  -> it did trap; the problem is downstream
+     *   hv vmmcall at unload      -> whether the VMMCALL bit ever fired
      */
     {
-        extern LONG64 yghv_s206_exits_count(void);
-        extern LONG64 yghv_s206_vmmcalls_count(void);
-        extern int yghv_s206_invmrun_count(void);
-        yghv_trace_u64("s206 exits at unload",
-                       (UINT64)yghv_s206_exits_count());
-        yghv_trace_u64("s206 vmmcall at unload",
-                       (UINT64)yghv_s206_vmmcalls_count());
-        yghv_trace_u64("s206 invmrun at unload",
-                       (UINT64)yghv_s206_invmrun_count());
+        extern LONG64 yghv_hv_exits_count(void);
+        extern LONG64 yghv_hv_vmmcalls_count(void);
+        extern int yghv_hv_invmrun_count(void);
+        yghv_trace_u64("hv exits at unload",
+                       (UINT64)yghv_hv_exits_count());
+        yghv_trace_u64("hv vmmcall at unload",
+                       (UINT64)yghv_hv_vmmcalls_count());
+        yghv_trace_u64("hv invmrun at unload",
+                       (UINT64)yghv_hv_invmrun_count());
     }
 #endif
 #if YGHV_HOOK_RENDEZVOUS_TEST
@@ -5382,13 +4897,13 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * grace period, then one decision, then both cleanups follow it together.
      */
     {
-        extern int yghv_s206_invmrun_count(void);
+        extern int yghv_hv_invmrun_count(void);
 
         ULONG waited = 0;
         int inside = 0;
 
         for (;;) {
-            inside = yghv_s206_invmrun_count();
+            inside = yghv_hv_invmrun_count();
             if (inside == 0)
                 break;
             if (waited >= 600)
@@ -5552,7 +5067,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      * survived 4x100s stress. The COEXIST variant (9.246, dispatched after the
      * full yghv init further below) instead shares g_npt. */
     {
-        extern NTSTATUS Sv206Entry(struct _DRIVER_OBJECT *, PUNICODE_STRING);
+        extern NTSTATUS YghvHvEntry(struct _DRIVER_OBJECT *, PUNICODE_STRING);
 
         /*
          * 9.454: the loader_stealth call for THIS branch only.
@@ -5565,7 +5080,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
 #if YGHV_LOADER_STEALTH
         yghv_loader_stealth(d, r);
 #endif
-        return Sv206Entry(d, r);
+        return YghvHvEntry(d, r);
     }
 #endif
 
@@ -5698,8 +5213,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
 
     /* The direct-map pages returned by MmAllocateContiguousMemory are NX in
        Windows, so the test guest keeps executing from the driver image. */
-    g_guest_hb_va = (uint64_t)svm_trampoline_test_guest;
-    g_guest_npt_va = (uint64_t)svm_trampoline_test_npt_guest;
+    g_guest_hb_va = (uint64_t)yghv_tramp_test_guest;
+    g_guest_npt_va = (uint64_t)yghv_tramp_test_npt_guest;
     LOG_ERROR("guest code driver va hb=0x%llx npt=0x%llx", g_guest_hb_va, g_guest_npt_va);
 
     sv = svm_core_init();
@@ -5912,18 +5427,18 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      * "npt set ok" is in the log) but the default path's resident/hook test
      * sequence has NOT run yet. That sequence must be skipped in 206-B mode:
      * its synthetic guests VMRUN too, and the trace file is closed at
-     * "all stopped" (5336) — dispatching after it left the s206b traces
+     * "all stopped" (5336) — dispatching after it left the hv traces
      * unsighted (the 9.246 run proved the dispatch itself works: RUNNING +
      * 5.5min + sc stop 78ms, but we want the evidence IN the log).
      * Here: extend g_npt to upstream-parity identity 0-512GB (MMIO included),
      * then run the verbatim vendored upstream entry with NCr3=g_npt.
      * Residents are not started; control device is NOT created yet (206-C
      * will decide where it belongs). DriverUnload (registered at entry top,
-     * re-registered after Sv206Entry) calls Sv206CoopUnload before teardown. */
+     * re-registered after YghvHvEntry) calls YghvHvCoopUnload before teardown. */
     {
-        extern NTSTATUS Sv206Entry(struct _DRIVER_OBJECT *, PUNICODE_STRING);
+        extern NTSTATUS YghvHvEntry(struct _DRIVER_OBJECT *, PUNICODE_STRING);
         npt_identity_map_range(&g_npt, 0, 0x8000000000ULL);
-        yghv_trace_u64("s206b ncr3", g_npt.pml4_pa);
+        yghv_trace_u64("hv ncr3", g_npt.pml4_pa);
         /* 206-C1: create the control device BEFORE virtualizing (PASSIVE_LEVEL
          * IoCreateDevice/SymbolicLink). Once the OS runs as guest, the client
          * still reaches \\.\YuanGuardHV — the IRP path is ordinary Windows
@@ -5932,7 +5447,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          * runs yghv_control_device_cleanup. */
         sv = yghv_control_device_init(d);
         if (sv) {
-            LOG_ERROR("s206b: control device init failed 0x%x", sv);
+            LOG_ERROR("hv: control device init failed 0x%x", sv);
             yghv_protect_cleanup();
             npt_cleanup(&g_npt);
             svm_core_cleanup();
@@ -5942,15 +5457,15 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             KeRevertToUserAffinityThread();
             return (NTSTATUS)sv;
         }
-        yghv_trace("s206b coexist dispatch");
+        yghv_trace("hv coexist dispatch");
         /* 9.258 (206-C3): target-exit watchdog — on process teardown, disarm +
          * remove its protected pages (a dead target otherwise leaks armed NPT
          * state onto freed physical pages = the c12 victim-storm amplifier).
          * The callback runs at PASSIVE in normal thread context (never in the
          * island), mutex-protected, memory/NPT ops only. Non-fatal on failure:
          * reopen_page_bare self-heal still bounds the leak damage. */
-        sv = PsSetCreateProcessNotifyRoutine(yghv_s206_process_notify, FALSE);
-        yghv_trace_u64("s206b notify reg rc", (uint64_t)(NTSTATUS)sv);
+        sv = PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify, FALSE);
+        yghv_trace_u64("hv notify reg rc", (uint64_t)(NTSTATUS)sv);
         if (sv)
             sv = 0;
 
@@ -5966,17 +5481,17 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          * So "the module unlink feature exists and is gated off" was true of the
          * source and false of every binary this tree has ever produced.
          *
-         * IT MUST RUN HERE, BEFORE Sv206Entry. yghv_unlink_module walks
+         * IT MUST RUN HERE, BEFORE YghvHvEntry. yghv_unlink_module walks
          * PsLoadedModuleList looking for DriverObject->DriverStart - that only
-         * finds us while we are still linked, and Sv206Entry is what takes over
+         * finds us while we are still linked, and YghvHvEntry is what takes over
          * the entry point. After it, the window is gone.
          */
 #if YGHV_LOADER_STEALTH
         yghv_loader_stealth(d, r);
 #endif
 
-        sv = Sv206Entry(d, r);
-        yghv_trace_u64("s206b entry rc", (uint64_t)(NTSTATUS)sv);
+        sv = YghvHvEntry(d, r);
+        yghv_trace_u64("hv entry rc", (uint64_t)(NTSTATUS)sv);
         if (sv) {
             yghv_protect_cleanup();
             npt_cleanup(&g_npt);
@@ -5988,7 +5503,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             return (NTSTATUS)sv;
         }
         /* upstream overwrote d->DriverUnload with its own half-teardown; keep
-         * yghv's (which runs Sv206CoopUnload first, then full yghv teardown). */
+         * yghv's (which runs YghvHvCoopUnload first, then full yghv teardown). */
         d->DriverUnload = DriverUnload;
         KeRevertToUserAffinityThread();
         return STATUS_SUCCESS;
@@ -6270,8 +5785,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         uint64_t gv[64];
         ULONG gvc = 0;
         ULONG j;
-        gv[gvc++] = (uint64_t)svm_trampoline_test_resident_guest;
-        gv[gvc++] = (uint64_t)svm_trampoline_test_guest;
+        gv[gvc++] = (uint64_t)yghv_tramp_test_resident_guest;
+        gv[gvc++] = (uint64_t)yghv_tramp_test_guest;
         gv[gvc++] = (uint64_t)yghv_hook_test_dummy;
         gv[gvc++] = yghv_protect_get_hook_stub_va(0);
         /* g_protect spans ~6.3 KB (targets[4] + config) — map BOTH pages; the
@@ -6302,7 +5817,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
            guest's call+ret should work.  c1-c11 stay pure heartbeat. */
         if (i == 0) {
             g_vcpus[i]->vmcb->state.rip =
-                (uint64_t)svm_trampoline_test_resident_guest;
+                (uint64_t)yghv_tramp_test_resident_guest;
             g_vcpus[i]->regs.rdi = (uint64_t)g_resident_workload_page;
             g_vcpus[i]->regs.rsi = (uint64_t)yghv_hook_test_dummy;
         } else {

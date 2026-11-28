@@ -25,7 +25,7 @@ extern g_inVmrunCount : dword
 ; the unload waiter in main.c has a condition that can actually be met.
 ; It is a LONG (dword).
 ;
-extern g_S206CoresExitedAsm : dword
+extern g_yghv_hvCoresExitedAsm : dword
 
 ;
 ;   @brief      Saves all general purpose registers to the stack.
@@ -86,7 +86,7 @@ POPAQ macro
 ;
 ;   @param[in]  HostRsp - A stack pointer for the hypervisor.
 ;
-Sv206LaunchVm proc frame
+YghvHvLaunchVm proc frame
         ;
         ; 9.445: SAVE THE THREAD'S REAL RSP BEFORE SWITCHING AWAY FROM IT.
         ;
@@ -145,7 +145,7 @@ SvLV10: ;
         ;          call may clobber it.
         ;   rdx/r8-r11 = volatile and unused at this point.
         ;
-        ; Sv206VmrunShouldExit performs only interlocked reads: lock cmpxchg /
+        ; YghvHvVmrunShouldExit performs only interlocked reads: lock cmpxchg /
         ; lock xadd intrinsics, no kernel API, so it is callable with GIF clear.
         ; This is why the check can live in the loop at all - SvHandleVmExit is
         ; C code that runs only on a #VMEXIT, and this guest is restarted from the
@@ -347,7 +347,7 @@ SvLV20: ;
         ;   EDX:EAX = An address of per processor data for this processor
         ;
         jmp rbx
-Sv206LaunchVm endp
+YghvHvLaunchVm endp
 
 ; 9.289 (C6.1): INVLPGA helper — invalidates the nested-TLB translation for
 ; the guest virtual address in RCX, associated with the guest ASID in EDX,
@@ -377,7 +377,7 @@ SvInvlpgaByVa endp
 ; vmrun frame is still on the stack and its `lock dec` never runs. Twelve cores
 ; means twelve permanently suspended vmrun frames. When DriverUnload returns and
 ; the OS unmaps the image, those frames execute `vmsave` on a dead code page:
-; exactly the 0xD1 / PAGED_IP at Sv206LaunchVm+0x14 this machine kept producing.
+; exactly the 0xD1 / PAGED_IP at YghvHvLaunchVm+0x14 this machine kept producing.
 ;
 ; The measurement that proves the diagnosis (9.441's exit counter):
 ;     exits = 213,601      the loops cycle normally - nothing is stuck
@@ -409,18 +409,18 @@ SvInvlpgaByVa endp
 ; it neither pushes nor calls, that value is never dereferenced. That is the one
 ; property that makes a stub safe to enter on a stack that belongs to the host.
 ;
-Sv206GuestStub proc
+YghvHvGuestStub proc
     ; 9.464: HLT FOLLOWED BY VMMCALL - the root fix, and why neither alone worked.
     ;
     ; THE PROBLEM, STATED EXACTLY
     ; A core must satisfy two things at once while the machine is idle:
     ;   (1) NOT burn CPU, which requires hlt (a spin cannot stop consuming cycles)
-    ;   (2) still reach Sv206VmrunShouldExit periodically, which requires a VMEXIT,
+    ;   (2) still reach YghvHvVmrunShouldExit periodically, which requires a VMEXIT,
     ;       and a core that never executes a VMRUN never re-enters the exit path.
     ;
     ; 9.462 got (1) and lost (2): `hlt; jmp` parked forever, invmrun stayed at 0xc,
     ; and DriverUnload unmapped the image under twelve parked cores -> 0xD1
-    ; PAGED_IP at Sv206LaunchVm+0x1e with rcx = 0xa.
+    ; PAGED_IP at YghvHvLaunchVm+0x1e with rcx = 0xa.
     ;
     ; 9.463 got (2) and lost (1): a 100000-iteration pause loop still ran at 100%
     ; CPU (measured with Get-Counter: baseline 29%, loaded 100%), it only lowered
@@ -437,7 +437,7 @@ Sv206GuestStub proc
     ; Put `vmmcall` immediately after hlt and every wake becomes a VMEXIT:
     ;   - idle: the core sits in hlt, consuming no cycles          -> (1) satisfied
     ;   - interrupted: it wakes, hits vmmcall, exits, the handler runs
-    ;     Sv206VmrunShouldExit and parks again or leaves            -> (2) satisfied
+    ;     YghvHvVmrunShouldExit and parks again or leaves            -> (2) satisfied
     ;
     ; The wake source is Windows itself. These cores still receive timer and IPI
     ; interrupts, and they are delivered to the guest because INTR is NOT intercepted
@@ -451,7 +451,7 @@ Sv206GuestStub proc
     ; If that ever becomes false the core would wake only on NMI/SMI - which is
     ; exactly the hang 9.462 produced, so this is the assumption to check first if
     ; a future change makes the stub stop leaving hlt.
-Sv206GuestTick:
+YghvHvGuestTick:
     ; 9.465: hlt stays (harmless, and instantly correct on a C-state-capable
     ; machine) but it does NOT park here, because this platform has no C-state:
     ; measured with powercfg, only S3 exists - no C1/C2/C3. With no C-state to
@@ -478,11 +478,11 @@ Sv206GuestTick:
     ; at 100%. This changes how often the core reports in, not whether it works.
     ; Genuinely freeing the core needs C-states (absent) or not-virtualising it
     ; (a different architecture). Chosen deliberately per operator direction.
-Sv206Spin:
+YghvHvSpin:
     hlt                         ; 9.516 re-test: park in C1, no pause loop
     mov     rax, 1              ; YGHV_CMD_HEARTBEAT - report the wake
     vmmcall                     ; the ONE intercepted instruction
-    jmp     Sv206Spin
+    jmp     YghvHvSpin
 
     ; Reached only when the handler set ExitVm and SvLV20 resumed us here with
     ; SVM already disabled.
@@ -505,16 +505,16 @@ Sv206Spin:
     ; if the protocol is ever broken, the failure is an immediate, attributable
     ; exception at a known address rather than a silent fall through into whatever
     ; bytes happen to follow.
-Sv206GuestParked:
+YghvHvGuestParked:
     ud2
-Sv206GuestStub endp
+YghvHvGuestStub endp
 
 ;
 ; ============================================================================
 ; 9.444: LEAVING THE GUEST ON THE THREAD'S OWN STACK.
 ; ============================================================================
 ;
-; 9.443 pointed SvLV20 at a C function (Sv206GuestExited) and the machine died with
+; 9.443 pointed SvLV20 at a C function (YghvHvGuestExited) and the machine died with
 ; 0x1E C0000005 / STACKPTR_ERROR. The stack showed the #GP inside KiSwapContext,
 ; reached from PsTerminateSystemThread. The cause is structural, not a bug in that
 ; function:
@@ -525,50 +525,50 @@ Sv206GuestStub endp
 ;   cannot survive, and the switch faults.
 ;
 ; So the exit must land on the thread's REAL stack. That stack is still intact:
-; Sv206CoreThread called SvVirtualizeProcessor, which called Sv206LaunchVm, and all
+; YghvHvCoreThread called SvVirtualizeProcessor, which called YghvHvLaunchVm, and all
 ; those frames are sitting on it. The VMRUN loop never unwound them, but they are
 ; still there - one `ret` away.
 ;
 ; This thunk is the exit target. The ExitVm path hands SvLV20:
-;   rcx = the thread RSP saved by Sv206CoreThread immediately before its call
-;   rbx = Sv206LeaveToHost
+;   rcx = the thread RSP saved by YghvHvCoreThread immediately before its call
+;   rbx = YghvHvLeaveToHost
 ;
 ; SvLV20 then does `mov rsp, rcx; mov ecx,'SSVM'; jmp rbx`, landing here on the real
 ; stack, with interrupts already enabled (the ExitVm path restored RFLAGS) and SVM
 ; already disabled. All that is left is to unwind the frames the VMRUN loop left
-; behind and return to Sv206CoreThread, which terminates the thread from a context
+; behind and return to YghvHvCoreThread, which terminates the thread from a context
 ; where every kernel API is legal.
 ;
 ; This thunk must not call anything: it only moves RSP and returns.
 ; ---------------------------------------------------------------------------
 ; 9.551: A CALLABLE VMMCALL.
 ;
-; The only other `vmmcall` in this file is inside Sv206GuestStub - instructions the
+; The only other `vmmcall` in this file is inside YghvHvGuestStub - instructions the
 ; GUEST executes, not something C can call. The real-guest path needs to tick once
 ; from C so the stop handshake has an exit to answer, so it needs this.
 ;
 ; vmmcall is intercepted (it is in the prepared intercept set), so this raises
-; #VMEXIT on the current core. The handler then runs Sv206VmrunShouldExit exactly
+; #VMEXIT on the current core. The handler then runs YghvHvVmrunShouldExit exactly
 ; as it does for a stub tick: if a stop was requested it sets ExitVm and the normal
 ; exit protocol unwinds the VMRUN frame; if not, execution resumes at the
 ; instruction after this one and this function returns.
 ;
 ; No stack use, no register saves: it is a leaf that does one instruction.
 ; ---------------------------------------------------------------------------
-Sv206TickVmmcall proc
+YghvHvTickVmmcall proc
     vmmcall
     ret
-Sv206TickVmmcall endp
+YghvHvTickVmmcall endp
 
-Sv206LeaveToHost proc
+YghvHvLeaveToHost proc
     ;
     ; ARRIVE ON THE THREAD'S REAL STACK AND END THE THREAD FROM ASM.
     ;
-    ; SvLV20 has already done `mov rsp, rcx` with the value Sv206LaunchVm captured
+    ; SvLV20 has already done `mov rsp, rcx` with the value YghvHvLaunchVm captured
     ; before it switched stacks, so RSP is now the thread's own stack pointer as it
-    ; was at the call into Sv206LaunchVm - i.e. [rsp] is that call's return address
+    ; was at the call into YghvHvLaunchVm - i.e. [rsp] is that call's return address
     ; and everything above it is the live C frames (SvVirtualizeProcessor,
-    ; Sv206VirtualizeC, Sv206CoreThread).
+    ; YghvHvVirtualizeC, YghvHvCoreThread).
     ;
     ; WHAT NOT TO DO, AND WHY (four machines)
     ;
@@ -589,7 +589,7 @@ Sv206LeaveToHost proc
     ;
     ; 9.445's first version missed one detail and cost a fifth machine: 0x1E C0000005
     ; faulting at THIS thunk's own `hlt`. A bare `call rax` pushes its return address
-    ; at [rsp-8], which is the slot just below the stack pointer Sv206LaunchVm's
+    ; at [rsp-8], which is the slot just below the stack pointer YghvHvLaunchVm's
     ; caller expects untouched - and if the terminate routine ever returns, execution
     ; walks into whatever that push displaced.
     ;
@@ -603,7 +603,7 @@ Sv206LeaveToHost proc
     ;
     ; 9.555: THIS CORE HAS LEFT FOR GOOD - SAY SO BEFORE TERMINATING.
     ;
-    ; Sv206CoreThread increments this after Sv206VirtualizeC returns, but this
+    ; YghvHvCoreThread increments this after YghvHvVirtualizeC returns, but this
     ; path never returns: the call below ends the thread. So the unload waiter
     ; (main.c:5123) compared a counter that could never reach the core count and
     ; always ran its full budget - measured ~4 s of pure spin on every unload.
@@ -613,7 +613,7 @@ Sv206LeaveToHost proc
     ; the call below needs. Placed before the stack adjustment so the sequence
     ; 9.445 proved correct is byte-for-byte unchanged.
     ;
-    lock inc dword ptr [g_S206CoresExitedAsm]
+    lock inc dword ptr [g_yghv_hvCoresExitedAsm]
 
     sub     rsp, 28h
     xor     ecx, ecx                ; STATUS_SUCCESS
@@ -622,15 +622,15 @@ Sv206LeaveToHost proc
     ; Not reached. If it ever is, restore and park without touching anything.
     ;
     add     rsp, 28h
-Sv206LeavePark:
+YghvHvLeavePark:
     hlt
-    jmp     Sv206LeavePark
-Sv206LeaveToHost endp
+    jmp     YghvHvLeavePark
+YghvHvLeaveToHost endp
 
 ; ---------------------------------------------------------------------------
-; Sv206WriteDr
+; YghvHvWriteDr
 ;
-;   VOID Sv206WriteDr(UINT32 slot, UINT64 value)
+;   VOID YghvHvWriteDr(UINT32 slot, UINT64 value)
 ;
 ;   slot  -> ECX (0..3, anything else is ignored)
 ;   value -> RDX
@@ -646,7 +646,7 @@ Sv206LeaveToHost endp
 ; WHY IT IS NEEDED AT ALL
 ;
 ;   SVM keeps Dr7 and Dr6 in the VMCB StateSaveArea, but it keeps NO Dr0-Dr3
-;   there - check svm_simplevm206.hpp, the state save area has exactly one 64-bit
+;   there - check yghv_hv.hpp, the state save area has exactly one 64-bit
 ;   Dr7 and one Dr6. VMRUN/VMLOAD/VMSAVE therefore neither save nor restore the
 ;   breakpoint ADDRESSES. They have to be programmed into the real registers, and
 ;   they survive the transition because nothing on the host side clears them.
@@ -658,29 +658,29 @@ Sv206LeaveToHost endp
 ; Leaf: clobbers nothing, uses no stack, cannot fault (DR4/DR5 aliasing is
 ; avoided by only accepting 0..3).
 ; ---------------------------------------------------------------------------
-Sv206WriteDr proc
+YghvHvWriteDr proc
     cmp     ecx, 0
-    je      Sv206WriteDr0
+    je      YghvHvWriteDr0
     cmp     ecx, 1
-    je      Sv206WriteDr1
+    je      YghvHvWriteDr1
     cmp     ecx, 2
-    je      Sv206WriteDr2
+    je      YghvHvWriteDr2
     cmp     ecx, 3
-    je      Sv206WriteDr3
+    je      YghvHvWriteDr3
     ret
-Sv206WriteDr0:
+YghvHvWriteDr0:
     mov     dr0, rdx
     ret
-Sv206WriteDr1:
+YghvHvWriteDr1:
     mov     dr1, rdx
     ret
-Sv206WriteDr2:
+YghvHvWriteDr2:
     mov     dr2, rdx
     ret
-Sv206WriteDr3:
+YghvHvWriteDr3:
     mov     dr3, rdx
     ret
-Sv206WriteDr endp
+YghvHvWriteDr endp
 
 ;
 

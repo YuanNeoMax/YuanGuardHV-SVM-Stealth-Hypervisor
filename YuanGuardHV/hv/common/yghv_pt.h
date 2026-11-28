@@ -140,12 +140,23 @@ typedef struct {
 /* status bits */
 #define YGHV_PT_REV_S_HIT_FULL   1u  /* stopped because the hit list filled      */
 #define YGHV_PT_REV_S_TABLE_FULL 2u  /* stopped at the budget: INCOMPLETE answer */
+/* 9.695: the kernel half (PML4 256..511) was not scanned completely. It runs
+   LAST now, after every user half, because 9.694 measured the kernel half alone
+   asking for more than the whole budget -- with it inside the first process,
+   the second process was never entered and a zero looked like an answer. */
+#define YGHV_PT_REV_S_KERNEL_SKIPPED 4u
 
 /*
  * flags bit0: scan every process's full PML4. Clear (the default) scans the
  * user half for every process and the kernel half ONCE, because the kernel half
  * is the same tables in every address space -- rescanning it per process
  * multiplies the cost by the process count and adds no information.
+ *
+ * 9.695: the kernel half is scanned AFTER every user half, not inside the first
+ * process. 9.694 measured the kernel half alone exceeding the whole default
+ * budget, so the old order answered "0 hits across 1 address space" for a frame
+ * that one user process was mapping. YGHV_PT_REV_S_KERNEL_SKIPPED says whether
+ * that last pass ran.
  *
  * hint_pid (9.693): scan that address space FIRST. The usual caller just
  * translated a VA to this frame, so the answer is in one address space -- but

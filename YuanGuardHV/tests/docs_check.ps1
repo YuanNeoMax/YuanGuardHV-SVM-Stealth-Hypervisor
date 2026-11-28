@@ -59,12 +59,18 @@ $docsRoot = (Resolve-Path -LiteralPath $docsRoot).Path
 # status block) instead of silently retiring them with the file they read.
 # A tree that has neither is a SKIP with a printed reason, not a crash: a checker
 # that fails on a clean fixture gets deleted within a week (same rule as check 7).
-$handoff = Join-Path $docsRoot 'YUANMOD_HANDOFF_CURRENT.md'
+# 9.696: ONE document again. docs/HANDOFF.md is the single entry point; the record
+# log it carries is the only log. The old name stays as a fallback so an archived
+# tree (or a copy made before this change) still resolves.
+$handoff = Join-Path $docsRoot 'HANDOFF.md'
+if (-not (Test-Path -LiteralPath $handoff)) {
+    $handoff = Join-Path $docsRoot 'YUANMOD_HANDOFF_CURRENT.md'
+}
 if (-not (Test-Path -LiteralPath $handoff)) {
     $handoff = Join-Path $docsRoot 'archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md'
 }
 $haveHandoff = Test-Path -LiteralPath $handoff
-$index = Join-Path $docsRoot 'INDEX.md'
+$index = $handoff   # 9.696: the index rows live in HANDOFF.md itself
 
 function ReadUtf8 {
     param([string] $Path)
@@ -231,6 +237,12 @@ else {
         }
     }
 
+    # 9.696: ONE document -- the record index and the record log are the same file,
+    # so this check can no longer compare two documents. What survives is the part
+    # that is still independent: the number the INDEX TABLE announces must equal the
+    # highest `#### 9.x` heading the file really carries.
+    $indexText = $handoffText
+
     # --------------------------------------------------------- 4. latest number
     #
     # $highest is the highest RECORD -- taken from `#### 9.x` headings only, never from
@@ -238,9 +250,9 @@ else {
     # block's own number would define the maximum it was then compared against, so the
     # block could say anything and agree with itself. Measured 9.583.
     $declared = $null
-    foreach ($m in [regex]::Matches((ReadUtf8 $index), '9\.[0-9]{3}')) {
-        if (-not $declared -or [double]$m.Value.Substring(2) -gt [double]$declared.Substring(2)) {
-            $declared = $m.Value
+    foreach ($row in $seen) {
+        if (-not $declared -or [double]$row.Substring(2) -gt [double]$declared.Substring(2)) {
+            $declared = $row
         }
     }
     $highest = $null
@@ -249,51 +261,43 @@ else {
             $highest = $h.Key
         }
     }
-    if (-not $declared) { $problems.Add('INDEX.md carries no 9.xxx number at all') }
+    if (-not $declared) { $problems.Add('the record index carries no 9.xxx number at all') }
     elseif ($declared -ne $highest) {
-        $problems.Add("INDEX.md highest number is $declared, the log's is $highest")
+        $problems.Add("the record index tops out at $declared, the log's highest record is $highest")
     }
 
-    # ------------------------------------------------------- 5. archive counts
-    $indexText = ReadUtf8 $index
-    # Recurse defaults to true; archive/*.md is the flat row and must stay flat,
-    # otherwise it would silently start counting archive/2026-11-08/ and
-    # archive/design/ as well (they have their own rows).
-    $countChecks = @(
-        @{ Label = 'archive/2026-11-08/'; Path = 'archive/2026-11-08' },
-        @{ Label = 'archive/design/';     Path = 'archive/design' },
-        @{ Label = 'superpowers/';        Path = 'superpowers' },
-        @{ Label = 'archive/*.md';        Path = 'archive'; Recurse = $false }
-    )
-    foreach ($c in $countChecks) {
-        $dir = Join-Path $docsRoot $c.Path
-        if (-not (Test-Path -LiteralPath $dir)) {
-            $problems.Add("INDEX.md indexes $($c.Label) but the directory does not exist")
+    # ------------------------------------------------------- 5. archive table
+    #
+    # 9.696: the table in HANDOFF.md replaces the old INDEX.md rows. Each row is
+    # compared against the records the named file really holds -- counting FILES
+    # would pass on a file whose records were lost.
+    $archiveRows = 0
+    foreach ($line in ($indexText -split "`n")) {
+        $m = [regex]::Match($line, '^\|\s*([0-9]{1,3})[^|]*\|[^|]*`([^`]+)`[^|]*\|\s*([0-9]+)\s*\|\s*$')
+        if (-not $m.Success) { continue }
+        $archiveRows++
+        $path = $m.Groups[2].Value.Trim()
+        $claimed = [int]$m.Groups[3].Value
+        $target = Join-Path $docsRoot $path
+        if (-not (Test-Path -LiteralPath $target)) {
+            $problems.Add(("the archive table names {0}, which does not exist" -f $path))
             continue
         }
-        $recurse = -not ($c.ContainsKey('Recurse') -and -not $c.Recurse)
-        $actual = @(Get-ChildItem -LiteralPath $dir -File -Filter '*.md' -Recurse:$recurse).Count
-
-        # The count is the FIRST line that both mentions this directory and carries a
-        # bold number. Later lines point at individual documents inside the directory
-        # (the "worth opening" table); those carry no number and must not be mistaken
-        # for the authoritative count. Scoping to the first match keeps the two kinds
-        # of line apart.
-        $claimed = $null
-        foreach ($line in ($indexText -split "`n")) {
-            if ($line -notmatch [regex]::Escape($c.Label)) { continue }
-            $m = [regex]::Match($line, '\*\*([0-9]+)\*\*')
-            if ($m.Success) { $claimed = [int]$m.Groups[1].Value; break }
+        if ($path -like "*HANDOFF.md") {
+            $real = $heads.Count
         }
-        if (-not $claimed) {
-            $problems.Add("INDEX.md states no file count for $($c.Label)")
+        else {
+            $real = @([regex]::Matches((ReadUtf8 $target), '(?m)^####\s+9\.[0-9]{3}')).Count
         }
-        elseif ($claimed -ne $actual) {
-            $problems.Add("INDEX.md claims $claimed files in $($c.Label), disk has $actual")
+        if ($claimed -ne $real) {
+            $problems.Add(("the archive table claims {0} records in {1}, the file holds {2}" -f $claimed, $path, $real))
         }
     }
+    if ($archiveRows -lt 3) {
+        $problems.Add("HANDOFF.md carries $archiveRows archive row(s); the history is not indexed")
+    }
 
-    # ------------------------------------------- 6. handoff's own status block
+    # ------------------------------------------- 6. the status block (last section)
     #
     # The handoff ENDS with a status block that restates the state. It sat at 9.564
     # while the body had already reached 9.582 -- two contradictory statements in ONE
@@ -333,7 +337,7 @@ else {
 # file to hash. That is a SKIP with a printed reason, not a failure: a checker that
 # fails on every clean clone gets deleted within a week.
 $indexText = ReadUtf8 $index
-$imgClaim = [regex]::Match($indexText, '(?m)^.*bin ==.*?([0-9A-Fa-f]{8,64})\s*$')
+$imgClaim = [regex]::Match($indexText, '(?m)^image-hash\s*:\s*([0-9A-Fa-f]{8,64})\s*$')
 
 # 9.608: COMPARE AGAINST THE DEPLOYED IMAGE, NOT THE FRESH BUILD.
 #
@@ -401,7 +405,7 @@ if ($env:YGHV_DOCS_ROOT -eq $null -or $env:YGHV_DOCS_ROOT -eq '') {
 }
 if (Test-Path -LiteralPath $sysPath) { $sysCandidates.Add($sysPath) }
 if (-not $imgClaim.Success) {
-    $problems.Add('INDEX.md states no image hash on its "bin ==" line')
+    $problems.Add('HANDOFF.md states no image hash on its image-hash line')
 }
 elseif ($sysCandidates.Count -eq 0) {
     Write-Host "[SKIP] docs: no .sys to hash (fresh checkout), image claim unverified"
@@ -460,7 +464,7 @@ else {
                 if ($_.Path -like '*yghv_pa.sys') { $n = 'deployed' }
                 "$n=$($_.Hash.Substring(0, $claimed.Length))"
             }) -join ', '
-            $problems.Add("INDEX.md claims image $claimed, which matches no artifact ($desc)")
+            $problems.Add("HANDOFF.md claims image $claimed, which matches no artifact ($desc)")
         }
     }
 }
@@ -507,7 +511,7 @@ else {
         $realScripts = [int]$sm2.Groups[1].Value
         $realPasses = [int]$sm2.Groups[2].Value
         # Each document is scanned on its own so the message can name the file.
-        foreach ($doc in @('README.md', 'docs/QUICKSTART.md')) {
+        foreach ($doc in @('README.md', 'docs/archive/v0.4.3/QUICKSTART.md')) {
             $p = Join-Path (Split-Path -Parent $docsRoot) $doc
             if (-not (Test-Path -LiteralPath $p)) { continue }
             $txt = ReadUtf8 $p
@@ -623,7 +627,7 @@ else {
 # away from the real cause -- measured, 9.583, in this very file.
 if ($haveHandoff) {
     $kLatest = [string]([char]0x6700 + [char]0x65B0 + [char]0x7F16 + [char]0x53F7)
-    foreach ($doc in @('docs/QUICKSTART.md')) {
+    foreach ($doc in @('docs/HANDOFF.md', 'docs/PLAN.md')) {
         $p = Join-Path (Split-Path -Parent $docsRoot) $doc
         if (-not (Test-Path -LiteralPath $p)) { continue }
         $txt = ReadUtf8 $p
@@ -647,7 +651,7 @@ if ($haveHandoff) {
 # and nothing compared it to the file it describes. Same shape as the index row
 # counts in check 2 -- a number in a document about a document -- but this one had
 # no gate at all.
-$mainDoc = Join-Path $docsRoot 'RELEASE_0.4.3.md'
+$mainDoc = Join-Path $docsRoot 'archive/v0.4.3/RELEASE_0.4.3.md'
 if (Test-Path -LiteralPath $mainDoc) {
     $realLines = @([IO.File]::ReadAllLines($mainDoc)).Count
     $ix = ReadUtf8 $index

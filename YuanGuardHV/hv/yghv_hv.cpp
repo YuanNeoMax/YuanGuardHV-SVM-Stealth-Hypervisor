@@ -13,43 +13,43 @@
  * common header because this file has its own include scheme (see the note in
  * mem_bp.c: pulling <ntddk.h> in the wrong order redefines PEPROCESS). */
 #include "common/yghv_channel.h"
-#include "svm_simplevm206.hpp"
+#include "yghv_hv.hpp"
 
 #include <intrin.h>
 #include <ntifs.h>
 #include <stdarg.h>
 
-/* 9.443: the 206 guest stub, defined in svm_simplevm206_x64.asm.
+/* 9.443: the 206 guest stub, defined in yghv_hv_x64.asm.
  *
  * Declared at file scope because extern "C" cannot be spelled inside a block.
  * This is the guest the 206 line runs: a loop whose only intercepted instruction
  * is `vmmcall`, so the handler gets a vote on every iteration and can end the
  * guest at a point we chose. See the long note at the stub itself. */
-extern "C" void Sv206GuestStub(VOID);
+extern "C" void YghvHvGuestStub(VOID);
 
 /*
- * 9.444: the exit thunk. Defined in svm_simplevm206_x64.asm; it only does `ret`,
+ * 9.444: the exit thunk. Defined in yghv_hv_x64.asm; it only does `ret`,
  * and it must be entered with RSP already pointing at the thread's real stack.
  * See the long note at the thunk for why a C function cannot be the exit target.
  */
-extern "C" void Sv206LeaveToHost(VOID);
+extern "C" void YghvHvLeaveToHost(VOID);
 
 /*
  * 9.588 (P1-1): write one physical debug-address register.
  *
- *   Sv206WriteDr(UINT32 slot, UINT64 value)   slot 0..3 -> DR0..DR3
+ *   YghvHvWriteDr(UINT32 slot, UINT64 value)   slot 0..3 -> DR0..DR3
  *
- * Defined in svm_simplevm206_x64.asm because MSVC has no __writedrN intrinsic
+ * Defined in yghv_hv_x64.asm because MSVC has no __writedrN intrinsic
  * and x64 has no inline asm. SVM keeps Dr7/Dr6 in the VMCB but keeps NO Dr0-Dr3
  * there, so the breakpoint ADDRESSES have to live in the real registers; only
  * the enable/kind bits can travel in the VMCB.
  */
-extern "C" void Sv206WriteDr(UINT32 slot, UINT64 value);
+extern "C" void YghvHvWriteDr(UINT32 slot, UINT64 value);
 
 /*
  * 9.443: per-core VMRUN threads.
  *
- * Each core gets its own system thread (see Sv206CoreThread). These hold the thread
+ * Each core gets its own system thread (see YghvHvCoreThread). These hold the thread
  * handles and the started/exited counts, so DriverUnload can report how many were
  * started and wait for how many have genuinely left the guest.
  *
@@ -61,13 +61,13 @@ extern "C" void Sv206WriteDr(UINT32 slot, UINT64 value);
  * Declared HERE, at the top, because the exit path needs the limit and the counter.
  */
 #define SVM206_MAX_THREADS 64
-static HANDLE g_S206CoreThreads[SVM206_MAX_THREADS] = { 0 };
-static volatile LONG g_S206CoresStarted = 0;
+static HANDLE g_yghv_hvCoreThreads[SVM206_MAX_THREADS] = { 0 };
+static volatile LONG g_yghv_hvCoresStarted = 0;
 /*
  * 9.555: the ASM half of the exit path needs to increment this.
  *
- * Sv206LeaveToHost terminates the thread from Assembly with
- * `call PsTerminateSystemThread`, so control never returns to Sv206CoreThread
+ * YghvHvLeaveToHost terminates the thread from Assembly with
+ * `call PsTerminateSystemThread`, so control never returns to YghvHvCoreThread
  * line 6737 where this counter is otherwise incremented. The unload waiter in
  * main.c compares it against the core count, so it was never satisfied and
  * every unload burned its whole budget (~4 s, measured).
@@ -75,12 +75,12 @@ static volatile LONG g_S206CoresStarted = 0;
  * A non-static alias rather than making the static non-static: the ASM gets a
  * name without the two views drifting apart.
  *
- * 9.566: the old static (g_S206CoresExited) is DELETED, not kept. 9.557 found it
+ * 9.566: the old static (g_yghv_hvCoresExited) is DELETED, not kept. 9.557 found it
  * had zero writers and zero readers and left it in place with a DEAD label; a
  * variable that no longer exists cannot be read by mistake later, and a stale
  * comment cannot cite it either. Deletion is the fix; labelling was a delay.
  */
-extern "C" { volatile LONG g_S206CoresExitedAsm = 0; }
+extern "C" { volatile LONG g_yghv_hvCoresExitedAsm = 0; }
 
 /*
  * 9.445: WHERE THE EXIT STACK POINTER COMES FROM - AND WHY NOTHING HERE TRACKS IT.
@@ -90,7 +90,7 @@ extern "C" { volatile LONG g_S206CoresExitedAsm = 0; }
  * global array indexed by core, a value handed through an entry trampoline. Each was
  * wrong in a different way (0x1E / 0x0E / 0x50 / 0xF7).
  *
- * None of it is needed. Sv206LaunchVm captures RSP with one instruction before its
+ * None of it is needed. YghvHvLaunchVm captures RSP with one instruction before its
  * `mov rsp, rcx` switches stacks, and stores it in GuestVmcb.ControlArea.HostExitRsp.
  * That register value is the thread's own stack at the call - no reconstruction, no
  * index, no ordering question. So there is no bookkeeping to keep in this file.
@@ -227,8 +227,8 @@ extern int yghv_pa_write(UINT64 pa, const void *src, size_t len);
 extern int yghv_pa_read_u64(uint64_t pa, uint64_t *out);
 extern int yghv_pa_write_u64(uint64_t pa, uint64_t value);
 /* 9.571: clear SVME in every live VMCB; declared here because the definition sits
- * far below its only caller (Sv206CoopUnload). */
-extern "C" ULONG yghv_s206_force_devirtualize(VOID);
+ * far below its only caller (YghvHvCoopUnload). */
+extern "C" ULONG yghv_hv_force_devirtualize(VOID);
 extern UINT64 yghv_protect_fake_main_pa(void);
 extern void yghv_protect_reopen_page_bare(UINT64 gpa);
 /* 9.673: heal without asking a subsystem that does not own the page. */
@@ -241,94 +241,94 @@ int yghv_protect_fake_tlb_plan(int *use_invlpga);
 int yghv_protect_fake_tlb_get(void);
 int yghv_protect_fake_reopen_main(UINT64 gpa);
 }
-static volatile UINT64 g_S206LastProtectHit = 0;
+static volatile UINT64 g_yghv_hvLastProtectHit = 0;
 /* 9.258 (206-C3): control-plane read of the last protection verdict hit. */
-extern "C" UINT64 yghv_s206_last_hit(void) { return g_S206LastProtectHit; }
+extern "C" UINT64 yghv_hv_last_hit(void) { return g_yghv_hvLastProtectHit; }
 // 9.251: DENY telemetry ring (cr3/gpa/cpl triplets, island-memory only).
-// Flushed to progress.log by the yghv DriverUnload path AFTER Sv206CoopUnload
+// Flushed to progress.log by the yghv DriverUnload path AFTER YghvHvCoopUnload
 // (bare-metal context, file I/O safe).
 extern "C" void yghv_trace(const char *msg);
 extern "C" void yghv_trace_u64(const char *label, UINT64 v);
 /* 9.578: the two declarations above are what the P0-2 logging call uses.
  * They already existed at file scope - an `extern "C"` inside a function body is
  * a C2598 (linkage specification must be at global scope), which is what the
- * first version of that change hit. */static volatile UINT64 g_S206DenyLog[192] = { 0 };
-static volatile ULONG g_S206DenyIdx = 0;
+ * first version of that change hit. */static volatile UINT64 g_yghv_hvDenyLog[192] = { 0 };
+static volatile ULONG g_yghv_hvDenyIdx = 0;
 /* 9.252: NPF-entry telemetry (write-fault NPFs reaching the handler) */
-static volatile UINT64 g_S206NpfLog[96] = { 0 };
-static volatile ULONG g_S206NpfIdx = 0;
+static volatile UINT64 g_yghv_hvNpfLog[96] = { 0 };
+static volatile ULONG g_yghv_hvNpfIdx = 0;
 /* 9.255: verdict ring — (gpa, vr|TF<<3) per write-NPF verdict. The deny ring
  * only records DENYs and c11/c12 left the ALLOW aftermath invisible; this
  * records EVERY verdict so the ALLOW/#DB window becomes observable. */
-static volatile UINT64 g_S206VrLog[64] = { 0 };
-static volatile ULONG g_S206VrIdx = 0;
+static volatile UINT64 g_yghv_hvVrLog[64] = { 0 };
+static volatile ULONG g_yghv_hvVrIdx = 0;
 /* 9.255: #DB ring — (rip, rearmSlot, rflags); 9.258: + DR6 (4-tuple, cap 8)
  * to identify WHY the c14 run saw 3 #DBs per round (BS vs breakpoint bits). */
-static volatile UINT64 g_S206DbgLog[128] = { 0 };
-static volatile ULONG g_S206DbgIdx = 0;
-extern "C" void yghv_s206_flush_deny_log(void) {
+static volatile UINT64 g_yghv_hvDbgLog[128] = { 0 };
+static volatile ULONG g_yghv_hvDbgIdx = 0;
+extern "C" void yghv_hv_flush_deny_log(void) {
     /* 9.252: NPF-entry records (write faults reaching the handler) — dumps
      * even when DENY was never taken (find_page-miss path). */
-    if (g_S206NpfIdx == 0)
-        yghv_trace("s206 npf-log empty");
+    if (g_yghv_hvNpfIdx == 0)
+        yghv_trace("hv npf-log empty");
     else {
-        yghv_trace_u64("s206 npf count", (UINT64)g_S206NpfIdx);
-        for (ULONG q = 0; q < g_S206NpfIdx && q < 32; q++) {
-            yghv_trace_u64("s206 npf cr3", g_S206NpfLog[q * 3]);
-            yghv_trace_u64("s206 npf gpa", g_S206NpfLog[q * 3 + 1]);
-            yghv_trace_u64("s206 npf cpl", g_S206NpfLog[q * 3 + 2]);
+        yghv_trace_u64("hv npf count", (UINT64)g_yghv_hvNpfIdx);
+        for (ULONG q = 0; q < g_yghv_hvNpfIdx && q < 32; q++) {
+            yghv_trace_u64("hv npf cr3", g_yghv_hvNpfLog[q * 3]);
+            yghv_trace_u64("hv npf gpa", g_yghv_hvNpfLog[q * 3 + 1]);
+            yghv_trace_u64("hv npf cpl", g_yghv_hvNpfLog[q * 3 + 2]);
         }
-        g_S206NpfIdx = 0;
+        g_yghv_hvNpfIdx = 0;
     }
     /* 9.255: verdict records */
-    if (g_S206VrIdx == 0)
-        yghv_trace("s206 vr-log empty");
+    if (g_yghv_hvVrIdx == 0)
+        yghv_trace("hv vr-log empty");
     else {
         /*
          * 9.448c: THIS LOOP HAD NO ARRAY-BOUND GUARD AT ALL.
          *
-         * `q * 2 < g_S206VrIdx` was the only condition, so a corrupted or
-         * over-counted index walked off the end of g_S206VrLog with no second
+         * `q * 2 < g_yghv_hvVrIdx` was the only condition, so a corrupted or
+         * over-counted index walked off the end of g_yghv_hvVrLog with no second
          * check. Bounding it by sizeof() - rather than by a number that happens
          * to match today - is what keeps the next resizing from reintroducing the
          * 0x1E this step exists to fix.
          */
         const ULONG entries = InterlockedCompareExchange(
-            (volatile LONG *)&g_S206VrIdx, 0, 0);
-        const ULONG slots = (ULONG)(sizeof(g_S206VrLog) / sizeof(g_S206VrLog[0]));
+            (volatile LONG *)&g_yghv_hvVrIdx, 0, 0);
+        const ULONG slots = (ULONG)(sizeof(g_yghv_hvVrLog) / sizeof(g_yghv_hvVrLog[0]));
         ULONG q, qmax;
 
-        yghv_trace_u64("s206 vr count", (UINT64)entries);
+        yghv_trace_u64("hv vr count", (UINT64)entries);
         qmax = (entries / 2 < slots / 2) ? entries / 2 : slots / 2;
 
         for (q = 0; q < qmax; q++) {
-            yghv_trace_u64("s206 vr gpa", g_S206VrLog[q * 2]);
-            yghv_trace_u64("s206 vr verdict", g_S206VrLog[q * 2 + 1]);
+            yghv_trace_u64("hv vr gpa", g_yghv_hvVrLog[q * 2]);
+            yghv_trace_u64("hv vr verdict", g_yghv_hvVrLog[q * 2 + 1]);
         }
-        g_S206VrIdx = 0;
+        g_yghv_hvVrIdx = 0;
     }
     /* 9.255: #DB handler hits; 9.258: +DR6 */
-    if (g_S206DbgIdx == 0)
-        yghv_trace("s206 dbg-log empty");
+    if (g_yghv_hvDbgIdx == 0)
+        yghv_trace("hv dbg-log empty");
     else {
         const ULONG entries = InterlockedCompareExchange(
-            (volatile LONG *)&g_S206DbgIdx, 0, 0);
-        const ULONG slots = (ULONG)(sizeof(g_S206DbgLog) / sizeof(g_S206DbgLog[0]));
+            (volatile LONG *)&g_yghv_hvDbgIdx, 0, 0);
+        const ULONG slots = (ULONG)(sizeof(g_yghv_hvDbgLog) / sizeof(g_yghv_hvDbgLog[0]));
         ULONG q, qmax;
 
-        yghv_trace_u64("s206 dbg count", (UINT64)entries);
+        yghv_trace_u64("hv dbg count", (UINT64)entries);
         qmax = (entries / 4 < slots / 4) ? entries / 4 : slots / 4;
 
         for (q = 0; q < qmax; q++) {
-            yghv_trace_u64("s206 dbg rip", g_S206DbgLog[q * 4]);
-            yghv_trace_u64("s206 dbg rearm", g_S206DbgLog[q * 4 + 1]);
-            yghv_trace_u64("s206 dbg rflags", g_S206DbgLog[q * 4 + 2]);
-            yghv_trace_u64("s206 dbg dr6", g_S206DbgLog[q * 4 + 3]);
+            yghv_trace_u64("hv dbg rip", g_yghv_hvDbgLog[q * 4]);
+            yghv_trace_u64("hv dbg rearm", g_yghv_hvDbgLog[q * 4 + 1]);
+            yghv_trace_u64("hv dbg rflags", g_yghv_hvDbgLog[q * 4 + 2]);
+            yghv_trace_u64("hv dbg dr6", g_yghv_hvDbgLog[q * 4 + 3]);
         }
-        g_S206DbgIdx = 0;
+        g_yghv_hvDbgIdx = 0;
     }
-    if (g_S206DenyIdx == 0) {
-        yghv_trace("s206 deny-log empty");
+    if (g_yghv_hvDenyIdx == 0) {
+        yghv_trace("hv deny-log empty");
         return;
     }
     /*
@@ -337,7 +337,7 @@ extern "C" void yghv_s206_flush_deny_log(void) {
      *
      * Two separate defects lived in the loop that follows:
      *
-     *  1. `q * 6 < g_S206DenyIdx` re-reads a volatile that other cores are
+     *  1. `q * 6 < g_yghv_hvDenyIdx` re-reads a volatile that other cores are
      *     still incrementing, so the bound moves while the loop runs.
      *  2. `q < 32` was the real guard, and 32 is only right because 32*6 = 192
      *     equals the array size. Change the array and the guard is silently
@@ -350,43 +350,43 @@ extern "C" void yghv_s206_flush_deny_log(void) {
      */
     {
         const ULONG entries = InterlockedCompareExchange(
-            (volatile LONG *)&g_S206DenyIdx, 0, 0);
-        const ULONG slots = (ULONG)(sizeof(g_S206DenyLog) / sizeof(g_S206DenyLog[0]));
+            (volatile LONG *)&g_yghv_hvDenyIdx, 0, 0);
+        const ULONG slots = (ULONG)(sizeof(g_yghv_hvDenyLog) / sizeof(g_yghv_hvDenyLog[0]));
         ULONG q, qmax;
 
-        yghv_trace_u64("s206 deny count", (UINT64)entries);
+        yghv_trace_u64("hv deny count", (UINT64)entries);
 
         /* A torn/over-counted index must still not walk past the array. */
         qmax = (entries / 6 < slots / 6) ? entries / 6 : slots / 6;
 
         for (q = 0; q < qmax; q++) {
-            yghv_trace_u64("s206 deny cr3", g_S206DenyLog[q * 6]);
-            yghv_trace_u64("s206 deny gpa", g_S206DenyLog[q * 6 + 1]);
-            yghv_trace_u64("s206 deny cpl", g_S206DenyLog[q * 6 + 2]);
-            yghv_trace_u64("s206 deny gva", g_S206DenyLog[q * 6 + 3]);
-            yghv_trace_u64("s206 deny rip", g_S206DenyLog[q * 6 + 4]);
-            yghv_trace_u64("s206 deny aux", g_S206DenyLog[q * 6 + 5]);
+            yghv_trace_u64("hv deny cr3", g_yghv_hvDenyLog[q * 6]);
+            yghv_trace_u64("hv deny gpa", g_yghv_hvDenyLog[q * 6 + 1]);
+            yghv_trace_u64("hv deny cpl", g_yghv_hvDenyLog[q * 6 + 2]);
+            yghv_trace_u64("hv deny gva", g_yghv_hvDenyLog[q * 6 + 3]);
+            yghv_trace_u64("hv deny rip", g_yghv_hvDenyLog[q * 6 + 4]);
+            yghv_trace_u64("hv deny aux", g_yghv_hvDenyLog[q * 6 + 5]);
         }
     }
-    g_S206DenyIdx = 0;
+    g_yghv_hvDenyIdx = 0;
 }
 // 9.250: the re-arm slot moved INTO the per-VCPU VMCB (ControlArea.GuestPaOfGhcb,
 // repurposed — SEV-ES only, we are not SEV). The old machine-global
-// g_S206RearmGpa raced when two cores had concurrent protected-write cycles.
+// g_yghv_hvRearmGpa raced when two cores had concurrent protected-write cycles.
 
 // 9.250c: fatal-state record, stored per-VCPU in the VPD's Padding1..Reserved1
 // pair is too small; instead we keep a small static record (one crash at a
 // time is enough) AND the caller KeBugCheckEx's with the details, so the full
 // dump carries everything. Pure memory, island-safe.
-static volatile UINT64 g_S206Fatal[4] = { 0 };
-static VOID S206RecordFatal(UINT64 exitcode, UINT64 rip, UINT64 extra) {
-    g_S206Fatal[0] = 0x3156433252505653ULL; /* 'SVPR2CV1' */
-    g_S206Fatal[1] = exitcode;
-    g_S206Fatal[2] = rip;
-    g_S206Fatal[3] = extra;
+static volatile UINT64 g_yghv_hvFatal[4] = { 0 };
+static VOID HvRecordFatal(UINT64 exitcode, UINT64 rip, UINT64 extra) {
+    g_yghv_hvFatal[0] = 0x3156433252505653ULL; /* 'SVPR2CV1' */
+    g_yghv_hvFatal[1] = exitcode;
+    g_yghv_hvFatal[2] = rip;
+    g_yghv_hvFatal[3] = extra;
 }
 
-EXTERN_C DRIVER_INITIALIZE Sv206Entry;
+EXTERN_C DRIVER_INITIALIZE YghvHvEntry;
 static DRIVER_UNLOAD SvDriverUnload;
 static CALLBACK_FUNCTION SvPowerCallbackRoutine;
 
@@ -403,7 +403,7 @@ DECLSPEC_NORETURN
 EXTERN_C
 VOID
 NTAPI
-Sv206LaunchVm (
+YghvHvLaunchVm (
     _In_ PVOID HostRsp
     );
 
@@ -583,10 +583,10 @@ typedef struct _VIRTUAL_PROCESSOR_DATA
 /*
  * 9.577: THE 9.541/9.542 IRETQ EXPERIMENT IS DELETED, BUT ITS CONSTRAINT IS NOT.
  *
- * What was here: an `S206_IRET_SLOT` struct overlaid on the free tail of
+ * What was here: an `YGHV_HV_IRET_SLOT` struct overlaid on the free tail of
  * StackContents, and a helper that computed its address. 9.540/9.541 tried to exit
  * the guest with `iretq` and that path is dead: the real-guest exit now goes
- * through Sv206LeaveToHost on the thread's own stack (9.445, verified clean in
+ * through YghvHvLeaveToHost on the thread's own stack (9.445, verified clean in
  * 9.573-9.574), and nothing ever read the slot. Keeping a struct "for the future"
  * while nothing reads it is how a layout claim turns into a comment nobody checked.
  *
@@ -596,7 +596,7 @@ typedef struct _VIRTUAL_PROCESSOR_DATA
  *
  * HostStackLimit carries DECLSPEC_ALIGN(PAGE_SIZE), so ANY growth rounds the union up
  * by a WHOLE PAGE and GuestVmcb / HostVmcb / HostStateArea each move one page later -
- * while svm_simplevm206_x64.asm addresses them with constants computed from the OLD
+ * while yghv_hv_x64.asm addresses them with constants computed from the OLD
  * layout (5FD0h, 6110h, KTRAP_FRAME_SIZE equ 190h). 9.541 did exactly that and died
  * with 0x1E / C000001D; the static_assert below reported it and the assert was
  * edited instead of read.
@@ -641,7 +641,7 @@ typedef struct {
     UINT32 bit;         /* position inside the field below */
     const char *name;   /* what sys-sentry prints */
     UINT8  field;       /* 0=Misc1 1=Misc2 2=Misc3 3=Exception 4=CrWrite */
-} S206_INTERCEPT_ENTRY;
+} YGHV_HV_INTERCEPT_ENTRY;
 
 /*
  * Every intercept this hypervisor can name, with the field and bit that arms it
@@ -649,7 +649,7 @@ typedef struct {
  * if `bit` is not set, no entry appears; if the case is missing, the row should
  * not be here at all.
  */
-static const S206_INTERCEPT_ENTRY g_S206Intercepts[] = {
+static const YGHV_HV_INTERCEPT_ENTRY g_yghv_hvIntercepts[] = {
     { 18, "cpuid",        0 },   /* Misc1 bit18 CPUID        -> case VMEXIT_CPUID    */
     { 28, "msr",          0 },   /* Misc1 bit28 MSR_PROT     -> case VMEXIT_MSR      */
     { 31, "shutdown",     0 },   /* Misc1 bit31 SHUTDOWN     -> case VMEXIT_SHUTDOWN */
@@ -667,8 +667,8 @@ static const S206_INTERCEPT_ENTRY g_S206Intercepts[] = {
                                   *    field, which is why it gets field 5 rather than a
                                   *    fake bit position. */
 };
-#define S206_INTERCEPT_ROWS \
-    ((UINT32)(sizeof(g_S206Intercepts) / sizeof(g_S206Intercepts[0])))
+#define YGHV_HV_INTERCEPT_ROWS \
+    ((UINT32)(sizeof(g_yghv_hvIntercepts) / sizeof(g_yghv_hvIntercepts[0])))
 
 _IRQL_requires_same_
 static
@@ -684,18 +684,18 @@ SvArmSurfaceFromMask (
     UINT16 crw   = VpData->GuestVmcb.ControlArea.InterceptCrWrite;
     int    np    = (VpData->GuestVmcb.ControlArea.NpEnable & SVM_NP_ENABLE_NP_ENABLE) ? 1 : 0;
 
-    for (i = 0; i < S206_INTERCEPT_ROWS; i++) {
+    for (i = 0; i < YGHV_HV_INTERCEPT_ROWS; i++) {
         int armed = 0;
-        switch (g_S206Intercepts[i].field) {
-        case 0: armed = (misc1 >> g_S206Intercepts[i].bit) & 1; break;
-        case 1: armed = (misc2 >> g_S206Intercepts[i].bit) & 1; break;
-        case 3: armed = (exc   >> g_S206Intercepts[i].bit) & 1; break;
-        case 4: armed = (crw   >> g_S206Intercepts[i].bit) & 1; break;
+        switch (g_yghv_hvIntercepts[i].field) {
+        case 0: armed = (misc1 >> g_yghv_hvIntercepts[i].bit) & 1; break;
+        case 1: armed = (misc2 >> g_yghv_hvIntercepts[i].bit) & 1; break;
+        case 3: armed = (exc   >> g_yghv_hvIntercepts[i].bit) & 1; break;
+        case 4: armed = (crw   >> g_yghv_hvIntercepts[i].bit) & 1; break;
         case 5: armed = np; break;
         default: armed = 0; break;
         }
         if (armed)
-            (void)yghv_sentry_surface_add(g_S206Intercepts[i].name);
+            (void)yghv_sentry_surface_add(g_yghv_hvIntercepts[i].name);
     }
 
     /* 9.368 (A2): the FILLER marks it, not the storage module — otherwise a
@@ -839,7 +839,7 @@ static volatile LONG64 g_CpuidViewSuppressed = 0; /* answers actually altered */
     @brief      Set the view. PASSIVE (control plane only, never the island).
     @result     1 on success, 0 for an out-of-range level (nothing is changed).
 */
-extern "C" int yghv_s206_cpuid_view_set(UINT32 level)
+extern "C" int yghv_hv_cpuid_view_set(UINT32 level)
 {
     if (level >= YGHV_CPUID_VIEW_MAX)
         return 0;
@@ -848,18 +848,18 @@ extern "C" int yghv_s206_cpuid_view_set(UINT32 level)
     return 1;
 }
 
-extern "C" UINT32 yghv_s206_cpuid_view_get(VOID)
+extern "C" UINT32 yghv_hv_cpuid_view_get(VOID)
 {
     return (UINT32)InterlockedCompareExchange(&g_CpuidView, 0, 0);
 }
 
 /*! Read-only counters, so a test can prove the policy actually fired rather than
     assuming it did. out[0]=level out[1]=sets out[2]=suppressed */
-extern "C" void yghv_s206_cpuid_view_stats(UINT64 *out)
+extern "C" void yghv_hv_cpuid_view_stats(UINT64 *out)
 {
     if (!out)
         return;
-    out[0] = (UINT64)yghv_s206_cpuid_view_get();
+    out[0] = (UINT64)yghv_hv_cpuid_view_get();
     out[1] = (UINT64)InterlockedCompareExchange64(&g_CpuidViewSets, 0, 0);
     out[2] = (UINT64)InterlockedCompareExchange64(&g_CpuidViewSuppressed, 0, 0);
 }
@@ -975,7 +975,7 @@ static volatile LONG   g_BpInt3Intercept = 0;
  *   aligns    - how many (core, flip) pairs have happened since load
  *   core_mask - bit K set when core K has flipped its own bit at least once
  *
- * Read through yghv_s206_bp_int3_align_stats(). A mask with all live cores set
+ * Read through yghv_hv_bp_int3_align_stats(). A mask with all live cores set
  * is the shape of "every core picked it up"; a zero mask after the runtime
  * switch was turned on, with traffic present, is the shape of "the policy never
  * reached a VMRUN".
@@ -998,7 +998,7 @@ static volatile LONG64 g_DrApplyFailures = 0;  /* walk failed entirely */
  * that re-declares what it needs rather than including our headers (see the
  * note above the protect.c prototypes), so the one value used here is spelled
  * out. 0x4 is YGHV_BP_EXEC. */
-#define S206_BP_KIND_EXEC 0x4u
+#define YGHV_HV_BP_KIND_EXEC 0x4u
 
 static volatile LONG64 g_DrHits = 0;           /* #DB consumed for a DR breakpoint */
 static volatile LONG64 g_DrInjected = 0;       /* #DB reflected to the guest */
@@ -1012,13 +1012,13 @@ static volatile LONG64 g_DrStale = 0;          /* DR6 bit with no entry: cleared
  * This tree virtualises in TWO places on the same cores:
  *
  *   svm_core_init()   -> resident threads            (wait_all_stopped waits for these)
- *   Sv206Entry()      -> SvVirtualizeProcessor -> Sv206LaunchVm  (a VMRUN loop that
+ *   YghvHvEntry()      -> SvVirtualizeProcessor -> YghvHvLaunchVm  (a VMRUN loop that
  *                        never returns until ExitVm)
  *
  * DriverUnload stops the FIRST set (svm_core_stop_all_residents +
  * svm_core_wait_all_stopped) and then frees npt_cleanup() / svm_core_cleanup()
  * state that the SECOND set is still running on. The crash point
- * Sv206LaunchVm+0xD is `mov rax,[rsp]` reading VpData->HostStackLayout - the loop
+ * YghvHvLaunchVm+0xD is `mov rax,[rsp]` reading VpData->HostStackLayout - the loop
  * is alive and its VpData is gone.
  *
  * WHY THE EXISTING MECHANISMS DO NOT WORK
@@ -1053,7 +1053,7 @@ static volatile LONG64 g_DrStale = 0;          /* DR6 bit with no entry: cleared
 /* 9.435: how many times the guest's vmmcall was actually trapped. Zero would
  * mean the intercept bit is still not taking effect - a different fix from
  * "the bit works and the guest left". */
-static volatile LONG64 g_S206Vmmcalls = 0;
+static volatile LONG64 g_yghv_hvVmmcalls = 0;
 
 /*
  * 9.448: A PER-EXIT-CODE COUNTER TABLE, so "35 exit codes implemented" stops
@@ -1073,24 +1073,24 @@ static volatile LONG64 g_S206Vmmcalls = 0;
  * That is the same mistake 9.440 recorded in another form: a counter that cannot
  * observe the event it claims to count reads as "nothing happened".
  */
-#define S206_EXITCODE_LO 0x40
-#define S206_EXITCODE_HI 0x8d
-static volatile LONG64 g_S206ExitByCode[S206_EXITCODE_HI - S206_EXITCODE_LO + 1] = { 0 };
+#define YGHV_HV_EXITCODE_LO 0x40
+#define YGHV_HV_EXITCODE_HI 0x8d
+static volatile LONG64 g_yghv_hvExitByCode[YGHV_HV_EXITCODE_HI - YGHV_HV_EXITCODE_LO + 1] = { 0 };
 
-static __forceinline void S206ExitCount(UINT64 code)
+static __forceinline void HvExitCount(UINT64 code)
 {
-    if (code >= S206_EXITCODE_LO && code <= S206_EXITCODE_HI)
+    if (code >= YGHV_HV_EXITCODE_LO && code <= YGHV_HV_EXITCODE_HI)
     {
-        InterlockedIncrement64(&g_S206ExitByCode[code - S206_EXITCODE_LO]);
+        InterlockedIncrement64(&g_yghv_hvExitByCode[code - YGHV_HV_EXITCODE_LO]);
     }
 }
 
-extern "C" LONG64 yghv_s206_exit_count_of(UINT64 code)
+extern "C" LONG64 yghv_hv_exit_count_of(UINT64 code)
 {
-    if (code < S206_EXITCODE_LO || code > S206_EXITCODE_HI)
+    if (code < YGHV_HV_EXITCODE_LO || code > YGHV_HV_EXITCODE_HI)
         return -1;
     return InterlockedCompareExchange64(
-        &g_S206ExitByCode[code - S206_EXITCODE_LO], 0, 0);
+        &g_yghv_hvExitByCode[code - YGHV_HV_EXITCODE_LO], 0, 0);
 }
 
 /*
@@ -1101,7 +1101,7 @@ extern "C" LONG64 yghv_s206_exit_count_of(UINT64 code)
  * 9.637 ran this on every exit, unconditionally, and called
  * KeGetCurrentProcessorNumber() to index it. MEASURED on the machine: two
  * consecutive starts of the 9.637 image died inside the first seconds after
- * "s206b entry rc=0", with NO bugcheck and NO dump written at all -- the
+ * "hv entry rc=0", with NO bugcheck and NO dump written at all -- the
  * signature of a fault inside the exit handler itself (GIF = 0, IRQL HIGH),
  * not of a guest that stopped making progress. 9.636 ran for hours on the same
  * box with the same VMCB, so the regression was here.
@@ -1123,64 +1123,64 @@ extern "C" LONG64 yghv_s206_exit_count_of(UINT64 code)
  * does natively what we were emulating". The essential four are still counted
  * and reported, never cleared.
  */
-#define S206_STORM_LIMIT 200000
+#define YGHV_HV_STORM_LIMIT 200000
 
 /* Same ceiling as SVM206_MAX_VPD; the slot is a hash of the VpData pointer, so
  * the mask is what keeps it inside the array. */
-#define S206_STORM_CORES 64
-#define S206_STORM_SLOT_MASK (S206_STORM_CORES - 1)
+#define YGHV_HV_STORM_CORES 64
+#define YGHV_HV_STORM_SLOT_MASK (YGHV_HV_STORM_CORES - 1)
 
-#define S206_STORM_M1 1
-#define S206_STORM_M2 2
+#define YGHV_HV_STORM_M1 1
+#define YGHV_HV_STORM_M2 2
 
 typedef struct {
     UINT64 code;
-    UINT32 which;       /* S206_STORM_M1 / S206_STORM_M2 */
+    UINT32 which;       /* YGHV_HV_STORM_M1 / YGHV_HV_STORM_M2 */
     UINT32 bit;
     UINT32 essential;   /* 1 = NEVER cleared by the watchdog */
-} s206_storm_bit_t;
+} yghv_hv_storm_bit_t;
 
-static const s206_storm_bit_t g_S206StormBits[] = {
+static const yghv_hv_storm_bit_t g_yghv_hvStormBits[] = {
     /* MUST NEVER BE CLEARED: the hypervisor's own contracts. */
-    { SVM_EXIT_CPUID,   S206_STORM_M1, 18, 1 },   /* CPUID handshake */
-    { SVM_EXIT_MSR,     S206_STORM_M1, 28, 1 },   /* MSR permission map */
-    { SVM_EXIT_VMMCALL, S206_STORM_M2,  1, 1 },   /* the stub's way back */
-    { SVM_EXIT_IRET,    S206_STORM_M1, 20, 1 },   /* interrupt delivery */
+    { SVM_EXIT_CPUID,   YGHV_HV_STORM_M1, 18, 1 },   /* CPUID handshake */
+    { SVM_EXIT_MSR,     YGHV_HV_STORM_M1, 28, 1 },   /* MSR permission map */
+    { SVM_EXIT_VMMCALL, YGHV_HV_STORM_M2,  1, 1 },   /* the stub's way back */
+    { SVM_EXIT_IRET,    YGHV_HV_STORM_M1, 20, 1 },   /* interrupt delivery */
     /* Performance-only: clearing these means native execution. */
-    { SVM_EXIT_RDTSC,   S206_STORM_M1, 14, 0 },
-    { SVM_EXIT_RDPMC,   S206_STORM_M1, 15, 0 },
-    { SVM_EXIT_IOIO,    S206_STORM_M1, 27, 0 },
-    { SVM_EXIT_HLT,     S206_STORM_M1, 24, 0 },
-    { SVM_EXIT_PAUSE,   S206_STORM_M1, 23, 0 },
-    { SVM_EXIT_INVD,    S206_STORM_M1, 22, 0 },
-    { SVM_EXIT_INVLPG,  S206_STORM_M1, 25, 0 },
-    { SVM_EXIT_INVLPGA, S206_STORM_M1, 26, 0 },
+    { SVM_EXIT_RDTSC,   YGHV_HV_STORM_M1, 14, 0 },
+    { SVM_EXIT_RDPMC,   YGHV_HV_STORM_M1, 15, 0 },
+    { SVM_EXIT_IOIO,    YGHV_HV_STORM_M1, 27, 0 },
+    { SVM_EXIT_HLT,     YGHV_HV_STORM_M1, 24, 0 },
+    { SVM_EXIT_PAUSE,   YGHV_HV_STORM_M1, 23, 0 },
+    { SVM_EXIT_INVD,    YGHV_HV_STORM_M1, 22, 0 },
+    { SVM_EXIT_INVLPG,  YGHV_HV_STORM_M1, 25, 0 },
+    { SVM_EXIT_INVLPGA, YGHV_HV_STORM_M1, 26, 0 },
 };
 
 /* Per-slot state. The slot holds the VpData pointer it belongs to, so a hash
  * collision costs one reset instead of a false streak. */
-static volatile UINT64 g_S206StormVp[S206_STORM_CORES];
-static volatile UINT64 g_S206StormRip[S206_STORM_CORES];
-static volatile LONG   g_S206StormCode[S206_STORM_CORES];
-static volatile LONG   g_S206StormStreak[S206_STORM_CORES];
+static volatile UINT64 g_yghv_hvStormVp[YGHV_HV_STORM_CORES];
+static volatile UINT64 g_yghv_hvStormRip[YGHV_HV_STORM_CORES];
+static volatile LONG   g_yghv_hvStormCode[YGHV_HV_STORM_CORES];
+static volatile LONG   g_yghv_hvStormStreak[YGHV_HV_STORM_CORES];
 
 /* The arm switch. 0 = the watchdog is not even consulted (default), 1 = the
  * streak counter runs. Nothing increments it at load: a boot-time storm is the
  * 0x101 the watchdog was written for, but arming it while the exit path is
  * still being brought up is how 9.637 killed the box in two starts. */
-extern "C" { volatile LONG g_S206StormArmed = 0; }
-extern "C" { volatile LONG64 g_S206StormFires = 0; }
-extern "C" { volatile LONG   g_S206StormDisarms = 0; }
-extern "C" { volatile LONG   g_S206StormEssentialSeen = 0; }
-extern "C" { volatile LONG64 g_S206StormLastCode = 0; }
-extern "C" { volatile LONG64 g_S206StormLastRip = 0; }
-extern "C" { volatile LONG64 g_S206StormLastStreak = 0; }
-extern "C" { volatile LONG64 g_S206StormLastCore = 0; }
-extern "C" { volatile LONG64 g_S206StormLastDisarmed = 0; }
+extern "C" { volatile LONG g_yghv_hvStormArmed = 0; }
+extern "C" { volatile LONG64 g_yghv_hvStormFires = 0; }
+extern "C" { volatile LONG   g_yghv_hvStormDisarms = 0; }
+extern "C" { volatile LONG   g_yghv_hvStormEssentialSeen = 0; }
+extern "C" { volatile LONG64 g_yghv_hvStormLastCode = 0; }
+extern "C" { volatile LONG64 g_yghv_hvStormLastRip = 0; }
+extern "C" { volatile LONG64 g_yghv_hvStormLastStreak = 0; }
+extern "C" { volatile LONG64 g_yghv_hvStormLastCore = 0; }
+extern "C" { volatile LONG64 g_yghv_hvStormLastDisarmed = 0; }
 
 /* Clear the intercept that produced this exit, on this core only.
  * Returns 1 = cleared, 0 = nothing to clear, 2 = essential (NOT cleared). */
-static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
+static int HvStormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
 {
     UINT32 i;
 
@@ -1221,14 +1221,14 @@ static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
         VpData->GuestVmcb.ControlArea.InterceptCrWrite &= ~(1u << bit);
         return 1;
     }
-    for (i = 0; i < sizeof(g_S206StormBits) / sizeof(g_S206StormBits[0]); i++) {
-        if (g_S206StormBits[i].code == code) {
-            if (g_S206StormBits[i].essential)
+    for (i = 0; i < sizeof(g_yghv_hvStormBits) / sizeof(g_yghv_hvStormBits[0]); i++) {
+        if (g_yghv_hvStormBits[i].code == code) {
+            if (g_yghv_hvStormBits[i].essential)
                 return 2;                   /* recorded, never cleared */
-            if (g_S206StormBits[i].which == S206_STORM_M1)
-                VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~(1u << g_S206StormBits[i].bit);
+            if (g_yghv_hvStormBits[i].which == YGHV_HV_STORM_M1)
+                VpData->GuestVmcb.ControlArea.InterceptMisc1 &= ~(1u << g_yghv_hvStormBits[i].bit);
             else
-                VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~(1u << g_S206StormBits[i].bit);
+                VpData->GuestVmcb.ControlArea.InterceptMisc2 &= ~(1u << g_yghv_hvStormBits[i].bit);
             return 1;
         }
     }
@@ -1241,23 +1241,23 @@ static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)
  * number is a stable per-core key, and comparing the full pointer in the slot
  * makes a collision reset rather than accumulate.
  */
-static __forceinline void S206StormWatch(PVIRTUAL_PROCESSOR_DATA VpData)
+static __forceinline void HvStormWatch(PVIRTUAL_PROCESSOR_DATA VpData)
 {
     UINT64 self, code, rip;
     ULONG  slot;
     LONG   n;
 
-    if (!g_S206StormArmed)
+    if (!g_yghv_hvStormArmed)
         return;
 
     self = (UINT64)(UINT_PTR)VpData;
-    slot = (ULONG)((self >> 12) & S206_STORM_SLOT_MASK);
+    slot = (ULONG)((self >> 12) & YGHV_HV_STORM_SLOT_MASK);
 
-    if (g_S206StormVp[slot] != self) {
-        g_S206StormVp[slot]     = self;
-        g_S206StormCode[slot]   = 0;
-        g_S206StormRip[slot]    = 0;
-        g_S206StormStreak[slot] = 0;
+    if (g_yghv_hvStormVp[slot] != self) {
+        g_yghv_hvStormVp[slot]     = self;
+        g_yghv_hvStormCode[slot]   = 0;
+        g_yghv_hvStormRip[slot]    = 0;
+        g_yghv_hvStormStreak[slot] = 0;
         return;
     }
 
@@ -1266,65 +1266,65 @@ static __forceinline void S206StormWatch(PVIRTUAL_PROCESSOR_DATA VpData)
     if (code > 0x7FFFFFFF)                      /* not a real exit code */
         return;
 
-    if (g_S206StormCode[slot] == (LONG)code && g_S206StormRip[slot] == rip) {
-        n = ++g_S206StormStreak[slot];
-        if (n == S206_STORM_LIMIT) {
-            int disarmed = S206StormDisarmCore(VpData, code);
-            InterlockedIncrement64(&g_S206StormFires);
+    if (g_yghv_hvStormCode[slot] == (LONG)code && g_yghv_hvStormRip[slot] == rip) {
+        n = ++g_yghv_hvStormStreak[slot];
+        if (n == YGHV_HV_STORM_LIMIT) {
+            int disarmed = HvStormDisarmCore(VpData, code);
+            InterlockedIncrement64(&g_yghv_hvStormFires);
             if (disarmed == 1)
-                InterlockedIncrement(&g_S206StormDisarms);
+                InterlockedIncrement(&g_yghv_hvStormDisarms);
             if (disarmed == 2)
-                InterlockedIncrement(&g_S206StormEssentialSeen);
-            InterlockedExchange64(&g_S206StormLastCode, (LONG64)code);
-            InterlockedExchange64(&g_S206StormLastRip, (LONG64)rip);
-            InterlockedExchange64(&g_S206StormLastStreak, (LONG64)n);
-            InterlockedExchange64(&g_S206StormLastCore, (LONG64)slot);
-            InterlockedExchange64(&g_S206StormLastDisarmed, (LONG64)disarmed);
+                InterlockedIncrement(&g_yghv_hvStormEssentialSeen);
+            InterlockedExchange64(&g_yghv_hvStormLastCode, (LONG64)code);
+            InterlockedExchange64(&g_yghv_hvStormLastRip, (LONG64)rip);
+            InterlockedExchange64(&g_yghv_hvStormLastStreak, (LONG64)n);
+            InterlockedExchange64(&g_yghv_hvStormLastCore, (LONG64)slot);
+            InterlockedExchange64(&g_yghv_hvStormLastDisarmed, (LONG64)disarmed);
         }
         return;
     }
 
-    g_S206StormCode[slot]   = (LONG)code;
-    g_S206StormRip[slot]    = rip;
-    g_S206StormStreak[slot] = 0;
+    g_yghv_hvStormCode[slot]   = (LONG)code;
+    g_yghv_hvStormRip[slot]    = rip;
+    g_yghv_hvStormStreak[slot] = 0;
 }
 
-extern "C" void yghv_s206_storm_stats(UINT64 *out)
+extern "C" void yghv_hv_storm_stats(UINT64 *out)
 {
     if (!out)
         return;
-    out[0] = (UINT64)InterlockedCompareExchange64(&g_S206StormFires, 0, 0);
-    out[1] = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206StormDisarms, 0, 0);
-    out[2] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastCode, 0, 0);
-    out[3] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastRip, 0, 0);
-    out[4] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastStreak, 0, 0);
-    out[5] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastCore, 0, 0);
-    out[6] = (UINT64)InterlockedCompareExchange64(&g_S206StormLastDisarmed, 0, 0);
-    out[7] = (UINT64)S206_STORM_LIMIT;
+    out[0] = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormFires, 0, 0);
+    out[1] = (UINT64)(UINT32)InterlockedCompareExchange(&g_yghv_hvStormDisarms, 0, 0);
+    out[2] = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormLastCode, 0, 0);
+    out[3] = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormLastRip, 0, 0);
+    out[4] = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormLastStreak, 0, 0);
+    out[5] = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormLastCore, 0, 0);
+    out[6] = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormLastDisarmed, 0, 0);
+    out[7] = (UINT64)YGHV_HV_STORM_LIMIT;
 }
 
 /* armed state / essential storms / arm switch, for the IOCTL. */
-extern "C" int yghv_s206_storm_state(UINT64 *armed, UINT64 *essential, UINT64 *fires)
+extern "C" int yghv_hv_storm_state(UINT64 *armed, UINT64 *essential, UINT64 *fires)
 {
-    if (armed)     *armed     = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206StormArmed, 0, 0);
-    if (essential) *essential = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206StormEssentialSeen, 0, 0);
-    if (fires)     *fires     = (UINT64)InterlockedCompareExchange64(&g_S206StormFires, 0, 0);
+    if (armed)     *armed     = (UINT64)(UINT32)InterlockedCompareExchange(&g_yghv_hvStormArmed, 0, 0);
+    if (essential) *essential = (UINT64)(UINT32)InterlockedCompareExchange(&g_yghv_hvStormEssentialSeen, 0, 0);
+    if (fires)     *fires     = (UINT64)InterlockedCompareExchange64(&g_yghv_hvStormFires, 0, 0);
     return 1;
 }
 
-extern "C" int yghv_s206_storm_arm(UINT64 on)
+extern "C" int yghv_hv_storm_arm(UINT64 on)
 {
     UINT32 i;
     if (on) {
-        for (i = 0; i < S206_STORM_CORES; i++) {
-            g_S206StormVp[i]     = 0;
-            g_S206StormCode[i]   = 0;
-            g_S206StormRip[i]    = 0;
-            g_S206StormStreak[i] = 0;
+        for (i = 0; i < YGHV_HV_STORM_CORES; i++) {
+            g_yghv_hvStormVp[i]     = 0;
+            g_yghv_hvStormCode[i]   = 0;
+            g_yghv_hvStormRip[i]    = 0;
+            g_yghv_hvStormStreak[i] = 0;
         }
     }
-    InterlockedExchange(&g_S206StormArmed, on ? 1 : 0);
-    return (int)InterlockedCompareExchange(&g_S206StormArmed, 0, 0);
+    InterlockedExchange(&g_yghv_hvStormArmed, on ? 1 : 0);
+    return (int)InterlockedCompareExchange(&g_yghv_hvStormArmed, 0, 0);
 }
 
 /*
@@ -1340,8 +1340,8 @@ extern "C" int yghv_s206_storm_arm(UINT64 on)
  * this tree defines in Misc1/Misc2, which is what makes the 35-code claim
  * measurable in one run instead of by argument.
  */
-static volatile LONG g_S206ExtraMisc1 = 0;
-static volatile LONG g_S206ExtraMisc2 = 0;
+static volatile LONG g_yghv_hvExtraMisc1 = 0;
+static volatile LONG g_yghv_hvExtraMisc2 = 0;
 
 /*
  * The set of bits this IOCTL is allowed to own. It is NOT "all bits": the
@@ -1350,9 +1350,9 @@ static volatile LONG g_S206ExtraMisc2 = 0;
  * because the guest stub needs VMMCALL to ever return and SHUTDOWN is how a
  * triple fault becomes observable.
  *
- * Declared before use by yghv_s206_apply_extra_intercepts below.
+ * Declared before use by yghv_hv_apply_extra_intercepts below.
  */
-#define S206_MISC1_EXTRA_MASK \
+#define YGHV_HV_MISC1_EXTRA_MASK \
     (SVM_INTERCEPT_MISC1_INTR | SVM_INTERCEPT_MISC1_NMI | SVM_INTERCEPT_MISC1_SMI | \
      SVM_INTERCEPT_MISC1_INIT | SVM_INTERCEPT_MISC1_VINTR | SVM_INTERCEPT_MISC1_CR0_SEL | \
      SVM_INTERCEPT_MISC1_IDTR_READ | SVM_INTERCEPT_MISC1_GDTR_READ | \
@@ -1364,7 +1364,7 @@ static volatile LONG g_S206ExtraMisc2 = 0;
      SVM_INTERCEPT_MISC1_INVD | SVM_INTERCEPT_MISC1_PAUSE | SVM_INTERCEPT_MISC1_HLT | \
      SVM_INTERCEPT_MISC1_INVLPG | SVM_INTERCEPT_MISC1_INVLPGA | SVM_INTERCEPT_MISC1_IOIO | \
      SVM_INTERCEPT_MISC1_TASKSR | SVM_INTERCEPT_MISC1_FERR)
-#define S206_MISC2_EXTRA_MASK \
+#define YGHV_HV_MISC2_EXTRA_MASK \
     (SVM_INTERCEPT_MISC2_VMLOAD | SVM_INTERCEPT_MISC2_VMSAVE | SVM_INTERCEPT_MISC2_STGI | \
      SVM_INTERCEPT_MISC2_CLGI | SVM_INTERCEPT_MISC2_SKINIT | SVM_INTERCEPT_MISC2_ICEBP | \
      SVM_INTERCEPT_MISC2_WBINVD | SVM_INTERCEPT_MISC2_MONITOR | SVM_INTERCEPT_MISC2_MWAIT | \
@@ -1393,41 +1393,41 @@ static volatile LONG g_S206ExtraMisc2 = 0;
  * here and nothing else in the VMCB.
  */
 #define SVM206_MAX_VPD 64
-static PVIRTUAL_PROCESSOR_DATA g_S206LiveVpd[SVM206_MAX_VPD] = { 0 };
+static PVIRTUAL_PROCESSOR_DATA g_yghv_hvLiveVpd[SVM206_MAX_VPD] = { 0 };
 
 /*
  * 9.571: per-core guest VMCB physical address, indexed by processor number.
  * Written once per core in SvPrepareForVirtualization, read only by the forced
  * devirtualization path. 0 means "this core never prepared".
  */
-static volatile LONG64 g_S206CoreVmcbPa[SVM206_MAX_VPD] = { 0 };
-static volatile LONG   g_S206CoreVmcbSet = 0;
-static volatile LONG   g_S206ForceDevirtRounds = 0;
-static volatile LONG   g_S206ForceDevirtTouched = 0;
+static volatile LONG64 g_yghv_hvCoreVmcbPa[SVM206_MAX_VPD] = { 0 };
+static volatile LONG   g_yghv_hvCoreVmcbSet = 0;
+static volatile LONG   g_yghv_hvForceDevirtRounds = 0;
+static volatile LONG   g_yghv_hvForceDevirtTouched = 0;
 /* 9.577: resolved once; 1 means the registry asked for the stub path.
  * -1 = not read yet, so "absent key" is distinguishable from "key said 0". */
-static volatile LONG   g_S206RealGuestDisabled = -1;
+static volatile LONG   g_yghv_hvRealGuestDisabled = -1;
 
-extern "C" VOID yghv_s206_register_vpd(PVOID vpData)
+extern "C" VOID yghv_hv_register_vpd(PVOID vpData)
 {
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
         if (InterlockedCompareExchangePointer(
-                (PVOID volatile *)&g_S206LiveVpd[i], vpData, NULL) == NULL)
+                (PVOID volatile *)&g_yghv_hvLiveVpd[i], vpData, NULL) == NULL)
         {
             return;
         }
-        if (g_S206LiveVpd[i] == (PVIRTUAL_PROCESSOR_DATA)vpData)
+        if (g_yghv_hvLiveVpd[i] == (PVIRTUAL_PROCESSOR_DATA)vpData)
             return;
     }
 }
 
-extern "C" VOID yghv_s206_unregister_vpd(PVOID vpData)
+extern "C" VOID yghv_hv_unregister_vpd(PVOID vpData)
 {
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
-        if (g_S206LiveVpd[i] == (PVIRTUAL_PROCESSOR_DATA)vpData)
-            InterlockedExchangePointer((PVOID volatile *)&g_S206LiveVpd[i], NULL);
+        if (g_yghv_hvLiveVpd[i] == (PVIRTUAL_PROCESSOR_DATA)vpData)
+            InterlockedExchangePointer((PVOID volatile *)&g_yghv_hvLiveVpd[i], NULL);
     }
 }
 
@@ -1445,14 +1445,14 @@ extern "C" VOID yghv_s206_unregister_vpd(PVOID vpData)
  * This accessor is what settles it: no VMCB is touched, nothing is written, and
  * the caller compares the two fields against its own __readcr3().
  */
-extern "C" int yghv_s206_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *padding1,
+extern "C" int yghv_hv_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *padding1,
                                          UINT64 *state_cr3)
 {
     PVIRTUAL_PROCESSOR_DATA v;
 
     if (idx >= SVM206_MAX_VPD)
         return 0;
-    v = g_S206LiveVpd[idx];
+    v = g_yghv_hvLiveVpd[idx];
     if (!v)
         return 0;
     if (vpd)
@@ -1478,14 +1478,14 @@ extern "C" int yghv_s206_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *paddin
  * The stub now parks in `hlt` instead of spinning on `vmmcall`, which removes the
  * ~56 million VMEXITs per second that kept the machine at 100% CPU. The cost of
  * that change is that a parked core performs NO exits, so the old stop checkpoint
- * (`Sv206VmrunShouldExit` inside `case VMEXIT_VMMCALL`) would never run - the
+ * (`YghvHvVmrunShouldExit` inside `case VMEXIT_VMMCALL`) would never run - the
  * exact failure 9.432 documented when it said removing vmmcall stops everything
  * downstream.
  *
  * So the stop is INITIATED from here instead: write an event into each parked
  * core's VMCB EventInj. A parked core takes it at its next instruction boundary
  * (hlt is not interrupt-shadowable), the resulting VMEXIT runs the SAME handler,
- * and that handler runs the SAME `Sv206VmrunShouldExit` check. One stop path,
+ * and that handler runs the SAME `YghvHvVmrunShouldExit` check. One stop path,
  * one exit protocol - only the initiator moved.
  *
  * WHICH EVENT, AND WHY NMI
@@ -1505,13 +1505,13 @@ extern "C" int yghv_s206_vpd_cr3_sources(UINT32 idx, UINT64 *vpd, UINT64 *paddin
  * Returns the number of VMCBs written. Zero means no core is virtualized, which
  * is a normal answer for a stop that arrives before any core started.
  */
-extern "C" LONG yghv_s206_kick_parked_cores(VOID)
+extern "C" LONG yghv_hv_kick_parked_cores(VOID)
 {
     LONG kicked = 0;
 
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
-        PVIRTUAL_PROCESSOR_DATA vp = g_S206LiveVpd[i];
+        PVIRTUAL_PROCESSOR_DATA vp = g_yghv_hvLiveVpd[i];
 
         if (vp == NULL)
             continue;
@@ -1534,15 +1534,15 @@ extern "C" LONG yghv_s206_kick_parked_cores(VOID)
     return kicked;
 }
 
-extern "C" LONG yghv_s206_apply_extra_intercepts(VOID)
+extern "C" LONG yghv_hv_apply_extra_intercepts(VOID)
 {
     LONG applied = 0;
-    UINT32 m1 = (UINT32)InterlockedCompareExchange(&g_S206ExtraMisc1, 0, 0);
-    UINT32 m2 = (UINT32)InterlockedCompareExchange(&g_S206ExtraMisc2, 0, 0);
+    UINT32 m1 = (UINT32)InterlockedCompareExchange(&g_yghv_hvExtraMisc1, 0, 0);
+    UINT32 m2 = (UINT32)InterlockedCompareExchange(&g_yghv_hvExtraMisc2, 0, 0);
 
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
-        PVIRTUAL_PROCESSOR_DATA vp = g_S206LiveVpd[i];
+        PVIRTUAL_PROCESSOR_DATA vp = g_yghv_hvLiveVpd[i];
 
         if (vp == NULL)
             continue;
@@ -1554,9 +1554,9 @@ extern "C" LONG yghv_s206_apply_extra_intercepts(VOID)
          * disarm anything the build needs.
          */
         vp->GuestVmcb.ControlArea.InterceptMisc1 =
-            (UINT32)((vp->GuestVmcb.ControlArea.InterceptMisc1 & ~S206_MISC1_EXTRA_MASK) | m1);
+            (UINT32)((vp->GuestVmcb.ControlArea.InterceptMisc1 & ~YGHV_HV_MISC1_EXTRA_MASK) | m1);
         vp->GuestVmcb.ControlArea.InterceptMisc2 =
-            (UINT32)((vp->GuestVmcb.ControlArea.InterceptMisc2 & ~S206_MISC2_EXTRA_MASK) | m2);
+            (UINT32)((vp->GuestVmcb.ControlArea.InterceptMisc2 & ~YGHV_HV_MISC2_EXTRA_MASK) | m2);
 
         /*
          * 9.448e: AND INVALIDATE THE CACHED VMCB - the step that explains TWO
@@ -1612,13 +1612,13 @@ extern "C" LONG yghv_s206_apply_extra_intercepts(VOID)
  * re-hide, or alter permissions. If a caller needs a mapping change, that is
  * npt-remap's job and it must re-apply the hide afterwards.
  */
-extern "C" LONG yghv_s206_flush_npt_tlb(VOID)
+extern "C" LONG yghv_hv_flush_npt_tlb(VOID)
 {
     LONG flushed = 0;
 
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
-        PVIRTUAL_PROCESSOR_DATA vp = g_S206LiveVpd[i];
+        PVIRTUAL_PROCESSOR_DATA vp = g_yghv_hvLiveVpd[i];
 
         if (vp == NULL)
             continue;
@@ -1638,10 +1638,10 @@ extern "C" LONG yghv_s206_flush_npt_tlb(VOID)
     return flushed;
 }
 
-extern "C" VOID yghv_s206_set_extra_intercepts(UINT32 m1, UINT32 m2)
+extern "C" VOID yghv_hv_set_extra_intercepts(UINT32 m1, UINT32 m2)
 {
-    InterlockedExchange(&g_S206ExtraMisc1, (LONG)m1);
-    InterlockedExchange(&g_S206ExtraMisc2, (LONG)m2);
+    InterlockedExchange(&g_yghv_hvExtraMisc1, (LONG)m1);
+    InterlockedExchange(&g_yghv_hvExtraMisc2, (LONG)m2);
 
     /*
      * 9.448b: APPLY NOW, not "on the next load".
@@ -1654,7 +1654,7 @@ extern "C" VOID yghv_s206_set_extra_intercepts(UINT32 m1, UINT32 m2)
      * Applying returns the count of live VMCBs touched; the IOCTL reports it so
      * "it did not reach anything" is visible instead of implied.
      */
-    (void)yghv_s206_apply_extra_intercepts();
+    (void)yghv_hv_apply_extra_intercepts();
 }
 
 /*
@@ -1663,25 +1663,25 @@ extern "C" VOID yghv_s206_set_extra_intercepts(UINT32 m1, UINT32 m2)
  * set is then comparing against reality, not against its own request echoed
  * back - which is the failure mode this whole step exists to remove.
  */
-extern "C" VOID yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
+extern "C" VOID yghv_hv_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
 {
     UINT32 rm1 = 0, rm2 = 0;
 
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
-        PVIRTUAL_PROCESSOR_DATA vp = g_S206LiveVpd[i];
+        PVIRTUAL_PROCESSOR_DATA vp = g_yghv_hvLiveVpd[i];
 
         if (vp == NULL)
             continue;
-        rm1 = (UINT32)(vp->GuestVmcb.ControlArea.InterceptMisc1 & S206_MISC1_EXTRA_MASK);
-        rm2 = (UINT32)(vp->GuestVmcb.ControlArea.InterceptMisc2 & S206_MISC2_EXTRA_MASK);
+        rm1 = (UINT32)(vp->GuestVmcb.ControlArea.InterceptMisc1 & YGHV_HV_MISC1_EXTRA_MASK);
+        rm2 = (UINT32)(vp->GuestVmcb.ControlArea.InterceptMisc2 & YGHV_HV_MISC2_EXTRA_MASK);
         break;
     }
 
     if (rm1 == 0 && rm2 == 0)
     {
-        rm1 = (UINT32)InterlockedCompareExchange(&g_S206ExtraMisc1, 0, 0);
-        rm2 = (UINT32)InterlockedCompareExchange(&g_S206ExtraMisc2, 0, 0);
+        rm1 = (UINT32)InterlockedCompareExchange(&g_yghv_hvExtraMisc1, 0, 0);
+        rm2 = (UINT32)InterlockedCompareExchange(&g_yghv_hvExtraMisc2, 0, 0);
     }
 
     if (m1) *m1 = rm1;
@@ -1689,8 +1689,8 @@ extern "C" VOID yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
 }
 
 /* The two presets, named so the IOCTL does not hand-assemble bits. */
-#define S206_MISC1_QUIET (SVM_INTERCEPT_MISC1_HLT | SVM_INTERCEPT_MISC1_PAUSE)
-#define S206_MISC2_QUIET (0u)
+#define YGHV_HV_MISC1_QUIET (SVM_INTERCEPT_MISC1_HLT | SVM_INTERCEPT_MISC1_PAUSE)
+#define YGHV_HV_MISC2_QUIET (0u)
 /*
  * 9.448d: `full` DELIBERATELY EXCLUDES THE EVENT-DELIVERY BITS.
  *
@@ -1758,7 +1758,7 @@ extern "C" VOID yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
  * exist and are counted) but not ARMED, and "handled but not armed" is the exact
  * distinction 9.447 taught this tree to stop blurring.
  */
-#define S206_MISC1_FULL \
+#define YGHV_HV_MISC1_FULL \
     (SVM_INTERCEPT_MISC1_PAUSE | SVM_INTERCEPT_MISC1_HLT | \
      SVM_INTERCEPT_MISC1_INVD | \
      SVM_INTERCEPT_MISC1_INVLPG | SVM_INTERCEPT_MISC1_INVLPGA | \
@@ -1766,7 +1766,7 @@ extern "C" VOID yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
 
 /* The experimental set: hardware events, re-delivered through EventInj.
  * Ask for this by name. Never reached by `full`. */
-#define S206_MISC1_EVENTS \
+#define YGHV_HV_MISC1_EVENTS \
     (SVM_INTERCEPT_MISC1_INTR | SVM_INTERCEPT_MISC1_NMI | SVM_INTERCEPT_MISC1_SMI | \
      SVM_INTERCEPT_MISC1_INIT | SVM_INTERCEPT_MISC1_VINTR | SVM_INTERCEPT_MISC1_RSM)
 /*
@@ -1779,7 +1779,7 @@ extern "C" VOID yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
  * a half-initialised VMCB, and the machine dies before any of it can be logged.
  *
  * That is the second cause of the 04:14 reboot (the first was the event bits, see
- * S206_MISC1_EVENTS). Both were invisible in source review because the case exists
+ * YGHV_HV_MISC1_EVENTS). Both were invisible in source review because the case exists
  * and looks handled; what was wrong is that the instruction belongs to the host,
  * not the guest.
  *
@@ -1788,20 +1788,20 @@ extern "C" VOID yghv_s206_get_extra_intercepts(UINT32 *m1, UINT32 *m2)
  * operations in this tree, so they stay off, and their cases remain in the handler
  * for the day a real guest runs them - the case is not proof, the counter is.
  */
-#define S206_MISC2_FULL \
+#define YGHV_HV_MISC2_FULL \
     (SVM_INTERCEPT_MISC2_ICEBP | \
      SVM_INTERCEPT_MISC2_WBINVD | SVM_INTERCEPT_MISC2_MONITOR | SVM_INTERCEPT_MISC2_MWAIT | \
      SVM_INTERCEPT_MISC2_MWAIT_COND | SVM_INTERCEPT_MISC2_XSETBV)
 
 /* Host-owned instructions. Ask by name; never part of `full`. */
-#define S206_MISC2_HOST_INSN \
+#define YGHV_HV_MISC2_HOST_INSN \
     (SVM_INTERCEPT_MISC2_VMLOAD | SVM_INTERCEPT_MISC2_VMSAVE | SVM_INTERCEPT_MISC2_STGI | \
      SVM_INTERCEPT_MISC2_CLGI | SVM_INTERCEPT_MISC2_SKINIT)
 
-extern "C" UINT32 yghv_s206_preset_quiet_m1(VOID) { return S206_MISC1_QUIET; }
-extern "C" UINT32 yghv_s206_preset_quiet_m2(VOID) { return S206_MISC2_QUIET; }
-extern "C" UINT32 yghv_s206_preset_full_m1(VOID) { return S206_MISC1_FULL; }
-extern "C" UINT32 yghv_s206_preset_full_m2(VOID) { return S206_MISC2_FULL; }
+extern "C" UINT32 yghv_hv_preset_quiet_m1(VOID) { return YGHV_HV_MISC1_QUIET; }
+extern "C" UINT32 yghv_hv_preset_quiet_m2(VOID) { return YGHV_HV_MISC2_QUIET; }
+extern "C" UINT32 yghv_hv_preset_full_m1(VOID) { return YGHV_HV_MISC1_FULL; }
+extern "C" UINT32 yghv_hv_preset_full_m2(VOID) { return YGHV_HV_MISC2_FULL; }
 
 /*
  * 9.448d: the two sets `full` deliberately excludes now have their own preset.
@@ -1814,10 +1814,10 @@ extern "C" UINT32 yghv_s206_preset_full_m2(VOID) { return S206_MISC2_FULL; }
  * self-inflicted crash, not a feature. Present so the exclusion is testable rather
  * than merely asserted.
  */
-extern "C" UINT32 yghv_s206_preset_events_m1(VOID) { return S206_MISC1_EVENTS; }
-extern "C" UINT32 yghv_s206_preset_events_m2(VOID) { return 0u; }
-extern "C" UINT32 yghv_s206_preset_host_m1(VOID) { return 0u; }
-extern "C" UINT32 yghv_s206_preset_host_m2(VOID) { return S206_MISC2_HOST_INSN; }
+extern "C" UINT32 yghv_hv_preset_events_m1(VOID) { return YGHV_HV_MISC1_EVENTS; }
+extern "C" UINT32 yghv_hv_preset_events_m2(VOID) { return 0u; }
+extern "C" UINT32 yghv_hv_preset_host_m1(VOID) { return 0u; }
+extern "C" UINT32 yghv_hv_preset_host_m2(VOID) { return YGHV_HV_MISC2_HOST_INSN; }
 
 /*
  * 9.448: HOW MANY DISTINCT EXIT CODES HAVE ACTUALLY FIRED.
@@ -1827,13 +1827,13 @@ extern "C" UINT32 yghv_s206_preset_host_m2(VOID) { return S206_MISC2_HOST_INSN; 
  * a reader should trust. Reported alongside the armed mask so "we cover 35"
  * always arrives with "and here is how many we saw".
  */
-extern "C" LONG yghv_s206_exit_codes_observed(VOID)
+extern "C" LONG yghv_hv_exit_codes_observed(VOID)
 {
     LONG n = 0;
 
-    for (UINT32 i = 0; i <= (S206_EXITCODE_HI - S206_EXITCODE_LO); i++)
+    for (UINT32 i = 0; i <= (YGHV_HV_EXITCODE_HI - YGHV_HV_EXITCODE_LO); i++)
     {
-        if (InterlockedCompareExchange64(&g_S206ExitByCode[i], 0, 0) != 0)
+        if (InterlockedCompareExchange64(&g_yghv_hvExitByCode[i], 0, 0) != 0)
             n += 1;
     }
     return n;
@@ -1843,7 +1843,7 @@ extern "C" LONG yghv_s206_exit_codes_observed(VOID)
  * 9.441: AN UNCONDITIONAL VMEXIT COUNTER - THE ONE INSTRUMENT THIS TREE LACKED.
  *
  * 9.440 established that three of the four readings the 9.434 causal chain rests
- * on are not measurements at all: g_S206VrLog only records protected-page write
+ * on are not measurements at all: g_yghv_hvVrLog only records protected-page write
  * NPFs (it stays empty on a machine with nothing armed, no matter how many exits
  * happen), the old stopped counter has no caller left (9.419 deleted the ASM check and the
  * C counter stayed behind, so it is identically zero), and g_resident_thread_count
@@ -1864,7 +1864,7 @@ extern "C" LONG yghv_s206_exit_codes_observed(VOID)
  *                                        bug, and it lives in the exit path.
  *   exits climbing at MHz rates       -> VMEXIT storm (self-trapping guest).
  */
-extern "C" { volatile LONG64 g_S206Exits = 0; }
+extern "C" { volatile LONG64 g_yghv_hvExits = 0; }
 
 /*
  * 9.543: DOES ANYTHING REACH THE EARLY-RETURN PATH?
@@ -1877,13 +1877,13 @@ extern "C" { volatile LONG64 g_S206Exits = 0; }
  *
  * The question this counts answers is whether that path is REACHABLE in the mode
  * under test. Stub guests resume into SvVirtualizeProcessor on every VMRUN resume,
- * so g_S206EarlyReturns climbs. A real Windows guest never comes back through this
+ * so g_yghv_hvEarlyReturns climbs. A real Windows guest never comes back through this
  * function at all, so it will stay flat - and that difference is the actual
  * difference between the two modes, not the iretq instruction.
  *
  * Read-only telemetry: two increments, no branch, no structure change.
  */
-extern "C" { volatile LONG64 g_S206VirtualizeEntries = 0; }
+extern "C" { volatile LONG64 g_yghv_hvVirtualizeEntries = 0; }
 
 /*
  * 9.544 STAGE A: THE EXPLICIT SECOND-PASS FLAG.
@@ -1898,7 +1898,7 @@ extern "C" { volatile LONG64 g_S206VirtualizeEntries = 0; }
  *
  * Stage A adds the flag but does NOT let it decide anything yet: the branch below
  * still requires the probe to say "not installed" AND the flag to say "first pass".
- * If the two ever disagree the OLD answer wins and g_S206FlagDisagrees records it,
+ * If the two ever disagree the OLD answer wins and g_yghv_hvFlagDisagrees records it,
  * so a silent divergence shows up as a counter instead of as a changed boot path.
  *
  * The flag is set at exactly the point the probe would first have returned TRUE -
@@ -1919,7 +1919,7 @@ extern "C" { volatile LONG64 g_S206VirtualizeEntries = 0; }
  * Indexed by KeGetCurrentProcessorNumber(), clamped, so an out-of-range core uses
  * the conservative answer (first pass) rather than indexing past the array.
  */
-extern "C" { volatile LONG g_S206SecondPass[SVM206_MAX_VPD] = { 0 }; }
+extern "C" { volatile LONG g_yghv_hvSecondPass[SVM206_MAX_VPD] = { 0 }; }
 
 /*
  * 9.546: WHAT THE GUEST ACTUALLY STARTED AT.
@@ -1930,54 +1930,54 @@ extern "C" { volatile LONG g_S206SecondPass[SVM206_MAX_VPD] = { 0 }; }
  * early-returns is 0, so one of the assumptions is wrong and this records which.
  *
  * First-core-only: six cores writing one record would describe whichever core won
- * the race, not the configuration. g_S206GuestRipSeen counts writers so the caller
+ * the race, not the configuration. g_yghv_hvGuestRipSeen counts writers so the caller
  * knows whether the record is a single core's or a collision.
  */
-extern "C" { volatile LONG64 g_S206GuestRipSet = 0; }
-extern "C" { volatile LONG64 g_S206GuestRspSet = 0; }
-extern "C" { volatile LONG64 g_S206GuestFirstExitRip = 0; }
-extern "C" { volatile LONG g_S206RealModeAtSetup = 0; }   /* 9.546: LONG, used with 32-bit interlocked */
-extern "C" { volatile LONG g_S206GuestRipWriters = 0; }
-extern "C" { volatile LONG g_S206GuestFirstExitTaken = 0; }
+extern "C" { volatile LONG64 g_yghv_hvGuestRipSet = 0; }
+extern "C" { volatile LONG64 g_yghv_hvGuestRspSet = 0; }
+extern "C" { volatile LONG64 g_yghv_hvGuestFirstExitRip = 0; }
+extern "C" { volatile LONG g_yghv_hvRealModeAtSetup = 0; }   /* 9.546: LONG, used with 32-bit interlocked */
+extern "C" { volatile LONG g_yghv_hvGuestRipWriters = 0; }
+extern "C" { volatile LONG g_yghv_hvGuestFirstExitTaken = 0; }
 
-extern "C" void yghv_s206_guest_start_record(UINT64 *ripSet, UINT64 *rspSet,
+extern "C" void yghv_hv_guest_start_record(UINT64 *ripSet, UINT64 *rspSet,
                                              UINT64 *firstExitRip, UINT64 *realMode,
                                              UINT64 *writers, UINT64 *exitTaken)
 {
-    *ripSet        = (UINT64)InterlockedCompareExchange64(&g_S206GuestRipSet, 0, 0);
-    *rspSet        = (UINT64)InterlockedCompareExchange64(&g_S206GuestRspSet, 0, 0);
-    *firstExitRip  = (UINT64)InterlockedCompareExchange64(&g_S206GuestFirstExitRip, 0, 0);
-    *realMode      = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206RealModeAtSetup, 0, 0);
-    *writers       = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206GuestRipWriters, 0, 0);
-    *exitTaken     = (UINT64)(UINT32)InterlockedCompareExchange(&g_S206GuestFirstExitTaken, 0, 0);
+    *ripSet        = (UINT64)InterlockedCompareExchange64(&g_yghv_hvGuestRipSet, 0, 0);
+    *rspSet        = (UINT64)InterlockedCompareExchange64(&g_yghv_hvGuestRspSet, 0, 0);
+    *firstExitRip  = (UINT64)InterlockedCompareExchange64(&g_yghv_hvGuestFirstExitRip, 0, 0);
+    *realMode      = (UINT64)(UINT32)InterlockedCompareExchange(&g_yghv_hvRealModeAtSetup, 0, 0);
+    *writers       = (UINT64)(UINT32)InterlockedCompareExchange(&g_yghv_hvGuestRipWriters, 0, 0);
+    *exitTaken     = (UINT64)(UINT32)InterlockedCompareExchange(&g_yghv_hvGuestFirstExitTaken, 0, 0);
 }
 
-extern "C" void yghv_s206_guest_start_reset(VOID)
+extern "C" void yghv_hv_guest_start_reset(VOID)
 {
-    InterlockedExchange64(&g_S206GuestRipSet, 0);
-    InterlockedExchange64(&g_S206GuestRspSet, 0);
-    InterlockedExchange64(&g_S206GuestFirstExitRip, 0);
-    InterlockedExchange(&g_S206GuestRipWriters, 0);
-    InterlockedExchange(&g_S206GuestFirstExitTaken, 0);
+    InterlockedExchange64(&g_yghv_hvGuestRipSet, 0);
+    InterlockedExchange64(&g_yghv_hvGuestRspSet, 0);
+    InterlockedExchange64(&g_yghv_hvGuestFirstExitRip, 0);
+    InterlockedExchange(&g_yghv_hvGuestRipWriters, 0);
+    InterlockedExchange(&g_yghv_hvGuestFirstExitTaken, 0);
 }
 
 
-extern "C" { volatile LONG64 g_S206SecondPassReads = 0; }
+extern "C" { volatile LONG64 g_yghv_hvSecondPassReads = 0; }
 
-extern "C" { volatile LONG64 g_S206FlagDisagrees = 0; }
+extern "C" { volatile LONG64 g_yghv_hvFlagDisagrees = 0; }
 
 
-extern "C" { volatile LONG64 g_S206EarlyReturns = 0; }
+extern "C" { volatile LONG64 g_yghv_hvEarlyReturns = 0; }
 
-extern "C" void yghv_s206_virtualize_counts(UINT64 *entries, UINT64 *early,
+extern "C" void yghv_hv_virtualize_counts(UINT64 *entries, UINT64 *early,
                                              UINT64 *secondPass, UINT64 *disagrees)
 {
     UINT64 marked = 0;
     UINT32 i;
 
-    *entries    = (UINT64)InterlockedCompareExchange64(&g_S206VirtualizeEntries, 0, 0);
-    *early      = (UINT64)InterlockedCompareExchange64(&g_S206EarlyReturns, 0, 0);
-    *disagrees  = (UINT64)InterlockedCompareExchange64(&g_S206FlagDisagrees, 0, 0);
+    *entries    = (UINT64)InterlockedCompareExchange64(&g_yghv_hvVirtualizeEntries, 0, 0);
+    *early      = (UINT64)InterlockedCompareExchange64(&g_yghv_hvEarlyReturns, 0, 0);
+    *disagrees  = (UINT64)InterlockedCompareExchange64(&g_yghv_hvFlagDisagrees, 0, 0);
 
     /*
      * 9.545: report HOW MANY CORES are marked, not the value of one global. With a
@@ -1986,7 +1986,7 @@ extern "C" void yghv_s206_virtualize_counts(UINT64 *entries, UINT64 *early,
      */
     for (i = 0; i < SVM206_MAX_VPD; i++)
     {
-        if (InterlockedCompareExchange(&g_S206SecondPass[i], 0, 0) != 0) marked += 1;
+        if (InterlockedCompareExchange(&g_yghv_hvSecondPass[i], 0, 0) != 0) marked += 1;
     }
     *secondPass = marked;
 }
@@ -2010,7 +2010,7 @@ extern "C" void yghv_s206_virtualize_counts(UINT64 *entries, UINT64 *early,
  *
  * 9.577: NOTHING CALLS THIS ANY MORE, AND IT IS KEPT ON PURPOSE.
  *
- * The default is now all cores, and both fallbacks in yghv_s206_core_limit were
+ * The default is now all cores, and both fallbacks in yghv_hv_core_limit were
  * changed to return `available`, so this has zero callers. It stays because it is
  * the ONLY topology query in the tree that answers "how many physical cores does
  * this machine have" -- and that is the number any future experiment about the
@@ -2035,7 +2035,7 @@ extern "C" void yghv_s206_virtualize_counts(UINT64 *entries, UINT64 *early,
  * available count instead" - a topology query that fails must not silently
  * reduce how much of the machine is virtualised.
  */
-extern "C" ULONG yghv_s206_physical_cores(VOID)
+extern "C" ULONG yghv_hv_physical_cores(VOID)
 {
     ULONG  len    = 0;
     ULONG  count  = 0;
@@ -2089,7 +2089,7 @@ extern "C" ULONG yghv_s206_physical_cores(VOID)
  * guest CONTEXT, not the VMCB configuration.
  *
  * This flag exists so that trying it cannot touch the shipping path: with it
- * off, Sv206SetupGuest sets RIP to the stub exactly as before. With it on, RIP
+ * off, YghvHvSetupGuest sets RIP to the stub exactly as before. With it on, RIP
  * and RSP come from the captured Windows context.
  *
  * EXPECTED TO FAIL. 9.442 already established that a guest which is a real
@@ -2097,7 +2097,7 @@ extern "C" ULONG yghv_s206_physical_cores(VOID)
  * RCX/RBX destroyed and SVM already off. That is why this is a flag and not a
  * new default.
  */
-extern "C" int yghv_s206_real_guest_mode(VOID)
+extern "C" int yghv_hv_real_guest_mode(VOID)
 {
     static volatile LONG cached = -1;
     UNICODE_STRING  path;
@@ -2125,12 +2125,12 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
      * below now exists:
      *
      *   (a) the stop path has a written, checkable contract (tests/stub_stack_contract.ps1:
-     *       Sv206GuestStub may not move RSP, and must keep its vmmcall);
+     *       YghvHvGuestStub may not move RSP, and must keep its vmmcall);
      *   (b) the final attempt fails visibly in `sc start` instead of silently at boot
      *       -- if the guest wedges, the service never reaches RUNNING and nothing is
      *       left armed on a half-virtualised machine;
      *   (c) the way out no longer depends on the guest cooperating: see
-     *       yghv_s206_force_devirtualize() -- a non-virtualising physical core can
+     *       yghv_hv_force_devirtualize() -- a non-virtualising physical core can
      *       reach every VMCB and clear EFER.SVME from INSIDE the guest.
      *
      * (c) is the substantive change. 9.550 concluded "结构上缺一个 host 执行流" and
@@ -2160,7 +2160,7 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
      *
      * The distinguishing fact is not in the counters - it is in what the counters
      * did NOT show: `invmrun at unload = 0x6` this time, not 0x0. Six cores were
-     * still inside VMRUN when DriverUnload went on. yghv_s206_force_devirtualize()
+     * still inside VMRUN when DriverUnload went on. yghv_hv_force_devirtualize()
      * cleared SVME in all six VMCBs and the cores still did not come back, because
      * clearing SVME only ejects a core at its NEXT #VMEXIT, and a guest running
      * arbitrary Windows code can go a long time without one - or forever.
@@ -2187,16 +2187,16 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
      *   SvVirtualizeProcessor: RtlCaptureContext  -> guest RIP = the instruction
      *                                                 after that call
      *   guest resumes there, sees "second pass", returns through the normal
-     *   epilogue, unwinds into Sv206VirtualizeC, returns into Sv206CoreThread
+     *   epilogue, unwinds into YghvHvVirtualizeC, returns into YghvHvCoreThread
      *   ...
-     *   Sv206CoreThread: yghv_s206_real_guest_tick();              <- ONE tick
+     *   YghvHvCoreThread: yghv_hv_real_guest_tick();              <- ONE tick
      *                    InterlockedIncrement(&...CoresExitedAsm);
      *                    terminateFn(STATUS_SUCCESS);              <- THREAD ENDS
      *
      * Every one of those instructions executes INSIDE the guest. So the kernel
-     * stack that Sv206LaunchVm is still sitting on gets discarded, and the VMRUN
+     * stack that YghvHvLaunchVm is still sitting on gets discarded, and the VMRUN
      * frame that will one day try to return into it points at freed memory. That
-     * is the 0xD1 at Sv206LaunchVm+0x1E: `vmsave` fetching from a dead page.
+     * is the 0xD1 at YghvHvLaunchVm+0x1E: `vmsave` fetching from a dead page.
      *
      * Measured both ways, same build, same machine:
      *   stub mode     : invmrun at unload = 0x0
@@ -2270,11 +2270,11 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
      * newer one, which is the direction an accident should fall.
      */
     {
-        LONG disable = InterlockedCompareExchange(&g_S206RealGuestDisabled, -1, -1);
+        LONG disable = InterlockedCompareExchange(&g_yghv_hvRealGuestDisabled, -1, -1);
         if (disable == -1)
         {
             disable = (value != 0) ? 1 : 0;
-            InterlockedExchange(&g_S206RealGuestDisabled, disable);
+            InterlockedExchange(&g_yghv_hvRealGuestDisabled, disable);
 
             /*
              * 9.578 (ISSUES P0-2): SAY WHICH WAY THE OVERRIDE WENT.
@@ -2296,16 +2296,16 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
              *   key != 0    -> one line naming the raw value
              *
              * PASSIVE_LEVEL is satisfied here: the only callers of this function
-             * are SvPrepareForVirtualization / Sv206CoreThread on their own
+             * are SvPrepareForVirtualization / YghvHvCoreThread on their own
              * PASSIVE paths, and yghv_trace's contract requires exactly that
              * (see its comment: blocking I/O, no IRQL guard by design).
              */
             if (disable != 0)
             {
-                yghv_trace("s206 real guest DISABLED by registry "
+                yghv_trace("hv real guest DISABLED by registry "
                            "(RealGuestMode non-zero = stub mode; 9.577 inverted "
                            "this meaning)");
-                yghv_trace_u64("s206 RealGuestMode raw", (UINT64)value);
+                yghv_trace_u64("hv RealGuestMode raw", (UINT64)value);
             }
         }
         hit = (disable != 0) ? 0 : 1;
@@ -2314,7 +2314,7 @@ extern "C" int yghv_s206_real_guest_mode(VOID)
     return (int)hit;
 }
 
-extern "C" ULONG yghv_s206_core_limit(ULONG available)
+extern "C" ULONG yghv_hv_core_limit(ULONG available)
 {
     UNICODE_STRING  path;
     OBJECT_ATTRIBUTES attrs;
@@ -2396,25 +2396,25 @@ extern "C" ULONG yghv_s206_core_limit(ULONG available)
  * measurement it produced (0.31us/exit = 0.7% of the machine) is what moved this
  * tree from "optimise the handler" to "optimise the core count".
  */
-extern "C" { volatile LONG64 g_S206HandlerTscTotal = 0; }
-extern "C" { volatile LONG64 g_S206HandlerTscCount = 0; }
+extern "C" { volatile LONG64 g_yghv_hvHandlerTscTotal = 0; }
+extern "C" { volatile LONG64 g_yghv_hvHandlerTscCount = 0; }
 
-extern "C" void yghv_s206_handler_tsc_read(UINT64 *total, UINT64 *count)
+extern "C" void yghv_hv_handler_tsc_read(UINT64 *total, UINT64 *count)
 {
-    *total = (UINT64)InterlockedCompareExchange64(&g_S206HandlerTscTotal, 0, 0);
-    *count = (UINT64)InterlockedCompareExchange64(&g_S206HandlerTscCount, 0, 0);
+    *total = (UINT64)InterlockedCompareExchange64(&g_yghv_hvHandlerTscTotal, 0, 0);
+    *count = (UINT64)InterlockedCompareExchange64(&g_yghv_hvHandlerTscCount, 0, 0);
 }
 
-extern "C" void yghv_s206_handler_tsc_reset(VOID)
+extern "C" void yghv_hv_handler_tsc_reset(VOID)
 {
-    InterlockedExchange64(&g_S206HandlerTscTotal, 0);
-    InterlockedExchange64(&g_S206HandlerTscCount, 0);
+    InterlockedExchange64(&g_yghv_hvHandlerTscTotal, 0);
+    InterlockedExchange64(&g_yghv_hvHandlerTscCount, 0);
 }
 
 
-extern "C" LONG yghv_s206_cores_started(VOID)
+extern "C" LONG yghv_hv_cores_started(VOID)
 {
-    return InterlockedCompareExchange(&g_S206CoresStarted, 0, 0);
+    return InterlockedCompareExchange(&g_yghv_hvCoresStarted, 0, 0);
 }
 
 /*
@@ -2429,29 +2429,29 @@ extern "C" LONG yghv_s206_cores_started(VOID)
  * This is the number the waiter should compare against: the cores that exist, not
  * the logical CPUs the machine happens to have.
  */
-extern "C" int yghv_s206_vpd_count(VOID)
+extern "C" int yghv_hv_vpd_count(VOID)
 {
     int n = 0;
     UINT32 i;
 
     for (i = 0; i < SVM206_MAX_VPD; i++)
     {
-        if (g_S206LiveVpd[i] != NULL) n += 1;
+        if (g_yghv_hvLiveVpd[i] != NULL) n += 1;
     }
     return n;
 }
 
-extern "C" LONG yghv_s206_cores_exited(VOID)
+extern "C" LONG yghv_hv_cores_exited(VOID)
 {
     /*
      * 9.555: read the ALIAS, not the static.
      *
-     * The exit path increments g_S206CoresExitedAsm from Assembly (Sv206LeaveToHost,
+     * The exit path increments g_yghv_hvCoresExitedAsm from Assembly (YghvHvLeaveToHost,
      * immediately before terminating the thread). Reading the static here would
      * report 0 forever on that path - an accessor that lies is worse than no
      * accessor, because the next investigation would trust it.
      */
-    return InterlockedCompareExchange(&g_S206CoresExitedAsm, 0, 0);
+    return InterlockedCompareExchange(&g_yghv_hvCoresExitedAsm, 0, 0);
 }
 
 extern "C" { volatile LONG g_VmrunStopRequested = 0; }
@@ -2462,7 +2462,7 @@ extern "C" { volatile LONG g_VmrunStopRequested = 0; }
  * the ASM loop increments it directly, without a call. */
 /*
  * 9.414: called once per VMRUN-loop iteration, from SvLV10 in
- * svm_simplevm206_x64.asm. Only interlocked reads - no kernel API - so it is
+ * yghv_hv_x64.asm. Only interlocked reads - no kernel API - so it is
  * callable with GIF clear inside the VM-exit frame. That is the requirement that
  * forced this into the ASM loop: the previous location (SvHandleVmExit) only runs
  * on a #VMEXIT, and the guest restarts from the same RIP, so it never ran.
@@ -2473,7 +2473,7 @@ extern "C" { volatile LONG g_VmrunStopRequested = 0; }
  * The request is NOT cleared here (9.412). Consuming it would mean the first core
  * to arrive stops and the rest keep running - the "stopped=1 / active=12" shape.
  */
-extern "C" int Sv206VmrunShouldExit(VOID)
+extern "C" int YghvHvVmrunShouldExit(VOID)
 {
     /*
      * 9.443: THIS NO LONGER INCREMENTS THE COUNTER, AND THAT FIXES A REAL BUG.
@@ -2484,9 +2484,9 @@ extern "C" int Sv206VmrunShouldExit(VOID)
      * waiter would conclude "all cores stopped" while eleven of them were still
      * running. A counter that measures ticks is not a counter of cores.
      *
-     * The core count is incremented exactly once per core, in Sv206CoreThread, which
+     * The core count is incremented exactly once per core, in YghvHvCoreThread, which
      * a core reaches only after SvLV20 has taken it out of the guest permanently and
-     * control has returned through Sv206LeaveToHost and the entry trampoline.
+     * control has returned through YghvHvLeaveToHost and the entry trampoline.
      * That is the number DriverUnload actually needs.
      */
     return (InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0) != 0) ? 1 : 0;
@@ -2521,7 +2521,7 @@ extern "C" int Sv206VmrunShouldExit(VOID)
 /*
  * 9.422: A GLOBAL COUNT OF CORES THAT ARE INSIDE vmrun RIGHT NOW.
  *
- * 9.421 established the real crash instruction: `vmsave rax` at Sv206LaunchVm+0xD,
+ * 9.421 established the real crash instruction: `vmsave rax` at YghvHvLaunchVm+0xD,
  * the first instruction after vmrun returns. It writes the guest state back into
  * the VMCB whose physical address is in rax - and if svm_core_cleanup has already
  * freed that VMCB, the write faults at DISPATCH (0xD1, 8 bytes).
@@ -2555,19 +2555,19 @@ extern "C" { volatile LONG g_inVmrunCount = 0; }
  * would hang waiting for threads that are asleep in hlt - a silent, permanent
  * STOP_PENDING. Reporting it turns that into a number a caller can read.
  */
-static volatile LONG64 g_S206KickedCores = 0;
+static volatile LONG64 g_yghv_hvKickedCores = 0;
 
-extern "C" LONG64 yghv_s206_kicked_cores(VOID)
+extern "C" LONG64 yghv_hv_kicked_cores(VOID)
 {
-    return InterlockedCompareExchange64(&g_S206KickedCores, 0, 0);
+    return InterlockedCompareExchange64(&g_yghv_hvKickedCores, 0, 0);
 }
 
-extern "C" int yghv_s206_invmrun_count(VOID)
+extern "C" int yghv_hv_invmrun_count(VOID)
 {
     return (int)InterlockedCompareExchange(&g_inVmrunCount, 0, 0);
 }
 
-extern "C" void yghv_s206_vmrun_stop_request(VOID)
+extern "C" void yghv_hv_vmrun_stop_request(VOID)
 {
     /*
      * 9.462: SET THE FLAG, THEN WAKE THE PARKED CORES.
@@ -2577,26 +2577,26 @@ extern "C" void yghv_s206_vmrun_stop_request(VOID)
      * and the wake is wasted. Flag first, kick second.
      *
      * The kick is what replaces the old `vmmcall` tick. Without it a parked core
-     * would never take a VMEXIT and Sv206VmrunShouldExit would never run, which is
+     * would never take a VMEXIT and YghvHvVmrunShouldExit would never run, which is
      * why 9.432 could not simply delete vmmcall.
      */
-    extern LONG yghv_s206_kick_parked_cores(VOID);
+    extern LONG yghv_hv_kick_parked_cores(VOID);
     LONG kicked;
 
     InterlockedExchange(&g_VmrunStopRequested, 1);
-    kicked = yghv_s206_kick_parked_cores();
-    InterlockedExchange64(&g_S206KickedCores, (LONG64)kicked);
+    kicked = yghv_hv_kick_parked_cores();
+    InterlockedExchange64(&g_yghv_hvKickedCores, (LONG64)kicked);
 }
 
-extern "C" int yghv_s206_vmrun_stop_pending(VOID)
+extern "C" int yghv_hv_vmrun_stop_pending(VOID)
 {
     return (int)InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0);
 }
 
 /* Cleared once a core has taken the exit, so a later load starts clean. */
-extern "C" void yghv_s206_to_stop_clear(VOID);
+extern "C" void yghv_hv_to_stop_clear(VOID);
 
-extern "C" void yghv_s206_vmrun_stop_clear(VOID)
+extern "C" void yghv_hv_vmrun_stop_clear(VOID)
 {
     InterlockedExchange(&g_VmrunStopRequested, 0);
     /*
@@ -2620,50 +2620,50 @@ extern "C" void yghv_s206_vmrun_stop_clear(VOID)
  * NOTE: FIELD MEANING CHANGED, FUNCTION NAME DID NOT. Cross-session dumps taken
  * before 9.566 hold 0 there and must not be compared against newer dumps.
  */
-extern "C" ULONG_PTR yghv_s206_vmrun_stopped_for_trace(VOID)
+extern "C" ULONG_PTR yghv_hv_vmrun_stopped_for_trace(VOID)
 {
-    return (ULONG_PTR)InterlockedCompareExchange(&g_S206CoresExitedAsm, 0, 0);
+    return (ULONG_PTR)InterlockedCompareExchange(&g_yghv_hvCoresExitedAsm, 0, 0);
 }
 
-extern "C" LONG yghv_s206_cpuid_view_for_trace(VOID)
+extern "C" LONG yghv_hv_cpuid_view_for_trace(VOID)
 {
     return InterlockedCompareExchange(&g_CpuidView, 0, 0);
 }
 
-extern "C" int yghv_s206_vmrun_stopped_count(VOID)
+extern "C" int yghv_hv_vmrun_stopped_count(VOID)
 {
     /*
      * 9.443: THIS NOW REPORTS CORES THAT ACTUALLY LEFT, NOT TICKS.
      *
-     * It used to read g_VmrunStopped, which Sv206VmrunShouldExit incremented on
+     * It used to read g_VmrunStopped, which YghvHvVmrunShouldExit incremented on
      * every call. With the stub ticking per iteration that would have counted
      * heartbeats, so the unload waiter would see "12 cores stopped" after twelve
      * ticks - microseconds - while every core was still in its VMRUN loop. The
      * waiter would then free the VMCB and NPT out from under twelve live cores.
      *
      * The stopped counter (_Asm) is incremented once per core, in the ASM exit
-     * path / Sv206CoreThread, after
+     * path / YghvHvCoreThread, after
      * SvLV20 has taken that core out of the guest for good and control has unwound
      * back through the entry trampoline. That is the only number that means what the
      * caller thinks it means.
      */
     /* 9.555: ASM increments the alias; read the same object. */
-    return (int)InterlockedCompareExchange(&g_S206CoresExitedAsm, 0, 0);
+    return (int)InterlockedCompareExchange(&g_yghv_hvCoresExitedAsm, 0, 0);
 }
 
 /* 9.441: the exit counter's read-only door, for the pre-teardown snapshot and
  * for any control-plane readout. Returns the raw value. */
-extern "C" LONG64 yghv_s206_exits_count(VOID)
+extern "C" LONG64 yghv_hv_exits_count(VOID)
 {
-    return InterlockedCompareExchange64(&g_S206Exits, 0, 0);
+    return InterlockedCompareExchange64(&g_yghv_hvExits, 0, 0);
 }
 
-extern "C" LONG64 yghv_s206_vmmcalls_count(VOID)
+extern "C" LONG64 yghv_hv_vmmcalls_count(VOID)
 {
-    return InterlockedCompareExchange64(&g_S206Vmmcalls, 0, 0);
+    return InterlockedCompareExchange64(&g_yghv_hvVmmcalls, 0, 0);
 }
 
-extern "C" int yghv_s206_bp_int3_intercept(UINT32 on)
+extern "C" int yghv_hv_bp_int3_intercept(UINT32 on)
 {
     InterlockedExchange(&g_BpInt3Intercept, on ? 1 : 0);
     return 1;
@@ -2690,14 +2690,14 @@ extern "C" int yghv_s206_bp_int3_intercept(UINT32 on)
  * Returns 0 if no core is registered. Otherwise fills the caller's 5 qwords:
  *   [0] Rflags   [1] VIntr   [2] InterruptShadow   [3] EventInj   [4] core index
  */
-extern "C" LONG yghv_s206_guest_state(UINT64 *out)
+extern "C" LONG yghv_hv_guest_state(UINT64 *out)
 {
     if (!out)
         return 0;
 
     for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
     {
-        PVIRTUAL_PROCESSOR_DATA vp = g_S206LiveVpd[i];
+        PVIRTUAL_PROCESSOR_DATA vp = g_yghv_hvLiveVpd[i];
 
         if (vp == NULL)
             continue;
@@ -2712,7 +2712,7 @@ extern "C" LONG yghv_s206_guest_state(UINT64 *out)
     return 0;
 }
 
-extern "C" int yghv_s206_bp_int3_intercept_get(VOID)
+extern "C" int yghv_hv_bp_int3_intercept_get(VOID)
 {
     return (int)InterlockedCompareExchange(&g_BpInt3Intercept, 0, 0);
 }
@@ -2723,7 +2723,7 @@ extern "C" int yghv_s206_bp_int3_intercept_get(VOID)
  * is proof that at least that many cores run with the policy applied - unlike
  * the policy flag, which is proof of nothing.
  */
-extern "C" int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)
+extern "C" int yghv_hv_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)
 {
     if (aligns)
         *aligns = (UINT64)InterlockedCompareExchange64(&g_BpInt3Aligns, 0, 0);
@@ -2735,7 +2735,7 @@ extern "C" int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask)
 /* Real-TSC ticks per millisecond, measured once. Used only for the freeze
    deadline. A loose estimate is fine: the deadline exists to bound a hang, not to
    be exact. */
-static LONG64 yghv_s206_tsc_per_ms(void)
+static LONG64 yghv_hv_tsc_per_ms(void)
 {
     static volatile LONG64 cached = 0;
     LONG64 v = InterlockedCompareExchange64(&cached, 0, 0);
@@ -2754,19 +2754,19 @@ static LONG64 yghv_s206_tsc_per_ms(void)
     return v;
 }
 
-extern "C" int yghv_s206_tsc_apply_all(UINT32 arm);
+extern "C" int yghv_hv_tsc_apply_all(UINT32 arm);
 
 /*!
     @brief      Set the constant offset. PASSIVE (control plane).
     @result     always 1 — any offset is a legal offset.
 */
-extern "C" int yghv_s206_tsc_offset_set(UINT64 offset)
+extern "C" int yghv_hv_tsc_offset_set(UINT64 offset)
 {
     InterlockedExchange64(&g_TscOffset, (LONG64)offset);
     return 1;
 }
 
-extern "C" UINT64 yghv_s206_tsc_offset_get(VOID)
+extern "C" UINT64 yghv_hv_tsc_offset_get(VOID)
 {
     return (UINT64)InterlockedCompareExchange64(&g_TscOffset, 0, 0);
 }
@@ -2794,7 +2794,7 @@ extern "C" UINT64 yghv_s206_tsc_offset_get(VOID)
 
                 Thawing is idempotent: Mode=0 is the only state that matters.
 */
-extern "C" int yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
+extern "C" int yghv_hv_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
 {
     if (!on)
     {
@@ -2815,7 +2815,7 @@ extern "C" int yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
          * driver), so thaw is also the "make sure nobody is armed" operation.
          */
         {
-            int ok = yghv_s206_tsc_apply_all(0);
+            int ok = yghv_hv_tsc_apply_all(0);
             InterlockedExchange(&g_TscInterceptArmed, 0);
             if (!ok)
                 InterlockedIncrement64(&g_TscApplyFailures);
@@ -2833,8 +2833,8 @@ extern "C" int yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
         max_ms = 10000;
 
     {
-        UINT64 off = yghv_s206_tsc_offset_get();
-        LONG64 per_ms = yghv_s206_tsc_per_ms();
+        UINT64 off = yghv_hv_tsc_offset_get();
+        LONG64 per_ms = yghv_hv_tsc_per_ms();
         UINT64 now = __rdtsc();
 
         /* Set the deadline FIRST: if a core reads between these stores it must
@@ -2852,13 +2852,13 @@ extern "C" int yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
          * signal and a starvation risk.
          */
         {
-            int ok = yghv_s206_tsc_apply_all(1);
+            int ok = yghv_hv_tsc_apply_all(1);
             if (!ok)
             {
                 InterlockedExchange64(&g_TscMode, 0);
                 InterlockedExchange64(&g_TscScopeCr3, 0);
                 InterlockedExchange64(&g_TscFreezeExpiresAt, 0);
-                (void)yghv_s206_tsc_apply_all(0);
+                (void)yghv_hv_tsc_apply_all(0);
                 InterlockedExchange(&g_TscInterceptArmed, 0);
                 InterlockedIncrement64(&g_TscApplyFailures);
                 return 0;                /* refused: could not arm every core */
@@ -2872,7 +2872,7 @@ extern "C" int yghv_s206_tsc_freeze(UINT32 on, UINT64 cr3, UINT32 max_ms)
 /*! out[0]=offset out[1]=mode out[2]=frozen_at out[3]=intercepts out[4]=suppressed
     out[5]=intercept bit armed (0/1) out[6]=real rdtsc now, for a caller that wants
     to compute the guest-visible value itself. */
-extern "C" void yghv_s206_tsc_stats(UINT64 *out)
+extern "C" void yghv_hv_tsc_stats(UINT64 *out)
 {
     if (!out)
         return;
@@ -2897,12 +2897,12 @@ extern "C" void yghv_s206_tsc_stats(UINT64 *out)
     out[16] = (UINT64)InterlockedCompareExchange64(&g_TscCoreMisses, 0, 0);
 }
 
-extern "C" int yghv_s206_tsc_armed(VOID)
+extern "C" int yghv_hv_tsc_armed(VOID)
 {
     return (int)InterlockedCompareExchange(&g_TscInterceptArmed, 0, 0);
 }
 
-extern "C" void yghv_s206_tsc_mark_armed(VOID)
+extern "C" void yghv_hv_tsc_mark_armed(VOID)
 {
     InterlockedExchange(&g_TscInterceptArmed, 1);
 }
@@ -2925,7 +2925,7 @@ extern "C" void yghv_s206_tsc_mark_armed(VOID)
                 must first ask for a freeze; one that only sets an offset should
                 see no exits at all, and that difference is itself checkable.
 */
-extern "C" int yghv_s206_tsc_wanted(VOID)
+extern "C" int yghv_hv_tsc_wanted(VOID)
 {
     return (InterlockedCompareExchange64(&g_TscMode, 0, 0) != 0) ? 1 : 0;
 }
@@ -2961,7 +2961,7 @@ static PVOID g_PowerCallbackRegistration;
 
 /* 9.404: the registration is static, so the pre-teardown snapshot cannot reach it
  * by link. This is the read-only door. */
-extern "C" ULONG_PTR yghv_s206_power_cb_for_trace(VOID)
+extern "C" ULONG_PTR yghv_hv_power_cb_for_trace(VOID)
 {
     return (ULONG_PTR)(g_PowerCallbackRegistration ? 1 : 0);
 }
@@ -3302,7 +3302,7 @@ SvHandleCpuid (
          * the hardware's — a test that sets the level and sees `suppressed`
          * stay 0 would otherwise pass on a policy that never ran.
          */
-        if (yghv_s206_cpuid_view_get() == YGHV_CPUID_VIEW_HONEST)
+        if (yghv_hv_cpuid_view_get() == YGHV_CPUID_VIEW_HONEST)
         {
             registers[2] |= CPUID_FN0000_0001_ECX_HYPERVISOR_PRESENT;
         }
@@ -3322,7 +3322,7 @@ SvHandleCpuid (
          * readable, which separates "detectors that check bit 31" from
          * "detectors that probe the leaves".
          */
-        if (yghv_s206_cpuid_view_get() == YGHV_CPUID_VIEW_OFF)
+        if (yghv_hv_cpuid_view_get() == YGHV_CPUID_VIEW_OFF)
         {
             registers[0] = registers[1] = registers[2] = registers[3] = 0;
             InterlockedIncrement64(&g_CpuidViewSuppressed);
@@ -3343,7 +3343,7 @@ SvHandleCpuid (
          * hypervisor, the interface leaf cannot answer "Hv#0" — that alone
          * would confirm one is present.
          */
-        if (yghv_s206_cpuid_view_get() == YGHV_CPUID_VIEW_OFF)
+        if (yghv_hv_cpuid_view_get() == YGHV_CPUID_VIEW_OFF)
         {
             registers[0] = registers[1] = registers[2] = registers[3] = 0;
             InterlockedIncrement64(&g_CpuidViewSuppressed);
@@ -3682,7 +3682,7 @@ SvHandleVmrun (
 /* single guest page-table slot read via the direct map (same as
  * yghv_protect_guest_va_to_pa's yghv_pt_read; duplicated here so the
  * decoder can instrument each level without touching shared code). */
-static UINT64 S206ReadGuestPt(UINT64 table_pa, UINT64 index)
+static UINT64 HvReadGuestPt(UINT64 table_pa, UINT64 index)
 {
     UINT64 *va;
     PHYSICAL_ADDRESS pa;
@@ -3695,7 +3695,7 @@ static UINT64 S206ReadGuestPt(UINT64 table_pa, UINT64 index)
     return va[index];
 }
 
-static UINT32 S206DecodeStoreGva(
+static UINT32 HvDecodeStoreGva(
     _In_ PVIRTUAL_PROCESSOR_DATA VpData,
     _In_ PGUEST_REGISTERS Regs,
     _Out_ UINT64 *gva,
@@ -3746,12 +3746,12 @@ static UINT32 S206DecodeStoreGva(
                     return 16;
                 }
             }
-            pml4e = S206ReadGuestPt(curCr3 & PT_ADDR_MASK, (rip >> 39) & 0x1FF);
+            pml4e = HvReadGuestPt(curCr3 & PT_ADDR_MASK, (rip >> 39) & 0x1FF);
             if (!(pml4e & 1)) {
                 if (auxOut) *auxOut = pml4e;
                 return 11;   /* PML4E not present / read as zero */
             }
-            pdpte = S206ReadGuestPt(pml4e & PT_ADDR_MASK, (rip >> 30) & 0x1FF);
+            pdpte = HvReadGuestPt(pml4e & PT_ADDR_MASK, (rip >> 30) & 0x1FF);
             if (!(pdpte & 1)) {
                 if (auxOut) *auxOut = pdpte;
                 return 12;   /* PDPTE not present / read as zero */
@@ -3761,7 +3761,7 @@ static UINT32 S206DecodeStoreGva(
                 if (auxOut) *auxOut = 0x1B;   /* 1GB page: fetch below */
                 (void)0;
             } else {
-                pde = S206ReadGuestPt(pdpte & PT_ADDR_MASK, (rip >> 21) & 0x1FF);
+                pde = HvReadGuestPt(pdpte & PT_ADDR_MASK, (rip >> 21) & 0x1FF);
                 if (!(pde & 1)) {
                     if (auxOut) *auxOut = pde;
                     return 13;   /* PDE not present / read as zero */
@@ -3770,7 +3770,7 @@ static UINT32 S206DecodeStoreGva(
                     *gva = 0;
                     if (auxOut) *auxOut = 0x2B;   /* 2MB page: fetch below */
                 } else {
-                    pte = S206ReadGuestPt(pde & PT_ADDR_MASK, (rip >> 12) & 0x1FF);
+                    pte = HvReadGuestPt(pde & PT_ADDR_MASK, (rip >> 12) & 0x1FF);
                     if (!(pte & 1)) {
                         if (auxOut) *auxOut = pte;
                         return 14;   /* PTE not present / read as zero */
@@ -3930,7 +3930,7 @@ static UINT32 S206DecodeStoreGva(
 }
 
 /*!
-    @brief          C-level entry point of the host code called from Sv206LaunchVm.
+    @brief          C-level entry point of the host code called from YghvHvLaunchVm.
 
     @details        This function loads save host state first, and then, handles
                     #VMEXIT which may or may not change guest's state via VpData
@@ -3968,9 +3968,9 @@ SvHandleVmExit (
      * This is the only place in the tree that observes "a #VMEXIT happened".
      * Everything below it is conditional - exit-code switches, policy checks,
      * the ExitVm path - so a counter placed anywhere later would be measuring
-     * one of those instead. See the note at g_S206Exits.
+     * one of those instead. See the note at g_yghv_hvExits.
      */
-    InterlockedIncrement64(&g_S206Exits);
+    InterlockedIncrement64(&g_yghv_hvExits);
 
     /*
      * 9.448: AND THE PER-CODE COUNT, HERE, FOR THE SAME REASON.
@@ -3984,7 +3984,7 @@ SvHandleVmExit (
      * NEW cases, so the codes the default build actually produces (CPUID, #DB)
      * would have read zero while the total counter read 800 million.
      */
-    S206ExitCount(VpData->GuestVmcb.ControlArea.ExitCode);
+    HvExitCount(VpData->GuestVmcb.ControlArea.ExitCode);
 
     /*
      * 9.637 (P1): the storm watchdog, right beside the census that feeds it.
@@ -3992,9 +3992,9 @@ SvHandleVmExit (
      * Cheap in the common case -- one compare of (code, RIP) per exit and a reset
      * when they differ, which is what every healthy exit does. It only starts
      * counting when the guest re-enters the SAME exit at the SAME RIP, which is
-     * the definition of no progress. See the note at S206StormWatch.
+     * the definition of no progress. See the note at HvStormWatch.
      */
-    S206StormWatch(VpData);
+    HvStormWatch(VpData);
 
     /*
      * 9.546: the Rip the guest was FOUND at on its first exit.
@@ -4007,7 +4007,7 @@ SvHandleVmExit (
     /*
      * 9.548: PER-EXIT PROBE DISABLED - single-variable isolation test.
      *
-     * 9.547 (from the dump): RealGuestMode dies at Sv206LaunchVm+0x1E on `vmsave`,
+     * 9.547 (from the dump): RealGuestMode dies at YghvHvLaunchVm+0x1E on `vmsave`,
      * P3=8 instruction-fetch, and vmrun HAD returned. 9.546 had just added an
      * InterlockedIncrement on the FIRST LINE of this handler - every exit, at
      * DISPATCH/HIGH_LEVEL, GIF already clear - and the crash appeared immediately
@@ -4021,9 +4021,9 @@ SvHandleVmExit (
      * record (cold path, once per core) is untouched, so `guest-start` still shows
      * the Rip the guest was handed.
      */
-    if (0 && InterlockedIncrement(&g_S206GuestFirstExitTaken) == 1)
+    if (0 && InterlockedIncrement(&g_yghv_hvGuestFirstExitTaken) == 1)
     {
-        InterlockedExchange64(&g_S206GuestFirstExitRip,
+        InterlockedExchange64(&g_yghv_hvGuestFirstExitRip,
                               (LONG64)VpData->GuestVmcb.StateSaveArea.Rip);
     }
 
@@ -4066,7 +4066,7 @@ SvHandleVmExit (
      *
      * The check now happens once per loop iteration, before vmload, where the
      * stack invariants allow a call. See the note at SvLV10 in
-     * svm_simplevm206_x64.asm - including why the r11/call version (9.413) died
+     * yghv_hv_x64.asm - including why the r11/call version (9.413) died
      * with 0x139.
      *
      * Nothing is left here on purpose: a second check would double-count
@@ -4085,8 +4085,8 @@ SvHandleVmExit (
      *     mov ecx, 'SSVM'
      *     jmp rbx             ; RBX = ControlArea.NRip, i.e. the GUEST's next insn
      *
-     * So the ExitVm path does not unwind to the caller of Sv206LaunchVm - it
-     * RESumes the guest, having cleared EFER.SVME first. Sv206LaunchVm is marked
+     * So the ExitVm path does not unwind to the caller of YghvHvLaunchVm - it
+     * RESumes the guest, having cleared EFER.SVME first. YghvHvLaunchVm is marked
      * "should never return to here", and it doesn't.
      *
      * For CPUID_UNLOAD that is exactly right: the guest is sitting inside
@@ -4195,7 +4195,7 @@ SvHandleVmExit (
              * an intercept that cannot be provably released starves a core and
              * takes the machine down silently.
              *
-             * A freeze request is therefore accepted but inert; yghv_s206_tsc_freeze
+             * A freeze request is therefore accepted but inert; yghv_hv_tsc_freeze
              * reports it, and `intercept bit armed` stays 0 to say so.
              */
             if (0 /* arming disabled: see 9.369e and 9.369h */)
@@ -4317,18 +4317,18 @@ tsc_policy_done:;
              * through the NONE path (find_page miss). Both now leave evidence. */
             /*
              * 9.448c: ATOMIC RESERVATION, same shape as the deny / vr rings.
-             * `g_S206NpfIdx < 32` then write then `++` lets two cores share a
+             * `g_yghv_hvNpfIdx < 32` then write then `++` lets two cores share a
              * slot and advance the index twice; the write is idempotent but the
              * index is not.
              */
             if (writeFault) {
                 ULONG slot = (ULONG)InterlockedIncrement(
-                    (volatile LONG *)&g_S206NpfIdx) - 1;
+                    (volatile LONG *)&g_yghv_hvNpfIdx) - 1;
 
                 if (slot < 32) {
-                    g_S206NpfLog[slot * 3] = curCr3;
-                    g_S206NpfLog[slot * 3 + 1] = gpa;
-                    g_S206NpfLog[slot * 3 + 2] =
+                    g_yghv_hvNpfLog[slot * 3] = curCr3;
+                    g_yghv_hvNpfLog[slot * 3 + 1] = gpa;
+                    g_yghv_hvNpfLog[slot * 3 + 2] =
                         VpData->GuestVmcb.StateSaveArea.Cpl;
                 }
             }
@@ -4597,17 +4597,17 @@ tsc_policy_done:;
                  *
                  * Check-then-write-then-increment is not atomic: two cores can
                  * reserve the same slot pair, and both then increment, so the
-                 * index advances by 4 for 2 slots written - and g_S206VrIdx is
+                 * index advances by 4 for 2 slots written - and g_yghv_hvVrIdx is
                  * exactly the value the crash dump showed being used as an array
-                 * index (yghv_pa+0x2501b, reading g_S206DenyLog).
+                 * index (yghv_pa+0x2501b, reading g_yghv_hvDenyLog).
                  */
                 {
                     ULONG slot = (ULONG)InterlockedAdd(
-                        (volatile LONG *)&g_S206VrIdx, 2) - 2;
+                        (volatile LONG *)&g_yghv_hvVrIdx, 2) - 2;
 
                     if (slot + 2 <= 64) {
-                        g_S206VrLog[slot] = gpa;
-                        g_S206VrLog[slot + 1] =
+                        g_yghv_hvVrLog[slot] = gpa;
+                        g_yghv_hvVrLog[slot + 1] =
                             (UINT64)vr |
                             ((VpData->GuestVmcb.StateSaveArea.Rflags &
                               0x100ULL) << 3);
@@ -4634,7 +4634,7 @@ tsc_policy_done:;
                     if (yghv_protect_fake_tlb_get() == 4) {
                         yghv_protect_fake_reopen_main(gpa);
                         VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
-                        g_S206LastProtectHit = gpa;
+                        g_yghv_hvLastProtectHit = gpa;
                         break;
                     }
                     if (vr == 3 /* YGHV_NPF_FAKE */) {
@@ -4664,7 +4664,7 @@ tsc_policy_done:;
                          * next CR3 write (context switch), not per store;
                          * the whole copy runs shadowed on alt. */
                         VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
-                        g_S206LastProtectHit = gpa;
+                        g_yghv_hvLastProtectHit = gpa;
                         break;
                     }
                     VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
@@ -4675,7 +4675,7 @@ tsc_policy_done:;
                     // entirely (silent value loss).
                     // per-VCPU re-arm slot (repurposed GHCB GPA field):
                     VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = rearmGpa;
-                    g_S206LastProtectHit = gpa;
+                    g_yghv_hvLastProtectHit = gpa;
                     break;
                 }
                 if (vr == 2 /* YGHV_NPF_DENY */)
@@ -4712,7 +4712,7 @@ tsc_policy_done:;
                     UINT64 gva = 0;
                     UINT64 dAux = 0;
                     UINT32 dReason =
-                        S206DecodeStoreGva(VpData, GuestRegisters, &gva,
+                        HvDecodeStoreGva(VpData, GuestRegisters, &gva,
                                            &dAux);
                     BOOLEAN haveGva = (dReason == 0);
                     UINT64 e1 = VpData->GuestVmcb.ControlArea.ExitInfo1;
@@ -4728,10 +4728,10 @@ tsc_policy_done:;
                     VpData->GuestVmcb.ControlArea.EventInj =
                         (1ULL << 31) | (3ULL << 8) | (1ULL << 11) |
                         0x0EULL | (ec << 32);
-                    g_S206LastProtectHit = gpa;
+                    g_yghv_hvLastProtectHit = gpa;
                     /* 9.251: verdict-input telemetry (pure memory, island-safe;
                      * yghv DriverUnload flushes it to progress.log after
-                     * Sv206CoopUnload brings the cores back to bare metal).
+                     * YghvHvCoopUnload brings the cores back to bare metal).
                      * 9.255: stride fix, no-wrap records. 9.263: 4 slots per
                      * entry, +GVA (0 = decode fell back). */
                     /* 9.267: 6 slots/entry. gva = decoded GVA, or
@@ -4741,8 +4741,8 @@ tsc_policy_done:;
                     /*
                      * 9.448c: RESERVE THE SLOT ATOMICALLY, THEN FILL IT.
                      *
-                     * The old code checked `g_S206DenyIdx + 6 <= 192`, wrote six
-                     * slots, and only THEN did `g_S206DenyIdx += 6`. Two cores
+                     * The old code checked `g_yghv_hvDenyIdx + 6 <= 192`, wrote six
+                     * slots, and only THEN did `g_yghv_hvDenyIdx += 6`. Two cores
                      * taking an NPF at the same time both passed the check with
                      * the same index, both wrote the same six slots (last writer
                      * wins), and both incremented - so the index advanced by 12
@@ -4750,8 +4750,8 @@ tsc_policy_done:;
                      * own arithmetic.
                      *
                      * Measured consequence (the crash this fix is for): 0x1E
-                     * C0000005 at yghv_pa+0x2501b, reading g_S206DenyLog with an
-                     * index taken from g_S206VrIdx. Diagnostic habits blamed the
+                     * C0000005 at yghv_pa+0x2501b, reading g_yghv_hvDenyLog with an
+                     * index taken from g_yghv_hvVrIdx. Diagnostic habits blamed the
                      * reader; the writer was the one that could corrupt the index
                      * for a store that never happened.
                      *
@@ -4761,18 +4761,18 @@ tsc_policy_done:;
                      */
                     {
                         ULONG slot = (ULONG)InterlockedAdd(
-                            (volatile LONG *)&g_S206DenyIdx, 6) - 6;
+                            (volatile LONG *)&g_yghv_hvDenyIdx, 6) - 6;
 
                         if (slot + 6 <= 192) {
-                            g_S206DenyLog[slot] = curCr3;
-                            g_S206DenyLog[slot + 1] = gpa;
-                            g_S206DenyLog[slot + 2] =
+                            g_yghv_hvDenyLog[slot] = curCr3;
+                            g_yghv_hvDenyLog[slot + 1] = gpa;
+                            g_yghv_hvDenyLog[slot + 2] =
                                 VpData->GuestVmcb.StateSaveArea.Cpl;
-                            g_S206DenyLog[slot + 3] =
+                            g_yghv_hvDenyLog[slot + 3] =
                                 haveGva ? gva : (0xDEAD0000ULL | dReason);
-                            g_S206DenyLog[slot + 4] =
+                            g_yghv_hvDenyLog[slot + 4] =
                                 VpData->GuestVmcb.StateSaveArea.Rip;
-                            g_S206DenyLog[slot + 5] = dAux;
+                            g_yghv_hvDenyLog[slot + 5] = dAux;
                         }
                         /*
                          * Over the bound, the reservation is still consumed: the
@@ -4942,14 +4942,14 @@ tsc_policy_done:;
                  */
                 yghv_sentry_escape(YGHV_ESC_CR_VALUE, (UINT64)crIdx, rip, newCr);
                 /* unexpected CR index (we only intercept 3 and 4) */
-                S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
+                HvRecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
                                 rip, newCr);
                 extern int yghv_fail_degrade(int reason, uint64_t a,
                                              uint64_t b, uint64_t c);
                 if (!yghv_fail_degrade(1 /* BAD_CR */,
                                        VpData->GuestVmcb.ControlArea.ExitCode,
                                        rip, newCr)) {
-                    S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
+                    HvRecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
                                     rip, newCr);
                     KeBugCheckEx(0xE2, 0x20602,
                                  VpData->GuestVmcb.ControlArea.ExitCode,
@@ -5118,16 +5118,16 @@ tsc_policy_done:;
             /* 9.448c: atomic reservation — see the deny ring note. */
             {
                 ULONG slot = (ULONG)InterlockedAdd(
-                    (volatile LONG *)&g_S206DbgIdx, 4) - 4;
+                    (volatile LONG *)&g_yghv_hvDbgIdx, 4) - 4;
 
                 if (slot + 4 <= 128) {
-                    g_S206DbgLog[slot] =
+                    g_yghv_hvDbgLog[slot] =
                         VpData->GuestVmcb.StateSaveArea.Rip;
-                    g_S206DbgLog[slot + 1] =
+                    g_yghv_hvDbgLog[slot + 1] =
                         VpData->GuestVmcb.ControlArea.GuestPaOfGhcb;
-                    g_S206DbgLog[slot + 2] =
+                    g_yghv_hvDbgLog[slot + 2] =
                         VpData->GuestVmcb.StateSaveArea.Rflags;
-                    g_S206DbgLog[slot + 3] =
+                    g_yghv_hvDbgLog[slot + 3] =
                         VpData->GuestVmcb.StateSaveArea.Dr6;
                 }
             }
@@ -5300,7 +5300,7 @@ tsc_policy_done:;
                          * others may belong to the guest. */
                         VpData->GuestVmcb.StateSaveArea.Dr6 &= ~(1ULL << dbSlot);
                         /* execution breakpoints faulted - one free instruction */
-                        if (dbKinds & S206_BP_KIND_EXEC)
+                        if (dbKinds & YGHV_HV_BP_KIND_EXEC)
                             VpData->GuestVmcb.StateSaveArea.Rflags |= 0x10000ULL; /* RF */
                     }
                     VpData->GuestVmcb.ControlArea.VmcbClean = 0;
@@ -5516,7 +5516,7 @@ tsc_policy_done:;
     /*
      * 9.443: THE STOP PROTOCOL, AT THE ONE PLACE IT IS SAFE.
      *
-     * The guest is Sv206GuestStub (see the ASM), a loop of `pause x4 / mov rax,1 /
+     * The guest is YghvHvGuestStub (see the ASM), a loop of `pause x4 / mov rax,1 /
      * vmmcall`. Every iteration therefore lands here, and this case is where the
      * decision is made:
      *
@@ -5525,7 +5525,7 @@ tsc_policy_done:;
      *   stop requested      ->  set ExitVm. SvLV20 then does
      *                           `mov rsp,rcx; mov ecx,'SSVM'; jmp rbx` with
      *                           RBX = NRip, which is INSIDE OUR STUB. The guest
-     *                           continues at Sv206GuestTick with EFER.SVME already
+     *                           continues at YghvHvGuestTick with EFER.SVME already
      *                           cleared, parks on the halt loop, and this core is
      *                           done being a hypervisor.
      *
@@ -5542,12 +5542,12 @@ tsc_policy_done:;
      * Nothing in this case increments g_VmrunStopped; 9.419 removed that and the
      * audit (9.557) found the variable has no increment anywhere in the tree.
      *
-     * What this case actually contributes to a stop is ExitVm: Sv206VmrunShouldExit
+     * What this case actually contributes to a stop is ExitVm: YghvHvVmrunShouldExit
      * reads the stop request, and ExitVm sends SvLV20 down the exit path, where
-     * Sv206LeaveToHost increments g_S206CoresExitedAsm as the core leaves for good.
+     * YghvHvLeaveToHost increments g_yghv_hvCoresExitedAsm as the core leaves for good.
      */
     case VMEXIT_VMMCALL /* 0x81 */:
-        InterlockedIncrement64(&g_S206Vmmcalls);
+        InterlockedIncrement64(&g_yghv_hvVmmcalls);
 
         /*
          * 9.465: ADVANCE RIP - and this is the bug that made every "slow the stub
@@ -5573,7 +5573,7 @@ tsc_policy_done:;
          */
         VpData->GuestVmcb.StateSaveArea.Rip = VpData->GuestVmcb.ControlArea.NRip;
 
-        if (Sv206VmrunShouldExit() != 0)
+        if (YghvHvVmrunShouldExit() != 0)
         {
             guestContext.ExitVm = TRUE;
         }
@@ -5584,7 +5584,7 @@ tsc_policy_done:;
         // intercepted this becomes an OBSERVABLE bug check carrying the last
         // guest RIP — never the silent instant reset.
         //
-        S206RecordFatal(VMEXIT_SHUTDOWN,
+        HvRecordFatal(VMEXIT_SHUTDOWN,
                         VpData->GuestVmcb.StateSaveArea.Rip,
                         VpData->HostStackLayout.Padding1);
         extern int yghv_fail_degrade(int reason, uint64_t a,
@@ -5727,7 +5727,7 @@ tsc_policy_done:;
         // exit info) — a plain KeBugCheck here is indistinguishable from the
         // silent-reset failure mode. The 12:12 crash (0xE2 zero-params) was
         // exactly this path with ExitCode=0x13.
-        S206RecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
+        HvRecordFatal(VpData->GuestVmcb.ControlArea.ExitCode,
                         VpData->GuestVmcb.StateSaveArea.Rip,
                         VpData->GuestVmcb.ControlArea.ExitInfo1);
             extern int yghv_fail_degrade(int reason, uint64_t a,
@@ -5812,7 +5812,7 @@ tsc_policy_done:;
          * overwriting it - but it "fixed" that by putting a magic number into the
          * register that SvLV20 uses as a STACK POINTER.
          *
-         * The ASM, in order (svm_simplevm206_x64.asm):
+         * The ASM, in order (yghv_hv_x64.asm):
          *
          *     test al, al
          *     POPAQ                  ; <- pop rcx restores Rcx from GuestRegisters
@@ -5860,9 +5860,9 @@ tsc_policy_done:;
          * branch hands SvLV20 the thread's own stack and a one-instruction thunk
          * that returns through the entry trampoline:
          *
-         *     rcx = g_S206ThreadRsp[core]  (the address where the trampoline's
+         *     rcx = g_yghv_hvThreadRsp[core]  (the address where the trampoline's
          *          call pushed a return address - this thread's real stack)
-         *     rbx = Sv206LeaveToHost       (a single `ret`)
+         *     rbx = YghvHvLeaveToHost       (a single `ret`)
          *
          * The consequence is the one 9.442 said was missing: the core stops
          * executing driver code entirely before DriverUnload returns, so the image
@@ -5884,9 +5884,9 @@ tsc_policy_done:;
         if (VpData->GuestVmcb.ControlArea.ExitCode == VMEXIT_VMMCALL)
         {
             /*
-             * 9.445: THE STACK POINTER COMES FROM Sv206LaunchVm ITSELF.
+             * 9.445: THE STACK POINTER COMES FROM YghvHvLaunchVm ITSELF.
              *
-             * Sv206LaunchVm captured RSP before its `mov rsp, rcx` switched to the
+             * YghvHvLaunchVm captured RSP before its `mov rsp, rcx` switched to the
              * per-core host stack, and stored it in ControlArea.HostExitRsp. That
              * register value IS the thread's real stack at the call - no
              * reconstruction, no offset arithmetic, nothing to get wrong.
@@ -5900,7 +5900,7 @@ tsc_policy_done:;
              *
              * The value was always available; nobody had simply saved it.
              *
-             * Sv206LeaveToHost then ends the thread from ASM on that stack, WITHOUT
+             * YghvHvLeaveToHost then ends the thread from ASM on that stack, WITHOUT
              * unwinding any C frame - because a C frame may only be left by its own
              * epilogue (it owns the /GS cookie and the SEH chain).
              *
@@ -5914,7 +5914,7 @@ tsc_policy_done:;
              * sees:
              *   Rcx (slot +0x70) = the thread's real stack
              *   Rax (slot +0x78) = PsTerminateSystemThread
-             *   Rbx (slot +0x60) = Sv206LeaveToHost
+             *   Rbx (slot +0x60) = YghvHvLeaveToHost
              */
             UINT64 threadRsp = VpData->GuestVmcb.ControlArea.HostExitRsp;
 
@@ -5924,7 +5924,7 @@ tsc_policy_done:;
                 guestContext.VpRegs->Rax =
                     reinterpret_cast<UINT64>(&PsTerminateSystemThread);
                 guestContext.VpRegs->Rbx =
-                    reinterpret_cast<UINT64>(&Sv206LeaveToHost);
+                    reinterpret_cast<UINT64>(&YghvHvLeaveToHost);
             }
         }
 
@@ -6058,8 +6058,8 @@ tsc_policy_done:;
     /*
      * 9.670: THE #BP POLICY, APPLIED BY THE CORE THAT OWNS THE VMCB.
      *
-     * The runtime switch `sys-bp-int3 on` reached yghv_s206_bp_int3_intercept()
-     * and then yghv_s206_bp_int3_apply_all(), which 9.374 disabled for good:
+     * The runtime switch `sys-bp-int3 on` reached yghv_hv_bp_int3_intercept()
+     * and then yghv_hv_bp_int3_apply_all(), which 9.374 disabled for good:
      * walking the cores from PASSIVE and rewriting another core's intercept bits
      * cost two machines (0x139 MISSING_GSFRAME_STACKPTR) while that core was
      * executing the page the bit governed. With the walk disabled the flag alone
@@ -6120,8 +6120,8 @@ Exit:
         UINT64 d    = tsc1 - s521_tsc0;
         if (s521_tsc0 != 0 && d != 0 && d < 100000000ULL)
         {
-            InterlockedExchangeAdd64(&g_S206HandlerTscTotal, (LONG64)d);
-            InterlockedIncrement64(&g_S206HandlerTscCount);
+            InterlockedExchangeAdd64(&g_yghv_hvHandlerTscTotal, (LONG64)d);
+            InterlockedIncrement64(&g_yghv_hvHandlerTscCount);
         }
     }
 
@@ -6253,14 +6253,14 @@ SvPrepareForVirtualization (
     /*
      * 9.448b: REGISTER THIS CORE'S VPD so a mask change can reach its live VMCB.
      *
-     * Done here rather than in Sv206CoreThread because this is the one point that
+     * Done here rather than in YghvHvCoreThread because this is the one point that
      * already holds VpData for this core, and it runs before any guest code does.
-     * Registration is idempotent (yghv_s206_register_vpd replaces an equal entry),
+     * Registration is idempotent (yghv_hv_register_vpd replaces an equal entry),
      * so a repeated prepare cannot fill the table with duplicates.
      */
     {
-        extern void yghv_s206_register_vpd(PVOID vpData);
-        yghv_s206_register_vpd(VpData);
+        extern void yghv_hv_register_vpd(PVOID vpData);
+        yghv_hv_register_vpd(VpData);
     }
 
     DESCRIPTOR_TABLE_REGISTER gdtr, idtr;
@@ -6361,7 +6361,7 @@ SvPrepareForVirtualization (
      * from setting it cannot clear it.
      *
      * So prepare owns bit 3 the same way it owns the TSC bits: cleared here, and
-     * re-armed only by yghv_s206_bp_int3_apply_all() when the policy asks.
+     * re-armed only by yghv_hv_bp_int3_apply_all() when the policy asks.
      */
     /* YGHV-POLICY-CLEAR: #BP is a policy bit, not a performance bit -- the INT3
      * policy (g_BpInt3Intercept) owns this line and re-arms it on request. */
@@ -6408,13 +6408,13 @@ SvPrepareForVirtualization (
      * 9.432: ARM VMMCALL, WHICH THE TEST GUEST NEEDS TO EVER RETURN.
      *
      * 9.430/9.431 traced the whole session's failures to one missing bit:
-     * svm_trampoline.asm is `mov rax,1 / vmmcall / jmp` - vmmcall is the ONLY
+     * yghv_trampoline.asm is `mov rax,1 / vmmcall / jmp` - vmmcall is the ONLY
      * instruction that produces a #VMEXIT for that guest. Without its intercept
      * the call is not trapped, no exit happens, vmrun never returns, and every
      * downstream mechanism that assumes "there will be exits" quietly stops
      * working:
      *
-     *   SvHandleVmExit        never runs  (g_S206VrLog stayed empty all session)
+     *   SvHandleVmExit        never runs  (g_yghv_hvVrLog stayed empty all session)
      *   the stop-flag check   never runs  (it sits on the loop's back-edge)
      *   lock dec after vmsave never runs  (g_inVmrunCount = 12, forever)
      *
@@ -6449,7 +6449,7 @@ SvPrepareForVirtualization (
      * default set (HLT, PAUSE, MONITOR/MWAIT, WBINVD, VMLOAD/VMSAVE, STGI/CLGI,
      * INTR/NMI...). A case with no armed bit can never fire, so this is where
      * "we implement 35 exit codes" becomes testable: arm a bit, run traffic, and
-     * read yghv_s206_exit_count_of() to see whether it fired.
+     * read yghv_hv_exit_count_of() to see whether it fired.
      *
      * 9.448b: CLEAR-THEN-SET, not OR. The VMCB control area outlives a driver
      * reload (9.369h), so a bit armed by an earlier load survives into this one.
@@ -6458,11 +6458,11 @@ SvPrepareForVirtualization (
      * setting, so replacing it outright cannot disarm a default bit.
      */
     VpData->GuestVmcb.ControlArea.InterceptMisc1 =
-        (UINT32)((VpData->GuestVmcb.ControlArea.InterceptMisc1 & ~S206_MISC1_EXTRA_MASK) |
-                 (UINT32)g_S206ExtraMisc1);
+        (UINT32)((VpData->GuestVmcb.ControlArea.InterceptMisc1 & ~YGHV_HV_MISC1_EXTRA_MASK) |
+                 (UINT32)g_yghv_hvExtraMisc1);
     VpData->GuestVmcb.ControlArea.InterceptMisc2 =
-        (UINT32)((VpData->GuestVmcb.ControlArea.InterceptMisc2 & ~S206_MISC2_EXTRA_MASK) |
-                 (UINT32)g_S206ExtraMisc2);
+        (UINT32)((VpData->GuestVmcb.ControlArea.InterceptMisc2 & ~YGHV_HV_MISC2_EXTRA_MASK) |
+                 (UINT32)g_yghv_hvExtraMisc2);
 
     /*
      * 9.366 (Tier 7.6): fill the attack-surface inventory HERE, where the mask
@@ -6542,7 +6542,7 @@ SvPrepareForVirtualization (
      * an IOCTL would race the core running out of it, and the value is per-core
      * state.
      */
-    VpData->GuestVmcb.ControlArea.TscOffset = (UINT64)yghv_s206_tsc_offset_get();
+    VpData->GuestVmcb.ControlArea.TscOffset = (UINT64)yghv_hv_tsc_offset_get();
 
     /*
      * 9.368 (B2, Tier 5.1): RDTSC / RDTSCP INTERCEPT.
@@ -6576,11 +6576,11 @@ SvPrepareForVirtualization (
      * hardware applies an offset itself - so the working half of Tier 5.1 is
      * unaffected by this.
      */
-    if (0 /* disabled, see 9.369e / 9.369g */ && yghv_s206_tsc_wanted())
+    if (0 /* disabled, see 9.369e / 9.369g */ && yghv_hv_tsc_wanted())
     {
         VpData->GuestVmcb.ControlArea.InterceptMisc1 |= SVM_INTERCEPT_MISC1_RDTSC;
         VpData->GuestVmcb.ControlArea.InterceptMisc2 |= SVM_INTERCEPT_MISC2_RDTSCP;
-        yghv_s206_tsc_mark_armed();
+        yghv_hv_tsc_mark_armed();
     }
 
     if (!yghv_sentry_surface_armed()) {
@@ -6644,9 +6644,9 @@ SvPrepareForVirtualization (
      * and another vmrun starts - leaving the previous frame suspended forever with
      * its `lock dec` unexecuted. Twelve cores, twelve suspended frames, and after
      * DriverUnload unmaps the image their `vmsave` runs on dead code: the 0xD1 /
-     * PAGED_IP at Sv206LaunchVm+0x14.
+     * PAGED_IP at YghvHvLaunchVm+0x14.
      *
-     * The guest is therefore a stub we own (Sv206GuestStub). Its loop is
+     * The guest is therefore a stub we own (YghvHvGuestStub). Its loop is
      * `pause x4 / mov rax,1 / vmmcall`, so:
      *   - every iteration is an intercepted instruction, giving the handler a vote;
      *   - the handler ends the guest by setting ExitVm, and SvLV20 resumes us at
@@ -6671,7 +6671,7 @@ SvPrepareForVirtualization (
      * stub-era reasoning ("the stub never touches the stack, so handing it a host
      * pointer is safe") does not hold here - the real RSP must be the real RSP.
      */
-    if (yghv_s206_real_guest_mode())
+    if (yghv_hv_real_guest_mode())
     {
         VpData->GuestVmcb.StateSaveArea.Rip = ContextRecord->Rip;
         VpData->GuestVmcb.StateSaveArea.Rsp = ContextRecord->Rsp;
@@ -6679,7 +6679,7 @@ SvPrepareForVirtualization (
     else
     {
         VpData->GuestVmcb.StateSaveArea.Rip =
-            reinterpret_cast<UINT64>(&Sv206GuestStub);
+            reinterpret_cast<UINT64>(&YghvHvGuestStub);
     }
 
     /*
@@ -6691,23 +6691,23 @@ SvPrepareForVirtualization (
      * is the answer to why early-returns never climbs.
      */
     {
-        if (InterlockedIncrement(&g_S206GuestRipWriters) == 1)
+        if (InterlockedIncrement(&g_yghv_hvGuestRipWriters) == 1)
         {
-            InterlockedExchange64(&g_S206GuestRipSet,
+            InterlockedExchange64(&g_yghv_hvGuestRipSet,
                                   (LONG64)VpData->GuestVmcb.StateSaveArea.Rip);
-            InterlockedExchange64(&g_S206GuestRspSet,
+            InterlockedExchange64(&g_yghv_hvGuestRspSet,
                                   (LONG64)VpData->GuestVmcb.StateSaveArea.Rsp);
-            InterlockedExchange(&g_S206RealModeAtSetup,
-                                yghv_s206_real_guest_mode() ? 1 : 0);
+            InterlockedExchange(&g_yghv_hvRealModeAtSetup,
+                                yghv_hv_real_guest_mode() ? 1 : 0);
         }
     }
     VpData->GuestVmcb.StateSaveArea.GPat = __readmsr(IA32_MSR_PAT);
 
     /*
-     * 9.445: HostExitRsp IS WRITTEN BY Sv206LaunchVm, NOT HERE.
+     * 9.445: HostExitRsp IS WRITTEN BY YghvHvLaunchVm, NOT HERE.
      *
      * It used to be adopted here from a value the entry trampoline had left in a
-     * global. That whole chain is gone: Sv206LaunchVm captures the thread's RSP with
+     * global. That whole chain is gone: YghvHvLaunchVm captures the thread's RSP with
      * one instruction immediately before its `mov rsp, rcx`, and stores it into this
      * same field. Nothing between the two needs to carry it.
      *
@@ -6761,9 +6761,9 @@ SvPrepareForVirtualization (
         ULONG coreIdx = KeGetCurrentProcessorNumber();
         if (coreIdx < SVM206_MAX_VPD)
         {
-            InterlockedExchange64(&g_S206CoreVmcbPa[coreIdx],
+            InterlockedExchange64(&g_yghv_hvCoreVmcbPa[coreIdx],
                                   (LONG64)guestVmcbPa.QuadPart);
-            InterlockedIncrement(&g_S206CoreVmcbSet);
+            InterlockedIncrement(&g_yghv_hvCoreVmcbSet);
         }
     }
 #if defined(YGHV_206B_GNPT)
@@ -6822,7 +6822,7 @@ SvVirtualizeProcessor (
     _Analysis_assume_(ARGUMENT_PRESENT(Context));
 
     /* 9.543: how many times this function is entered at all. */
-    InterlockedIncrement64(&g_S206VirtualizeEntries);
+    InterlockedIncrement64(&g_yghv_hvVirtualizeEntries);
 
     // YGHV C0 local patch (2026-09-18): Win10 19045 has no ExAllocatePool2
     // (Win11+); zeroing reproduces Pool2's guaranteed-zero return.
@@ -6854,7 +6854,7 @@ SvVirtualizeProcessor (
     //
     // Capture the current RIP, RSP, RFLAGS, and segment selectors. This
     // captured state is used as an initial state of the guest mode; therefore
-    // when virtualization starts by the later call of Sv206LaunchVm, a processor
+    // when virtualization starts by the later call of YghvHvLaunchVm, a processor
     // resume its execution at this location and state.
     //
     RtlCaptureContext(contextRecord);
@@ -6863,7 +6863,7 @@ SvVirtualizeProcessor (
     // First time of this execution, the SimpleSvm hypervisor is not installed
     // yet. Therefore, the branch is taken, and virtualization is attempted.
     //
-    // At the second execution of here, after Sv206LaunchVm virtualized the
+    // At the second execution of here, after YghvHvLaunchVm virtualized the
     // processor, SvIsSimpleSvmHypervisorInstalled returns TRUE, and this
     // function exits with STATUS_SUCCESS.
     //
@@ -6884,7 +6884,7 @@ SvVirtualizeProcessor (
      *
      * Why both: if CPUID and the flag ever disagree, taking the flag would change
      * the boot path in a way nothing had measured. Taking the probe keeps the
-     * shipped behaviour and turns the disagreement into g_S206FlagDisagrees, which
+     * shipped behaviour and turns the disagreement into g_yghv_hvFlagDisagrees, which
      * virt-counts exposes. A divergence that is visible is a fact; one that silently
      * changes behaviour is a crash waiting to be blamed on something else.
      */
@@ -6898,18 +6898,18 @@ SvVirtualizeProcessor (
         ULONG   thisCore = KeGetCurrentProcessorNumber();
         LONG    secondPass;
         if (thisCore >= SVM206_MAX_VPD) thisCore = SVM206_MAX_VPD - 1;
-        secondPass = InterlockedCompareExchange(&g_S206SecondPass[thisCore], 0, 0);
-        InterlockedIncrement64(&g_S206SecondPassReads);
+        secondPass = InterlockedCompareExchange(&g_yghv_hvSecondPass[thisCore], 0, 0);
+        InterlockedIncrement64(&g_yghv_hvSecondPassReads);
 
         /* They should agree: installed <=> second pass. Record it when they do not. */
         if ((installed != FALSE) != (secondPass != 0))
         {
-            InterlockedIncrement64(&g_S206FlagDisagrees);
+            InterlockedIncrement64(&g_yghv_hvFlagDisagrees);
         }
         else if (secondPass != 0)
         {
             /* Agreed, and it IS the second pass: this is the reference shape. */
-            InterlockedIncrement64(&g_S206EarlyReturns);
+            InterlockedIncrement64(&g_yghv_hvEarlyReturns);
             status = STATUS_SUCCESS;
             goto Exit;
         }
@@ -6948,7 +6948,7 @@ SvVirtualizeProcessor (
         {
             ULONG coreForFlag = KeGetCurrentProcessorNumber();
             if (coreForFlag >= SVM206_MAX_VPD) coreForFlag = SVM206_MAX_VPD - 1;
-            InterlockedExchange(&g_S206SecondPass[coreForFlag], 1);
+            InterlockedExchange(&g_yghv_hvSecondPass[coreForFlag], 1);
         }
 
         //
@@ -6958,7 +6958,7 @@ SvVirtualizeProcessor (
         //
         // This function should never return to here.
         //
-        Sv206LaunchVm(&vpData->HostStackLayout.GuestVmcbPa);
+        YghvHvLaunchVm(&vpData->HostStackLayout.GuestVmcbPa);
         SV_DEBUG_BREAK();
 #pragma prefast(suppress : __WARNING_USE_OTHER_FUNCTION, "Unrecoverble path.")
         KeBugCheck(MANUALLY_INITIATED_CRASH);
@@ -7031,7 +7031,7 @@ SvExecuteOnEachProcessor (
     //
     // Get a number of processors on this system.
     //
-    numOfProcessors = yghv_s206_core_limit(
+    numOfProcessors = yghv_hv_core_limit(
         KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));   /* 9.525 */
     InterlockedExchange64(&g_WalkCoreCount, (LONG64)numOfProcessors);
 
@@ -7241,7 +7241,7 @@ SvTscApplyOnCore (
         goto Exit;
     }
 
-    vpData->GuestVmcb.ControlArea.TscOffset = yghv_s206_tsc_offset_get();
+    vpData->GuestVmcb.ControlArea.TscOffset = yghv_hv_tsc_offset_get();
 
     if (want)
     {
@@ -7279,20 +7279,20 @@ Exit:
  *
  * out: [0]=cores reached  [1]=cores missed  [2]=walk status
  */
-extern "C" void yghv_s206_tsc_probe(UINT64 *out)
+extern "C" void yghv_hv_tsc_probe(UINT64 *out)
 {
     int ok;
     if (!out)
         return;
     InterlockedExchange64(&g_TscCoreHits, 0);
     InterlockedExchange64(&g_TscCoreMisses, 0);
-    ok = yghv_s206_tsc_apply_all(0xFFFFFFFFu);   /* 0xFFFFFFFF = probe only */
+    ok = yghv_hv_tsc_apply_all(0xFFFFFFFFu);   /* 0xFFFFFFFF = probe only */
     out[0] = (UINT64)InterlockedCompareExchange64(&g_TscCoreHits, 0, 0);
     out[1] = (UINT64)InterlockedCompareExchange64(&g_TscCoreMisses, 0, 0);
     out[2] = (UINT64)(ok ? 1 : 0);
 }
 
-extern "C" int yghv_s206_tsc_apply_all(UINT32 arm)
+extern "C" int yghv_hv_tsc_apply_all(UINT32 arm)
 {
     NTSTATUS st = SvExecuteOnEachProcessor(SvTscApplyOnCore,
                                            (PVOID)(ULONG_PTR)(arm ? 1 : 0),
@@ -7312,7 +7312,7 @@ extern "C" int yghv_s206_tsc_apply_all(UINT32 arm)
  * #BP and others do not, which is both a detection signal and a correctness
  * problem, so the caller must report it rather than assume.
  */
-extern "C" int yghv_s206_bp_int3_apply_all(VOID)
+extern "C" int yghv_hv_bp_int3_apply_all(VOID)
 {
     /*
      * 9.374: DISABLED. Two restarts (0x139 both times) traced to this walk.
@@ -7350,7 +7350,7 @@ extern "C" int yghv_s206_bp_int3_apply_all(VOID)
  *   ADDRESS half exactly as the host had it. Both halves therefore have to be
  *   written, in two different places, from the same walk:
  *
- *     address  -> physical DR0-DR3 (svm_simplevm206_x64.asm, no intrinsic)
+ *     address  -> physical DR0-DR3 (yghv_hv_x64.asm, no intrinsic)
  *     Ln/RW/LEN-> this core's VMCB StateSaveArea.Dr7, which VMRUN reloads
  *
  *   Writing DR7 physically would be pointless: VMRUN overwrites it from the VMCB
@@ -7360,7 +7360,7 @@ extern "C" int yghv_s206_bp_int3_apply_all(VOID)
  *
  * WHY THE WALK IS SAFE HERE (and why the #BP walk was not)
  *
- *   9.374 disabled yghv_s206_bp_int3_apply_all after two 0x139s, and the lesson
+ *   9.374 disabled yghv_hv_bp_int3_apply_all after two 0x139s, and the lesson
  *   recorded there is precise: walking cores from PASSIVE is fine, what is not
  *   fine is changing the state of a PAGE another process is executing at that
  *   moment. A DR breakpoint touches no page and no instruction byte - it only
@@ -7371,10 +7371,10 @@ extern "C" int yghv_s206_bp_int3_apply_all(VOID)
  *   AffinityThread is a PASSIVE-only call, and each core must be programmed from
  *   its own context for the writes to land in the right registers.
  */
-typedef struct _S206_DR_APPLY_CONTEXT {
+typedef struct _YGHV_HV_DR_APPLY_CONTEXT {
     UINT64 Dr7;
     UINT64 Addr[4];     /* YGHV_BP_DR_SLOTS; 0 = untouched slot */
-} S206_DR_APPLY_CONTEXT, *PS206_DR_APPLY_CONTEXT;
+} YGHV_HV_DR_APPLY_CONTEXT, *PYGHV_HV_DR_APPLY_CONTEXT;
 
 static
 NTSTATUS
@@ -7385,7 +7385,7 @@ SvDrApplyOnCore (
     int registers[4];   // EAX, EBX, ECX, and EDX
     UINT64 high, low;
     PVIRTUAL_PROCESSOR_DATA vpData;
-    PS206_DR_APPLY_CONTEXT ctx = (PS206_DR_APPLY_CONTEXT)Context;
+    PYGHV_HV_DR_APPLY_CONTEXT ctx = (PYGHV_HV_DR_APPLY_CONTEXT)Context;
     int s;
 
     if (!ARGUMENT_PRESENT(Context)) {
@@ -7414,7 +7414,7 @@ SvDrApplyOnCore (
      * pointing at whatever the host left there.
      */
     for (s = 0; s < 4; s++) {
-        Sv206WriteDr((UINT32)s, ctx->Addr[s]);
+        YghvHvWriteDr((UINT32)s, ctx->Addr[s]);
     }
 
     vpData->GuestVmcb.StateSaveArea.Dr7 = ctx->Dr7;
@@ -7450,7 +7450,7 @@ SvDrApplyOnCore (
  * indistinguishable, which is the same defect shape as every other finding in
  * this session: the observation existed and went nowhere.
  */
-extern "C" VOID yghv_s206_dr7_apply_stats(UINT64 *out)
+extern "C" VOID yghv_hv_dr7_apply_stats(UINT64 *out)
 {
     if (!out) return;
     out[0] = (UINT64)InterlockedCompareExchange64(&g_DrApplyHits, 0, 0);
@@ -7464,9 +7464,9 @@ extern "C" VOID yghv_s206_dr7_apply_stats(UINT64 *out)
     out[5] = (UINT64)InterlockedCompareExchange64(&g_WalkLastIndex, 0, 0);
 }
 
-extern "C" int yghv_s206_dr7_apply_all(VOID)
+extern "C" int yghv_hv_dr7_apply_all(VOID)
 {
-    S206_DR_APPLY_CONTEXT ctx;
+    YGHV_HV_DR_APPLY_CONTEXT ctx;
     UINT64 dr7 = 0;
     NTSTATUS st;
 
@@ -7835,7 +7835,7 @@ Exit:
  * FUNCTION'S `return`, so control flows back out of SvVirtualizeProcessor and
  * SvExecuteOnEachProcessor advances to the next core - while the vmrun frame stays
  * suspended forever. With the guest replaced by our own stub (9.443) that failure
- * mode is gone, but a second one appears immediately: Sv206LaunchVm no longer
+ * mode is gone, but a second one appears immediately: YghvHvLaunchVm no longer
  * returns AT ALL. So SvExecuteOnEachProcessor, a plain for-loop on ONE thread,
  * would block on the first core and never virtualise the other eleven.
  *
@@ -7848,7 +7848,7 @@ Exit:
  *     strand a frame belonging to a thread that has moved on;
  *   - when the stop flag is seen, that core's SvHandleVmExit sets ExitVm, SvLV20
  *     resumes the stub, the stub parks, and the thread is free to terminate;
- *   - Sv206Entry returns as soon as all threads have been CREATED, which is what
+ *   - YghvHvEntry returns as soon as all threads have been CREATED, which is what
  *     "the hypervisor is up" means for this design.
  *
  * DriverUnload sets the stop flag and waits for the stopped counter to reach the core
@@ -7867,13 +7867,13 @@ typedef struct _SV206_CORE_THREAD_CONTEXT
  * 9.445: A NOINLINE WRAPPER, SO THE CALL INTO THE LOOP IS A REAL CALL.
  *
  * SvVirtualizeProcessor is a large static function and the optimiser would otherwise
- * be free to inline it into Sv206CoreThread. It does not matter for the exit path any
- * more (Sv206LaunchVm records the stack itself), but keeping this as a distinct frame
- * makes the call chain in a crash dump readable: Sv206CoreThread -> Sv206VirtualizeC
- * -> SvVirtualizeProcessor -> Sv206LaunchVm.
+ * be free to inline it into YghvHvCoreThread. It does not matter for the exit path any
+ * more (YghvHvLaunchVm records the stack itself), but keeping this as a distinct frame
+ * makes the call chain in a crash dump readable: YghvHvCoreThread -> YghvHvVirtualizeC
+ * -> SvVirtualizeProcessor -> YghvHvLaunchVm.
  */
 __declspec(noinline)
-static LONG Sv206VirtualizeC(PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData)
+static LONG YghvHvVirtualizeC(PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData)
 {
     return (LONG)SvVirtualizeProcessor(SharedVpData);
 }
@@ -7881,28 +7881,28 @@ static LONG Sv206VirtualizeC(PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData)
 /*
  * 9.551: one intercepted instruction, called from the real-guest path only.
  *
- * Sv206TickVmmcall is a leaf in svm_simplevm206_x64.asm that executes a single
+ * YghvHvTickVmmcall is a leaf in yghv_hv_x64.asm that executes a single
  * `vmmcall` and returns. It exists because the only other `vmmcall` in this tree is
- * inside Sv206GuestStub - instructions the GUEST runs, which C cannot call.
+ * inside YghvHvGuestStub - instructions the GUEST runs, which C cannot call.
  *
  * Why the real-guest path needs it: that path returns out of SvVirtualizeProcessor
  * inside the guest, so VMRUN never unwinds and the stopped counter (the _Asm alias)
  * never rises from the host side. main.c waits on exactly that counter before
  * DriverUnload returns; when it times out the image is unmapped under a live core
  * and the next instruction
- * after `vmrun` - `vmsave` - faults: 0xD1 at Sv206LaunchVm+0x1E, measured twice.
+ * after `vmrun` - `vmsave` - faults: 0xD1 at YghvHvLaunchVm+0x1E, measured twice.
  *
  * A single tick gives the handler an exit to answer, which is the same protocol stub
  * mode has used since 9.443.
  */
-extern "C" void Sv206TickVmmcall(VOID);
+extern "C" void YghvHvTickVmmcall(VOID);
 
-static VOID yghv_s206_real_guest_tick(VOID)
+static VOID yghv_hv_real_guest_tick(VOID)
 {
-    Sv206TickVmmcall();
+    YghvHvTickVmmcall();
 }
 
-static VOID Sv206CoreThread(PVOID Context)
+static VOID YghvHvCoreThread(PVOID Context)
 {
     PSV206_CORE_THREAD_CONTEXT ctx =
         static_cast<PSV206_CORE_THREAD_CONTEXT>(Context);
@@ -7912,24 +7912,24 @@ static VOID Sv206CoreThread(PVOID Context)
     /*
      * 9.445: ENTER THE LOOP DIRECTLY. NO TRAMPOLINE, NO CAPTURED STACK.
      *
-     * Sv206LaunchVm now records this thread's real RSP itself, before it switches to
+     * YghvHvLaunchVm now records this thread's real RSP itself, before it switches to
      * the per-core host stack - that is the one place where both facts are in hand at
      * once. Nothing here has to compute or pass a stack pointer, which is what four
      * earlier attempts got wrong in four different ways (0x1E / 0x0E / 0x50 / 0xF7).
      *
-     * This call does not return on the normal path: Sv206LaunchVm is "should never
-     * return to here". After a stop, Sv206LeaveToHost ends the thread from ASM, on
+     * This call does not return on the normal path: YghvHvLaunchVm is "should never
+     * return to here". After a stop, YghvHvLeaveToHost ends the thread from ASM, on
      * this thread's own stack, without unwinding this frame.
      *
      * It DOES return on the early-out path (hypervisor already installed) and on
      * allocation failure, so the status is recorded and the thread ends normally.
      */
-    ctx->Status = Sv206VirtualizeC(ctx->SharedVpData);
+    ctx->Status = YghvHvVirtualizeC(ctx->SharedVpData);
 
     /*
      * 9.551: ON THE REAL-GUEST PATH, GIVE THE STOP HANDSHAKE SOMETHING TO ANSWER.
      *
-     * Reaching this line means Sv206VirtualizeC returned. In stub mode that only
+     * Reaching this line means YghvHvVirtualizeC returned. In stub mode that only
      * happens after VMRUN unwound (the stub took its `vmmcall`, the handler set
      * ExitVm, SvLV20 resumed past the loop), so the counter below is an honest "this
      * core is out". In RealGuestMode it happens because the GUEST executed the
@@ -7939,19 +7939,19 @@ static VOID Sv206CoreThread(PVOID Context)
      * The difference matters because main.c waits for this counter to reach the core
      * count before DriverUnload returns. Stub mode reaches it; real-guest mode
      * incremented it from inside the guest and then terminated the thread there, so
-     * VMRUN stayed suspended - measured as 0xD1 at Sv206LaunchVm+0x1E (`vmsave`, the
+     * VMRUN stayed suspended - measured as 0xD1 at YghvHvLaunchVm+0x1E (`vmsave`, the
      * first instruction after `vmrun`).
      *
      * So on this path, tick once before terminating. That `vmmcall` is intercepted
-     * (it is in the prepared set), the handler runs Sv206VmrunShouldExit, and the
+     * (it is in the prepared set), the handler runs YghvHvVmrunShouldExit, and the
      * EXISTING exit protocol takes the core out properly: ExitVm -> SvLV20 -> NRip,
-     * which is the stub's own loop head, and from there Sv206LeaveToHost ends the
+     * which is the stub's own loop head, and from there YghvHvLeaveToHost ends the
      * thread from the host side exactly as 9.445 designed.
      *
      * Opt-in on the same flag that created the need: with RealGuestMode off, the
      * code below is the proven path byte-for-byte.
      */
-    if (yghv_s206_real_guest_mode())
+    if (yghv_hv_real_guest_mode())
     {
         /*
          * 9.573: STAY ALIVE. THIS IS THE FIX FOR THE 0xD1, AND 9.551 WAS THE BUG.
@@ -7964,7 +7964,7 @@ static VOID Sv206CoreThread(PVOID Context)
          * asks us to stop. Ticking once, and then terminating, means:
          *
          *   1. the thread that OWNS THE SUSPENDED VMRUN FRAME ends itself;
-         *   2. its kernel stack - the one Sv206LaunchVm is still running on - is
+         *   2. its kernel stack - the one YghvHvLaunchVm is still running on - is
          *      discarded by the scheduler;
          *   3. the core keeps executing the guest (which is fine and is the whole
          *      point of RealGuestMode) while the frame it will eventually return
@@ -7987,7 +7987,7 @@ static VOID Sv206CoreThread(PVOID Context)
          *                         stack stays valid, and every iteration gives the
          *                         stop handshake an exit to answer.
          *   stop requested     -> the VMMCALL case sets ExitVm, SvLV20 takes the
-         *                         Sv206LeaveToHost path with HostExitRsp, and the
+         *                         YghvHvLeaveToHost path with HostExitRsp, and the
          *                         thread is terminated FROM THE HOST SIDE, on its own
          *                         stack, with EFER.SVME already clear. This call does
          *                         not return in that case - which is why there is no
@@ -8038,14 +8038,14 @@ static VOID Sv206CoreThread(PVOID Context)
         {
             LARGE_INTEGER tickDelay;
 
-            yghv_s206_real_guest_tick();
+            yghv_hv_real_guest_tick();
 
             tickDelay.QuadPart = -10000;          /* 1 ms, relative */
             KeDelayExecutionThread(KernelMode, FALSE, &tickDelay);
         }
     }
 
-    InterlockedIncrement(&g_S206CoresExitedAsm);   /* 9.555: same object as the ASM inc */
+    InterlockedIncrement(&g_yghv_hvCoresExitedAsm);   /* 9.555: same object as the ASM inc */
 
     /*
      * Reached only on the early-out / error paths above. Terminate through a volatile
@@ -8145,7 +8145,7 @@ SvVirtualizeAllProcessors (
     SvBuildMsrPermissionsMap(sharedVpData->MsrPermissionsMap);
 
     //
-    // 9.443: ONE THREAD PER CORE. See the note at Sv206CoreThread for why the old
+    // 9.443: ONE THREAD PER CORE. See the note at YghvHvCoreThread for why the old
     // SvExecuteOnEachProcessor(SvVirtualizeProcessor, ...) cannot work once the
     // guest is a stub: that guest never returns, so a single-threaded for-loop
     // would stop at core 0 and leave the rest unvirtualised.
@@ -8155,7 +8155,7 @@ SvVirtualizeAllProcessors (
     // g_VmrunStopRequested and waiting on the stopped counter.
     //
     {
-        ULONG numOfProcessors = yghv_s206_core_limit(
+        ULONG numOfProcessors = yghv_hv_core_limit(
             KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));   /* 9.525 */
         ULONG created = 0;
 
@@ -8203,7 +8203,7 @@ SvVirtualizeAllProcessors (
                                       nullptr,
                                       nullptr,
                                       nullptr,
-                                      Sv206CoreThread,
+                                      YghvHvCoreThread,
                                       ctx);
             if (!NT_SUCCESS(st))
             {
@@ -8216,10 +8216,10 @@ SvVirtualizeAllProcessors (
              * The handle is kept so DriverUnload can wait on the thread object if
              * it ever needs to; the stopped counter is the primary signal.
              */
-            g_S206CoreThreads[i] = threadHandle;
+            g_yghv_hvCoreThreads[i] = threadHandle;
 
             created += 1;
-            InterlockedIncrement(&g_S206CoresStarted);
+            InterlockedIncrement(&g_yghv_hvCoresStarted);
         }
 
         numOfProcessorsCompleted = created;
@@ -8276,7 +8276,7 @@ Exit:
 _Use_decl_annotations_
 EXTERN_C
 NTSTATUS
-Sv206Entry (
+YghvHvEntry (
     PDRIVER_OBJECT DriverObject,
     PUNICODE_STRING RegistryPath
     )
@@ -8402,7 +8402,7 @@ SvDriverUnload (
 
     @details    Called from YuanGuardHV's own DriverUnload when
                 YGHV_206B_COEXIST is built (main.c re-registers ITS DriverUnload
-                after Sv206Entry, so SvDriverUnload above is never reached by
+                after YghvHvEntry, so SvDriverUnload above is never reached by
                 the SCM). Performs upstream's unload sequence — unregister the
                 power callback, then devirtualize every processor via the
                 ring-0 CPUID backdoor — after which yghv's DriverUnload
@@ -8415,7 +8415,7 @@ SvDriverUnload (
  * VMRUN loop, because ExUnregisterCallback has nothing to do with the cores. The
  * walk is the other half, and it is only safe when a core failed to stop.
  */
-extern "C" int yghv_s206_power_callback_release(VOID)
+extern "C" int yghv_hv_power_callback_release(VOID)
 {
     if (g_PowerCallbackRegistration != nullptr) {
         ExUnregisterCallback(g_PowerCallbackRegistration);
@@ -8426,7 +8426,7 @@ extern "C" int yghv_s206_power_callback_release(VOID)
 
 extern "C"
 VOID
-Sv206CoopUnload (
+YghvHvCoopUnload (
     VOID
     )
 {
@@ -8476,7 +8476,7 @@ Sv206CoopUnload (
      * closed the gap. If rounds > 0 and touched > 0 on a clean unload, the keep-alive
      * was not enough and the report will say so.
      */
-    yghv_s206_force_devirtualize();
+    yghv_hv_force_devirtualize();
 #endif
     SvDevirtualizeAllProcessors();
 }
@@ -8484,7 +8484,7 @@ Sv206CoopUnload (
 /*
  * 9.571: CLEAR SVME IN EVERY LIVE VMCB, FROM A CORE THAT IS NOT IN A GUEST.
  *
- * Called from Sv206CoopUnload, i.e. from the thread running DriverUnload. Whether
+ * Called from YghvHvCoopUnload, i.e. from the thread running DriverUnload. Whether
  * that thread is virtualized is not something this code may assume - so every
  * entry is reached through yghv_pa_write() by PHYSICAL address, which is a kernel
  * API that does not care which core is executing it and does not depend on the
@@ -8494,14 +8494,14 @@ Sv206CoopUnload (
  * recording site (9.571). Physical is the only addressing that is correct from
  * both sides of the guest/host boundary during teardown.
  */
-extern "C" ULONG yghv_s206_force_devirtualize(VOID)
+extern "C" ULONG yghv_hv_force_devirtualize(VOID)
 {
     ULONG touched = 0;
     ULONG i;
 
     for (i = 0; i < SVM206_MAX_VPD; i++)
     {
-        LONG64 vmcbPa = InterlockedCompareExchange64(&g_S206CoreVmcbPa[i], 0, 0);
+        LONG64 vmcbPa = InterlockedCompareExchange64(&g_yghv_hvCoreVmcbPa[i], 0, 0);
         UINT64 efer;
         UINT64 off;
 
@@ -8530,9 +8530,9 @@ extern "C" ULONG yghv_s206_force_devirtualize(VOID)
             touched += 1;
     }
 
-    InterlockedExchange(&g_S206ForceDevirtRounds,
-                        InterlockedIncrement(&g_S206ForceDevirtRounds));
-    InterlockedExchangeAdd(&g_S206ForceDevirtTouched, (LONG)touched);
+    InterlockedExchange(&g_yghv_hvForceDevirtRounds,
+                        InterlockedIncrement(&g_yghv_hvForceDevirtRounds));
+    InterlockedExchangeAdd(&g_yghv_hvForceDevirtTouched, (LONG)touched);
     return touched;
 }
 

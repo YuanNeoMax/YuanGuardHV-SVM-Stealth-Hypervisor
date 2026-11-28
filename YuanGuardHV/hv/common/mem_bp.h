@@ -206,7 +206,7 @@ int yghv_bp_dr_set(int slot, uint64_t value);
  * addr_out receives four linear addresses, one per DR slot, 0 where unused.
  *
  * Returns the number of slots armed. The only caller is the per-core walk in
- * svm_simplevm206.cpp; it lives here because g_bp is private to mem_bp.c.
+ * yghv_hv.cpp; it lives here because g_bp is private to mem_bp.c.
  */
 int yghv_bp_dr_snapshot(uint64_t *dr7_out, uint64_t *addr_out);
 

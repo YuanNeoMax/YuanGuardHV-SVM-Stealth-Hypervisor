@@ -6,7 +6,7 @@
  * The authorization below (cpl==0, control CR3, cookie, per-vcpu key) lives on the
  * path  svm_dispatch_exit -> vmmcall_dispatch -> yghv_vmmcall_authorized.
  *
- * THE 206 MAINLINE DOES NOT TAKE THAT PATH. Measured: `svm_simplevm206.cpp`
+ * THE 206 MAINLINE DOES NOT TAKE THAT PATH. Measured: `yghv_hv.cpp`
  * contains ZERO references to svm_dispatch_exit; its own `case VMEXIT_VMMCALL`
  * only counts the exit, advances RIP, and checks the stop flag. The two chains are
  * mutually exclusive and 206 uses only the latter.

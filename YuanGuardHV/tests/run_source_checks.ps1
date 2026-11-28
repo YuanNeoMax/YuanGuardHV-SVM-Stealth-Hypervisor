@@ -104,7 +104,7 @@ $scripts = @(
     # were ONE LINE inside a list that looks uniform, which is why reading the
     # table did not catch either. This checker requires every
     # 'Intercept* &= ~' to be a known RDTSC-style mask, policy-marked with
-    # YGHV-POLICY-CLEAR, or inside S206StormDisarmCore -- and that function must
+    # YGHV-POLICY-CLEAR, or inside HvStormDisarmCore -- and that function must
     # still carry all four of its guards (essential list, the CR3-write case, the
     # #DB and the #BP exemptions), because a guard deleted by a later edit is the
     # same accident with the check still installed. Self-tested with five planted
@@ -175,6 +175,19 @@ $scripts = @(
     # contract -- header defines them, yghv_view_add_ex() can produce them, the
     # client describes each one -- and this gate refuses any drift between sides.
     'view_reason_check.ps1',
+    # 9.695: the third generation of one shape. 9.693 sent the reverse lookup to
+    # the wrong device function; 9.694 then answered a DIFFERENT question than it
+    # asked -- '0 hits across 1 address space, 32768 tables' is a real scan of a
+    # real budget, and it reads exactly like 'nobody maps this frame'. The kernel
+    # half was inside the first process and alone asked for the whole budget, so
+    # every later address space was never entered. This gate keeps the order a
+    # property (user halves first), keeps the third state nameable
+    # (KERNEL_SKIPPED declared, produced on both exits, read back by the client),
+    # and refuses a verdict that prints a maybe as a plain zero. Verified to FAIL
+    # on the pre-9.695 order, on a driver that never sets the bit, on a header
+    # that never declares it, on a header that reuses TABLE_FULL's value, and on
+    # a client that reads nothing.
+    'rev_order_check.ps1',
     'view_op_exempt_check.ps1',
     # 9.659: control_device.c passes its own a/b/c into a helper as
     # (action, a, b, out), so inside the helper 'a' is the caller's b and 'b'
@@ -191,7 +204,7 @@ $scripts = @(
     # write-protects a page nobody owns. Measured 2026-11-22 08:52: 0x139 at
     # nt!KiFastFailDispatch on the first 'mem-bp clear 1'. Every call must now
     # sit in a condition that also asks yghv_bp_owns_page(). Verified to FAIL
-    # against the pre-9.672 svm_simplevm206.cpp (one finding, line 5122).
+    # against the pre-9.672 yghv_hv.cpp (one finding, line 5122).
     'rearm_ownership_check.ps1',
     # 9.673: the last-resort #NPF heal must not be gated on g_protect.active.
     # The page may have been write-protected by mem_bp, which never consults
@@ -240,7 +253,7 @@ $scripts = @(
     'win32_error_names_selftest.ps1',
     'client_undefined_vars.ps1',
     # 9.586: a whitespace-only rewrite of an UNTOUCHED file makes the real change
-    # invisible in review. Measured: hv/svm_simplevm206_x64.asm arrived as a 1301
+    # invisible in review. Measured: hv/yghv_hv_x64.asm arrived as a 1301
     # line diff for a +37 line addition, because the editor converted its 632 LF
     # lines to CRLF on save -- 669 lines of pure churn. The diff was not wrong, it
     # was unreadable, and unreadable is what gets approved without being read.
@@ -253,9 +266,9 @@ $scripts = @(
     # 9.587: the documents cite source as "file:NNN" -- "the early-out is at
     # mem_bp.c:1139". 18 such citations were audited by hand and SEVEN pointed at
     # the wrong line while every one of them was still INSIDE its file, so no bounds
-    # check could ever have seen it: svm_core.c:479 was a blank line two below the
-    # real state->dr7 = 0x400, and svm_simplevm206_x64.asm:406 was a blank comment
-    # line six above the real Sv206GuestStub. A citation past the end of a file is
+    # check could ever have seen it: yghv_core.c:479 was a blank line two below the
+    # real state->dr7 = 0x400, and yghv_hv_x64.asm:406 was a blank comment
+    # line six above the real YghvHvGuestStub. A citation past the end of a file is
     # loud and rare; a citation that quietly means something else is silent and
     # common, which is the worse of the two.
     # The gate checks existence, range, and NON-BLANK -- it does NOT check that the

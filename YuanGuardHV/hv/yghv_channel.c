@@ -25,7 +25,7 @@
 
 #include "yghv_channel.h"
 /* yghv_channel.h deliberately does not include this (it pulls <ntddk.h>, which
- * collides with the <ntifs.h> in svm_simplevm206.cpp). This translation unit has
+ * collides with the <ntifs.h> in yghv_hv.cpp). This translation unit has
  * no <ntifs.h>, so it may. */
 #include "yghv_auth.h"
 #include "yghv_crypto.h"

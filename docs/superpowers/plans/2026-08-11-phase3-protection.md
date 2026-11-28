@@ -491,14 +491,14 @@ git commit -m "feat: NPF 写决策 + #DB 重新加锁 + 常驻心跳"
 ### Task 4: 驱动内保护测试（策略矩阵 + 真实写陷阱）→ v27
 
 **Files:**
-- Modify: `YuanGuardHV/hv/svm_trampoline.S`（新增 `svm_trampoline_test_prot_write`）
+- Modify: `YuanGuardHV/hv/yghv_trampoline.S`（新增 `svm_trampoline_test_prot_write`）
 - Modify: `YuanGuardHV/hv/main.c`（`extern` 声明 + `yghv_protect_test()` + 调用）
 
 **Interfaces:**
 - Consumes: Task 1-3 全部接口。
 - Produces: KD 日志 `protect test: policy PASS/FAIL`、`protect test: real write PASS/FAIL`。
 
-- [ ] **Step 1: `svm_trampoline.S` 加写测试 guest**
+- [ ] **Step 1: `yghv_trampoline.S` 加写测试 guest**
 
 在 `svm_trampoline_test_npt_guest_end:` 之后追加：
 
@@ -615,7 +615,7 @@ Expected KD：`r1 unit: PASS`、`NPT test NPF`、`protect test: policy PASS`、`
 更新 `docs/YUANMOD_HANDOFF_CURRENT.md`（v27 验证结果）并提交：
 
 ```powershell
-git add YuanGuardHV/hv/svm_trampoline.S YuanGuardHV/hv/main.c docs/YUANMOD_HANDOFF_CURRENT.md
+git add YuanGuardHV/hv/yghv_trampoline.S YuanGuardHV/hv/main.c docs/YUANMOD_HANDOFF_CURRENT.md
 git commit -m "feat: 阶段1 内存页写保护 + 驱动内测试 v27"
 ```
 

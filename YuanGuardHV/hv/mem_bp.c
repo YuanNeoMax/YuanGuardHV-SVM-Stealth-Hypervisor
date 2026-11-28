@@ -23,7 +23,7 @@ extern npt_mgr_t g_npt;
 
 /* 9.355: mem_bp.c has its own include scheme, so this is declared directly
  * rather than by including common/yghv_guard.h (which pulls <ntddk.h> in the
- * wrong order and redefines PEPROCESS — measured when wiring svm_simplevm206).
+ * wrong order and redefines PEPROCESS — measured when wiring the hv translation unit).
  * Used to refuse arming a page when the breakpoint registry itself is hidden. */
 extern int yghv_guard_is_hidden(uint64_t gpa);
 
@@ -36,7 +36,7 @@ extern int yghv_view_own_frame(uint64_t spa, uint32_t tag);
 extern int yghv_view_disown_frame(uint64_t spa);
 
 /*
- * 9.588 (P1-1): the hardware half of DR mode lives in svm_simplevm206.cpp.
+ * 9.588 (P1-1): the hardware half of DR mode lives in yghv_hv.cpp.
  *
  * DR mode needs three things this file cannot do on its own: a writer for the
  * per-core VMCB Dr7 L0-L3 bits, a writer for the PHYSICAL DR0-DR3 (SVM keeps no
@@ -44,21 +44,21 @@ extern int yghv_view_disown_frame(uint64_t spa);
  * #DB path that recognises the B0-B3 bits. All three are in the 206-B unit,
  * the only translation unit that can walk the cores.
  *
- * Compiled out of every non-206 build, exactly like the other yghv_s206_*
+ * Compiled out of every non-206 build, exactly like the other yghv_hv_*
  * symbols in protect.c and control_device.c: without the guard the default
  * build fails to link (LNK2019) instead of silently arming nothing.
  */
 #if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
-extern int yghv_s206_dr7_apply_all(void);
-#define YGHV_BP_DR_HW() yghv_s206_dr7_apply_all()
+extern int yghv_hv_dr7_apply_all(void);
+#define YGHV_BP_DR_HW() yghv_hv_dr7_apply_all()
 /*
  * 9.670: the #BP intercept policy flag. This is now the ONLY door into that
- * intercept, because yghv_s206_bp_int3_apply_all() is disabled (9.374) and the
- * per-core edge in svm_simplevm206.cpp applies the flag on its own VMCB. Setting
+ * intercept, because yghv_hv_bp_int3_apply_all() is disabled (9.374) and the
+ * per-core edge in yghv_hv.cpp applies the flag on its own VMCB. Setting
  * it here therefore needs no core walk and cannot repeat the 0x139.
  */
-extern int yghv_s206_bp_int3_intercept(UINT32 on);
-#define YGHV_BP_INT3_POLICY(on) yghv_s206_bp_int3_intercept(on)
+extern int yghv_hv_bp_int3_intercept(UINT32 on);
+#define YGHV_BP_INT3_POLICY(on) yghv_hv_bp_int3_intercept(on)
 #else
 #define YGHV_BP_DR_HW() (0)
 #define YGHV_BP_INT3_POLICY(on) (0)
@@ -381,7 +381,7 @@ static volatile LONG64 g_bp_shadow_switches;   /* 9.373: leaf flips done */
  * returned 0 for a slot that had recorded gpa 0x3ef971000 at arm time, and the
  * handler reflected a #BP for an instruction the guest can never get past -
  * after which the reflect itself took the machine down (see the EventInj note
- * in svm_simplevm206.cpp).
+ * in yghv_hv.cpp).
  *
  * live_miss counts every #BP exit whose walk said 0; arm_gpa_used counts the
  * ones serviced from the arm-time gpa instead. arm_gpa_last keeps the value,
@@ -403,7 +403,7 @@ static UINT64 g_bp_arm_gpa_last;
  *
  * The value is written with InterlockedExchange and read with
  * InterlockedCompareExchange(,0,0), so it is safe from any IRQL and needs no
- * lock. Stage numbers are documented at the call sites in svm_simplevm206.cpp.
+ * lock. Stage numbers are documented at the call sites in yghv_hv.cpp.
  */
 static volatile LONG g_bp_island_stage;
 
@@ -564,7 +564,7 @@ int yghv_bp_is_armed(uint64_t gpa) {
  * 9.588 (P1-1): compute the Dr7 value and the four addresses the hardware must
  * be programmed with, from the live table.
  *
- * The only caller is the per-core walk in svm_simplevm206.cpp. The table is read
+ * The only caller is the per-core walk in yghv_hv.cpp. The table is read
  * here rather than there so g_bp stays private to this file.
  *
  * ENCODING, and why each choice is the conservative one:
@@ -758,7 +758,7 @@ static void yghv_bp_record(uint64_t rip, uint64_t gpa, uint64_t va,
  * off" needs no separate bookkeeping.
  *
  * No core walk: hatching the flag is enough -- each core applies it on its next
- * VMRUN (svm_simplevm206.cpp, the 9.670 per-core edge).
+ * VMRUN (yghv_hv.cpp, the 9.670 per-core edge).
  */
 static void yghv_bp_int3_policy_sync(void) {
     int i, live = 0;
@@ -1109,11 +1109,11 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
      * later reader can check it rather than trust it:
      *
      *   (a) yghv_bp_dr_snapshot() above now computes Dr7, and
-     *       yghv_s206_dr7_apply_all() walks every core from PASSIVE and writes
+     *       yghv_hv_dr7_apply_all() walks every core from PASSIVE and writes
      *       it into that core's GuestVmcb.StateSaveArea.Dr7, plus the addresses
      *       into the physical DR0-DR3. VMRUN reloads DR from the VMCB, so one
      *       write per core is enough and it persists across exits.
-     *   (b) the #DB case in svm_simplevm206.cpp now tests DR6's B0-B3 bits and
+     *   (b) the #DB case in yghv_hv.cpp now tests DR6's B0-B3 bits and
      *       calls yghv_bp_on_dr. The old objection - "9.413/9.414/9.416 proved
      *       that adding a call inside a VM-exit frame faults (0x139 / 0x7F)" -
      *       does not apply: 9.419 established all three were inside the VMRUN

@@ -83,7 +83,7 @@
 ```
 
 - **SVM 虚拟化**：`VMRUN`/`VMLOAD`/`VMSAVE`/`CLGI`，VMCB 字段对照 AMD APM 实现。
-- **206 主线（OS-as-guest）**：`svm_simplevm206.cpp`（vendored 上游 SimpleSvm 逐字进场，仅 4 处缝合）承载全核虚拟化；NPF/CR3/CR4/#DB 在 VMEXIT 内由**岛内裸判**处理（GIF=0、无锁、禁一切 NT API），页写保护裁决与遥测环全部岛内完成。
+- **206 主线（OS-as-guest）**：`yghv_hv.cpp`（vendored 上游 SimpleSvm 逐字进场，仅 4 处缝合）承载全核虚拟化；NPF/CR3/CR4/#DB 在 VMEXIT 内由**岛内裸判**处理（GIF=0、无锁、禁一切 NT API），页写保护裁决与遥测环全部岛内完成。
 
 ### guest 是什么：桩模式 vs 真 guest
 
@@ -131,20 +131,22 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（54 个文件）
-│   ├── svm_simplevm206.cpp   206 主线（vendored SimpleSvm + 4 处缝合）
-│   ├── svm_simplevm206_x64.asm  VMRUN 循环 / 桩 / 退出 thunk
+├── hv/                       内核源码（56 个文件）
+│   ├── yghv_hv.cpp   206 主线（vendored SimpleSvm + 4 处缝合）
+│   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽），9.697 从 main.c 搬出
+│   ├── yghv_hv_x64.asm  VMRUN 循环 / 桩 / 退出 thunk
 │   ├── npt_core.c            NPT 映射与权限
 │   ├── protect.c             页写保护（同步守卫）
 │   ├── mem_*.c               内存引擎（read/write/pte/bp/cache/frame/watch/...）
+│   ├── yghv_pmem.c           物理内存读写 + 两个结构探测（9.701 从 yghv_proc.c 搬出）
 │   ├── yghv_guard.c          隐藏表完整性（SHA-256）
 │   ├── yghv_sentry.c         攻击面清单与 escape 记录
-│   └── common/               头文件（49 个）
-├── tests/  检查器（43 个脚本 + 2 个运行器）
+│   └── common/               头文件（51 个）
+├── tests/  检查器（44 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   └── yghv_client/          Java 客户端（18 条命令）
-└── docs/                     见 docs/INDEX.md
+└── docs/                     HANDOFF.md（唯一入口）+ PLAN.md（路线图）
 tools/                        独立工具
 ├── bench_core.cs             CPU 基准（固定工作量 + 正确性门）
 └── bench_load.ps1            早期 PowerShell 版（慢 400 倍，留作对照）
@@ -262,8 +264,8 @@ build.bat
 
 流程（`build.bat`）：
 
-1. 先运行 `tests\run_source_checks.ps1`（**41 个脚本 / 157 条 PASS**，含 112 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
-2. clang-cl 编译 `hv\*.c` / `hv\*.cpp` + `svm_trampoline.S`；
+1. 先运行 `tests\run_source_checks.ps1`（**42 个脚本 / 166 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
+2. clang-cl 编译 `hv\*.c` / `hv\*.cpp` + `yghv_trampoline.S`；
 3. MSVC link 链接为 `bin\yuanguard_hv.sys`，**同时产出 `bin\yuanguard_hv.map`**；
 4. 运行 `tests\run_map_checks.ps1`（页布局检查，必须链接后跑）；
 5. signtool 用 `yuanguard_test.cer` 签名；
@@ -364,7 +366,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $ctl mem-read <pid> <hex_va>
 
 ## 测试
 
-### 构建期检查器（`tests\`，43 个脚本 + 2 个运行器）
+### 构建期检查器（`tests\`，44 个脚本 + 2 个运行器）
 
 | 脚本 | 检查什么 |
 |---|---|
@@ -427,19 +429,14 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 
 ## 文档索引
 
-**先读 [`docs/INDEX.md`](docs/INDEX.md)** —— 按问题索引，根目录 6 份，其余在 `archive/`。
+**先读 [`docs/HANDOFF.md`](docs/HANDOFF.md)** —— 唯一的入口文档。根目录只剩两份：交接文档与路线图，其余都在 `archive/`。
 
 | 文档 | 内容 |
 |---|---|
-| **[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)** | **★★ 主文档** —— 0.4.3 交接：能力面 / 架构约束 / 构建 / 限制 / 下一步 |
-| **`docs/INDEX.md`** | **★ 唯一入口** —— 按「你想知道什么」索引全部文档 |
-| **`docs/QUICKSTART.md`** | **跨会话快速承接** —— 三分钟上手 / 当前状态 / 八个坑 |
-| **[`docs/YUANMOD_HANDOFF_CURRENT.md`](docs/YUANMOD_HANDOFF_CURRENT.md)** | **逐条工程记录 9.617 起** + 项目定位的完整表述 |
-| `docs/archive/v0.4.2/` | v0.4.2 的 5 份根文档（逐条记录 9.1–9.616 / 承接 / Tier 台账 / API 清单 / Guest 结论）|
-| `docs/archive/` | 更早的历史交接、评审、研究、Tier 设计计划书 |
-| **[`CHANGELOG.md`](CHANGELOG.md)** | **版本级变更摘要** —— 两个版本之间发生了什么（含 Breaking 标注）|
-| **[`docs/ISSUES.md`](docs/ISSUES.md)** | **★ 唯一的问题清单** —— P0–P3 分级 + 版本规划 + 判据纪律 |
-
+| **[`docs/HANDOFF.md`](docs/HANDOFF.md)** | **★ 唯一入口** —— 当前状态 / 项目定位 / 活跃 P0 / 最近记录 / 历史归档指针 |
+| **[`docs/PLAN.md`](docs/PLAN.md)** | **★ 操作表** —— 418 条功能路线图（逐条状态 + 分阶段下一步 + 当前阻塞）|
+| **[`CHANGELOG.md`](CHANGELOG.md)** | 版本级变更摘要（两个版本之间发生了什么，含 Breaking 标注）|
+| `docs/archive/` | 历史：`handoff/` 逐条记录 9.617–9.690，`v0.4.2/` 9.1–9.616，`v0.4.3/` 能力面与问题清单，`reference/` 外部样本解剖 |
 ---
 
 ## 已知限制与路线图

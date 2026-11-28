@@ -62,7 +62,7 @@ SvLV30:
 ### 推断（未从 dump 验证）
 
 `iretq` 把控制流"瞬移"到 `g_S206IretFrame.Rip`（= `VMCB.NRip`），
-跳过了 `svm_simplevm206_x64.asm` 里 `Sv206LaunchVm` 的正常返回路径。
+跳过了 `yghv_hv_x64.asm` 里 `Sv206LaunchVm` 的正常返回路径。
 
 **该函数的 C 调用者（`Sv206VirtualizeC` / `Sv206CoreThread`）持有的栈帧从未被正常展开**，
 而 `/GS` cookie 在 `SvLV20` 之后、`iretq` 之前的那段代码里处于"已弹出但未校验"的状态。
@@ -152,7 +152,7 @@ AsmSvmLaunchVm PROC
 - MachineFrame 在 +0x198
 - 差 = 0x198 - 0x080 = **0x118** ✓
 
-**我们的（svm_simplevm206_x64.asm 第 113-119 行）：**
+**我们的（yghv_hv_x64.asm 第 113-119 行）：**
 
 `
 Rsp => 0xfd0  GuestVmcbPa     ; HostStackLayout

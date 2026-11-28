@@ -23,7 +23,7 @@
 ### 2.1 `g_S206CoresExited` —— **死变量，建议删除**
 
 ```
-svm_simplevm206.cpp:54   static volatile LONG g_S206CoresExited = 0;
+yghv_hv.cpp:54   static volatile LONG g_S206CoresExited = 0;
 ```
 
 **引用统计**：
@@ -37,7 +37,7 @@ svm_simplevm206.cpp:54   static volatile LONG g_S206CoresExited = 0;
 ### 2.2 `g_VmrunStopped` —— **同样是死变量**
 
 ```
-svm_simplevm206.cpp:1879   extern "C" { volatile LONG g_VmrunStopped = 0; }
+yghv_hv.cpp:1879   extern "C" { volatile LONG g_VmrunStopped = 0; }
 ```
 
 **引用统计**：
@@ -73,8 +73,8 @@ RIP 推进、`ExitVm` 判断）。
 
 | 位置 | 注释说 | 实际 |
 |---|---|---|
-| `svm_simplevm206.cpp:4675` | `g_VmrunStopped` 在这里递增 | **没有递增** |
-| `svm_simplevm206.cpp:66` | "this file keeps using g_S206CoresExited" | **已不再使用** |
+| `yghv_hv.cpp:4675` | `g_VmrunStopped` 在这里递增 | **没有递增** |
+| `yghv_hv.cpp:66` | "this file keeps using g_S206CoresExited" | **已不再使用** |
 | `main.c:5164` | "woke and left increments g_S206CoresExited" | 现在递增的是 `...Asm` |
 
 **这和 `active=12` 是同一类病：让人相信一件不成立的事。**

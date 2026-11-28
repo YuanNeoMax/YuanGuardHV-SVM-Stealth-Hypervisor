@@ -113,10 +113,32 @@ for ($i = 0; $i -lt $drvLines.Count; $i++) {
         $caseStarts += [pscustomobject]@{ Name = $matches[1]; Line = $i }
     }
 }
+# 9.700: a case body may now be a single call into a handler that lives above the
+# switch, so the loop-bound shape is no longer inside the case. When the case body
+# does not show it, look for the handler the case calls and scan THAT body.
+$drvRaw = $drvLines -join "`n"
+function Get-HandlerBody([string] $caseName) {
+    $fn = 'yghv_ctl_op_' + $caseName.ToLower()
+    $pat = '(?s)static\s+NTSTATUS\s+' + [regex]::Escape($fn) + '\s*\([^)]*\)\s*\{'
+    $m = [regex]::Match($drvRaw, $pat)
+    if (-not $m.Success) { return '' }
+    $start = $m.Index
+    $depth = 0
+    for ($i = $start; $i -lt $drvRaw.Length; $i++) {
+        if ($drvRaw[$i] -eq '{') { $depth++ }
+        elseif ($drvRaw[$i] -eq '}') { $depth--; if ($depth -eq 0) { return $drvRaw.Substring($start, $i - $start + 1) } }
+    }
+    return ''
+}
 for ($k = 0; $k -lt $caseStarts.Count; $k++) {
     $end = if ($k + 1 -lt $caseStarts.Count) { $caseStarts[$k + 1].Line } else { $drvLines.Count }
     $body = ($drvLines[$caseStarts[$k].Line..([Math]::Max($caseStarts[$k].Line, $end - 1))] -join "`n")
     if ($body -match 'out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)') {
+        $adaptiveCodes[$caseStarts[$k].Name] = $true
+        continue
+    }
+    $handler = Get-HandlerBody $caseStarts[$k].Name
+    if ($handler -and $handler -match 'out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)') {
         $adaptiveCodes[$caseStarts[$k].Name] = $true
     }
 }

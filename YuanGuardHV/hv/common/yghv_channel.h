@@ -41,7 +41,7 @@
 /*
  * NO KERNEL INCLUDES HERE ON PURPOSE.
  *
- * svm_simplevm206.cpp includes <ntifs.h>, and pulling <ntddk.h> in after it
+ * yghv_hv.cpp includes <ntifs.h>, and pulling <ntddk.h> in after it
  * redefines PEPROCESS/PETHREAD (measured: C2371 twice). This header only needs
  * fixed-width integers and the auth tag length, so it takes neither.
  */

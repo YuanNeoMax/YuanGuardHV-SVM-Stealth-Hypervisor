@@ -16,7 +16,7 @@
  * Declaring them as NTKERNELAPI made the linker look for __imp___invlpg /
  * __imp___readcr3, which the WDK km libs do not export for this target. The
  * project already uses inline asm for the same reason elsewhere
- * (svm_simplevm206_x64.asm), so do the same here.
+ * (yghv_hv_x64.asm), so do the same here.
  */
 static void yghv_invlpg(void *addr) {
     __asm__ __volatile__("invlpg (%0)" : : "r"(addr) : "memory");

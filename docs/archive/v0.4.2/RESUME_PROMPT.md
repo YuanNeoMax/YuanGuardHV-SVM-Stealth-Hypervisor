@@ -442,11 +442,11 @@ yghv_ctl.ps1 unload-trace   → page PA / last step / value
 
 | 文件 | 作用 |
 |---|---|
-| `hv/svm_simplevm206.cpp` | 206 主线：VMCB 准备、`SvHandleVmExit`、CPUID |
-| `hv/svm_simplevm206_x64.asm` | VMRUN 桩（`SvLV10` 循环 / `SvLV20` 出口）。**改这里极度危险** |
-| `hv/svm_simplevm206.hpp` | VMCB 结构 + 拦截位定义 |
-| `hv/svm_core.c` | 旧 resident 机制（`g_resident_thread_count=0` ⇒ 未启用）|
-| `hv/svm_trampoline.S` / `svm_trampoline.asm` | 测试 guest（三条指令）。**当前未被用作 guest 入口** |
+| `hv/yghv_hv.cpp` | 206 主线：VMCB 准备、`SvHandleVmExit`、CPUID |
+| `hv/yghv_hv_x64.asm` | VMRUN 桩（`SvLV10` 循环 / `SvLV20` 出口）。**改这里极度危险** |
+| `hv/yghv_hv.hpp` | VMCB 结构 + 拦截位定义 |
+| `hv/yghv_core.c` | 旧 resident 机制（`g_resident_thread_count=0` ⇒ 未启用）|
+| `hv/yghv_trampoline.S` / `yghv_trampoline.asm` | 测试 guest（三条指令）。**当前未被用作 guest 入口** |
 | `hv/npt_core.c` | NPT。`npt_cleanup` 的 `pt_reg` 已修失效复用（9.381）|
 | `hv/mem_pte.c` vs `hv/protect.c` | **两套页表遍历**，用前者 |
 | `hv/yghv_unload_trace.c` | 卸载进度页（第 6.1 节）|
@@ -466,9 +466,9 @@ cd D:\yuanguard && git log --oneline -3 && git status --porcelain
 sc.exe query yghvpa                       # 期望 STOPPED（不是 START_PENDING）
 
 # 2. 确认卸载修复还在（只读）
-git log --oneline -3 -- YuanGuardHV/hv/svm_simplevm206_x64.asm
-findstr /C:"HostExitRsp" YuanGuardHV\hv\svm_simplevm206.hpp     # 应有 +0x110 槽
-grep -n "sub     rsp, 28h" YuanGuardHV/hv/svm_simplevm206_x64.asm
+git log --oneline -3 -- YuanGuardHV/hv/yghv_hv_x64.asm
+findstr /C:"HostExitRsp" YuanGuardHV\hv\yghv_hv.hpp     # 应有 +0x110 槽
+grep -n "sub     rsp, 28h" YuanGuardHV/hv/yghv_hv_x64.asm
 
 # 3. 构建（改动后才需要；构建和蓝屏取证不需要确认）
 cd YuanGuardHV && set YGHV_BAREMETAL_STEP=206 && set YGHV_206B_COEXIST=1 `

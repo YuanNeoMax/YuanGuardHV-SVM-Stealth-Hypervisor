@@ -57,12 +57,12 @@ Copy-Item -Path $realDocs -Destination $work -Recurse -Force
 # consolidated into RELEASE_0.4.3.md). The mutations below still target it --
 # the log's internal consistency is still checked by docs_check -- so resolve the
 # path the same way the checker does instead of assuming it sits at docs\ root.
-$handoffPath = Join-Path $copy 'YUANMOD_HANDOFF_CURRENT.md'
+$handoffPath = Join-Path $copy 'HANDOFF.md'   # 9.696: one document
 if (-not (Test-Path -LiteralPath $handoffPath)) {
     $handoffPath = Join-Path $copy 'archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md'
 }
 if (-not (Test-Path -LiteralPath $handoffPath)) { throw "selftest: cannot find the record log in the copy ($handoffPath)" }
-$indexPath = Join-Path $copy 'INDEX.md'
+$indexPath = $handoffPath   # 9.696: the index lives in the same document
 
 function ReadText {
     param([string] $Path)
@@ -180,29 +180,40 @@ try {
 
     # 3. dangling link
     $t = ReadText $indexPath
-    $t2 = $t -replace '\]\(QUICKSTART\.md\)', '](QUICKSTART_MISSING.md)'
+    # 9.696: the only links left in the entry document point at PLAN.md and at the
+    # archived records; mutate the one that definitely exists.
+    $t2 = $t -replace '\]\(PLAN\.md\)', '](PLAN_MISSING.md)'
     WriteText $indexPath $t2
     Assert-Caught 'dangling link' 'dangling link' (Invoke-Check)
     Reset-Copy
 
-    # 4. wrong latest number in INDEX
-    $t = ReadText $indexPath
-    # THE MAXIMUM, not the first match. The checker compares the HIGHEST number it
-    # can find in INDEX against the highest record heading, so a mutation has to
-    # remove every occurrence of that maximum -- replacing some other 9.5xx number
-    # leaves the real claim standing and the check reports "asleep" while being
-    # perfectly awake. Measured 9.586: the earlier version took the FIRST match
-    # (9.583, a changelog line) and INDEX meanwhile carried 9.585 in two places, so
-    # the mutation never touched the number under test.
-    $idxNums = @([regex]::Matches($t, '9\.[0-9]{3}') | ForEach-Object { $_.Value })
-    if ($idxNums.Count -eq 0) { throw 'selftest: cannot locate a 9.xxx number in INDEX.md to mutate' }
-    $newest = ($idxNums | Sort-Object { [double]$_.Substring(2) })[-1]
-    $idxStale = '9.' + ([double]$newest.Substring(2) - 1)
-    # String.Replace (not -replace) replaces EVERY occurrence, which is the point.
-    $t2 = $t.Replace($newest, $idxStale)
-    WriteText $indexPath $t2
-    Assert-Caught 'stale latest number' 'highest number' (Invoke-Check)
+    # 4. wrong latest number in the record index (9.696: one document)
+    #
+    # With one document the check compares the HIGHEST key of the index TABLE against
+    # the highest `#### 9.x` heading. The mutation therefore touches the table row, not
+    # the record heading: a global replacement of the newest number would rewrite both
+    # and the check would see them agree (measured -- it reported the index row span
+    # instead, which is a different defect).
+    $t = ReadText $handoffPath
+    # 9.701: this pattern was pinned to 9.69x, and the very next record (9.700) fell
+    # outside it -- so the mutation picked 9.699 as "newest", changed it to 9.698, and
+    # the child then reported a SPAN mismatch instead of the stale-number the test
+    # wanted. Same failure as 9.622 (a pinned digit range), so this one is anchored on
+    # the SHAPE of a record number instead of on a range of them.
+    $idxRows = [regex]::Matches($t, '(?m)^\|\s*(9\.[0-9]{3})[^|]*\|\s*[0-9]+\s*\|\s*$')
+    if ($idxRows.Count -eq 0) { throw 'selftest: cannot locate any index row to mutate' }
+    $newestRow = $null
+    foreach ($r0 in $idxRows) {
+        if (-not $newestRow -or [double]$r0.Groups[1].Value.Substring(2) -gt [double]$newestRow.Groups[1].Value.Substring(2)) { $newestRow = $r0 }
+    }
+    $curKey = $newestRow.Groups[1].Value
+    $staleKey = '9.' + ([double]$curKey.Substring(2) - 1)
+    $off0 = $newestRow.Groups[1].Index
+    $t2 = $t.Substring(0, $off0) + $staleKey + $t.Substring($off0 + $curKey.Length)
+    WriteText $handoffPath $t2
+    Assert-Caught 'stale latest number' 'the record index tops out at' (Invoke-Check)
     Reset-Copy
+
 
     # 5. THE OTHER DIRECTION -- a fake link inside inline code must stay silent.
     #
@@ -223,21 +234,20 @@ try {
     }
     Reset-Copy
 
-    # 6. the FLAT archive row (9.583)
+    # 6. the archive TABLE in HANDOFF.md (9.696)
     #
-    # archive/*.md is counted non-recursively on purpose: recursing would fold
-    # archive/2026-11-08/ and archive/design/ into it (they have their own rows).
-    # A count check with no mutation behind it is a check nobody has ever seen
-    # work, so plant a wrong number in that exact row and require it to be caught.
-    # If the row is ever counted recursively the real value jumps to 47 and this
-    # mutation stops landing -- which is itself the signal that the scoping broke.
+    # Check 5 used to compare INDEX.md's directory counts against the file count on
+    # disk. With one document the table lists number ranges and the count of RECORDS
+    # each file holds, so the mutation plants a wrong record count on a real row and
+    # requires the checker to notice. Counting files instead would pass on a file
+    # whose records were lost, which is the defect this row exists to catch.
     $t = ReadText $indexPath
-    $row = [regex]::Match($t, '\[`archive/\*\.md`\]\([^)]*\)\s*\|\s*\*\*([0-9]+)\*\*')
-    if (-not $row.Success) { throw 'selftest: cannot locate the archive/*.md count row to mutate' }
+    $row = [regex]::Match($t, '(?m)^\|\s*[0-9]{1,3}[^|]*\|[^|]*\|\s*([0-9]+)\s*\|\s*$')
+    if (-not $row.Success) { throw 'selftest: cannot locate an archive table row to mutate' }
     $wrong = [int]$row.Groups[1].Value + 1
     $t2 = $t.Substring(0, $row.Groups[1].Index) + "$wrong" + $t.Substring($row.Groups[1].Index + $row.Groups[1].Length)
     WriteText $indexPath $t2
-    Assert-Caught 'flat archive count' 'archive/*.md' (Invoke-Check)
+    Assert-Caught 'archive table count' 'the archive table claims' (Invoke-Check)
     Reset-Copy
 
     # 7. the record count ANNOUNCED by the index heading (9.583)
@@ -339,15 +349,15 @@ try {
     }
 
     $t = ReadText $indexPath
-    $claim = [regex]::Match($t, '(?m)^.*bin ==.*?([0-9A-Fa-f]{8,64})\s*$')
-    if (-not $claim.Success) { throw 'selftest: INDEX carries no image hash line to mutate' }
+    $claim = [regex]::Match($t, '(?m)^image-hash\s*:\s*([0-9A-Fa-f]{8,64})\s*$')
+    if (-not $claim.Success) { throw 'selftest: HANDOFF carries no image-hash line to mutate' }
     $g = $claim.Groups[1]
     $len = $g.Length
 
     $setClaim = {
         param([string] $Value)
         $cur = ReadText $indexPath
-        $m = [regex]::Match($cur, '(?m)^.*bin ==.*?([0-9A-Fa-f]{8,64})\s*$')
+        $m = [regex]::Match($cur, '(?m)^image-hash\s*:\s*([0-9A-Fa-f]{8,64})\s*$')
         $gg = $m.Groups[1]
         WriteText $indexPath ($cur.Substring(0, $gg.Index) + $Value + $cur.Substring($gg.Index + $gg.Length))
     }
@@ -362,7 +372,7 @@ try {
     }
 
     & $setClaim 'DEADBEEFDEADBEEF'.Substring(0, [Math]::Min($len, 16))
-    Assert-Caught 'stale image hash' 'INDEX.md claims image' (Invoke-Check)
+    Assert-Caught 'stale image hash' 'HANDOFF.md claims image' (Invoke-Check)
 
     Remove-Item -LiteralPath $binDir -Recurse -Force -ErrorAction SilentlyContinue
     Reset-Copy
@@ -442,50 +452,43 @@ try {
     Assert-Caught 'README tree count' 'hv/ file count' (Invoke-Check)
     Remove-Item -LiteralPath $binDir2 -Recurse -Force -ErrorAction SilentlyContinue
     Reset-Copy
-    # 11. QUICKSTART announcing a stale latest number (9.607)
+    # 11. the single entry document announcing a stale latest number (9.607, 9.696)
     #
-    # Check 4 only ever looked at INDEX.md. QUICKSTART carries the same claim TWICE
-    # (the 30-second line and the status table) and both said 9.585/9.588 while the
-    # log had reached 9.605 -- in the file a new session reads first. Mutate the
-    # number on ONE announcement line and require the new check to catch it.
-    #
-    # The old value is DERIVED from the log, not written as a literal: a pinned number
-    # stops mutating the day the log advances, which is the defect shape this file
-    # exists to prevent.
-    $qsPath = Join-Path $copy 'QUICKSTART.md'
-    if (-not (Test-Path -LiteralPath $qsPath)) { throw 'selftest: cannot find QUICKSTART.md in the copy' }
+    # Check 10 scans the documents a new session is told to read first. With one
+    # entry document plus the roadmap, the claim lives in HANDOFF.md's status block
+    # and possibly in PLAN.md. Mutate the announcement in HANDOFF.md and require the
+    # check to catch it. The stale value is DERIVED from the log, never pinned.
     $handoffNums = @([regex]::Matches((ReadText $handoffPath), '(?m)^####\s+(9\.[0-9]{3})') | ForEach-Object { $_.Groups[1].Value })
     if ($handoffNums.Count -eq 0) { throw 'selftest: no record headings to derive the current number from' }
     $cur = ($handoffNums | Sort-Object { [double]$_.Substring(2) })[-1]
-    $qsText = ReadText $qsPath
+    $hText = ReadText $handoffPath
     $kLatest = [string]([char]0x6700 + [char]0x65B0 + [char]0x7F16 + [char]0x53F7)
-    $qsMatch = [regex]::Match($qsText, [regex]::Escape($kLatest) + '[^0-9' + [char]10 + ']*?(9\.[0-9]{3})')
-    if (-not $qsMatch.Success) { throw 'selftest: QUICKSTART announces no latest number to mutate' }
-    $qsGroup = $qsMatch.Groups[1]
-    $qsStale = '9.' + ([double]$cur.Substring(2) - 7)
-    $qsText2 = $qsText.Substring(0, $qsGroup.Index) + $qsStale + $qsText.Substring($qsGroup.Index + $qsGroup.Length)
-    WriteText $qsPath $qsText2
-    Assert-Caught 'stale QUICKSTART number' 'announces latest number' (Invoke-Check)
+    $hMatch = [regex]::Match($hText, [regex]::Escape($kLatest) + '[^0-9' + [char]10 + ']*?(9\.[0-9]{3})')
+    if (-not $hMatch.Success) { throw 'selftest: HANDOFF announces no latest number to mutate' }
+    $hGroup = $hMatch.Groups[1]
+    $hStale = '9.' + ([double]$cur.Substring(2) - 7)
+    $hText2 = $hText.Substring(0, $hGroup.Index) + $hStale + $hText.Substring($hGroup.Index + $hGroup.Length)
+    WriteText $handoffPath $hText2
+    Assert-Caught 'stale latest number in the entry doc' 'announces latest number' (Invoke-Check)
     Reset-Copy
 
-    # 12. INDEX stating a wrong line count for the main document (9.607)
+    # 12. a stated line count for the main document (9.607, 9.696)
     #
-    # INDEX said the handoff was compressed to 235 lines; the file is 254. Nothing
-    # compared that number to the file, so a reader judging "is this readable" had one
-    # unchecked number to go on. Plant +9 on whatever the real line count is.
-    $mainDocPath = Join-Path $copy 'RELEASE_0.4.3.md'
-    if (-not (Test-Path -LiteralPath $mainDocPath)) { throw 'selftest: cannot find RELEASE_0.4.3.md in the copy' }
+    # The old INDEX said the handoff was 'compressed to 235 lines' while the file was
+    # 254. With one document that claim has no home, so the mutation PLANTS one with
+    # a wrong number and requires check 11 to catch it: a document that states how
+    # long another document is must be believed only after measuring.
+    $mainDocPath = Join-Path $copy 'archive/v0.4.3/RELEASE_0.4.3.md'
+    if (-not (Test-Path -LiteralPath $mainDocPath)) { throw 'selftest: cannot find the archived RELEASE document in the copy' }
     $realLines = @([IO.File]::ReadAllLines($mainDocPath)).Count
     $kSqueeze = [string]([char]0x538B + [char]0x6210)
     $kLines = [string]([char]0x884C)
     $ixText = ReadText $indexPath
-    $lineClaim = [regex]::Match($ixText, [regex]::Escape($kSqueeze) + '\s*([0-9]+)\s*' + [regex]::Escape($kLines))
-    if (-not $lineClaim.Success) { throw 'selftest: INDEX states no compressed-to-N-lines claim to mutate' }
-    $lcGroup = $lineClaim.Groups[1]
-    $ixText2 = $ixText.Substring(0, $lcGroup.Index) + ('' + ($realLines + 9)) + $ixText.Substring($lcGroup.Index + $lcGroup.Length)
-    WriteText $indexPath $ixText2
+    $plant = "`n`n> " + $kSqueeze + " " + ($realLines + 9) + " " + $kLines + "`n"
+    WriteText $indexPath ($ixText + $plant)
     Assert-Caught 'wrong main-doc line count' 'compressed to' (Invoke-Check)
-    Reset-Copy    # 13. the tree count stated TWICE, only the SECOND one wrong (9.607)
+    Reset-Copy
+
     #
     # Check 9 used [regex]::Match, which returns ONE match. README states the tests/
     # count twice -- once in the repository tree, once in the testing section -- and

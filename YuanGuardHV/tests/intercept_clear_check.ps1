@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 #   every 'Intercept* &= ~' must be one of:
 #     a. a performance mask (SVM_INTERCEPT_MISC1_RDTSC / MISC2_RDTSCP), or
 #     b. carrying the marker YGHV-POLICY-CLEAR (a deliberate policy site), or
-#     c. inside S206StormDisarmCore, whose body must ALSO still carry all five
+#     c. inside HvStormDisarmCore, whose body must ALSO still carry all five
 #        essential guards: the essential list, the CR3-write case, the CR4-write
 #        case (9.660 -- the PCIDE dance), #DB and #BP.
 #
@@ -33,7 +33,7 @@ $hv = Join-Path $root 'hv'
 $clearPattern = 'Intercept(?:Misc1|Misc2|Exception|CrWrite)\s*&=\s*~'
 $perfMasks = @('SVM_INTERCEPT_MISC1_RDTSC', 'SVM_INTERCEPT_MISC2_RDTSCP')
 $marker = 'YGHV-POLICY-CLEAR'
-$stormFn = 'S206StormDisarmCore'
+$stormFn = 'HvStormDisarmCore'
 $stormGuards = @(
     @('essential',        'the essential list (mechanism bits are never cleared)'),
     @('SVM_EXIT_CR3_WRITE','the CR3-write case (Padding1 and the alt view depend on it)'),
@@ -107,7 +107,7 @@ function Get-StormGuardFindings([object[]]$sources, [ref]$defined) {
 # ---------------------------------------------------------------- self-test
 $selfFailures = New-Object 'System.Collections.Generic.List[string]'
 $stormBody = @(
-    'static int S206StormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)',
+    'static int HvStormDisarmCore(PVIRTUAL_PROCESSOR_DATA VpData, UINT64 code)',
     '{',
     '    if (code >= SVM_EXIT_EXCEPTION_BASE && code <= 0x5F) {',
     '        UINT32 bit = (UINT32)(code - SVM_EXIT_EXCEPTION_BASE);',
@@ -118,7 +118,7 @@ $stormBody = @(
     '    }',
     '    if (code == SVM_EXIT_CR3_WRITE) return 2;',
     '    if (code == SVM_EXIT_CR4_WRITE) return 2;',
-    '    if (g_S206StormBits[i].essential) return 2;',
+    '    if (g_yghv_hvStormBits[i].essential) return 2;',
     '}')
 $stormNoBp = @($stormBody)
 for ($i = 0; $i -lt $stormNoBp.Count; $i++) {

@@ -32,7 +32,7 @@
  *
  * HOW THE TRIGGER WORKS
  * ---------------------
- * The pick happens in the exit path before VMRUN (svm_simplevm206.cpp:5527),
+ * The pick happens in the exit path before VMRUN (yghv_hv.cpp:5527),
  * so any VMEXIT re-selects. CPUID is intercepted unconditionally (SVM
  * InterceptMisc1 bit 10), so __cpuidex() from driver code is a guaranteed,
  * side-effect-free exit. Writing CR3 was rejected: that path fully emulates
@@ -41,7 +41,7 @@
  * WHY THE PICK INPUT MATTERS HERE
  * -------------------------------
  * The pick site read VpData->GuestVmcb.StateSaveArea.Cr3. Per the 9.250 comment
- * at svm_simplevm206.cpp:3975-3979 that field is the STALE prepare-time value
+ * at yghv_hv.cpp:3975-3979 that field is the STALE prepare-time value
  * (VMEXIT does not save CR3); the live value is HostStackLayout.Padding1,
  * maintained by the CR3-write exit. 9.636 changes the pick to Padding1, so this
  * probe measures the mechanism AND the fix together: if s2 still reads REAL,

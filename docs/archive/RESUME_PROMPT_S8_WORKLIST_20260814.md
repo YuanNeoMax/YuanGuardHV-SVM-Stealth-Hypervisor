@@ -168,7 +168,7 @@ C       = 529 µs                            <- 每轮固定成本
 | **A. hlt 真在等** | 仍 ~529 µs/轮 |
 | **B. 12 核串行化** | 529/12 = **44 µs/轮**（速率涨约 12 倍）|
 
-**实验**：把 `svm_simplevm206.cpp` 里**两处** `numOfProcessors` 改成 1
+**实验**：把 `yghv_hv.cpp` 里**两处** `numOfProcessors` 改成 1
 （5362 的 prepare 循环、**6184 的线程创建循环**）—— 两处都要改，只改一处不生效。
 
 实测 CPU：core 0 = 100%，core 1–11 = 13–61%（回到基线）。**改动生效。**
@@ -326,7 +326,7 @@ C       = 529 µs                            <- 每轮固定成本
 
 ##### 根因：`pause` 循环把 `hlt` 换来的休眠全部烧掉
 
-`Sv206GuestStub`（`svm_simplevm206_x64.asm:406`）每轮的序列：
+`Sv206GuestStub`（`yghv_hv_x64.asm:406`）每轮的序列：
 
 ```asm
 Sv206Spin:

@@ -1,9 +1,9 @@
-/* svm_simplevm_port.c — faithful port of SimpleSvm's OS-as-guest enter/exit model
+/* yghv_port.c — faithful port of SimpleSvm's OS-as-guest enter/exit model
  * for YuanGuardHV step205 (option A). Compiled ONLY when YGHV_BAREMETAL_STEP==205;
  * otherwise an empty translation unit (default build and step203/204 unaffected).
  *
  * Rationale (docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md §7): every YGHV variant that
- * keeps our own svm_trampoline_os_enter model corrupts guest kernel structures,
+ * keeps our own yghv_tramp_os_enter model corrupts guest kernel structures,
  * while upstream SimpleSvm runs 600s+ on THIS machine. So we port SimpleSvm's exact
  * mechanism: the per-CPU virtualize routine IS the host loop (VpData-embedded host
  * stack); the guest resumes at the captured RIP (the installed-check line), sees
@@ -82,7 +82,7 @@ static uint16_t p_seg_attrib(uint16_t sel) {
     return (uint16_t)(((lo >> 40) & 0xFFu) | (((lo >> 52) & 0xFu) << 8));
 }
 
-/* ---- VpData layout: MUST match svm_simplevm_port.S (self at HostRsp+0x10) ---- */
+/* ---- VpData layout: MUST match yghv_port.S (self at HostRsp+0x10) ---- */
 /* step205d: one shared fault record (memory-only writes in the VMEXIT island;
  * main.c traces it from bare-metal context after the entry loop returns). */
 typedef struct _SVP_SHARED {
@@ -143,7 +143,7 @@ typedef struct _GUEST_REGS {
     uint64_t Rbx, Rdx, Rcx, Rax;
 } GUEST_REGS;
 
-void yghv_sv_launch(void *HostRsp);   /* svm_simplevm_port.S */
+void yghv_sv_launch(void *HostRsp);   /* yghv_port.S */
 
 #define SVP_CPUID_INSTALLED   0x4FFFFFFCu
 #define SVP_CPUID_UNLOAD      0x41414141u
@@ -517,7 +517,7 @@ void yghv_sv205_start(ULONG cores) {
 }
 
 #else
-/* Non-205 builds still compile+link svm_simplevm_port.S (the launch loop), which
+/* Non-205 builds still compile+link yghv_port.S (the launch loop), which
  * references yghv_sv_handle_vmexit. Nothing ever calls yghv_sv_launch here, so
  * provide a stub so the (dead) asm object links; the real handler is above. */
 typedef int svp_unused_t;

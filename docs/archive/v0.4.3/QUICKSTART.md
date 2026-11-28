@@ -2,13 +2,13 @@
 
 > **30 秒版**：AMD SVM 管理程序驱动，Windows 自己是 guest。代码在 `D:\yuanguard`，
 > 分支 `main`，构建一条命令，加载一条命令。
-> **当前最新编号 9.693**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
+> **当前最新编号 9.695**。默认真 guest + 全 12 核，12 线程 **1.05-1.08×**，卸载 **0.06-0.23 s**，`invmrun at unload = 0x0`。
 
 ---
 
 ## 0. 文档入口
 
-**→ 看 [`INDEX.md`](INDEX.md)。** 本文件只讲「现在什么状态、下一步做什么」。
+**→ 看 [`HANDOFF.md`](../../HANDOFF.md)。** 本文件只讲「现在什么状态、下一步做什么」。
 
 ---
 
@@ -57,12 +57,12 @@ Get-Content C:\Windows\yghv_progress.log | Select-String "invmrun at unload"
 | 项 | 值 |
 |---|---|
 | 分支 / HEAD | `main`，**不写死 commit** —— 写下的那一刻就开始过期，看 `git log -1` |
-| 驱动 | `yghvpa` · **RUNNING**（`STATE=4`，`WIN32_EXIT_CODE=0`，9.692 部署后启动一次至今未重启）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（当前是 `YuanGuardHV_4bb44423`，属于 9.692 那次加载）|
-| 最新编号 | **9.693** |
-| 工作树 | 干净（9.636–9.693 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
-| 静态检查 | **41 个源级脚本 / 157 条 PASS**（含 **112** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
-| 构建产物 | `bin/yuanguard_hv.sys` = `89b2cf7c636c4467`（9.693 构建，323,456 字节，反查第一次上机把请求发给了 `mem-pte` 的 `0x815` 而不是 `pt` 的 `0x83a`，拿回的是 PTE_PROBE 对另一个问题的回答 —— 命令搬到 `pt rev <hex_pa> [max] [full] [pid]`、PTE_PROBE 入口改严格长度、反查加 `hint_pid` 与「真正进去扫了几个」的计数；承前 9.692 构建，323,456 字节，已签名；`mem-pte rev` 反查物理帧被哪些进程的哪条 VA 指着，2M/1G 报基址与级别，撞预算置 `TABLE_FULL` 而不是说「找不到」，门禁 `op_table_check` 双向判 op 表；承前 9.691：320,384 字节，已签名；映射类资源也在卸载路径归还 —— APIC 的两个 `MmMapIoSpace` 与一个影子页、`mem_selfmap` 的 MDL 与映射，两个记录页用 `YGHV-UNLOAD-KEEP` 显式保留，门禁 `unload_resource_check` 逐函数判；承前 9.690：影子帧与克隆 NPT 表由 `teardown_ownership_check` 逐文件 + 逐表名判；9.687 起 319,872 字节，直接读写 `KTHREAD::TrapFrame`（偏移 0x090，三道守卫），`PsGetContextThread` 只作 `[api]` 回退，bits 16/32/64 与 `inject stats` 报出是哪一道拒绝的，门禁 `trapframe_guard_check` 常驻；上下文调用按缓冲区的真实位置传 `KernelMode` —— `PsGetContextThread` 的第三参数是 PreviousMode（说缓冲区住哪），传 `UserMode` 时内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 因此恒报 E_CTX 且 rip/rsp 全 0；原始 NTSTATUS / 阶段 / 两个 CONTEXT flags 现在放进 `out[8..11]`，新门禁 `context_mode_check` 常驻；承前 9.684：注入的失败不再被状态码吃掉（`out[0]/out[1]` 即结论，状态恒 SUCCESS），门禁 `inject_status_check` 对旧源码报 14 处；9.683：`view` 段失败带原因码、`sys-bp-int3` 读分支答对齐计数、`inject alloc` 收十六进制；9.680：反射 `#BP` 不再多压错误码 |
-| 部署镜像 | `C:\yghv_pa.sys` = `BCECDD11…38D2`（9.692，323,456 字节，11-28 20:26 落盘）—— 启动后 RUNNING，没有复现 9.637 那种秒级冻机；`yghvpa` 现为 RUNNING，设备名 `YuanGuardHV_4bb44423`；上一个 9.687 镜像备份在 `C:\yghv_pa.sys.9_687.bak`（`AF910E41…34C4D`，载入 6 秒后一次 `0xA`，见 9.688）|
+| 驱动 | `yghvpa` · **RUNNING**（`STATE=4`，`WIN32_EXIT_CODE=0`；9.695 在 22:17 与 22:25 各加载一次，中间 22:21:21 宿主重启，两次都无冻机）· `HypervisorPresent=True` · 设备名 **每次启动随机**，从 `C:\Windows\yghv_progress.log` 里读 `YuanGuardHV_[0-9a-f]{8}`（当前是 `YuanGuardHV_488451cb`，22:25 那次加载）|
+| 最新编号 | **9.695** |
+| 工作树 | 干净（9.636–9.695 全部已本地提交，**未 push**；commit 号看 `git log -1`） |
+| 静态检查 | **42 个源级脚本 / 166 条 PASS**（含 **120** 条自检；两个 docs 检查器只判门、不计入条数）+ 2 个 map 脚本（`page_layout_check` / `string_encryption_check`），两个运行器全绿；客户端 **PowerShell 86 / Java 18** 条命令、IOCTL **60** 个 |
+| 构建产物 | `bin/yuanguard_hv.sys` = `628128cb4321f2f6`（9.695 构建，323,456 字节 —— 反查的内核半部从第一个进程的回合里搬到所有用户半部之后，预算被一个人吃光的形态不再冒充「没人映射这一页」，`KERNEL_SKIPPED`（bit 4）由头文件声明、驱动两处生产、客户端读回并给出自己的结论；门禁 `rev_order_check` 判顺序 / 三态 / 置位点 / 零不许冒充定论；承前 9.693 构建 323,456 字节，反查第一次上机把请求发给了 `mem-pte` 的 `0x815` 而不是 `pt` 的 `0x83a`，拿回的是 PTE_PROBE 对另一个问题的回答 —— 命令搬到 `pt rev <hex_pa> [max] [full] [pid]`、PTE_PROBE 入口改严格长度、反查加 `hint_pid` 与「真正进去扫了几个」的计数；承前 9.692 构建，323,456 字节，已签名；`mem-pte rev` 反查物理帧被哪些进程的哪条 VA 指着，2M/1G 报基址与级别，撞预算置 `TABLE_FULL` 而不是说「找不到」，门禁 `op_table_check` 双向判 op 表；承前 9.691：320,384 字节，已签名；映射类资源也在卸载路径归还 —— APIC 的两个 `MmMapIoSpace` 与一个影子页、`mem_selfmap` 的 MDL 与映射，两个记录页用 `YGHV-UNLOAD-KEEP` 显式保留，门禁 `unload_resource_check` 逐函数判；承前 9.690：影子帧与克隆 NPT 表由 `teardown_ownership_check` 逐文件 + 逐表名判；9.687 起 319,872 字节，直接读写 `KTHREAD::TrapFrame`（偏移 0x090，三道守卫），`PsGetContextThread` 只作 `[api]` 回退，bits 16/32/64 与 `inject stats` 报出是哪一道拒绝的，门禁 `trapframe_guard_check` 常驻；上下文调用按缓冲区的真实位置传 `KernelMode` —— `PsGetContextThread` 的第三参数是 PreviousMode（说缓冲区住哪），传 `UserMode` 时内核把栈上的 CONTEXT 当用户内存 probe，`inject ctx` 因此恒报 E_CTX 且 rip/rsp 全 0；原始 NTSTATUS / 阶段 / 两个 CONTEXT flags 现在放进 `out[8..11]`，新门禁 `context_mode_check` 常驻；承前 9.684：注入的失败不再被状态码吃掉（`out[0]/out[1]` 即结论，状态恒 SUCCESS），门禁 `inject_status_check` 对旧源码报 14 处；9.683：`view` 段失败带原因码、`sys-bp-int3` 读分支答对齐计数、`inject alloc` 收十六进制；9.680：反射 `#BP` 不再多压错误码 |
+| 部署镜像 | `C:\yghv_pa.sys` = `628128CB…FCAD`（9.695，323,456 字节，11-28 22:17 落盘；上机读数见 9.695）—— 22:17 与 22:25 各加载一次（中间 22:21:21 宿主重启），两次都 RUNNING、无冻机；上一个 9.693 备份在 `C:\yghv_pa.sys.9_693.bak`（`89B2CF7C…ABD8`，工作区另存 `logs/yghv_pa.sys.9_693.bak`），再往前 9.692 在 `9_692.bak`（`BCECDD11…38D2`）、9.687 在 `9_687.bak`（`AF910E41…34C4D`，载入 6 秒后一次 `0xA`，见 9.688）|
 | **部署后取证** | 三份手册都不启动驱动（服务必须已 Running）：`tools/yghv_probe9645.ps1` 取注入面四条（write/ctx/hijack/early，9.646），`tools/yghv_probe_membp.ps1` 取 mem-bp NPF/INT3 两条（9.647），`tools/yghv_probe9640.ps1` 取 271 前提六条（9.641）。两次重启的教训是：一次部署要把能取的判据一次取完 |
 | **最近一次卸载** | `invmrun at unload = 0x0`，无蓝屏（9.513）|
 | **性能（9.575-9.577 实测）** | 默认 **真 guest + 全部 12 个逻辑核**：12 线程 **1.05-1.08×**。旧默认（6 核桩模式）是 1.13-1.34× 且 G25 只有 15/17；现在 G25 **17/17**。可用 `CoreCount` / `RealGuestMode` 覆盖 |

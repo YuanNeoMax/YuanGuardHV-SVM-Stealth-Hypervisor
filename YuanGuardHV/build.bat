@@ -119,88 +119,51 @@ echo   WDK Version: %WDK_VER%
 echo   Compiling...
 
 rem 2026-10-11 Phase 1: mem_pte added (page-table walk, Engine B foundation).
-for %%f in (main svm_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth svm_simplevm_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity) do call :compile %%f || goto :error
+rem 9.703: ONE list. The compile loop and the link line both read HV_MODULES.
+rem Until now they were two hand-kept lists, so every new translation unit had to be
+rem added in BOTH places. Missing the second one is not a compile error -- it is
+rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
+rem in 9.697 and yghv_pmem.obj in 9.701.
+set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
+set "YGHV_OBJS="
+for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
+for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%f.obj""
 
-echo   svm_trampoline.S
-"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\svm_trampoline.obj" "%HV_DIR%\svm_trampoline.S"
+echo   yghv_trampoline.S
+"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\yghv_trampoline.obj" "%HV_DIR%\yghv_trampoline.S"
 if errorlevel 1 goto :error
 
-echo   svm_simplevm_port.S
-"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\svm_simplevm_port_asm.obj" "%HV_DIR%\svm_simplevm_port.S"
+echo   yghv_port.S
+"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\yghv_port_asm.obj" "%HV_DIR%\yghv_port.S"
 if errorlevel 1 goto :error
 
-set "SVP206_OBJS="
+set "YGHV_HV_OBJS="
 if not "%YGHV_BAREMETAL_STEP%"=="206" goto :no206
 rem step206-A: vendored VERBATIM upstream SimpleSvm as the entry vehicle.
 rem C++ .cpp via MSVC cl + .asm via ml64, using the proven build_simplesvm flags.
 set "MSVC_DIR=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207"
 set "SS_INC=%WDK_ROOT%\Include\10.0.26100.0\km\crt;%WDK_ROOT%\Include\10.0.26100.0\km;%WDK_ROOT%\Include\10.0.26100.0\shared;%WDK_ROOT%\Include\10.0.26100.0\shared\win32;%WDK_ROOT%\Include\10.0.26100.0\ucrt;%MSVC_DIR%\include"
 set "SS_LIB=%WDK_ROOT%\Lib\10.0.26100.0\km\x64;%MSVC_DIR%\lib\x64"
-echo   svm_simplevm206_x64.asm (ml64)...
-"%MSVC_DIR%\bin\Hostx64\x64\ml64.exe" /nologo /c /Fo"%BIN_DIR%\svm_simplevm206_asm.obj" "%HV_DIR%\svm_simplevm206_x64.asm"
+echo   yghv_hv_x64.asm (ml64)...
+"%MSVC_DIR%\bin\Hostx64\x64\ml64.exe" /nologo /c /Fo"%BIN_DIR%\yghv_hv_asm.obj" "%HV_DIR%\yghv_hv_x64.asm"
 if errorlevel 1 goto :error
-echo   svm_simplevm206.cpp (cl)...
+echo   yghv_hv.cpp (cl)...
 set "INCLUDE=%SS_INC%"
-set "SS206_DEFS=/D_AMD64_ /DNDEBUG /DNTDDI_VERSION=0x0A000005 /D_WIN32_WINNT=0x0A00 /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
-if "%YGHV_206B_COEXIST%"=="1" set "SS206_DEFS=%SS206_DEFS% /DYGHV_206B_COEXIST=1"
-if "%YGHV_206B_GNPT%"=="1" set "SS206_DEFS=%SS206_DEFS% /DYGHV_206B_GNPT=1"
-"%MSVC_DIR%\bin\Hostx64\x64\cl.exe" /nologo /c /kernel /O2 /GS- /GR- /EHs-c- /Zl /std:c++17 /utf-8 %SS206_DEFS% /Fo"%BIN_DIR%\svm_simplevm206.obj" "%HV_DIR%\svm_simplevm206.cpp"
+set "YGHV_HV_DEFS=/D_AMD64_ /DNDEBUG /DNTDDI_VERSION=0x0A000005 /D_WIN32_WINNT=0x0A00 /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
+if "%YGHV_206B_COEXIST%"=="1" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% /DYGHV_206B_COEXIST=1"
+if "%YGHV_206B_GNPT%"=="1" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% /DYGHV_206B_GNPT=1"
+"%MSVC_DIR%\bin\Hostx64\x64\cl.exe" /nologo /c /kernel /O2 /GS- /GR- /EHs-c- /Zl /std:c++17 /utf-8 %YGHV_HV_DEFS% /Fo"%BIN_DIR%\yghv_hv.obj" "%HV_DIR%\yghv_hv.cpp"
 if errorlevel 1 goto :error
-set "SVP206_OBJS="%BIN_DIR%\svm_simplevm206.obj" "%BIN_DIR%\svm_simplevm206_asm.obj""
+set "YGHV_HV_OBJS="%BIN_DIR%\yghv_hv.obj" "%BIN_DIR%\yghv_hv_asm.obj""
 :no206
 
 echo   Linking (MSVC)...
 set "LIB=%SS_LIB%"
 "%MSVC_LINK%" %LINKS% /OUT:"%BIN_DIR%\yuanguard_hv.sys" ^
-    "%BIN_DIR%\main.obj" ^
-    "%BIN_DIR%\svm_core.obj" ^
-    "%BIN_DIR%\npt_core.obj" ^
-    "%BIN_DIR%\vmexit.obj" ^
-    "%BIN_DIR%\vmmcall.obj" ^
-    "%BIN_DIR%\multi_core.obj" ^
-    "%BIN_DIR%\protect.obj" ^
-    "%BIN_DIR%\control_device.obj" ^
-    "%BIN_DIR%\loader_stealth.obj" ^
-    "%BIN_DIR%\mem_pte.obj" ^
-    "%BIN_DIR%\mem_pa.obj" ^
-    "%BIN_DIR%\mem_engine.obj" ^
-    "%BIN_DIR%\mem_scan.obj" ^
-    "%BIN_DIR%\mem_bench.obj" ^
-    "%BIN_DIR%\mem_share.obj" ^
-    "%BIN_DIR%\yghv_sections.obj" ^
-    "%BIN_DIR%\mem_selfmap.obj" ^
-    "%BIN_DIR%\mem_coop.obj" ^
-    "%BIN_DIR%\mem_island.obj" ^
-    "%BIN_DIR%\mem_view.obj" ^
-    "%BIN_DIR%\mem_watch.obj" ^
-    "%BIN_DIR%\mem_time.obj" ^
-    "%BIN_DIR%\mem_cache.obj" ^
-    "%BIN_DIR%\mem_bp.obj" ^
-    "%BIN_DIR%\mem_frame.obj" ^
-    "%BIN_DIR%\yghv_fail.obj" ^
-    "%BIN_DIR%\yghv_guard.obj" ^
-    "%BIN_DIR%\yghv_crypto.obj" ^
-    "%BIN_DIR%\yghv_auth.obj" ^
-    "%BIN_DIR%\yghv_channel.obj" ^
-    "%BIN_DIR%\yghv_unload_trace.obj" ^
-    "%BIN_DIR%\yghv_sentry.obj" ^
-    "%BIN_DIR%\yghv_offsets.obj" ^
-    "%BIN_DIR%\yghv_sig.obj" ^
-    "%BIN_DIR%\yghv_proc.obj" ^
-    "%BIN_DIR%\yghv_inject.obj" ^
-    "%BIN_DIR%\yghv_obguard.obj" ^
-    "%BIN_DIR%\yghv_pt.obj" ^
-    "%BIN_DIR%\yghv_win.obj" ^
-    "%BIN_DIR%\yghv_safe.obj" ^
-    "%BIN_DIR%\yghv_pe.obj" ^
-    "%BIN_DIR%\yghv_map.obj" ^
-    "%BIN_DIR%\yghv_cid.obj" ^
-    "%BIN_DIR%\yghv_vprobe.obj" ^
-    "%BIN_DIR%\yghv_integrity.obj" ^
-    "%BIN_DIR%\svm_simplevm_port.obj" ^
-    "%BIN_DIR%\svm_simplevm_port_asm.obj" ^
-    "%BIN_DIR%\svm_trampoline.obj" ^
-    !SVP206_OBJS! ^
+    !YGHV_OBJS! ^
+    "%BIN_DIR%\yghv_port_asm.obj" ^
+    "%BIN_DIR%\yghv_trampoline.obj" ^
+    !YGHV_HV_OBJS! ^
     "%WDK_ROOT%\Lib\%WDK_VER%\km\x64\ntoskrnl.lib"
 if errorlevel 1 goto :error
 
