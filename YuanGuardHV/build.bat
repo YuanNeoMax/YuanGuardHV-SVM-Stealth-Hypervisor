@@ -119,7 +119,15 @@ echo   WDK Version: %WDK_VER%
 echo   Compiling...
 
 rem 2026-10-11 Phase 1: mem_pte added (page-table walk, Engine B foundation).
-for %%f in (main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity) do call :compile %%f || goto :error
+rem 9.703: ONE list. The compile loop and the link line both read HV_MODULES.
+rem Until now they were two hand-kept lists, so every new translation unit had to be
+rem added in BOTH places. Missing the second one is not a compile error -- it is
+rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
+rem in 9.697 and yghv_pmem.obj in 9.701.
+set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
+set "YGHV_OBJS="
+for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
+for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%f.obj""
 
 echo   yghv_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\yghv_trampoline.obj" "%HV_DIR%\yghv_trampoline.S"
@@ -152,54 +160,7 @@ set "YGHV_HV_OBJS="%BIN_DIR%\yghv_hv.obj" "%BIN_DIR%\yghv_hv_asm.obj""
 echo   Linking (MSVC)...
 set "LIB=%SS_LIB%"
 "%MSVC_LINK%" %LINKS% /OUT:"%BIN_DIR%\yuanguard_hv.sys" ^
-    "%BIN_DIR%\main.obj" ^
-    "%BIN_DIR%\yghv_core.obj" ^
-    "%BIN_DIR%\npt_core.obj" ^
-    "%BIN_DIR%\vmexit.obj" ^
-    "%BIN_DIR%\vmmcall.obj" ^
-    "%BIN_DIR%\multi_core.obj" ^
-    "%BIN_DIR%\protect.obj" ^
-    "%BIN_DIR%\control_device.obj" ^
-    "%BIN_DIR%\loader_stealth.obj" ^
-    "%BIN_DIR%\mem_pte.obj" ^
-    "%BIN_DIR%\mem_pa.obj" ^
-    "%BIN_DIR%\mem_engine.obj" ^
-    "%BIN_DIR%\mem_scan.obj" ^
-    "%BIN_DIR%\mem_bench.obj" ^
-    "%BIN_DIR%\mem_share.obj" ^
-    "%BIN_DIR%\yghv_sections.obj" ^
-    "%BIN_DIR%\mem_selfmap.obj" ^
-    "%BIN_DIR%\mem_coop.obj" ^
-    "%BIN_DIR%\mem_island.obj" ^
-    "%BIN_DIR%\mem_view.obj" ^
-    "%BIN_DIR%\mem_watch.obj" ^
-    "%BIN_DIR%\mem_time.obj" ^
-    "%BIN_DIR%\mem_cache.obj" ^
-    "%BIN_DIR%\mem_bp.obj" ^
-    "%BIN_DIR%\mem_frame.obj" ^
-    "%BIN_DIR%\yghv_fail.obj" ^
-    "%BIN_DIR%\yghv_guard.obj" ^
-    "%BIN_DIR%\yghv_crypto.obj" ^
-    "%BIN_DIR%\yghv_auth.obj" ^
-    "%BIN_DIR%\yghv_channel.obj" ^
-    "%BIN_DIR%\yghv_unload_trace.obj" ^
-    "%BIN_DIR%\yghv_sentry.obj" ^
-    "%BIN_DIR%\yghv_offsets.obj" ^
-    "%BIN_DIR%\yghv_sig.obj" ^
-    "%BIN_DIR%\yghv_pmem.obj" ^
-    "%BIN_DIR%\yghv_proc.obj" ^
-    "%BIN_DIR%\yghv_inject.obj" ^
-    "%BIN_DIR%\yghv_obguard.obj" ^
-    "%BIN_DIR%\yghv_pt.obj" ^
-    "%BIN_DIR%\yghv_win.obj" ^
-    "%BIN_DIR%\yghv_safe.obj" ^
-    "%BIN_DIR%\yghv_pe.obj" ^
-    "%BIN_DIR%\yghv_map.obj" ^
-    "%BIN_DIR%\yghv_cid.obj" ^
-    "%BIN_DIR%\yghv_vprobe.obj" ^
-    "%BIN_DIR%\yghv_integrity.obj" ^
-    "%BIN_DIR%\selftest.obj" ^
-    "%BIN_DIR%\yghv_port.obj" ^
+    !YGHV_OBJS! ^
     "%BIN_DIR%\yghv_port_asm.obj" ^
     "%BIN_DIR%\yghv_trampoline.obj" ^
     !YGHV_HV_OBJS! ^

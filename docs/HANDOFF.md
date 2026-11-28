@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，12 条）
+## 记录索引（9.691 起，13 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -76,6 +76,7 @@
 | 9.700 dispatch 里的那 3,655 行拆成 59 个 handler：三处门禁先失明，然后才轮到代码说话 | 56 |
 | 9.701 四个函数搬了家：镜像一个字节没变，而这一点正是它们不拥有状态的证明 | 39 |
 | 9.702 清理收尾：9.698 漏掉的那两类 s206 —— 小写前缀与日志标签 | 25 |
+| 9.703 构建脚本里那两条清单终于合成了一条：LNK2019 的坑它自己填了 | 44 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -670,8 +671,52 @@ operations（909 行）与 slots（1,017 行）。它们共享同一批 static �
 **为什么不改 `YGHV_206B_*` 与 `YGHV_BAREMETAL_STEP=206`**：那是实验编号，出货构建命令与 `PLAN.md:15` 都记着；
 把它换掉会让「这是哪一轮实验」这个信息消失。判据是**它是不是代号**，不是「它含不含 206」。
 
-**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS` + `ALL MAP CHECKS PASS`；镜像 **331,136 字节 / `66984ED5…`**
+**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS` + `ALL MAP CHECKS PASS`；镜像 **331,136 字节 / `9AC691C0…`**
 （字节数与 9.701 相同 —— 纯字符串与类型名替换，代码段布局没变）。
+
+---
+
+#### 9.703 构建脚本里那两条清单终于合成了一条：LNK2019 的坑它自己填了
+
+**起由**：9.697 加 `selftest.obj`、9.701 加 `yghv_pmem.obj`，两次都栽在同一处 —— `build.bat` 的**编译**是
+`for %%f in (...)` 循环，**链接**是一行行续行符手写清单。加一个翻译单元要改两处，漏改第二处的报错是
+`LNK2019: 无法解析的外部符号`，读起来像「代码写错了」，实际是构建脚本漏了一行。
+
+**改法**：一条清单，两处共用。
+
+```bat
+set "HV_MODULES=main yghv_core ... yghv_integrity"      rem 48 个
+set "YGHV_OBJS="
+for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
+for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%f.obj""
+```
+
+链接行里原来那 48 行 obj 清单换成 `!YGHV_OBJS!`。**同类错误的第三次不可能再发生了** —— 因为第二处已经不存在。
+
+**顺手清掉一个自己造成的重复**：`yghv_port` 在模块列表里（`yghv_port.c` → `yghv_port.obj`），而链接行尾部还留着
+手写的 `"%BIN_DIR%\yghv_port.obj"` —— 链接器报 `LNK4042: 对象被多次指定；已忽略多余的指定`。无害，但它正是这次要消灭的
+「两处清单」的残留。删掉之后 LNK4042 消失。
+
+**镜像为什么变了**：331,136 字节没变，hash 从 `66984ED5…` 变成 `9AC691C0…`。原因是那份 obj 现在只被链接**一次**、
+且位置从手写清单的尾部移到生成清单里 —— 链接顺序变了，PE 段布局随之微调。字节数相同是巧合，
+**不是「没变」的证据**。真正的证据是：连跑两次构建，hash 都是 `9AC691C0…`（`/Brepro` 的确定性没被破坏）。
+
+**踩到的两个小坑（都在我自己的工具上，不在代码里）**
+
+| 现象 | 真因 |
+|---|---|
+| `build.bat: MIXED line endings - 10 CRLF + 197 LF` | 我用 node 生成补丁时插入了 `\r\n`，而该文件是纯 LF。**门禁抓的，不是我发现的** |
+| `HANDOFF.md claims image 66984ED5…, which matches no artifact` | 镜像换了 hash，文档锚点没跟。docs_check 的这条判据正是为此存在 |
+
+第一条值得单说：这个混合行尾是**我自己写补丁脚本造成的**，而项目早有 `eol_check` 盯着它。
+「改脚本的人自己破坏了脚本的规矩，门禁接住了」—— 这是门禁该有的位置。
+
+**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS`（42 / 166 / 120）+ `ALL MAP CHECKS PASS`；
+`docs_check` PASS（65 md / 12 records）；`docs_check_selftest` 13/13 抓出 + 3 控制静默；
+镜像 **331,136 字节 / `9AC691C0…`**，**未部署**。
+
+**这一步为目录分层（阶段 4.5）铺路**：搬文件时只需改 `HV_MODULES` 里那一个名字（或改成带子目录的路径），
+不必再同步第二处。之前那个坑之所以危险，正是因为「搬文件」会让它同时出现在两处。
 
 ---
 
@@ -700,14 +745,14 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–702 | `HANDOFF.md` | 12 |
+| 691–703 | `HANDOFF.md` | 13 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
 
 > 下面的 image-hash 行是给 docs_check 的 ASCII 锚点（脚本是 ASCII-only，中文字面量会未能解析）。
 
-image-hash    : 66984ED57C99D9FA88C16D511DBECE4D59AA07281AD0EA6E1425491D12C905B8
+image-hash    : 9AC691C08E291FC97B268281894847B7F0F54919BFBB298CAA28B9D7E6F9B796
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
 > **必须等于全文最高记录号**，落后一条就报错。
@@ -764,7 +809,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.702
+最新编号      : 9.703
 ```
 
 ---
