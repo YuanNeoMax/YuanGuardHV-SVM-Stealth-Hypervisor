@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，15 条）
+## 记录索引（9.691 起，16 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -79,6 +79,7 @@
 | 9.703 构建脚本里那两条清单终于合成了一条：LNK2019 的坑它自己填了 | 44 |
 | 9.704 目录分层第一步：15 个内存引擎搬进 hv/mem/，而五个门禁在静默通过和假报错之间各站一边 | 52 |
 | 9.705 control/ 与 loader/ 各自一间：四个门禁写死了路径，而我自己在单引号里写了一个不会展开的变量 | 51 |
+| 9.706 arch/ 成型：五次搬完之后，批量加 -Recurse 这个动作本身开始出错 | 55 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -825,6 +826,61 @@ if ($p.Count -eq 0) { throw 'control_device.c not found under hv/' }
 
 ---
 
+#### 9.706 arch/ 成型：五次搬完之后，「批量加 -Recurse」这个动作本身开始出错
+
+**搬的**：`yghv_hv.cpp` / `yghv_hv.hpp` / `yghv_hv_x64.asm` / `yghv_core.c` / `npt_core.c` → `hv/arch/`。
+`hv/` 顶层 **35 → 34**，镜像 **331,136 字节 / `9AC691C0…`** —— 与 9.703、9.704、9.705 **四次构建逐位相同**。
+
+（`.hpp` 是临时补进来的：`.cpp` 里写着 `#include "yghv_hv.hpp"`，它是那个编译单元的私有头，理应跟着走。）
+
+**这一轮暴露的不是「门禁失明」，而是我自己的批量修改在出错**
+
+9.704 那一轮给门禁的枚举加 `-Recurse` 时，我的脚本判断的是**「这一行里有没有 -Recurse」**。
+于是这一行：
+
+```powershell
+foreach ($f in @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.c' -File) +
+                @(Get-ChildItem -LiteralPath $hv -Filter '*.cpp' -File)) {
+```
+
+**`.c` 那半被改了，`.cpp` 那半没改** —— 因为改完 `.c` 之后，整行里已经有 `-Recurse` 了。
+
+发现它的是 `intercept_clear_check`：它报 `HvStormDisarmCore was not found anywhere in hv/`。
+函数明明在 `arch/yghv_hv.cpp` 里 —— 但那个门禁的 `.cpp` 枚举还在扫一层。
+
+**修法换了判断单位**：不看「这一行」，看**每一个 `-Filter` 之前的 40 个字符**。同一个脚本改成这样之后，
+又找出 8 处漏网的 —— 其中 3 处是 `hv` 源码枚举（真的该递归），5 处是别的。
+
+**然后这门课立刻以另一个方向又教了我一遍**：那 8 处里有 2 处「加 -Recurse」是错的，而门禁自己把它们顶了回来。
+
+| 门禁 | 加 -Recurse 之后 | 语义 |
+|---|---|---|
+| `docs_check` 的树形计数 | 报 `README claims 39 for hv/, disk has 107` | 它数的是**一层**的文件数，README 印的也是那个数。递归之后它数的是整棵树 |
+| `source_citation_check` 的文档扫描 | 报 43 条「引用的行号指向空白行」 | 它开始审 `docs/archive/` 里五年前写下的引用 —— 那些文档引的是**当时的树** |
+
+两处都回退了，各自留了注释说明「这里不递归**是有意的**」。
+
+**这一条比搬家本身重要**：`-Recurse` 不是万能补丁。一个门禁该不该递归，取决于**它报的这个数是什么语义** ——
+「这一层有多少文件」和「整棵树有多少文件」是两个问题，而 `Get-ChildItem` 的默认行为只回答第一个。
+批量修改能一次改对形式，**改不对语义**；语义只能靠「跑一遍、看它现在报什么」来确认。
+
+**C++ 那一半是另一个坑，和搬家无关**：`yghv_hv.cpp` 一搬进 `arch/`，`#include "common/npt.h"` 就断了 ——
+因为 `cl.exe` 读的是 **`INCLUDE` 环境变量**，不是 clang-cl 那套 `/I`。
+以前它不报错，纯粹是因为 `.cpp` 就住在 `hv/` 里，`common/npt.h` 相对路径恰好成立。
+修法是把 `%HV_DIR%;%HV_DIR%\common` 拼进 `INCLUDE`。
+
+**顺带发现构建脚本有一个假成功**：那一轮 `cl.exe` 报 `fatal error C1083` 之后，日志里**没有 `Linking`、没有 `[ERROR] Build FAILED`**，
+却出现了 `certutil` 的 hash 输出与 `exit 0`。也就是说**编译失败没有被拦住** —— 它接着去签名、报了个旧镜像的 hash。
+这次靠「镜像 hash 与上一轮逐位相同」才看穿（如果新镜像真的编出来了，hash 会变）。
+
+**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS`（42 / 166 / 120）+ `ALL MAP CHECKS PASS`；
+`docs_check` PASS（65 md / 15 records）。镜像未部署。
+
+**目录分层现在长这样**：`arch/ 5 · common/ 51 · control/ 1 · loader/ 1 · mem/ 15 · 顶层 34`。
+剩下的 `vmexit/`（`vmexit.c` + `vmmcall.c`）与 `features/`（24 个 `yghv_*`）还没动。
+
+---
+
 ## 发布流程（三件套，缺一不可）
 
 > 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
@@ -850,7 +906,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–705 | `HANDOFF.md` | 15 |
+| 691–706 | `HANDOFF.md` | 16 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -914,7 +970,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.705
+最新编号      : 9.706
 ```
 
 ---

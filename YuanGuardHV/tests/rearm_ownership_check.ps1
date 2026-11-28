@@ -60,7 +60,7 @@ function Get-SourceSet {
     if (-not (Test-Path $hv)) { throw "rearm_ownership_check: no hv directory under $Base" }
     $files = @(Get-ChildItem -Path $hv -Recurse -Filter '*.c' -File) +
              @(Get-ChildItem -Path $hv -Recurse -Filter '*.cpp' -File) +
-             @(Get-ChildItem -Path (Join-Path $hv 'common') -Filter '*.h' -File -ErrorAction SilentlyContinue)
+             @(Get-ChildItem -Path (Join-Path $hv 'common') -Recurse -Filter '*.h' -File -ErrorAction SilentlyContinue)
     return @($files | ForEach-Object {
         [pscustomobject]@{ Name = $_.Name; Text = (Get-Content -Raw -LiteralPath $_.FullName) }
     })

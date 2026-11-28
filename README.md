@@ -131,11 +131,9 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（39 个文件）
-│   ├── yghv_hv.cpp   206 主线（vendored SimpleSvm + 4 处缝合）
+├── hv/                       内核源码（34 个文件）
+│   ├── arch/                 虚拟化主线（5 个文件：yghv_hv.cpp + .hpp + _x64.asm + yghv_core.c + npt_core.c），9.706 搬入
 │   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽），9.697 从 main.c 搬出
-│   ├── yghv_hv_x64.asm  VMRUN 循环 / 桩 / 退出 thunk
-│   ├── npt_core.c            NPT 映射与权限
 │   ├── protect.c             页写保护（同步守卫）
 │   ├── mem/                  内存引擎（15 个文件：read/write/pte/bp/cache/frame/watch/...），9.704 搬入
 │   ├── control/              IOCTL 控制面（control_device.c，9.705 搬入）

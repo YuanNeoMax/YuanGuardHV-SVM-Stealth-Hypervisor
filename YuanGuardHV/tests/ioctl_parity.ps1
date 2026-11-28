@@ -27,7 +27,7 @@ function Get-PSFunctions {
     $files = @(Get-Item -LiteralPath $psClient -ErrorAction SilentlyContinue)
     $modDir = Join-Path (Split-Path -Parent $psClient) 'ctl'
     if (Test-Path -LiteralPath $modDir) {
-        $files += @(Get-ChildItem -LiteralPath $modDir -Filter '*.ps1' -File)
+        $files += @(Get-ChildItem -LiteralPath $modDir -Recurse -Filter '*.ps1' -File)
     }
     $core = Join-Path (Split-Path -Parent $psClient) 'core.ps1'
     if (Test-Path -LiteralPath $core) { $files += @(Get-Item -LiteralPath $core) }

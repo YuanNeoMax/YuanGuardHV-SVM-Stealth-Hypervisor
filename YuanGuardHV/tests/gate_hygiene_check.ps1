@@ -55,7 +55,7 @@ function Get-GateFindings {
 function Get-GateSources {
     param([string]$Base)
     $dir = Join-Path $Base 'tests'
-    $files = @(Get-ChildItem -Path $dir -Filter '*.ps1' -File -ErrorAction SilentlyContinue)
+    $files = @(Get-ChildItem -Path $dir -Recurse -Filter '*.ps1' -File -ErrorAction SilentlyContinue)
     return @($files | ForEach-Object {
         [pscustomobject]@{ Name = $_.Name; Text = (Get-Content -Raw -LiteralPath $_.FullName) }
     })
