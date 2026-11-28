@@ -1047,19 +1047,19 @@ NTSTATUS yghv_protect_add_page_for(uint64_t cr3, uint64_t target_va) {
  * selftest thread sat 40min between the two adjacent trace calls). Runtime
  * file I/O from this driver is banned — record to memory here, flush in
  * DriverUnload after YghvHvCoopUnload brings the cores back to bare metal. */
-static uint64_t g_s206_addlog[16];
-static uint32_t g_s206_addidx;
+static uint64_t g_hv_addlog[16];
+static uint32_t g_hv_addidx;
 static void yghv_hv_addlog_record(uint64_t va, uint64_t gpa) {
-    if (g_s206_addidx + 2 <= 16) {
-        g_s206_addlog[g_s206_addidx++] = va;
-        g_s206_addlog[g_s206_addidx++] = gpa;
+    if (g_hv_addidx + 2 <= 16) {
+        g_hv_addlog[g_hv_addidx++] = va;
+        g_hv_addlog[g_hv_addidx++] = gpa;
     }
 }
 void yghv_hv_flush_addlog(void) {
     uint32_t i;
-    for (i = 0; i + 1 < g_s206_addidx; i += 2) {
-        yghv_trace_u64("s206 addlog va", g_s206_addlog[i]);
-        yghv_trace_u64("s206 addlog gpa", g_s206_addlog[i + 1]);
+    for (i = 0; i + 1 < g_hv_addidx; i += 2) {
+        yghv_trace_u64("hv addlog va", g_hv_addlog[i]);
+        yghv_trace_u64("hv addlog gpa", g_hv_addlog[i + 1]);
     }
 }
 #endif

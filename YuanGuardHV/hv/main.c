@@ -4791,19 +4791,19 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * conflate "exits happen" with "the stop worked".
      *
      * Three numbers, three different facts:
-     *   s206 exits at unload  == 0  -> the guest never trapped at all
-     *   s206 exits at unload  > 0  -> it did trap; the problem is downstream
-     *   s206 vmmcall at unload      -> whether the VMMCALL bit ever fired
+     *   hv exits at unload  == 0  -> the guest never trapped at all
+     *   hv exits at unload  > 0  -> it did trap; the problem is downstream
+     *   hv vmmcall at unload      -> whether the VMMCALL bit ever fired
      */
     {
         extern LONG64 yghv_hv_exits_count(void);
         extern LONG64 yghv_hv_vmmcalls_count(void);
         extern int yghv_hv_invmrun_count(void);
-        yghv_trace_u64("s206 exits at unload",
+        yghv_trace_u64("hv exits at unload",
                        (UINT64)yghv_hv_exits_count());
-        yghv_trace_u64("s206 vmmcall at unload",
+        yghv_trace_u64("hv vmmcall at unload",
                        (UINT64)yghv_hv_vmmcalls_count());
-        yghv_trace_u64("s206 invmrun at unload",
+        yghv_trace_u64("hv invmrun at unload",
                        (UINT64)yghv_hv_invmrun_count());
     }
 #endif
@@ -5427,7 +5427,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      * "npt set ok" is in the log) but the default path's resident/hook test
      * sequence has NOT run yet. That sequence must be skipped in 206-B mode:
      * its synthetic guests VMRUN too, and the trace file is closed at
-     * "all stopped" (5336) — dispatching after it left the s206b traces
+     * "all stopped" (5336) — dispatching after it left the hv traces
      * unsighted (the 9.246 run proved the dispatch itself works: RUNNING +
      * 5.5min + sc stop 78ms, but we want the evidence IN the log).
      * Here: extend g_npt to upstream-parity identity 0-512GB (MMIO included),
@@ -5438,7 +5438,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     {
         extern NTSTATUS YghvHvEntry(struct _DRIVER_OBJECT *, PUNICODE_STRING);
         npt_identity_map_range(&g_npt, 0, 0x8000000000ULL);
-        yghv_trace_u64("s206b ncr3", g_npt.pml4_pa);
+        yghv_trace_u64("hv ncr3", g_npt.pml4_pa);
         /* 206-C1: create the control device BEFORE virtualizing (PASSIVE_LEVEL
          * IoCreateDevice/SymbolicLink). Once the OS runs as guest, the client
          * still reaches \\.\YuanGuardHV — the IRP path is ordinary Windows
@@ -5447,7 +5447,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          * runs yghv_control_device_cleanup. */
         sv = yghv_control_device_init(d);
         if (sv) {
-            LOG_ERROR("s206b: control device init failed 0x%x", sv);
+            LOG_ERROR("hv: control device init failed 0x%x", sv);
             yghv_protect_cleanup();
             npt_cleanup(&g_npt);
             svm_core_cleanup();
@@ -5457,7 +5457,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
             KeRevertToUserAffinityThread();
             return (NTSTATUS)sv;
         }
-        yghv_trace("s206b coexist dispatch");
+        yghv_trace("hv coexist dispatch");
         /* 9.258 (206-C3): target-exit watchdog — on process teardown, disarm +
          * remove its protected pages (a dead target otherwise leaks armed NPT
          * state onto freed physical pages = the c12 victim-storm amplifier).
@@ -5465,7 +5465,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          * island), mutex-protected, memory/NPT ops only. Non-fatal on failure:
          * reopen_page_bare self-heal still bounds the leak damage. */
         sv = PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify, FALSE);
-        yghv_trace_u64("s206b notify reg rc", (uint64_t)(NTSTATUS)sv);
+        yghv_trace_u64("hv notify reg rc", (uint64_t)(NTSTATUS)sv);
         if (sv)
             sv = 0;
 
@@ -5491,7 +5491,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
 #endif
 
         sv = YghvHvEntry(d, r);
-        yghv_trace_u64("s206b entry rc", (uint64_t)(NTSTATUS)sv);
+        yghv_trace_u64("hv entry rc", (uint64_t)(NTSTATUS)sv);
         if (sv) {
             yghv_protect_cleanup();
             npt_cleanup(&g_npt);

@@ -270,19 +270,19 @@ extern "C" void yghv_hv_flush_deny_log(void) {
     /* 9.252: NPF-entry records (write faults reaching the handler) — dumps
      * even when DENY was never taken (find_page-miss path). */
     if (g_yghv_hvNpfIdx == 0)
-        yghv_trace("s206 npf-log empty");
+        yghv_trace("hv npf-log empty");
     else {
-        yghv_trace_u64("s206 npf count", (UINT64)g_yghv_hvNpfIdx);
+        yghv_trace_u64("hv npf count", (UINT64)g_yghv_hvNpfIdx);
         for (ULONG q = 0; q < g_yghv_hvNpfIdx && q < 32; q++) {
-            yghv_trace_u64("s206 npf cr3", g_yghv_hvNpfLog[q * 3]);
-            yghv_trace_u64("s206 npf gpa", g_yghv_hvNpfLog[q * 3 + 1]);
-            yghv_trace_u64("s206 npf cpl", g_yghv_hvNpfLog[q * 3 + 2]);
+            yghv_trace_u64("hv npf cr3", g_yghv_hvNpfLog[q * 3]);
+            yghv_trace_u64("hv npf gpa", g_yghv_hvNpfLog[q * 3 + 1]);
+            yghv_trace_u64("hv npf cpl", g_yghv_hvNpfLog[q * 3 + 2]);
         }
         g_yghv_hvNpfIdx = 0;
     }
     /* 9.255: verdict records */
     if (g_yghv_hvVrIdx == 0)
-        yghv_trace("s206 vr-log empty");
+        yghv_trace("hv vr-log empty");
     else {
         /*
          * 9.448c: THIS LOOP HAD NO ARRAY-BOUND GUARD AT ALL.
@@ -298,37 +298,37 @@ extern "C" void yghv_hv_flush_deny_log(void) {
         const ULONG slots = (ULONG)(sizeof(g_yghv_hvVrLog) / sizeof(g_yghv_hvVrLog[0]));
         ULONG q, qmax;
 
-        yghv_trace_u64("s206 vr count", (UINT64)entries);
+        yghv_trace_u64("hv vr count", (UINT64)entries);
         qmax = (entries / 2 < slots / 2) ? entries / 2 : slots / 2;
 
         for (q = 0; q < qmax; q++) {
-            yghv_trace_u64("s206 vr gpa", g_yghv_hvVrLog[q * 2]);
-            yghv_trace_u64("s206 vr verdict", g_yghv_hvVrLog[q * 2 + 1]);
+            yghv_trace_u64("hv vr gpa", g_yghv_hvVrLog[q * 2]);
+            yghv_trace_u64("hv vr verdict", g_yghv_hvVrLog[q * 2 + 1]);
         }
         g_yghv_hvVrIdx = 0;
     }
     /* 9.255: #DB handler hits; 9.258: +DR6 */
     if (g_yghv_hvDbgIdx == 0)
-        yghv_trace("s206 dbg-log empty");
+        yghv_trace("hv dbg-log empty");
     else {
         const ULONG entries = InterlockedCompareExchange(
             (volatile LONG *)&g_yghv_hvDbgIdx, 0, 0);
         const ULONG slots = (ULONG)(sizeof(g_yghv_hvDbgLog) / sizeof(g_yghv_hvDbgLog[0]));
         ULONG q, qmax;
 
-        yghv_trace_u64("s206 dbg count", (UINT64)entries);
+        yghv_trace_u64("hv dbg count", (UINT64)entries);
         qmax = (entries / 4 < slots / 4) ? entries / 4 : slots / 4;
 
         for (q = 0; q < qmax; q++) {
-            yghv_trace_u64("s206 dbg rip", g_yghv_hvDbgLog[q * 4]);
-            yghv_trace_u64("s206 dbg rearm", g_yghv_hvDbgLog[q * 4 + 1]);
-            yghv_trace_u64("s206 dbg rflags", g_yghv_hvDbgLog[q * 4 + 2]);
-            yghv_trace_u64("s206 dbg dr6", g_yghv_hvDbgLog[q * 4 + 3]);
+            yghv_trace_u64("hv dbg rip", g_yghv_hvDbgLog[q * 4]);
+            yghv_trace_u64("hv dbg rearm", g_yghv_hvDbgLog[q * 4 + 1]);
+            yghv_trace_u64("hv dbg rflags", g_yghv_hvDbgLog[q * 4 + 2]);
+            yghv_trace_u64("hv dbg dr6", g_yghv_hvDbgLog[q * 4 + 3]);
         }
         g_yghv_hvDbgIdx = 0;
     }
     if (g_yghv_hvDenyIdx == 0) {
-        yghv_trace("s206 deny-log empty");
+        yghv_trace("hv deny-log empty");
         return;
     }
     /*
@@ -354,18 +354,18 @@ extern "C" void yghv_hv_flush_deny_log(void) {
         const ULONG slots = (ULONG)(sizeof(g_yghv_hvDenyLog) / sizeof(g_yghv_hvDenyLog[0]));
         ULONG q, qmax;
 
-        yghv_trace_u64("s206 deny count", (UINT64)entries);
+        yghv_trace_u64("hv deny count", (UINT64)entries);
 
         /* A torn/over-counted index must still not walk past the array. */
         qmax = (entries / 6 < slots / 6) ? entries / 6 : slots / 6;
 
         for (q = 0; q < qmax; q++) {
-            yghv_trace_u64("s206 deny cr3", g_yghv_hvDenyLog[q * 6]);
-            yghv_trace_u64("s206 deny gpa", g_yghv_hvDenyLog[q * 6 + 1]);
-            yghv_trace_u64("s206 deny cpl", g_yghv_hvDenyLog[q * 6 + 2]);
-            yghv_trace_u64("s206 deny gva", g_yghv_hvDenyLog[q * 6 + 3]);
-            yghv_trace_u64("s206 deny rip", g_yghv_hvDenyLog[q * 6 + 4]);
-            yghv_trace_u64("s206 deny aux", g_yghv_hvDenyLog[q * 6 + 5]);
+            yghv_trace_u64("hv deny cr3", g_yghv_hvDenyLog[q * 6]);
+            yghv_trace_u64("hv deny gpa", g_yghv_hvDenyLog[q * 6 + 1]);
+            yghv_trace_u64("hv deny cpl", g_yghv_hvDenyLog[q * 6 + 2]);
+            yghv_trace_u64("hv deny gva", g_yghv_hvDenyLog[q * 6 + 3]);
+            yghv_trace_u64("hv deny rip", g_yghv_hvDenyLog[q * 6 + 4]);
+            yghv_trace_u64("hv deny aux", g_yghv_hvDenyLog[q * 6 + 5]);
         }
     }
     g_yghv_hvDenyIdx = 0;
@@ -1101,7 +1101,7 @@ extern "C" LONG64 yghv_hv_exit_count_of(UINT64 code)
  * 9.637 ran this on every exit, unconditionally, and called
  * KeGetCurrentProcessorNumber() to index it. MEASURED on the machine: two
  * consecutive starts of the 9.637 image died inside the first seconds after
- * "s206b entry rc=0", with NO bugcheck and NO dump written at all -- the
+ * "hv entry rc=0", with NO bugcheck and NO dump written at all -- the
  * signature of a fault inside the exit handler itself (GIF = 0, IRQL HIGH),
  * not of a guest that stopped making progress. 9.636 ran for hours on the same
  * box with the same VMCB, so the regression was here.
@@ -1138,9 +1138,9 @@ typedef struct {
     UINT32 which;       /* YGHV_HV_STORM_M1 / YGHV_HV_STORM_M2 */
     UINT32 bit;
     UINT32 essential;   /* 1 = NEVER cleared by the watchdog */
-} s206_storm_bit_t;
+} yghv_hv_storm_bit_t;
 
-static const s206_storm_bit_t g_yghv_hvStormBits[] = {
+static const yghv_hv_storm_bit_t g_yghv_hvStormBits[] = {
     /* MUST NEVER BE CLEARED: the hypervisor's own contracts. */
     { SVM_EXIT_CPUID,   YGHV_HV_STORM_M1, 18, 1 },   /* CPUID handshake */
     { SVM_EXIT_MSR,     YGHV_HV_STORM_M1, 28, 1 },   /* MSR permission map */
@@ -2302,10 +2302,10 @@ extern "C" int yghv_hv_real_guest_mode(VOID)
              */
             if (disable != 0)
             {
-                yghv_trace("s206 real guest DISABLED by registry "
+                yghv_trace("hv real guest DISABLED by registry "
                            "(RealGuestMode non-zero = stub mode; 9.577 inverted "
                            "this meaning)");
-                yghv_trace_u64("s206 RealGuestMode raw", (UINT64)value);
+                yghv_trace_u64("hv RealGuestMode raw", (UINT64)value);
             }
         }
         hit = (disable != 0) ? 0 : 1;
