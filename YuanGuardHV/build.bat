@@ -119,7 +119,7 @@ echo   WDK Version: %WDK_VER%
 echo   Compiling...
 
 rem 2026-10-11 Phase 1: mem_pte added (page-table walk, Engine B foundation).
-for %%f in (main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity) do call :compile %%f || goto :error
+for %%f in (main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity) do call :compile %%f || goto :error
 
 echo   yghv_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\yghv_trampoline.obj" "%HV_DIR%\yghv_trampoline.S"
@@ -186,6 +186,7 @@ set "LIB=%SS_LIB%"
     "%BIN_DIR%\yghv_sentry.obj" ^
     "%BIN_DIR%\yghv_offsets.obj" ^
     "%BIN_DIR%\yghv_sig.obj" ^
+    "%BIN_DIR%\yghv_pmem.obj" ^
     "%BIN_DIR%\yghv_proc.obj" ^
     "%BIN_DIR%\yghv_inject.obj" ^
     "%BIN_DIR%\yghv_obguard.obj" ^

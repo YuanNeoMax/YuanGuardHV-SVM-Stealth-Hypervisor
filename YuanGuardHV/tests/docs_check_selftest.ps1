@@ -195,7 +195,12 @@ try {
     # and the check would see them agree (measured -- it reported the index row span
     # instead, which is a different defect).
     $t = ReadText $handoffPath
-    $idxRows = [regex]::Matches($t, '(?m)^\|\s*(9\.692|9\.69[0-9])[^|]*\|\s*[0-9]+\s*\|\s*$')
+    # 9.701: this pattern was pinned to 9.69x, and the very next record (9.700) fell
+    # outside it -- so the mutation picked 9.699 as "newest", changed it to 9.698, and
+    # the child then reported a SPAN mismatch instead of the stale-number the test
+    # wanted. Same failure as 9.622 (a pinned digit range), so this one is anchored on
+    # the SHAPE of a record number instead of on a range of them.
+    $idxRows = [regex]::Matches($t, '(?m)^\|\s*(9\.[0-9]{3})[^|]*\|\s*[0-9]+\s*\|\s*$')
     if ($idxRows.Count -eq 0) { throw 'selftest: cannot locate any index row to mutate' }
     $newestRow = $null
     foreach ($r0 in $idxRows) {
