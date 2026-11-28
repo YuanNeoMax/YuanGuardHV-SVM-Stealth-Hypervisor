@@ -144,7 +144,7 @@ YuanGuardHV/
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   └── yghv_client/          Java 客户端（18 条命令）
-└── docs/                     见 docs/INDEX.md
+└── docs/                     HANDOFF.md（唯一入口）+ PLAN.md（路线图）
 tools/                        独立工具
 ├── bench_core.cs             CPU 基准（固定工作量 + 正确性门）
 └── bench_load.ps1            早期 PowerShell 版（慢 400 倍，留作对照）
@@ -427,19 +427,14 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 
 ## 文档索引
 
-**先读 [`docs/INDEX.md`](docs/INDEX.md)** —— 按问题索引，根目录 6 份，其余在 `archive/`。
+**先读 [`docs/HANDOFF.md`](docs/HANDOFF.md)** —— 唯一的入口文档。根目录只剩两份：交接文档与路线图，其余都在 `archive/`。
 
 | 文档 | 内容 |
 |---|---|
-| **[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)** | **★★ 主文档** —— 0.4.3 交接：能力面 / 架构约束 / 构建 / 限制 / 下一步 |
-| **`docs/INDEX.md`** | **★ 唯一入口** —— 按「你想知道什么」索引全部文档 |
-| **`docs/QUICKSTART.md`** | **跨会话快速承接** —— 三分钟上手 / 当前状态 / 八个坑 |
-| **[`docs/YUANMOD_HANDOFF_CURRENT.md`](docs/YUANMOD_HANDOFF_CURRENT.md)** | **逐条工程记录 9.617 起** + 项目定位的完整表述 |
-| `docs/archive/v0.4.2/` | v0.4.2 的 5 份根文档（逐条记录 9.1–9.616 / 承接 / Tier 台账 / API 清单 / Guest 结论）|
-| `docs/archive/` | 更早的历史交接、评审、研究、Tier 设计计划书 |
-| **[`CHANGELOG.md`](CHANGELOG.md)** | **版本级变更摘要** —— 两个版本之间发生了什么（含 Breaking 标注）|
-| **[`docs/ISSUES.md`](docs/ISSUES.md)** | **★ 唯一的问题清单** —— P0–P3 分级 + 版本规划 + 判据纪律 |
-
+| **[`docs/HANDOFF.md`](docs/HANDOFF.md)** | **★ 唯一入口** —— 当前状态 / 项目定位 / 活跃 P0 / 最近记录 / 历史归档指针 |
+| **[`docs/PLAN.md`](docs/PLAN.md)** | **★ 操作表** —— 418 条功能路线图（逐条状态 + 分阶段下一步 + 当前阻塞）|
+| **[`CHANGELOG.md`](CHANGELOG.md)** | 版本级变更摘要（两个版本之间发生了什么，含 Breaking 标注）|
+| `docs/archive/` | 历史：`handoff/` 逐条记录 9.617–9.690，`v0.4.2/` 9.1–9.616，`v0.4.3/` 能力面与问题清单，`reference/` 外部样本解剖 |
 ---
 
 ## 已知限制与路线图
