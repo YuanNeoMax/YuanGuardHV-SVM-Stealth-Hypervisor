@@ -73,3 +73,5 @@ thirdparty/legacy/*.sys
 # thirdparty/ is not tracked at all: SimpleSvm is re-fetched (see the comment above).
 # legacy/ holds backups of old images kept on THIS machine only -- the root used to
 # carry backup_stable_70888311.sys (71 KB, 2026-08-13) untracked and unexplained.
+# clang-cl writes this one beside the CWD, not into hv/
+/svm_simplevm_port.asm
