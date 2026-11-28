@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，17 条）
+## 记录索引（9.691 起，18 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -81,6 +81,7 @@
 | 9.705 control/ 与 loader/ 各自一间：四个门禁写死了路径，而我自己在单引号里写了一个不会展开的变量 | 51 |
 | 9.706 arch/ 成型：五次搬完之后，批量加 -Recurse 这个动作本身开始出错 | 55 |
 | 9.707 目录分层收口：25 个文件进 features/ 与 vmexit/，顶层只剩 9 个，镜像第五次逐位相同 | 45 |
+| 9.708 第一张新门禁：目录有了名字之后，谁能 include 谁才成了一条能写下来的规则 | 62 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -927,6 +928,68 @@ foreach ($f in @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.c' -File) +
 
 ---
 
+#### 9.708 第一张新门禁：目录有了名字之后，「谁能 include 谁」才成了一条能写下来的规则
+
+**9.707 结束时有个问题没答**：目录分层做完了，但它当时只产出了一个数字（顶层 9 个文件）。
+目录有了名字，不等于有了约束 —— 没有约束，`features/` 里的文件明天就可以 include `mem/`，而没人会发现。
+
+**这一步把名字变成规则。三条**：
+
+| 层 | 可以 include |
+|---|---|
+| `common/` | 只有自己 —— 它是叶子 |
+| 任何一层 | 自己的目录 + `common/`；**不能横向伸手** |
+| `control/` | **例外**：装配层，职责就是把其它层接进 dispatch 表 |
+| `hv/` 顶层 | `common/` 与自己 |
+
+**判据不是「include 怎么写的」**：`mem_pa.h`、`mem/mem_pa.h`、`..\mem\mem_pa.h` 指同一个文件。
+所以检查器把每个 include **解析到它真正落到的那个文件**，再看那个文件在哪个目录。
+按拼写判断的门禁，改一次 include 风格就骗过去了。
+
+**跑出来的第一件事，是它先抓到了三个真实越界**（都是我自己 9.707 搬剩下的）：
+
+```
+[FAIL] mem_bench.c (mem/) includes mem_bench.h from top/ -- sideways edge
+[FAIL] mem_share.c (mem/) includes mem_share.h from top/
+[FAIL] yghv_sections.c (features/) includes yghv_sections.h from top/
+```
+
+三个头文件还躺在 `hv/` 顶层，而它们的 `.c` 已经在各自的层里 —— `mem/` 反过来去顶层拿自己的头，
+规则上就是横向边。修法是把三个头也搬进各自的层（`mem/mem_bench.h`、`mem/mem_share.h`、`features/yghv_sections.h`），
+`control_device.c` 的三行 include 跟着改带层前缀。
+
+**然后是「例外」这件事**：修完之后 `control/control_device.c` 仍然报越界 —— 它 include `mem/` 与 `features/`。
+这不是缺陷，**这是它的职责**：它是装配层，存在的意义就是把功能件接进 IOCTL 表。
+于是规则里给它一条明确豁免，注释写清「它的边是重点而不是泄漏」。
+
+**「例外」比「规则」更需要写清楚**：一条豁免如果不写明理由，三个月后它就会变成「这里也能随便 include」的先例。
+
+**自检两条，一正一反**：
+
+- 种一个 `alpha/a.c` include `beta/b.h` → 必须抓到 `sideways edge`
+- 同一个文件只 include `common/shared.h` → 必须**保持静默**
+
+第二条是防「假阳性门禁」的：一张永远报错的门禁和一张永远通过的门禁一样没用。
+
+**这一轮卡了两次，都在同一个地方 —— 反斜杠被吃**
+
+第一次：PowerShell 里**反斜杠不是转义符**，`"#include\s+..."` 里的 `\"` 直接把字符串闭合了，脚本解析失败。
+第二次：改用单引号之后，我写的 `'#include\s+"([^"]+)"` 到了文件里变成 `#includes+"([^"]+)"` ——
+**反斜杠在 JavaScript 那一层就被吃掉了**（`\s` 在 JS 字符串里不是合法转义，静默退化成 `s`）。
+门禁当时的读数是 `0 resolved include(s)` —— 它**跑了、报 PASS、什么都没检查**。
+
+看穿它靠的是一个反例：`#include` 加上双引号的最小样例，`Matches` 也返回 0。
+**「0 个」这个数字必须被当成可疑，而不是当成干净。**
+（这与 9.700 那次 `ioctl_buffer_size` 的失败方式完全一样 —— 同一个 bug 我在同一个项目里犯了两次。）
+
+**验证**：`layer dependency: 212 resolved include(s), none crosses a layer boundary`；
+两张自检通过；`check stats: scripts=43 passes=167 selftests=120`（脚本从 42 涨到 43，PASS 从 166 涨到 167）。
+三个头文件搬进各自的层，`hv/` 顶层 **9 → 6**；镜像 331,136 字节 / `9AC691C0…` —— **第六次逐位相同**。（搬头文件、改 include 路径、加一张门禁，产物一个字节没动。）
+
+**还没做的两张**：`island_entry_check`（岛内代码的入口必须可列举）与 `tu_export_check`（每个 TU 的导出面必须最小）。
+
+---
+
 ## 发布流程（三件套，缺一不可）
 
 > 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
@@ -952,7 +1015,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–707 | `HANDOFF.md` | 17 |
+| 691–708 | `HANDOFF.md` | 18 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -1016,7 +1079,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.707
+最新编号      : 9.708
 ```
 
 ---

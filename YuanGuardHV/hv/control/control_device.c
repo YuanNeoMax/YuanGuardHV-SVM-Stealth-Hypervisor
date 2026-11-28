@@ -5,9 +5,9 @@
 #include "mem_pte.h"      /* Phase 1: page-table walk (Engine B foundation) */
 #include "mem_engine.h"   /* Phase 3: dual-engine typed access */
 #include "mem_pa.h"       /* Phase 2: physical frame primitives */
-#include "mem_bench.h"    /* Phase 5 (Tier 1.5): Engine A vs B measurement */
-#include "mem_share.h"    /* Tier 2.4: zero-copy shared window */
-#include "yghv_sections.h" /* Tier 7.1: own PE sections (read-only) */
+#include "mem/mem_bench.h"    /* Phase 5 (Tier 1.5): Engine A vs B measurement */
+#include "mem/mem_share.h"    /* Tier 2.4: zero-copy shared window */
+#include "features/yghv_sections.h" /* Tier 7.1: own PE sections (read-only) */
 #include "mem_selfmap.h"  /* Phase 2b: self-built mapping window */
 #include "mem_coop.h"     /* Phase 7: guard cooperation */
 #include "mem_island.h"   /* Phase 6: island (direct-map) access */

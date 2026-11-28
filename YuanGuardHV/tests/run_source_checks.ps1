@@ -293,7 +293,14 @@ $scripts = @(
     # whole point is that no capability name survives. Source-level, so it names
     # the file and line. Verified to fail in both directions: a planted literal
     # is caught, a clean one stays silent.
-    'log_api_name_check.ps1'
+    'log_api_name_check.ps1',
+    # 9.708: the directories finally have names, so "which layer may include which"
+    # is a rule that can be written down and enforced. Without this the layering is a
+    # pile of folders: nothing stops a features/ file from reaching into mem/ tomorrow.
+    # It resolves every include to the FILE it lands on (the spelling does not matter)
+    # and reports the edges that cross a boundary. control/ is exempt by design -- it is
+    # the assembly layer whose job IS to reach into the others.
+    'layer_dep_check.ps1'
 )
 
 # 9.583: COUNT THE PASSES INSTEAD OF LETTING PEOPLE WRITE THE NUMBER DOWN.

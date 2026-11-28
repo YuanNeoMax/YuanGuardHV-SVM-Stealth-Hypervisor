@@ -131,7 +131,7 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（9 个文件）
+├── hv/                       内核源码（6 个文件）
 │   ├── arch/                 虚拟化主线（5：yghv_hv.cpp + .hpp + _x64.asm + yghv_core.c + npt_core.c）
 │   ├── vmexit/               VMEXIT 处理（2：vmexit.c + vmmcall.c），9.707 搬入
 │   ├── mem/                  内存引擎（15：read/write/pte/bp/cache/frame/watch/...）
@@ -141,7 +141,7 @@ YuanGuardHV/
 │   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽）
 │   ├── protect.c             页写保护（同步守卫）
 │   └── common/               头文件（51 个）
-├── tests/  检查器（44 个脚本 + 2 个运行器）
+├── tests/  检查器（45 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   └── yghv_client/          Java 客户端（18 条命令）
@@ -263,7 +263,7 @@ build.bat
 
 流程（`build.bat`）：
 
-1. 先运行 `tests\run_source_checks.ps1`（**42 个脚本 / 166 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
+1. 先运行 `tests\run_source_checks.ps1`（**43 个脚本 / 167 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
 2. clang-cl 编译 `hv\*.c` / `hv\*.cpp` + `yghv_trampoline.S`；
 3. MSVC link 链接为 `bin\yuanguard_hv.sys`，**同时产出 `bin\yuanguard_hv.map`**；
 4. 运行 `tests\run_map_checks.ps1`（页布局检查，必须链接后跑）；
