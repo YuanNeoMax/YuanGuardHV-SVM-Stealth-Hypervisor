@@ -100,24 +100,50 @@ int yghv_inj_apc(unsigned long pid, unsigned long tid, uint64_t routine_va,
  *   [5] RIP after  [6] RSP after  [7] bits
  *
  * bits (ctx / hijack): 1 frozen, 2 written, 4 verified, 8 verify mismatch
+ *                      16 the trap frame served it, 32 frame tried+unusable,
+ *                      64 the context API served it (9.687)
  * bits (early):        1 frozen, 2 APC queued, 4 resumed, 8 RIP unchanged
  *
  * yghv_inj_ctx()    new_rip 0 means read-only.
  * yghv_inj_hijack()  must write, and always reads the context back afterwards.
  * yghv_inj_early()   queues a user APC while the process is still frozen.
  */
+/*
+ * 9.685: out_qw is how many qwords of reply room the caller has. ctx and
+ * hijack fill four more when it is >= 12:
+ *   [8] raw NTSTATUS of the failed kernel call (0 when none failed)
+ *   [9] which call: 1 first read, 2 write, 3 readback, 4 suspend
+ *  [10] CONTEXT flags this module asked for
+ *  [11] CONTEXT flags the kernel left behind (frame path: bits 32..39 hold the
+ *       frame rejection reason, bit 40 says the frame served the call)
+ * E_CTX alone names no cause; those four slots are the cause.
+ *
+ * 9.687: THE FRAME IS THE DEFAULT SOURCE, THE API IS THE FALLBACK.
+ * PsGetContextThread answered STATUS_UNSUCCESSFUL on 19 of 19 notepad threads
+ * (measured on 9.685), because it captures KTHREAD::TrapFrame through a kernel
+ * APC and refuses when no frame is populated. The frame pointer itself is
+ * readable, so ctx/hijack read and write KTRAP_FRAME::Rip/Rsp/Rcx directly on
+ * the suspended thread, after validating the pointer and that Rip is a user VA.
+ * YGHV_INJ_XT_VIA_API forces the old path so both can be measured back to back.
+ */
 int yghv_inj_ctx(unsigned long pid, unsigned long tid, uint64_t new_rip,
                  uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
-                 uint64_t *out);
+                 uint64_t *out, uint32_t out_qw);
 int yghv_inj_hijack(unsigned long pid, unsigned long tid, uint64_t new_rip,
                     uint64_t new_rcx, uint64_t new_rsp, unsigned long flags,
-                    uint64_t *out);
+                    uint64_t *out, uint32_t out_qw);
 int yghv_inj_early(unsigned long pid, unsigned long tid, uint64_t routine_va,
-                   uint64_t arg, unsigned long flags, uint64_t *out);
+                   uint64_t arg, unsigned long flags, uint64_t *out,
+                   uint32_t out_qw);
 
 /* Diagnostics: [0] allocs [1] writes [2] threads [3] apcs [4] frees
  *              [5] fails  [6] bytes written [7] apcs still in flight */
 void yghv_inj_stats(uint64_t *out);
+
+/* 9.687: [0] frame reads [1] frame writes [2] frame rejections [3] API reads.
+ * A hardcoded KTHREAD::TrapFrame offset is only defensible because a wrong one
+ * lands here as rejections, not as a crash. */
+void yghv_inj_frame_stats(uint64_t *out);
 
 /*
  * IOCTL arm. Kept in this file rather than in control_device.c because the

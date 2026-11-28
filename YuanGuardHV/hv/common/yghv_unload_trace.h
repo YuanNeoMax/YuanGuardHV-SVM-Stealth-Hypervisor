@@ -68,6 +68,16 @@
 #define YGHV_UT_WAIT_RESIDENTS     70
 #define YGHV_UT_CONTROL_CLEANUP    80
 #define YGHV_UT_PROTECT_CLEANUP    90
+/* 9.690: hand back the shadow frames and the clone table. They sit between
+ * PROTECT_CLEANUP and NPT_CLEANUP because the tables they live in are freed by
+ * the latter, and a dump that stops at 95 says the frames were still owned. */
+#define YGHV_UT_BP_UNLOAD           95
+#define YGHV_UT_ALT_CLEANUP         96
+/* 9.691: the two runtime mappings and the xAPIC shadow page. They run after
+ * NPT_CLEANUP even though their numbers sit below it, because the leaf that
+ * points at the shadow page dies with the NPT. */
+#define YGHV_UT_APIC_CLEANUP        97
+#define YGHV_UT_SELFMAP_STOP        98
 #define YGHV_UT_NPT_CLEANUP       100
 #define YGHV_UT_CORE_CLEANUP      110
 #define YGHV_UT_DONE              120

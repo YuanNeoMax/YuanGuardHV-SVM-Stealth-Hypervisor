@@ -375,6 +375,24 @@ static volatile LONG   g_bp_shadow_why;
 static volatile LONG64 g_bp_shadow_switches;   /* 9.373: leaf flips done */
 
 /*
+ * 9.680: the #BP exit's translation failed while the slot remembered a gpa.
+ *
+ * The handler used to trust the live walk alone. On 2026-11-22 11:34 the walk
+ * returned 0 for a slot that had recorded gpa 0x3ef971000 at arm time, and the
+ * handler reflected a #BP for an instruction the guest can never get past -
+ * after which the reflect itself took the machine down (see the EventInj note
+ * in svm_simplevm206.cpp).
+ *
+ * live_miss counts every #BP exit whose walk said 0; arm_gpa_used counts the
+ * ones serviced from the arm-time gpa instead. arm_gpa_last keeps the value,
+ * so "the exit CR3 is the wrong one" and "the page really was not present" can
+ * be told apart by the next dump without a rebuild.
+ */
+static volatile LONG64 g_bp_live_miss;
+static volatile LONG64 g_bp_arm_gpa_used;
+static UINT64 g_bp_arm_gpa_last;
+
+/*
  * 9.676: WHERE THE ISLAND LAST GOT TO.
  *
  * A crash inside a #VMEXIT leaves no writable file behind - the trace log is
@@ -492,6 +510,49 @@ int yghv_bp_int3_orig(uint64_t va, uint8_t *out) {
     if (slot < 0 || !out)
         return 0;
     *out = g_bp[slot].orig_byte;
+    return 1;
+}
+
+/*
+ * 9.680: the GPA the slot recorded when it was ARMED.
+ *
+ * The #BP exit translates the RIP again to find the page whose leaf holds the
+ * shadow frame, and on 2026-11-22 11:34 that translation returned 0 while the
+ * slot still knew a perfectly good gpa (0x3ef971000) from arm time. Whatever
+ * the reason - a stale exit CR3, or the page being not-present for one
+ * instant - the consequence was worse than "no hit": the handler fell through
+ * to the reflect branch with our 0xCC still in the page, so the guest was
+ * handed a #BP for an instruction it can never get past.
+ *
+ * This lets the island service the breakpoint from the arm-time gpa instead.
+ * The gpa can only be stale if the page was remapped or freed since arm, and
+ * arm holds a page reference for the shadow's whole life, so the frame behind
+ * it is still ours.
+ */
+int yghv_bp_int3_gpa(uint64_t va, uint64_t *out) {
+    int slot = yghv_bp_find_int3(va);
+    if (slot < 0 || !out)
+        return 0;
+    *out = g_bp[slot].gpa;
+    return 1;
+}
+
+void yghv_bp_translate_miss(void) {
+    InterlockedIncrement64(&g_bp_live_miss);
+}
+
+void yghv_bp_translate_arm_gpa(uint64_t gpa) {
+    InterlockedIncrement64(&g_bp_arm_gpa_used);
+    g_bp_arm_gpa_last = gpa;
+}
+
+int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa) {
+    if (miss)
+        *miss = (uint64_t)InterlockedCompareExchange64(&g_bp_live_miss, 0, 0);
+    if (used)
+        *used = (uint64_t)InterlockedCompareExchange64(&g_bp_arm_gpa_used, 0, 0);
+    if (last_gpa)
+        *last_gpa = g_bp_arm_gpa_last;
     return 1;
 }
 
@@ -1390,6 +1451,86 @@ int yghv_bp_clear_mode(uint32_t mode) {
         yghv_bp_int3_policy_sync();
 
     return n;
+}
+/*
+ * 9.690: unload released the cores but not what arm had taken.
+ *
+ * Every path that finishes a SLOT calls yghv_bp_release_shadow(): remove does,
+ * clear_mode does, a failing arm does. DriverUnload did not, because there was
+ * no unload entry point at all -- so a load/arm/unload cycle freed the CPU and
+ * left the 4 KB shadow frame owned, disowned never, freed never, and the slot
+ * table pointing into it. Two consequences, both measured by their absence:
+ * the ownership registry (YGHV_VIEW_MAX_OWNED, 24 frames) fills up, after
+ * which yghv_view_own_frame refuses and every later INT3 arm returns -10 in
+ * the very feature this project is trying to certify; and a page still holds
+ * 0xCC with no hypervisor left to serve the #BP it raises.
+ *
+ * The identity restore comes first for the same reason it does in remove:
+ * at steady state the leaf points at the real frame, so the original byte has
+ * to go back into the page the guest reads. release_shadow() then puts the
+ * leaf back to identity and frees the frame.
+ *
+ * Called from the unload tail where the NPT is already known to be idle (no
+ * core inside vmrun) - touching a leaf under a live core is the wider blast
+ * radius the caller exists to avoid.
+ */
+void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out) {
+    int i;
+    uint64_t frames = 0;
+    uint64_t slots = 0;
+
+    if (frames_out)
+        *frames_out = 0;
+    if (slots_out)
+        *slots_out = 0;
+
+    if (KeAreAllApcsDisabled())
+        return;     /* cannot walk a leaf from here; a leak beats a bad free */
+
+    for (i = 0; i < YGHV_BP_MAX; i++) {
+        int live = InterlockedCompareExchange(&g_bp[i].active, 0, 0) != 0;
+        uint32_t m;
+
+        if (!live && !g_bp_shadow_va[i])
+            continue;
+        m = g_bp[i].mode;
+
+        if (live) {
+            if (m == YGHV_BP_MODE_INT3) {
+                uint64_t off = g_bp[i].va & 0xFFF;
+                uint8_t orig = g_bp[i].orig_byte;
+
+                (void)yghv_pa_write(g_bp[i].gpa + off, &orig, 1);
+            } else if (m == YGHV_BP_MODE_NPF) {
+                (void)yghv_protect_npt_set_perm(g_bp[i].gpa,
+                                                NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+            } else if (m == YGHV_BP_MODE_DR) {
+                uint32_t s = g_bp[i].dr_slot;
+
+                if (s < YGHV_BP_DR_SLOTS) {
+                    g_dr_shadow[s] = 0;
+                    InterlockedAnd(&g_dr_used, (LONG)~(1u << s));
+                }
+            }
+            slots++;
+        }
+
+        if (g_bp_shadow_va[i]) {
+            yghv_bp_release_shadow(i);
+            frames++;
+        }
+        InterlockedExchange(&g_bp[i].active, 0);
+        RtlZeroMemory(&g_bp[i], sizeof(g_bp[i]));
+    }
+
+    /* No slot survives, so the count cannot survive either: it is what the
+     * stats reader and the policy sync both believe. */
+    InterlockedExchange(&g_bp_count, 0);
+
+    if (frames_out)
+        *frames_out = frames;
+    if (slots_out)
+        *slots_out = slots;
 }
 /*
  * 9.672: "does any live breakpoint own this page?"

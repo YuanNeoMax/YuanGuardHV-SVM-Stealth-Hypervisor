@@ -27,6 +27,7 @@
 #include "common/yghv_proc.h" /* 9.591: process / thread control policy */
 #include "common/yghv_inject.h" /* 9.592: injection primitives */
 #include "common/yghv_pt.h"
+#include "common/npt.h"      /* 9.678: the page-table pool refilled at PASSIVE */
 #include "common/yghv_win.h" /* 9.594: window capture suppression */     /* 9.593: CR3 decode + page-table analysis */
 #include "common/yghv_channel.h" /* 9.651: the doorbell's write queue, as numbers */
 #include "common/yghv_integrity.h" /* 9.653: IDT / MajorFunction / own .text */
@@ -650,6 +651,17 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         yghv_ctl_release(dev);
         return yghv_control_complete(irp, STATUS_ACCESS_DENIED, 0);
     }
+    /*
+     * 9.678: THE ONE PLACE THE POOL CAN BE REFILLED.
+     *
+     * An IOCTL arrives at PASSIVE_LEVEL, which is the only context in this
+     * driver where MmAllocateContiguousMemory may block. Every other caller of
+     * the NPT splitter is either load time or the VMEXIT island, so this entry
+     * is the whole refill surface. It returns immediately above the low-water
+     * mark, so the cost on an ordinary request is one interlocked read.
+     */
+    npt_reserve_topup();
+
     code = stack->Parameters.DeviceIoControl.IoControlCode;
     in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
     out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
@@ -960,8 +972,20 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             status = STATUS_SUCCESS;
             break;
         }
-        if (in_len >= sizeof(yghv_ioctl_pte_probe_t) &&
-            out_len >= YGHV_PTE_PROBE_OUT_QWORDS * sizeof(UINT64)) {
+        /*
+         * 9.693: the length must be EXACTLY the probe request.
+         *
+         * A 32-byte request from a client that meant to talk to a different
+         * device function used to be accepted here, and this handler would
+         * answer its own question with the other request's fields -- pid 5's
+         * CR3 and the VA echoed back, read as procs and tables. Refusing the
+         * shape turns a wrong question into an error instead of an answer.
+         */
+        if (in_len != sizeof(yghv_ioctl_pte_probe_t)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (out_len >= YGHV_PTE_PROBE_OUT_QWORDS * sizeof(UINT64)) {
             yghv_ioctl_pte_probe_t *req = (yghv_ioctl_pte_probe_t *)buf;
             UINT64 *out = (UINT64 *)buf;
             PEPROCESS proc = NULL;
@@ -1568,6 +1592,24 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         if (op == 9 && out_len >= sizeof(UINT64)) {
             out[0] = (UINT64)yghv_s206_bp_int3_intercept_get();
             info = 8;
+            /*
+             * 9.683: the read used to answer with the flag alone, so the only
+             * way to learn what the cores had DONE was to write the flag again.
+             * The probe that judges the INT3 path therefore read a verdict it
+             * could never satisfy (it waited for `applied:` from a read, which
+             * only the write path printed) and reported FAIL on a run where the
+             * breakpoint had fired 14 times and the shadow leaf had flipped.
+             * A read now answers with the same two counters when the caller
+             * offers room for them.
+             */
+            if (out_len >= 4 * sizeof(UINT64)) {
+                extern int yghv_s206_bp_int3_align_stats(UINT64 *aligns, UINT64 *mask);
+                UINT64 aligns = 0, mask = 0;
+                (void)yghv_s206_bp_int3_align_stats(&aligns, &mask);
+                out[2] = aligns;
+                out[3] = mask;
+                info = 32;
+            }
             status = STATUS_SUCCESS;
             break;
         }
@@ -2352,7 +2394,32 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
                 out[20] = drs[4];   /* walk aborted at index */
                 out[21] = drs[5];   /* which index           */
             }
-            info = 22 * sizeof(UINT64);
+            /*
+             * 9.680: the #BP exit's translation, which is the difference between
+             * "the breakpoint fired" and "the breakpoint fired somewhere we
+             * could not name".
+             *
+             *   [22] exits whose live walk returned 0
+             *   [23] the arm-time gpa
+             *
+             * A walk failure that is later serviced from the arm-time gpa is
+             * not an error - it is the fallback this version added; the pair
+             * only becomes a problem when [22] grows and the hits still do not.
+             */
+            {
+                UINT64 miss = 0, used = 0, lastGpa = 0;
+                extern int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa);
+                (void)yghv_bp_translate_stats(&miss, &used, &lastGpa);
+                out[22] = miss;
+                out[23] = lastGpa;
+                out[24] = used;
+            }
+            /* Clamp: the caller's buffer decides how much of this reply reaches
+             * user mode. A fixed "25 qwords" with a 160-byte request made the
+             * IO manager read past the end of the buffer (9.680). */
+            info = 25 * sizeof(UINT64);
+            if (info > out_len)
+                info = out_len;
             status = STATUS_SUCCESS;
             break;
         }
@@ -2642,7 +2709,25 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             out[5] = vs.switches_to_alt;
             out[6] = vs.switches_to_main;
             out[7] = vs.failures;
-            info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            /*
+             * 9.683: THE TWO NUMBERS THAT WOULD HAVE ENDED THE LAST HUNT.
+             *
+             * out[0] said ready=0 while out[7] said failures=0, and the split
+             * that failed left no trace at all. A refusal now always moves a
+             * counter, and these two say which kind: not_ready (the view was
+             * down) versus 0 (something else refused). lazy_init>0 means a split
+             * brought the view up by itself, which is legal but worth seeing.
+             *
+             * Kept as an EXTENSION of the eight qwords, never a renumbering:
+             * a client that asks for 64 bytes still gets the old layout.
+             */
+            if (out_len >= (YGHV_VIEW_OUT_QWORDS + 2) * sizeof(UINT64)) {
+                out[8] = vs.not_ready;
+                out[9] = vs.lazy_init;
+                info = (YGHV_VIEW_OUT_QWORDS + 2) * sizeof(UINT64);
+            } else {
+                info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            }
             status = STATUS_SUCCESS;
             break;
         }
@@ -2656,7 +2741,26 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             switch (op) {
             case 0: ok = yghv_view_init(); break;
             case 1: yghv_view_stop(); ok = 1; break;
-            case 2: ok = yghv_view_add((uint64_t)a, (uint64_t)b, (uint64_t)c); break;
+            /*
+             * 9.683 op 2: ok, and WHY.
+             *
+             *   out[0] installed   out[1] reason code (see mem_view.h)
+             *   out[2] view ready  out[3] alt NPT base
+             *
+             * The old call returned a bare 0 and, for the case that actually
+             * happened on a fresh boot, did not even move a counter. out[2]/out[3]
+             * are here because "refused" and "there is no alt table to split into"
+             * send a reader in opposite directions.
+             */
+            case 2: {
+                uint64_t why = 0;
+                ok = yghv_view_add_ex((uint64_t)a, (uint64_t)b, (uint64_t)c, &why);
+                out[0] = (UINT64)(ok ? 1 : 0);
+                out[1] = why;
+                out[2] = (UINT64)(yghv_view_ready() ? 1 : 0);
+                out[3] = yghv_view_alt_pa();
+                break;
+            }
             case 3: ok = yghv_view_remove((uint64_t)a); break;
             case 4: ok = yghv_view_add_observer((uint64_t)a); break;
             case 5: ok = yghv_view_remove_observer((uint64_t)a); break;
@@ -2772,6 +2876,9 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
              */
             case 10: {
                 uint32_t sub = (uint32_t)a;
+                /* YGHV-UNLOAD-FREE-OK: the CALLER's page, not one we allocated -
+                 * sub==1 (op 10 b=1) is the caller handing it back, so the unload
+                 * has nothing of its own to release. */
                 if (sub == 0)
                     ok = yghv_view_own_frame((uint64_t)b, 'USRM');
                 else if (sub == 1)
@@ -4102,6 +4209,21 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
 
             status = yghv_inject_dispatch(buf, injPayload, injPayloadLen,
                                           buf, out_len, &injInfo);
+            /*
+             * 9.684: THIS LINE IS WHY A FAILING OPERATION MUST NOT FAIL.
+             *
+             * On a failing status the reply length stays 0, and a
+             * METHOD_BUFFERED reply of length 0 copies nothing back -- so the
+             * error code the callee wrote into out[1] is discarded along with
+             * the status. The caller then sees a bare failure and cannot tell
+             * it apart from a request the driver never received.
+             *
+             * yghv_inject_dispatch therefore answers STATUS_SUCCESS for every
+             * operation-level outcome and reports it in out[0]/out[1]; only a
+             * broken request (short header, unstageable payload, unknown op)
+             * comes back here as a failure, and for those there is nothing in
+             * the reply worth reading.
+             */
             if (NT_SUCCESS(status)) info = injInfo;
         }
         break;

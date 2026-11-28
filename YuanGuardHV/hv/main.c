@@ -1687,6 +1687,32 @@ static void yghv_v98_apic_shadow_apply(svm_vcpu_t *v) {
     yghv_trace_u64("v98 apic shadow armed", g_v98_apic_shadow_pa);
 }
 
+/* 9.691: the APIC pages this feature maps at runtime were never given back.
+   MmMapIoSpace takes a system PTE and the shadow itself is a contiguous page;
+   every load/arm/unload cycle leaked one of each, and the visible symptom is
+   never "a leak" - it is some unrelated mapping failing to be created much
+   later, in whatever driver happens to run out of system PTEs first.
+
+   Idempotent, PASSIVE only, and it must run after npt_cleanup(&g_npt): guest
+   0xFEE00000 was remapped onto the shadow page, so the leaf pointing at it has
+   to be gone before the page is. */
+static void yghv_v98_apic_teardown(void) {
+    if (g_v98_real_apic_va) {
+        MmUnmapIoSpace(g_v98_real_apic_va, HV_PAGE_SIZE);
+        g_v98_real_apic_va = NULL;
+    }
+    if (g_v96_apic_tpr_va) {
+        MmUnmapIoSpace(g_v96_apic_tpr_va, HV_PAGE_SIZE);
+        g_v96_apic_tpr_va = NULL;
+    }
+    if (g_v98_apic_shadow_va) {
+        MmFreeContiguousMemory(g_v98_apic_shadow_va);
+        g_v98_apic_shadow_va = NULL;
+    }
+    g_v98_apic_shadow_pa = 0;
+    g_v98_apic_shadow = FALSE;
+}
+
 static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     uint32_t core = (uint32_t)(uintptr_t)ctx;
     svm_vcpu_t *v;
@@ -5391,8 +5417,51 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
             yghv_ut_mark(54);          /* 54 = both cleanups skipped */
         } else {
             yghv_ut_mark_val(53, 0);
+            /*
+             * 9.690: give back what the features took before the tables they
+             * live in are freed. Until this existed, a load/arm/unload cycle
+             * kept the shadow frame owned and the clone table allocated, and
+             * enough cycles turned a working feature into a refusing one - the
+             * leak reported itself as a broken arm (-10), not as a leak.
+             *
+             * Order matters and is the same as in yghv_bp_remove(): put the
+             * page back (byte, permission, DR slot), then the leaf, then free.
+             * Both calls restore leaves, so they belong INSIDE this branch -
+             * the branch that has already established no core is inside vmrun.
+             */
+            {
+                extern void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out);
+                extern void yghv_protect_alt_cleanup(void);
+                uint64_t bp_frames = 0;
+                uint64_t bp_slots = 0;
+
+                yghv_bp_unload(&bp_frames, &bp_slots);
+                yghv_ut_mark_val(YGHV_UT_BP_UNLOAD, bp_frames);
+                yghv_protect_alt_cleanup();
+                yghv_ut_mark(YGHV_UT_ALT_CLEANUP);
+            }
             yghv_ut_mark(YGHV_UT_NPT_CLEANUP);
             npt_cleanup(&g_npt);
+            /* 9.677: pages still in the pool were never handed to a table, so the
+             * walk above did not see them. Taken ones are ordinary page tables by
+             * now and were freed there. */
+            npt_reserve_release();
+            /*
+             * 9.691: the same ledger as 9.690, for the resources that are not
+             * frames: two runtime mappings (MmMapIoSpace) and the shadow RAM
+             * page the guest's xAPIC window was pointed at. They sit after
+             * npt_cleanup because the leaf into the shadow page has to be gone
+             * first, and inside the inside==0 branch for the same reason as
+             * 9.690 - a core still in vmrun is still translating.
+             */
+            {
+                extern void yghv_selfmap_stop(void);
+
+                yghv_v98_apic_teardown();
+                yghv_ut_mark(YGHV_UT_APIC_CLEANUP);
+                yghv_selfmap_stop();
+                yghv_ut_mark(YGHV_UT_SELFMAP_STOP);
+            }
             yghv_ut_mark(YGHV_UT_CORE_CLEANUP);
             svm_core_cleanup();
         }
@@ -5690,6 +5759,10 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     }
     LOG_INFO("npt_init ok");
     yghv_trace("npt_init ok");
+    /* 9.677: the pool the island splits from. Filled here, once, at PASSIVE, so
+     * no later split has to call the allocator with GIF=0. */
+    npt_reserve_init();
+    yghv_trace_u64("npt: reserve pages", (uint64_t)npt_reserve_free_count());
 
 #if YGHV_R1_NPT_UNIT_TEST
     sv = yghv_r1_npt_unit_test();

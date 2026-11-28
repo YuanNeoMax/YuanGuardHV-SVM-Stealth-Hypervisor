@@ -151,11 +151,11 @@ PING / HEALTH / READ / STATS / MEM_READ / MEM_WRITE / PHYS_READ / PHYS_WRITE
 | 要找什么 | 位置 |
 |---|---|
 | 偏移表结构与 magic | `common/yghv_nt.h:53`（`YGHV_OFF_MAGIC` 在 `common/yghv_nt.h:46`）|
-| IOCTL 总派发 | `control_device.c:631` |
+| IOCTL 总派发 | `control_device.c:632` |
 | 偏移派生（按导出名反汇编取 disp）| `yghv_offsets.c:89` |
 | 线程链表探针（唯一性判据）| `yghv_proc.c:387` |
 | 令牌探针（EX_FAST_REF 低 4 位）| `yghv_proc.c:600` |
-| 注入：分配 | `yghv_inject.c:157` |
+| 注入：分配 | `yghv_inject.c:162` |
 | 页表：逐层树 + 交叉校验 | `yghv_pt.c:82` |
 | 窗口：初始化（解析 win32kfull 导出）| `yghv_win.c:70` |
 | 句柄降权：注册 | `yghv_obguard.c:79` |
@@ -487,7 +487,7 @@ head->Flink        = node
 入口 `yghv_thread_reattach_locked` / `yghv_thread_detach_locked` / notify / notify_off / cleanup，
 **槽位结构 `{tid, pid, owner, self, node, head, used}`**（9.613 起的形状；`owner` 是 hide 时
 看到的 PEPROCESS 身份，**不持引用**，用途只有"这个租约的主人还在不在"），
-全部在 `YuanGuardHV/hv/yghv_proc.c:1274-1600`。它不再是"设计完成但没上机"的形态。
+全部在 `YuanGuardHV/hv/yghv_proc.c:1876-1883`（9.692 往 yghv_proc.c 前部插了进程枚举，这段整体下移，此处随实测更新）。它不再是"设计完成但没上机"的形态。
 
 > **槽位是租约，不是所有权**（9.613–9.616）：一条被摘链的 ETHREAD 在 owner 被强杀时
 > 永远等不到 terminating，所以回收器改用"owner 进程还在不在"判死 ——

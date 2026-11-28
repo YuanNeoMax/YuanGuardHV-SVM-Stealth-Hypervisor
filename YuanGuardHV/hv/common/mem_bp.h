@@ -110,6 +110,9 @@ int yghv_bp_remove(uint64_t gpa, uint64_t rip);
 
 /* Remove every breakpoint of one mode (0 = all). */
 int yghv_bp_clear_mode(uint32_t mode);
+/* 9.690: release every shadow frame and undo every armed slot before the image
+ * goes away. Reached only from DriverUnload, after the NPT is known idle. */
+void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out);
 
 /*
  * Is this page currently guarded by a NPF breakpoint?
@@ -169,6 +172,11 @@ int yghv_bp_int3_armed(uint64_t va);
 
 /* The original byte we displaced at `va` (valid only while armed). */
 int yghv_bp_int3_orig(uint64_t va, uint8_t *out);
+/* 9.680: the gpa the slot recorded at arm time, for when the live walk fails. */
+int yghv_bp_int3_gpa(uint64_t va, uint64_t *out);
+void yghv_bp_translate_miss(void);
+void yghv_bp_translate_arm_gpa(uint64_t gpa);
+int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa);
 
 /*
  * 9.327: called from the #DB handler for a DR-mode breakpoint. Returns the

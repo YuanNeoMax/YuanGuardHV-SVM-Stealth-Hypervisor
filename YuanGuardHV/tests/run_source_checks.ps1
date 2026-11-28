@@ -12,6 +12,12 @@ $ErrorActionPreference = 'Stop'
 
 $scripts = @(
     'ioctl_parity.ps1',
+    # 9.692: ioctl_parity compares the two CLIENTS against each other. This asks a
+    # different question -- does every op the header defines reach a handler, and
+    # does every case label still name a define? A define with no handler compiles,
+    # answers STATUS_INVALID_PARAMETER, and reads as "the driver refused"; a case
+    # whose define moved silently changes meaning. Both were audited by hand once.
+    'op_table_check.ps1',
     'command_parity.ps1',
     'safety_checks.ps1',
     'irql_contract_check.ps1',
@@ -29,6 +35,11 @@ $scripts = @(
     # at DISPATCH with GIF=0, which 9.373 measured as 0x139 at 20 Hz. The channel
     # file's own header called it island-safe, which is why nothing looked wrong.
     'island_write_check.ps1',
+    # 9.677: 9.650 forbade WRITES on a VMEXIT path; 2026-11-22 10:02 measured the
+    # same 0x139 for an ALLOCATION there (npt_split_2mb_to_4kb from the #BP flip).
+    # 9.677 moved the rule into npt_split_4k_safe and this checker keeps it: no
+    # allocation API may be reachable from a VMEXIT root along an unmarked edge.
+    'island_alloc_check.ps1',
     # 9.469: every #VMEXIT case in SvHandleVmExit must satisfy its RIP contract.
     # VMMCALL violated it for a long time and nothing noticed, because the
     # violation has no failure mode - the machine boots, runs, unloads cleanly,
@@ -110,6 +121,45 @@ $scripts = @(
     # unless it carries YGHV-PAYLOAD-SAFE and says why. Verified to FAIL against
     # the pre-9.643 source (two findings) and to pass after the staging fix.
     'payload_after_clear_check.ps1',
+    # 9.680: reflecting a guest exception means encoding EventInj by hand, and
+    # the field that matters is bit 11 -- 'error code valid'. The #BP reflect had
+    # it set with a code 3, so the CPU pushed eight bytes the guest's frame does
+    # not have and the machine died in KiFastFailDispatch (0x139 subcode 4) three
+    # times on 2026-11-22. The rule: bit 11 only next to a vector that really
+    # pushes an error code (#DF/#TS/#NP/#SS/#GP/#PF/#AC/#CP/#VC/#SX).
+    'eventinj_encoding_check.ps1',
+    # 9.684: a failed inject operation used to return STATUS_UNSUCCESSFUL, and
+    # that status deletes the reply: the IOCTL layer zeroes Information, a
+    # METHOD_BUFFERED reply of length 0 copies nothing back, so the error code
+    # the operation had just written into out[1] never reached user mode.
+    # Measured: 'inject ctx' answered four times, every raw probe read zeros,
+    # and that is indistinguishable from the driver never seeing the request.
+    # The rule: in hv/yghv_inject.c the answer is data -- STATUS_SUCCESS with ok
+    # in out[0] and the code in out[1] -- so STATUS_UNSUCCESSFUL must not appear,
+    # and a failing status after the reply is written needs
+    # YGHV-STATUS-IS-DATA-EXEMPT (the request itself was broken). Verified to
+    # FAIL against the pre-9.684 source with fourteen findings.
+    'inject_status_check.ps1',
+    # 9.685: PsGetContextThread's third argument is the PREVIOUS MODE, and what it
+    # really says is where the CONTEXT buffer lives. This driver builds its CONTEXT
+    # on the kernel stack and passed UserMode for it -- the kernel probed a kernel
+    # address as user memory, the call failed, and "E_CTX" was all the caller ever
+    # saw. The rule: every context call under hv/ passes KernelMode, or carries
+    # YGHV-CONTEXT-MODE-OK saying why the buffer really is user memory.
+    'context_mode_check.ps1',
+    # 9.687: PsGetContextThread captures KTHREAD::TrapFrame through a kernel APC
+    # and refused on 19 of 19 threads of a live notepad, so ctx/hijack now read
+    # and write the frame directly -- which means one hardcoded offset, 0x090.
+    # A wrong offset is not a crash, it is a pointer to something else, so the
+    # rule is that every frame access block must validate the pointer (kernel
+    # address, MmIsAddressValid, user-mode Rip) and every frame write block must
+    # freeze the target first. Verified to FAIL against an unguarded accessor.
+    'trapframe_guard_check.ps1',
+    # 9.681: a deployment costs a reboot risk, so the runner that drives every probe
+    # in one pass has to stay runnable and has to stay unable to start or stop the
+    # service itself (an operator does that), and its riskiest leg -- mem-bp INT3,
+    # four reboots -- has to stay LAST so a crash costs one criterion instead of all.
+    'evidence_script_check.ps1',
     # 9.648: the view dispatch ends with one line -- 'if (op != ...) out[0] = ok' --
     # and every op that fills the reply itself has to be named in it. That list was
     # forgotten once per generation of the view probe (op 8 in 9.634, op 9 in 9.636,
@@ -118,6 +168,13 @@ $scripts = @(
     # is exactly what a successful hide looks like. The set of case labels >= 6 and
     # the set of exempt numbers must now be equal -- missing = overwritten reply,
     # stale = the guard quietly off for a future op that reuses the number.
+    # 9.683: a refusal that says nothing costs a session. 'mem-view split' printed
+    # nothing at all (no branch for op 2) and the driver returned bare 0 without
+    # moving a counter, so 'ready=0 alt=0xC7DED000 failures=0' was the entire
+    # evidence for a refused split. The reason codes are now a three-sided
+    # contract -- header defines them, yghv_view_add_ex() can produce them, the
+    # client describes each one -- and this gate refuses any drift between sides.
+    'view_reason_check.ps1',
     'view_op_exempt_check.ps1',
     # 9.659: control_device.c passes its own a/b/c into a helper as
     # (action, a, b, out), so inside the helper 'a' is the caller's b and 'b'
@@ -150,6 +207,27 @@ $scripts = @(
     # replaced with itself, so the cases were one line and the arithmetic was never
     # exercised - a green self-test that could not fail.
     'gate_hygiene_check.ps1',
+    # 9.689: every registration must have a cancellation reachable from
+    # DriverUnload. Eight shutdowns in, the recurring shapes are a callback that
+    # outlived the image (0xCE) and a structure written by us and found corrupt
+    # later (0x1C7 / 0xA). Pairing is per registration for the notify routines -
+    # routine name plus flavour, because cancelling an Ex registration with the
+    # plain spelling returns an error and cancels nothing.
+    'teardown_pair_check.ps1',
+    # 9.690: the other half of the same story. 9.689 pairs what a REGISTRATION
+    # takes; this pairs what a FEATURE takes - a frame it owns, a table it builds
+    # - with a release the unload path can actually reach. Measured: a shadow
+    # frame per armed INT3 slot and the whole clone NPT table were both being
+    # leaked per load/unload cycle, and the tree looked correct because the
+    # release existed in a function the unload never called.
+    'teardown_ownership_check.ps1',
+    # 9.691: the same ledger, for the resources that are not frames: a page or a
+    # MAPPING the kernel handed out and a module-level variable still names when
+    # the image unloads. Measured: two APIC mappings (MmMapIoSpace takes a system
+    # PTE) and the xAPIC shadow page were never given back, and the selfmap
+    # window's MDL was only freed from an IOCTL path - so a load/unload cycle
+    # drained system PTEs with nothing in this repository saying so.
+    'unload_resource_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round

@@ -2955,10 +2955,20 @@ try {
             if ($null -eq $Arg1) {
                 $r0 = New-Object byte[] 32
                 [BitConverter]::GetBytes([uint64]9).CopyTo($r0, 0)
-                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $r0 -OutputLength 8
+                # 9.683: ask for the counters too. Reading the flag alone made the
+                # probe wait for an `applied:` line only the WRITE path printed,
+                # so a run with hits=14 and a flipped leaf still read FAIL.
+                $o = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x828)) -InBytes $r0 -OutputLength 32
                 $v = [BitConverter]::ToUInt64($o, 0)
                 Write-Host ("sys-bp-int3: intercept={0} ({1})" -f $v, $(if($v){'#BP exits are ours'}else{'default: the guest handles its own #BP'}))
                 if ($v -and $v -ne 1) { Write-Host '  WARNING: reported value is not 0/1' }
+                if ($o.Length -ge 32) {
+                    $ra = [BitConverter]::ToUInt64($o, 16)
+                    $rm = [BitConverter]::ToUInt64($o, 24)
+                    $rc2 = 0
+                    for ($bit = 0; $bit -lt 64; $bit++) { if (($rm -band ([uint64]1 -shl $bit)) -ne 0) { $rc2++ } }
+                    Write-Host ("  applied: {0} core-flip(s), mask=0x{1:X} ({2} core(s))" -f $ra, $rm, $rc2)
+                }
                 return
             }
             $w = "$Arg1".ToLower()
@@ -3990,7 +4000,9 @@ try {
             #   mem-bp drain [max]                     drain the hit ring
             # kinds: r (read), w (write), x (execute); default w for npf, x for int3/dr
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 160
+                # 9.680: 25 qwords - the last three are the #BP exit's
+                # translation counters (live-walk misses, arm-time gpa, uses).
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x823)) -OutputLength 200
                 Write-Host ("mem-bp: count={0}  hits={1} recorded={2} refusals={3} missed={4}" -f `
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24),
                     [BitConverter]::ToUInt64($out,32), [BitConverter]::ToUInt64($out,40),
@@ -4028,6 +4040,17 @@ try {
                 }
                 if ($out.Length -ge 152) {
                     Write-Host ("  dr7 apply: cores={0} unresolved={1} walk-failed={2}" -f [BitConverter]::ToUInt64($out,128), [BitConverter]::ToUInt64($out,136), [BitConverter]::ToUInt64($out,144))
+                }
+                if ($out.Length -ge 200) {
+                    $miss = [BitConverter]::ToUInt64($out,176)
+                    $armGpa = [BitConverter]::ToUInt64($out,184)
+                    $used = [BitConverter]::ToUInt64($out,192)
+                    Write-Host ("  #BP exit translation: live-walk misses={0}  served from arm gpa={1}  last arm gpa=0x{2:X}" -f $miss, $used, $armGpa)
+                    if ($miss -gt 0 -and $used -eq 0) {
+                        Write-Host '    VERDICT: the walk failed and there was no arm-time gpa to fall back on - those #BP were reflected.'
+                    } elseif ($used -gt 0) {
+                        Write-Host '    VERDICT: the walk failed but the slot remembered the page - those #BP were serviced, not reflected.'
+                    }
                 }
                 return
             }
@@ -4332,13 +4355,24 @@ try {
             #                                              9.653 kernel tables; 'sys'
             #                                              (9.654) targets ntoskrnl.exe
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 64
+                # 9.683: 80 bytes, not 64. The two extra qwords are the counters
+                # that would have named the silent split refusal; a driver older
+                # than 9.683 answers with 64 and they are simply absent.
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x81F)) -OutputLength 80
                 Write-Host ("mem-view: ready={0} main=0x{1:X} alt=0x{2:X}" -f `
                     [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8), [BitConverter]::ToUInt64($out,16))
                 Write-Host ("  pages={0} observers={1} to_alt={2} to_main={3} failures={4}" -f `
                     [BitConverter]::ToUInt64($out,24), [BitConverter]::ToUInt64($out,32),
                     [BitConverter]::ToUInt64($out,40), [BitConverter]::ToUInt64($out,48),
                     [BitConverter]::ToUInt64($out,56))
+                if ($out.Length -ge 80) {
+                    Write-Host ("  not_ready={0} lazy_init={1}" -f `
+                        [BitConverter]::ToUInt64($out,64), [BitConverter]::ToUInt64($out,72))
+                    if ([BitConverter]::ToUInt64($out,64) -gt 0 -and [BitConverter]::ToUInt64($out,0) -eq 0) {
+                        Write-Host '  VERDICT: the view is DOWN and something asked for a split -- on a'
+                        Write-Host '           9.683+ driver that means the ALT table itself is missing.'
+                    }
+                }
                 return
             }
             $v = "$Arg1".ToLower()
@@ -4599,6 +4633,47 @@ try {
             #   s4  observer off, no exit-> DECOY    still the run that started
             #   s5  observer off + CPUID -> REAL     reversible
             #
+            #
+            # 9.683: OP 2 SAID ONLY "0", AND NOTHING AT ALL WAS PRINTED.
+            #
+            # Measured on a fresh boot of 9.680: "mem-view split" produced no
+            # output whatsoever -- not a refusal line, not a counter -- because
+            # this client had no branch for op 2. The one probe that does print
+            # something is yghv_hide_check.ps1, and what it printed was "split
+            # refused" with no reason. The driver now answers a reason code in
+            # out[1] plus readiness and the ALT base, so the next refusal names
+            # itself.
+            #
+            #   reason 1 not ready (no ALT NPT)   2 bad argument
+            #          3 not PASSIVE              4 the decoy is not our frame
+            #          5 all 32 slots in use      6 MAIN remap failed
+            #          7 ALT remap failed
+            #
+            if ($op -eq 2) {
+                $okv  = [BitConverter]::ToUInt64($out,0)
+                $why  = [BitConverter]::ToUInt64($out,8)
+                $rdy  = [BitConverter]::ToUInt64($out,16)
+                $altp = [BitConverter]::ToUInt64($out,24)
+                $whyText = switch ($why) {
+                    0       { 'installed' }
+                    1       { 'not ready -- no ALT NPT to split into' }
+                    2       { 'gpa or decoy frame is 0' }
+                    3       { 'not PASSIVE (a split remaps page tables)' }
+                    4       { 'the decoy is not a frame we own -- "mem-view own <pa>" or "mem-view allow 1"' }
+                    5       { 'all 32 split slots are in use' }
+                    6       { 'the identity remap in MAIN failed' }
+                    7       { 'the decoy remap in ALT failed' }
+                    default { "reason $why" }
+                }
+                Write-Host ("mem-view split: {0}  reason={1} ({2})" -f `
+                    $(if ($okv -ne 0) { 'OK' } else { 'REFUSED' }), $why, $whyText)
+                Write-Host ("  view ready={0} alt=0x{1:X}" -f $rdy, $altp)
+                if ($okv -eq 0 -and $rdy -eq 0) {
+                    Write-Host '  the view was DOWN: 9.683 makes add bring it up itself, so on a'
+                    Write-Host '  9.683+ driver this line means the ALT table is missing entirely.'
+                }
+                return
+            }
             if ($op -eq 9) {
                 $act = $a
                 $r0 = [BitConverter]::ToUInt64($out,0)
@@ -6849,6 +6924,16 @@ try {
             #   inject free  <pid> <hex_va>
             #   inject thread <pid> <hex_start> [hex_arg] [suspended]
             #   inject apc   <pid> <tid> <hex_routine> [hex_arg]
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze] [api]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze] [api]
+            #   inject early  <pid> <tid> <hex_routine> [hex_arg]
+            #
+            # 9.684: every one of these answers with ok in out[0] and the error
+            # code in out[1], INCLUDING when it fails. The driver used to return
+            # a failing NTSTATUS, which made the IOCTL layer drop the reply
+            # altogether -- so a failed call and an unseen call looked the same
+            # from here (both all zeros), and the code that says WHY was
+            # unreachable. If a line below prints NO (code), that code is real.
             #
             # Request header is 40 bytes; for WRITE the payload follows it, which
             # is why the driver takes a separate payload pointer instead of
@@ -6903,6 +6988,13 @@ try {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
                 Write-Host ("inject: allocs={0} writes={1} threads={2} apcs={3}" -f  [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8),  [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24))
                 Write-Host ("inject: frees={0} fails={1} bytes={2} apc_live={3}" -f  [BitConverter]::ToUInt64($out, 32), [BitConverter]::ToUInt64($out, 40),  [BitConverter]::ToUInt64($out, 48), [BitConverter]::ToUInt64($out, 56))
+                # 9.687: which source served ctx/hijack since load. 'rejected'
+                # climbing while 'frame reads' stays at 0 is exactly what a
+                # wrong KTHREAD::TrapFrame offset looks like -- the guard turns
+                # a bad constant into a countable refusal instead of a crash.
+                if ($out.Length -ge 96) {
+                    Write-Host ("inject: frame reads={0} writes={1} rejected={2} api reads={3}" -f [BitConverter]::ToUInt64($out, 64), [BitConverter]::ToUInt64($out, 72), [BitConverter]::ToUInt64($out, 80), [BitConverter]::ToUInt64($out, 88))
+                }
                 return
             }
 
@@ -6911,9 +7003,18 @@ try {
             if ($v -eq 'alloc') {
                 if ($null -eq $Arg2 -or $null -eq $Arg3) { throw 'inject alloc: usage: inject alloc <pid> <size> [hex_protect]' }
                 $p = [uint32]::Parse($Arg2)
-                $sz = [uint64]::Parse($Arg3)
+                # 9.683: the optional protect is documented as HEX and the probe
+                # passes 0x40, but this parsed it as decimal -> FormatException
+                # "Input string was not in a correct format", so the whole inject
+                # leg of the evidence run died on its first command.
+                $szTxt = ("$Arg3").Trim()
+                $sz = if ($szTxt.StartsWith('0x') -or $szTxt.StartsWith('0X')) { [Convert]::ToUInt64($szTxt.Substring(2), 16) } else { [uint64]::Parse($szTxt) }
                 $pr = [uint32]0
-                if ($null -ne $Arg4) { $pr = [uint32]::Parse($Arg4) }
+                if ($null -ne $Arg4) {
+                    $prTxt = ("$Arg4").Trim()
+                    if ($prTxt.StartsWith('0x') -or $prTxt.StartsWith('0X')) { $pr = [Convert]::ToUInt32($prTxt.Substring(2), 16) }
+                    else { $pr = [uint32]::Parse($prTxt) }
+                }
                 $req = New-InjReq 0 $p 0 $sz 0 $pr
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
                 $ok = [BitConverter]::ToUInt64($out, 0)
@@ -7014,13 +7115,22 @@ try {
             # where the driver's second view says they sit:
             #   off 0 op, 4 pid, 8 tid, 12 flags, 16 rip, 24 arg, 32 rsp
             #
-            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze]
-            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]
+            #   inject ctx    <pid> <tid> [hex_rip] [hex_rcx] [hex_rsp] [nofreeze] [api]
+            #   inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze] [api]
             #   inject early  <pid> <tid> <hex_routine> [hex_arg]
             #
             # ctx and hijack both read the context back and say whether the swap
             # stuck: "the set call returned success" is not a fact about what the
             # thread will execute next.
+            #
+            # 9.687: THE FRAME IS THE DEFAULT SOURCE. PsGetContextThread answered
+            # STATUS_UNSUCCESSFUL (0xC0000001) on 19 of 19 threads of a live
+            # notepad, because it captures KTHREAD::TrapFrame through a kernel APC
+            # and refuses when no frame is populated. ctx/hijack now read and write
+            # KTRAP_FRAME::Rip/Rsp/Rcx directly on the suspended thread, after
+            # validating the pointer and that Rip is a user VA. 'api' forces the
+            # old path so the two can be measured back to back on one thread; the
+            # flag words may sit in any of the optional positions.
             function New-InjXReq([uint32]$op, [uint32]$pidVal, [uint32]$tid, [uint32]$fl, [uint64]$rip, [uint64]$arg, [uint64]$rsp) {
                 $req = New-Object byte[] 40
                 [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
@@ -7033,7 +7143,11 @@ try {
                 return ,$req
             }
             function Get-InjXHex([object]$s) {
-                if ($null -eq $s -or "$s" -eq '' -or "$s".ToLower() -eq 'nofreeze') { return [uint64]0 }
+                # 9.687: flag words ('api', 'nofreeze', 'frame') can sit in any
+                # optional position, and an empty placeholder is how PowerShell
+                # spells "skip this one". Anything that is not hexadecimal is
+                # therefore not an address.
+                if ($null -eq $s -or "$s" -notmatch '^(0[xX])?[0-9a-fA-F]+$') { return [uint64]0 }
                 return [Convert]::ToUInt64(("$s" -replace '^0[xX]', ''), 16)
             }
             function Show-InjX([string]$who, [byte[]]$o, [int]$mode) {
@@ -7047,6 +7161,43 @@ try {
                 $bits = [BitConverter]::ToUInt64($o, 56)
                 if ($ok -eq 0) {
                     Write-Host ("{0}: NO ({1})  rip=0x{2:X} rsp=0x{3:X} bits=0x{4:X}" -f $who, (Get-InjErr $rc), $rip0, $rsp0, $bits)
+                    # 9.685: the driver fills four diagnostic qwords when the
+                    # caller offers 96 bytes, which this branch always does.
+                    # Without them 'E_CTX' is a sentence with no subject.
+                    if ($o.Length -ge 96) {
+                        $raw   = [BitConverter]::ToUInt64($o, 64)
+                        $stage = [BitConverter]::ToUInt64($o, 72)
+                        $want  = [BitConverter]::ToUInt64($o, 80)
+                        $got   = [BitConverter]::ToUInt64($o, 88)
+                        $stName = switch ($stage) {
+                            1 { 'PsGetContextThread (read)' }
+                            2 { 'PsSetContextThread (write)' }
+                            3 { 'PsGetContextThread (readback)' }
+                            4 { 'PsSuspendProcess' }
+                            default { '(none -- the call never happened)' }
+                        }
+                        Write-Host ("{0}: last kernel status 0x{1:X8} from {2}" -f $who, $raw, $stName)
+                        Write-Host ("{0}: CONTEXT flags asked 0x{1:X} / kernel left 0x{2:X}" -f $who, $want, $got)
+                        # 9.687: when the frame path was tried first, out[11]
+                        # carries its verdict: bits 32..39 the rejection reason,
+                        # bit 40 "the frame served this call".
+                        $fwhy = ($got -shr 32) -band 0xFF
+                        if (($got -band ([uint64]1 -shl 40)) -ne 0) {
+                            Write-Host ("{0}: the trap frame served the read/write (no kernel API was asked)" -f $who)
+                        } elseif ($fwhy -gt 0) {
+                            $fwhyName = switch ($fwhy) {
+                                1 { 'KTHREAD::TrapFrame is zero or not a kernel pointer' }
+                                2 { 'the frame pointer is not mapped (MmIsAddressValid)' }
+                                3 { 'frame Rip is not a user-mode address -- the thread is not at a user boundary' }
+                                default { ('reason ' + $fwhy) }
+                            }
+                            Write-Host ("{0}: the trap frame was unusable: {1}" -f $who, $fwhyName)
+                            Write-Host ("{0}: a wrong KTHREAD::TrapFrame offset looks exactly like this -- compare 'inject stats' frame_bad against frame_reads" -f $who)
+                        }
+                        if ($raw -eq 0xC0000005) { Write-Host ("{0}: 0xC0000005 = the kernel probed the CONTEXT buffer as user memory; previous mode is wrong for a stack buffer" -f $who) }
+                        elseif ($raw -eq 0xC000000D) { Write-Host ("{0}: 0xC000000D = bad parameter (ContextFlags or alignment), not a permission problem" -f $who) }
+                        elseif ($raw -eq 0xC000010A) { Write-Host ("{0}: 0xC000010A = the thread is exiting; pick a thread that is still alive" -f $who) }
+                    }
                     return
                 }
                 if ($mode -eq 1) {
@@ -7058,6 +7209,10 @@ try {
                     return
                 }
                 Write-Host ("{0}: rip 0x{1:X} -> 0x{2:X}  rsp 0x{3:X} -> 0x{4:X}  rcx(before)=0x{5:X}" -f $who, $rip0, $rip1, $rsp0, $rsp1, $rcx0)
+                Write-Host ("{0}: source: {1}" -f $who,
+                    $(if (($bits -band 16) -ne 0) { 'KTHREAD trap frame (direct load/store)' }
+                      elseif (($bits -band 64) -ne 0) { 'PsGet/PsSetContextThread' }
+                      else { 'none reported -- driver older than 9.687?' }))
                 Write-Host ("{0}: {1} / {2} / {3}" -f $who,
                     $(if (($bits -band 1) -ne 0) { 'process frozen around the swap' } else { 'no freeze (the caller owned the race)' }),
                     $(if (($bits -band 2) -ne 0) { 'context written' } else { 'read-only' }),
@@ -7069,22 +7224,35 @@ try {
                     throw ('inject ' + $v + ': usage: inject ' + $v + ' <pid> <tid> ...')
                 }
                 if ($v -eq 'hijack' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
-                    throw 'inject hijack: needs the new RIP: inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze]'
+                    throw 'inject hijack: needs the new RIP: inject hijack <pid> <tid> <hex_rip> [hex_rcx] [hex_rsp] [nofreeze] [api]'
                 }
                 if ($v -eq 'early' -and ($null -eq $Arg4 -or "$Arg4" -eq '')) {
                     throw 'inject early: needs the APC routine: inject early <pid> <tid> <hex_routine> [hex_arg]'
                 }
                 $p   = [uint32]::Parse($Arg2)
                 $tid = [uint32]::Parse($Arg3)
-                $fl  = [uint32]0
-                if ("$Arg7".ToLower() -eq 'nofreeze') { $fl = [uint32]1 }
-                if ($v -eq 'early') { $fl = [uint32]2 }
                 $opc = 12
                 if ($v -eq 'hijack') { $opc = 13 }
                 if ($v -eq 'early')  { $opc = 14 }
-                $rip = Get-InjXHex $Arg4
-                $arg = Get-InjXHex $Arg5
-                $rsp = Get-InjXHex $Arg6
+                # 9.687: flag words may sit in ANY optional position, so they
+                # are lifted out before the hex arguments are read. Without this
+                # the caller had to count empty placeholders to reach the flag
+                # slot, and 'inject ctx 628 7636 api' parsed 'api' as a RIP.
+                $fl  = [uint32]0
+                $pos = @()
+                foreach ($w in @($Arg4, $Arg5, $Arg6, $Arg7)) {
+                    if ($null -eq $w -or "$w" -eq '') { continue }
+                    if ("$w" -match '^(0[xX])?[0-9a-fA-F]+$') { $pos += "$w"; continue }
+                    foreach ($f in ("$w".ToLower() -split '[,+ ]')) {
+                        if ($f -eq 'nofreeze') { $fl = $fl -bor 1 }
+                        elseif ($f -eq 'api')  { $fl = $fl -bor 4 }
+                        elseif ($f -eq 'frame') { }   # the default; accepted so a script can name it
+                    }
+                }
+                if ($v -eq 'early') { $fl = $fl -bor 2 }
+                $rip = Get-InjXHex ($pos | Select-Object -Index 0)
+                $arg = Get-InjXHex ($pos | Select-Object -Index 1)
+                $rsp = Get-InjXHex ($pos | Select-Object -Index 2)
                 $req = New-InjXReq $opc $p $tid $fl $rip $arg $rsp
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x839)) -InBytes $req -OutputLength 4096
                 Show-InjX ('inject ' + $v + (' (pid ' + $p + ')')) $out $(if ($v -eq 'early') { 1 } else { 0 })
@@ -7293,6 +7461,7 @@ try {
             #   pt <pid> tree <hex_va>      every level's entry + its table PA
             #   pt <pid> map <hex_start> <hex_end>
             #   pt <pid> pages <hex_start> <hex_end> [max]
+            #   pt rev <hex_pa> [max] [full] [pid]  who maps this frame (9.692)
             #
             # The CR3 decode is not cosmetic: a raw CR3 on a PCID machine
             # carries the PCID in its low 12 bits, so comparing two processes'
@@ -7321,6 +7490,83 @@ try {
                 return
             }
 
+            if ("$Arg1".ToLower() -eq 'rev') {
+                #
+                # 9.692 / 9.693 -- the other direction: given a physical frame,
+                # which page-table leaves point at it, in whose address space,
+                # and at which VA. Everything else in pt goes VA -> PA for one
+                # pid; this walks EVERY process, because the interesting answer
+                # is usually a process you did not name.
+                #
+                # It lives in the pt family because the op is YGHV_PT_OP_REV:
+                # the first cut put it under mem-pte, which sends 0x815 (the
+                # old PTE_PROBE) instead of 0x83A, and the probe happily answered
+                # a different question -- pid 5's CR3 and the VA echoed back.
+                #
+                # The two numbers that decide how to read the result are hits
+                # and tables: zero hits after 30000 tables is a finding, zero
+                # hits after 40 tables because the budget ran out is not.
+                #
+                if ($null -eq $Arg2 -or "$Arg2" -eq '') {
+                    throw 'pt: usage: pt rev <hex_pa> [max] [full] [pid]'
+                }
+                $tpa = ConvertTo-HexVa $Arg2
+                $tmax = 64
+                if ($null -ne $Arg3 -and "$Arg3" -ne '') { $tmax = [uint32]::Parse($Arg3) }
+                $tflags = 0
+                if ("$Arg4" -eq 'full' -or "$Arg4" -eq '1') { $tflags = 1 }
+
+                # Arg5 names an address space to scan first (9.693): the caller
+                # usually just translated a VA to this frame, and on a busy
+                # machine the table budget runs out long before the scan
+                # reaches that process.
+                $hint = [uint32]0
+                if ($null -ne $Arg5 -and "$Arg5" -ne '') { $hint = [uint32]::Parse($Arg5) }
+
+                $req = New-PtReq 5 $hint $tpa 0 $tmax
+                # New-PtReq stops at offset 27; flags is the 8th dword, so the
+                # "full" switch needs its own store or it is silently ignored.
+                [BitConverter]::GetBytes([uint32]$tflags).CopyTo($req, 28)
+
+                # 4096, like every other pt op: the reply size constant lives
+                # in the header (YGHV_PT_OUT_QWORDS) and tests/ioctl_buffer_size
+                # holds the two sides together.
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 32) { throw "pt rev: short reply ($($out.Length) bytes)" }
+
+                $rhits   = [BitConverter]::ToUInt64($out, 0)
+                $rprocs  = [BitConverter]::ToUInt64($out, 8)
+                $rtables = [BitConverter]::ToUInt64($out, 16)
+                $rstat   = [BitConverter]::ToUInt64($out, 24)
+                $hitFull = (($rstat -band 1) -ne 0)
+                $tblFull = (($rstat -band 2) -ne 0)
+
+                Write-Host ("pt rev: pa=0x{0:X} -> {1} hit(s) across {2} address space(s) entered, {3} table(s)" -f
+                            $tpa, $rhits, $rprocs, $rtables)
+                for ($i = 0; $i -lt [int]$rhits; $i++) {
+                    $o2 = 32 + $i * 32
+                    if ($o2 + 32 -gt $out.Length) { break }
+                    $rpid = [BitConverter]::ToUInt64($out, $o2)
+                    $rva  = [BitConverter]::ToUInt64($out, $o2 + 8)
+                    $rpa  = [BitConverter]::ToUInt64($out, $o2 + 16)
+                    $rlvl = [BitConverter]::ToUInt32($out, $o2 + 24)
+                    $rw   = [BitConverter]::ToUInt32($out, $o2 + 28)
+                    $lvlName = switch ($rlvl) { 1 { '4K' } 2 { '2M' } 3 { '1G' } default { '?' } }
+                    Write-Host ("  pid={0,-6} va=0x{1:X16}  leaf={2} {3}  base=0x{4:X}" -f
+                                $rpid, $rva, $lvlName, $(if ($rw) { 'W' } else { 'R' }), $rpa)
+                }
+                if ($rhits -eq 0 -and $tblFull) {
+                    Write-Host '  VERDICT: NOT FOUND, AND NOT FINISHED - the table budget ran out; raise it or narrow the question'
+                } elseif ($rhits -eq 0) {
+                    Write-Host ("  VERDICT: no leaf entry in {0} address space(s) maps this frame ({1} tables read)" -f $rprocs, $rtables)
+                } elseif ($hitFull) {
+                    Write-Host '  VERDICT: hit list truncated at max - there are more (writable leaves come first in no particular order)'
+                }
+                if ($tflags -eq 0) {
+                    Write-Host '  note: kernel half scanned once (shared tables); add full to rescan it per process; name a pid to scan it first'
+                }
+                return
+            }
             $p = [uint32]::Parse($Arg1)
             $sub = if ($null -ne $Arg2) { "$Arg2".ToLower() } else { 'cr3' }
 
@@ -7411,7 +7657,7 @@ try {
                 return
             }
 
-            throw 'pt: usage: pt [<pid> [cr3|tree <va>|map <start> <end>|pages <start> <end> [max]]]'
+            throw 'pt: usage: pt [<pid> [cr3|tree <va>|map <start> <end>|pages <start> <end> [max]]] | pt rev <hex_pa> [max] [full] [pid]'
         }
         'win' {
             # 9.594: window capture suppression (IOCTL 0x83B).

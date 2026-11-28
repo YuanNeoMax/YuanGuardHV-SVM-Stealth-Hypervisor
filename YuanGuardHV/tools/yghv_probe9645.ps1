@@ -34,7 +34,8 @@ WHAT IT PRINTS
     [write]  the first 24 bytes of the payload arrived (9.643's defect)
     [ctx]    a read-only context round-trip froze, read and resumed the process
     [hijack] RIP moved to the jmp-$ page and back (readback matched both ways)
-    [early]  the APC was inserted, RIP had not moved, the process was resumed
+    [early]  the APC was inserted, RIP had not moved, the process was resumed,
+             and a later context read caught the thread standing on the routine
   A FAIL is a finding, not a reason to retry blindly: the same step on a live
   box has a cost, and the text above it says which part disagreed.
 #>
@@ -137,6 +138,7 @@ $w = 'FAIL'; $c = 'FAIL'; $h = 'FAIL'; $e = 'FAIL'
 $va = 0
 $origRip = 0
 $loopVa = 0
+$apcFired = $false
 
 try {
     # ---------------------------------------------------------------- write
@@ -188,6 +190,11 @@ try {
     if (-not $alive) { $c = 'FAIL'; Write-Host 'the target died during the context round-trip' }
     Write-Host ('original rip=0x' + $origRip.ToString('X'))
 
+    # 9.686: the jmp-$ entry exists as soon as the page does, not only when the
+    # hijack branch runs. Without this, a failed ctx read (origRip == 0) skipped
+    # the Early Bird phase even though the routine it needs was right there.
+    if ($va -ne 0) { $loopVa = $va + 0x20 }
+
     # --------------------------------------------------------------- hijack
     Show-Head 'hijack round-trip (RIP -> jmp $ -> back)'
     if ($va -eq 0 -or $origRip -eq 0) {
@@ -217,16 +224,40 @@ try {
         Write-Host 'needs the jmp-$ page as the APC routine; skipped'
         $e = 'SKIPPED'
     } else {
+        # The routine has to be there whether or not the hijack branch ran.
+        if ($h -ne 'PASS') {
+            Invoke-Client @('inject','write', "$tpid", ('0x' + $loopVa.ToString('X')), 'EBFE') | Out-Null
+        }
         $apc = Invoke-Client @('inject','early', "$tpid", "$ttid", ('0x' + $loopVa.ToString('X')))
         $e = Get-Verdict $apc @('APC inserted', 'process resumed', 'RIP did not move')
         if ($apc -match 'NO \(') { $e = 'FAIL' }
+
+        # 9.686: "queued" is not "ran". The routine is jmp $, so the one
+        # observable that separates a delivered APC from a refused one is the
+        # thread standing on it afterwards. Sample a few times -- an APC is
+        # delivered at the next alertable wait, which can be milliseconds away --
+        # and only the observation counts, not the queue's return value.
+        if ($e -eq 'PASS') {
+            Show-Head 'early bird follow-up (did the APC actually run)'
+            for ($i = 0; $i -lt 12; $i++) {
+                Start-Sleep -Milliseconds 100
+                $chk = Invoke-Client @('inject','ctx', "$tpid", "$ttid", '0')
+                if ($chk -match ('rip 0x' + $loopVa.ToString('X') + ' ->')) { $apcFired = $true; break }
+            }
+            if ($apcFired) {
+                Write-Host ('the thread is standing at the APC routine (sample ' + ($i + 1) + '): the APC ran')
+            } else {
+                Write-Host 'the thread never reached the APC routine: the queue accepted it, execution did not'
+                $e = 'FAIL'
+            }
+        }
     }
 }
 finally {
     # Free the page only when the thread is not standing on it.
     if ($va -ne 0) {
         Show-Head 'cleanup'
-        if ($h -eq 'PASS' -or $h -eq 'SKIPPED') {
+        if (($h -eq 'PASS' -or $h -eq 'SKIPPED') -and -not $apcFired) {
             Invoke-Client @('inject','free', "$tpid", ('0x' + $va.ToString('X'))) | Out-Null
         } else {
             Write-Host ('NOT freeing va=0x' + $va.ToString('X') + ': the thread may still be spinning there, and freeing it would be a use-after-free in the target')
@@ -242,7 +273,7 @@ Show-Head 'verdict'
 Write-Host ('[write]  ' + $w + '   the first 24 bytes of a 64-byte payload arrived intact')
 Write-Host ('[ctx]    ' + $c + '   freeze + read + resume round-trip on tid ' + $ttid)
 Write-Host ('[hijack] ' + $h + '   RIP -> jmp $ page -> back, readback matched both ways')
-Write-Host ('[early]  ' + $e + '   APC inserted, RIP unmoved, process resumed')
+Write-Host ('[early]  ' + $e + '   APC inserted, RIP unmoved, resumed, and then seen at the routine')
 Write-Host ''
 Write-Host 'read it this way:'
 Write-Host '  write FAIL   -> 9.643 is not fixed in this image, or mem-read used a different engine'

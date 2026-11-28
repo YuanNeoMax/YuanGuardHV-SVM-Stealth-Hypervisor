@@ -24,6 +24,8 @@
 #include <stdint.h>
 #include "common/yghv_pt.h"
 #include "common/mem_pte.h"
+#include "common/mem_pa.h"
+#include "common/yghv_proc.h"
 #include "common/control_ioctl.h"
 #include "debug.h"
 
@@ -46,6 +48,11 @@ static volatile LONG64 g_pt_bytes;
 static volatile LONG64 g_pt_fails;
 static volatile LONG64 g_pt_cr3_lookups;
 static volatile LONG64 g_pt_truncated;
+
+/* 9.692: a reverse row is written straight into the reply buffer, so the struct
+ * and the wire row must be the same 4 qwords. If this ever fails to hold, the
+ * client decodes four qwords and the driver wrote 40 bytes. */
+_Static_assert(sizeof(yghv_pt_rev_hit_t) == 32, "reverse hit must be 4 qwords");
 
 int yghv_pt_cr3_of(unsigned long pid, yghv_pt_cr3_t *out) {
     PEPROCESS proc = NULL;
@@ -334,6 +341,299 @@ uint32_t yghv_pt_pages(uint64_t cr3, uint64_t start_va, uint64_t end_va,
     return l.n;
 }
 
+/* ------------------------------------------------------------------ 9.692 */
+/*
+ * REVERSE LOOKUP: given a frame, which leaf entries point at it.
+ *
+ * WHY THIS DOES NOT USE THE ONE WALKER ABOVE
+ *   yghv_pte_read_entry / yghv_pte_enum_range translate a VA: they need an
+ *   address to translate, and they exist so that the range-bounding bug of
+ *   mem_pte.c (a 16-page scan that walked 100M entries) has one home. A reverse
+ *   scan has no VA to start from -- it has a frame and must visit every entry of
+ *   every table -- so the only thing shared with them would be the masking.
+ *   Calling yghv_pte_read_entry 512 times per table would be 512 MmCopyMemory
+ *   calls of 8 bytes each where one 4KB read answers the same question: the same
+ *   information for 512 times the cost, inside an ioctl.
+ *
+ * THE COST THAT MATTERS IS TABLES, NOT BYTES
+ *   A process with 1GB mapped in 4K pages has ~262144 PTEs to inspect, and
+ *   inspecting them is a memcpy over a buffer we already hold. The expensive part
+ *   is fetching a table page, so that is what the budget counts: at most
+ *   YGHV_PT_REV_MAX_TABLES fetches per call, whatever the process count. When the
+ *   budget runs out the answer is INCOMPLETE and says so in status, because "I
+ *   stopped looking" and "nobody maps it" are different findings and this tree
+ *   has paid for conflating them before (9.676, 9.683).
+ *
+ * THE KERNEL HALF IS SCANNED ONCE
+ *   PML4 entries 256..511 are the same tables in every address space on this
+ *   machine (KVA shadow off, measured: MitigationOptions unset). Rescanning them
+ *   per process would multiply the budget by the process count and add no
+ *   information; the hits they produce are attributed to the first process
+ *   scanned, and flags bit0 asks for the exhaustive per-process walk instead.
+ */
+
+static uint32_t yghv_pt_rev_pt(uint64_t pid, uint64_t pt_pa, uint64_t va_prefix,
+                               uint64_t want, uint8_t *buf,
+                               yghv_pt_rev_hit_t *hits, uint32_t max,
+                               uint32_t *tables, uint32_t *status)
+{
+    uint32_t n = 0;
+    uint64_t i;
+
+    if (*status & YGHV_PT_REV_S_TABLE_FULL)
+        return 0;
+    if (*tables >= YGHV_PT_REV_MAX_TABLES) {
+        *status |= YGHV_PT_REV_S_TABLE_FULL;
+        return 0;
+    }
+    if (!yghv_pa_read(pt_pa, buf, 0x1000))
+        return 0;
+    (*tables)++;
+
+    for (i = 0; i < 512; i++) {
+        uint64_t e = ((const uint64_t *)buf)[i];
+        uint64_t pa;
+
+        if (!(e & YGHV_PTE_PRESENT))
+            continue;
+        pa = e & YGHV_PTE_ADDR_MASK;
+        if (pa != want)
+            continue;
+        hits[n].pid = pid;
+        hits[n].va = va_prefix | (i << 12);
+        hits[n].pa = pa;
+        hits[n].level = 1;
+        hits[n].writable = (uint32_t)((e >> 1) & 1);
+        n++;
+        if (n >= max)
+            break;
+    }
+    return n;
+}
+
+static uint32_t yghv_pt_rev_pd(uint64_t pid, uint64_t pd_pa, uint64_t va_prefix,
+                               uint64_t want, uint8_t *bufs,
+                               yghv_pt_rev_hit_t *hits, uint32_t max,
+                               uint32_t *tables, uint32_t *status)
+{
+    uint32_t n = 0;
+    uint64_t i;
+    uint8_t *pd = bufs + 3 * 0x1000;
+    uint8_t *pt = bufs + 0 * 0x1000;
+
+    if (*status & YGHV_PT_REV_S_TABLE_FULL)
+        return 0;
+    if (*tables >= YGHV_PT_REV_MAX_TABLES) {
+        *status |= YGHV_PT_REV_S_TABLE_FULL;
+        return 0;
+    }
+    if (!yghv_pa_read(pd_pa, pd, 0x1000))
+        return 0;
+    (*tables)++;
+
+    for (i = 0; i < 512 && n < max; i++) {
+        uint64_t e = ((const uint64_t *)pd)[i];
+        uint64_t child;
+
+        if (!(e & YGHV_PTE_PRESENT))
+            continue;
+
+        if (e & YGHV_PTE_LARGE) {           /* 2MB leaf: the frame sits inside */
+            uint64_t base = e & YGHV_PTE_ADDR_MASK_2M;
+
+            if (want >= base && want < base + 0x200000ULL) {
+                hits[n].pid = pid;
+                hits[n].va = va_prefix | (i << 21);
+                hits[n].pa = base;
+                hits[n].level = 2;
+                hits[n].writable = (uint32_t)((e >> 1) & 1);
+                n++;
+            }
+            continue;
+        }
+
+        child = e & YGHV_PTE_ADDR_MASK;
+        if (!child)
+            continue;
+        n += yghv_pt_rev_pt(pid, child, va_prefix | (i << 21), want, pt,
+                            hits + n, max - n, tables, status);
+    }
+    return n;
+}
+
+static uint32_t yghv_pt_rev_pdpt(uint64_t pid, uint64_t pdpt_pa, uint64_t va_prefix,
+                                 uint64_t want, uint8_t *bufs,
+                                 yghv_pt_rev_hit_t *hits, uint32_t max,
+                                 uint32_t *tables, uint32_t *status)
+{
+    uint32_t n = 0;
+    uint64_t i;
+    uint8_t *pdpt = bufs + 2 * 0x1000;
+
+    if (*status & YGHV_PT_REV_S_TABLE_FULL)
+        return 0;
+    if (*tables >= YGHV_PT_REV_MAX_TABLES) {
+        *status |= YGHV_PT_REV_S_TABLE_FULL;
+        return 0;
+    }
+    if (!yghv_pa_read(pdpt_pa, pdpt, 0x1000))
+        return 0;
+    (*tables)++;
+
+    for (i = 0; i < 512 && n < max; i++) {
+        uint64_t e = ((const uint64_t *)pdpt)[i];
+        uint64_t child;
+
+        if (!(e & YGHV_PTE_PRESENT))
+            continue;
+
+        if (e & YGHV_PTE_LARGE) {           /* 1GB leaf */
+            uint64_t base = e & YGHV_PTE_ADDR_MASK_1G;
+
+            if (want >= base && want < base + 0x40000000ULL) {
+                hits[n].pid = pid;
+                hits[n].va = va_prefix | (i << 30);
+                hits[n].pa = base;
+                hits[n].level = 3;
+                hits[n].writable = (uint32_t)((e >> 1) & 1);
+                n++;
+            }
+            continue;
+        }
+
+        child = e & YGHV_PTE_ADDR_MASK;
+        if (!child)
+            continue;
+        n += yghv_pt_rev_pd(pid, child, va_prefix | (i << 30), want, bufs,
+                            hits + n, max - n, tables, status);
+    }
+    return n;
+}
+
+/* One PML4 range for one address space. first..last are PML4 indices. */
+static uint32_t yghv_pt_rev_pml4(uint64_t pid, uint64_t pml4_pa,
+                                 uint32_t first, uint32_t last,
+                                 uint64_t want, uint8_t *bufs,
+                                 yghv_pt_rev_hit_t *hits, uint32_t max,
+                                 uint32_t *tables, uint32_t *status)
+{
+    uint32_t n = 0;
+    uint32_t i;
+    uint8_t *pml4 = bufs + 1 * 0x1000;
+
+    if (*status & YGHV_PT_REV_S_TABLE_FULL)
+        return 0;
+    if (*tables >= YGHV_PT_REV_MAX_TABLES) {
+        *status |= YGHV_PT_REV_S_TABLE_FULL;
+        return 0;
+    }
+    if (!yghv_pa_read(pml4_pa, pml4, 0x1000))
+        return 0;
+    (*tables)++;   /* the PML4 is a fetch like any other; the budget counts it */
+
+    for (i = first; i <= last && i < 512 && n < max; i++) {
+        uint64_t e = ((const uint64_t *)pml4)[i];
+        uint64_t child;
+
+        if (!(e & YGHV_PTE_PRESENT))
+            continue;
+        child = e & YGHV_PTE_ADDR_MASK;
+        if (!child)
+            continue;
+        n += yghv_pt_rev_pdpt(pid, child, ((uint64_t)i) << 39, want, bufs,
+                              hits + n, max - n, tables, status);
+    }
+    return n;
+}
+
+int yghv_pt_reverse(uint64_t target_pa, uint32_t flags, uint32_t hint_pid,
+                    yghv_pt_rev_hit_t *hits, uint32_t max,
+                    uint32_t *procs_out, uint32_t *tables_out,
+                    uint32_t *status_out)
+{
+    uint8_t *pool;
+    uint64_t *pids;
+    uint32_t procs = 0, tables = 0, status = 0, walked = 0, scanned = 0;
+    uint32_t n = 0, k;
+    uint64_t want = target_pa & YGHV_PTE_ADDR_MASK;
+    int kernel_done = 0;
+
+    if (procs_out) *procs_out = 0;
+    if (tables_out) *tables_out = 0;
+    if (status_out) *status_out = 0;
+    if (!hits || max == 0 || want == 0)
+        return 0;
+
+    pool = (uint8_t *)ExAllocatePoolWithTag(NonPagedPool,
+                                           4 * 0x1000 + YGHV_PT_REV_MAX_PROCS * sizeof(uint64_t),
+                                           'PTRV');
+    if (!pool)
+        return 0;
+    pids = (uint64_t *)(void *)(pool + 4 * 0x1000);
+
+    procs = (uint32_t)yghv_proc_pids(pids, YGHV_PT_REV_MAX_PROCS, &walked);
+
+    /* 9.693: scan the address space the caller named first (see yghv_pt.h). */
+    if (hint_pid) {
+        uint32_t j, at = procs;
+
+        for (j = 0; j < procs; j++) {
+            if ((uint32_t)pids[j] == hint_pid) { at = j; break; }
+        }
+        if (at == procs) {
+            if (procs < YGHV_PT_REV_MAX_PROCS) {
+                RtlMoveMemory(&pids[1], &pids[0], (SIZE_T)procs * sizeof(uint64_t));
+                pids[0] = hint_pid;
+                procs++;
+            }
+        } else if (at != 0) {
+            uint64_t tmp = pids[0];
+            pids[0] = pids[at];
+            pids[at] = tmp;
+        }
+    }
+
+    for (k = 0; k < procs && n < max; k++) {
+        yghv_pt_cr3_t c;
+        uint64_t pml4_pa;
+
+        /* The budget is spent across address spaces, so once it is gone every
+         * further call would return without reading: stop and count only what
+         * was really entered. */
+        if (status & YGHV_PT_REV_S_TABLE_FULL)
+            break;
+        if (!yghv_pt_cr3_of((unsigned long)pids[k], &c))
+            continue;
+        pml4_pa = c.dtb & YGHV_PTE_ADDR_MASK;
+        if (!pml4_pa)
+            continue;
+        scanned++;
+
+        n += yghv_pt_rev_pml4(pids[k], pml4_pa, 0, 255, want, pool,
+                              hits + n, max - n, &tables, &status);
+
+        /* The kernel half once (or per process when the caller asked for it). */
+        if ((flags & 1u) || !kernel_done) {
+            n += yghv_pt_rev_pml4(pids[k], pml4_pa, 256, 511, want, pool,
+                                  hits + n, max - n, &tables, &status);
+            kernel_done = 1;
+        }
+
+        if (status & YGHV_PT_REV_S_TABLE_FULL)
+            break;
+    }
+
+    if (n >= max && k < procs)
+        status |= YGHV_PT_REV_S_HIT_FULL;
+
+    ExFreePoolWithTag(pool, 'PTRV');
+
+    if (procs_out) *procs_out = scanned;   /* 9.693: entered, not listed */
+    if (tables_out) *tables_out = tables;
+    if (status_out) *status_out = status;
+    return (int)n;
+}
+
 /* ------------------------------------------------------------------ IOCTL */
 
 NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info) {
@@ -449,6 +749,37 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         o[2] = (uint64_t)trunc;
         o[3] = c.dtb;
         *info = (YGHV_PT_HDR_QWORDS + (ULONG)got * YGHV_PT_ROW_QWORDS)
+                * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_REV: {
+        /*
+         * 9.692: the reply IS the row array -- yghv_pt_rev_hit_t is exactly one
+         * 4-qword row, so the scan writes into the reply buffer instead of into
+         * a stack array that then has to be copied. Rows are limited by what the
+         * caller asked for, which is the only bound that cannot drift away from
+         * the client's request size (9.680).
+         */
+        ULONG cap;
+        uint32_t procs = 0, tables = 0, status = 0;
+        int got;
+
+        cap = (out_len / sizeof(uint64_t)) - YGHV_PT_HDR_QWORDS;
+        cap /= YGHV_PT_REV_HIT_QWORDS;
+        if (cap == 0)
+            return STATUS_BUFFER_TOO_SMALL;
+
+        got = yghv_pt_reverse((uint64_t)r.va, r.flags, r.pid,
+                              (yghv_pt_rev_hit_t *)(void *)((uint8_t *)out
+                                  + YGHV_PT_HDR_QWORDS * sizeof(uint64_t)),
+                              cap, &procs, &tables, &status);
+
+        o[0] = (uint64_t)(got > 0 ? got : 0);
+        o[1] = (uint64_t)procs;
+        o[2] = (uint64_t)tables;
+        o[3] = (uint64_t)status;
+        *info = (YGHV_PT_HDR_QWORDS + (ULONG)got * YGHV_PT_REV_HIT_QWORDS)
                 * sizeof(uint64_t);
         return STATUS_SUCCESS;
     }

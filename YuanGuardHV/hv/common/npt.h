@@ -62,6 +62,26 @@ int npt_get_entry(npt_mgr_t*m,uint64_t g,uint64_t*out);   /* 9.329: read a leaf 
  * refuse instead. This answers that question and touches nothing.
  */
 int npt_page_is_large(npt_mgr_t*m,uint64_t g);
+/*
+ * 9.677: split from a PRE-ALLOCATED pool, never from the allocator. Every
+ * island-reachable path (the *_bare helpers, npt_map_page) goes through this, so
+ * "the page was pre-split at arm time" stops being an assumption. An empty pool
+ * refuses and counts; the context is never tested, because a context test is the
+ * thing that cannot be answered honestly at DISPATCH (irql_contract_check).
+ */
+int npt_split_4k_safe(npt_mgr_t*m,uint64_t g);
+int npt_split_refusal_count(void);
+int npt_reserve_free_count(void);
+void npt_reserve_init(void);
+void npt_reserve_release(void);
+/*
+ * 9.678: refill the pool, from PASSIVE only. Called at the IOCTL entry, so it
+ * stays outside the VMEXIT island (island_alloc_check enforces that).
+ */
+void npt_reserve_topup(void);
+int npt_reserve_refill_count(void);
+int npt_reserve_refill_fail_count(void);
+int npt_reserve_busy_skip_count(void);
 int npt_exclude_pa(npt_mgr_t*m,uint64_t g);
 int npt_exclude_range(npt_mgr_t*m,uint64_t g,uint64_t s);
 int npt_exclude_self(npt_mgr_t*m);

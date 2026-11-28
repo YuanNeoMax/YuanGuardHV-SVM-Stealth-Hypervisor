@@ -1460,7 +1460,8 @@ int yghv_guard_remap_bare(uint64_t gpa) {
 
     /* A 2MB mapping must become 4K before its leaf can be touched, exactly as
      * the arm path does it. */
-    if (npt_split_2mb_to_4kb(&g_npt, page))
+    /* 9.677: never split above PASSIVE -- that allocates a PT inside the exit */
+    if (npt_split_4k_safe(&g_npt, page))
         return 0;
 
     /*
@@ -1495,7 +1496,8 @@ int yghv_guard_decoy_bare(uint64_t gpa) {
 
     if (!page || !g_decoy_pa)
         return 0;
-    if (npt_split_2mb_to_4kb(&g_npt, page))
+    /* 9.677: never split above PASSIVE -- that allocates a PT inside the exit */
+    if (npt_split_4k_safe(&g_npt, page))
         return 0;
     if (!NT_SUCCESS(npt_map_page(&g_npt, page, g_decoy_pa & ~(uint64_t)0xFFFULL,
                                  NPT_4K_PAGE_FLAGS)))
@@ -1542,7 +1544,8 @@ int yghv_guard_reopen_bare(uint64_t gpa) {
 
     if (!page)
         return 0;
-    if (npt_split_2mb_to_4kb(&g_npt, page))
+    /* 9.677: never split above PASSIVE -- that allocates a PT inside the exit */
+    if (npt_split_4k_safe(&g_npt, page))
         return 0;
     /*
      * 9.349 FIX: include the ATTRIBUTE bits, not just present+writable.
@@ -1664,7 +1667,8 @@ static int yghv_guard_unmap_bare(uint64_t gpa) {
      *   g_g_hidefail == 1 -> npt_split_2mb_to_4kb failed
      *   g_g_hidefail == 2 -> split succeeded, npt_set_page_perm failed
      */
-    st = npt_split_2mb_to_4kb(&g_npt, page);
+    /* 9.677: same refusal rule as the other island paths */
+    st = npt_split_4k_safe(&g_npt, page);
     if (st) {
         InterlockedExchange64(&g_g_hidefail, 1);
         return 0;

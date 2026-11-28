@@ -475,6 +475,9 @@ void yghv_sv205_start(ULONG cores) {
     shared.ProcessorsVirtualized = 0; shared.Abort = 0; shared.FaultSeen = 0;
     /* step205i: record page + log its PA so a failed boot's full dump can be
      * searched for 'SVPRCD1' deterministically. */
+/* YGHV-UNLOAD-KEEP: the record page's PA is printed at start so a failed boot's
+   dump can be searched for 'SVPRCD1'. Freeing it at unload would let the frame
+   be reused and the search would read somebody else's data as our record. */
     g_svp_rec_page = (unsigned char *)MmAllocateContiguousMemory(
         PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = -1 });
     if (g_svp_rec_page) {

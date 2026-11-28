@@ -734,6 +734,63 @@ static void yghv_proc_copy_name(char *dst, const char *src)
 /* ------------------------------------------------------------------ */
 
 /* op 0: walk ActiveProcessLinks into the output buffer. */
+/*
+ * 9.692 -- the active process list as pids.
+ *
+ * Same walk, same sanity gate, same __try: what differs is the reply shape. The
+ * snapshot answers "tell me about every process" and is bounded by the caller's
+ * buffer; this answers "which address spaces exist" and is bounded by a
+ * constant, because the caller (a reverse page lookup) has its own budget and
+ * cannot know the process count in advance.
+ *
+ * The node ceiling is not about cost -- a walk of a doubly-linked ring is
+ * cheap -- it is about what a WRONG ring looks like: an entry chain that never
+ * returns to its head would otherwise spin inside an ioctl at PASSIVE_LEVEL with
+ * the driver's device lock held. 4096 nodes is far beyond any measured machine
+ * (188 on the reference box) and far below "forever".
+ */
+#define YGHV_PROC_ENUM_WALK 4096u
+#define YGHV_PROC_ENUM_PID_MAX 0x100000u
+
+int yghv_proc_pids(uint64_t *pids, uint32_t max, uint32_t *walked_out) {
+    PEPROCESS sysProc;
+    PLIST_ENTRY head, cur;
+    uint32_t count = 0;
+    uint32_t walked = 0;
+
+    if (walked_out) *walked_out = 0;
+    if (!pids || max == 0) return 0;
+    if (!YGHV_OFF_OK(YGHV_OFF_PID) || g_yghv_off.active_process_links == 0) return 0;
+
+    sysProc = yghv_offsets_system_process();
+    if (!sysProc) return 0;
+
+    __try {
+        head = (PLIST_ENTRY)((PUCHAR)sysProc + g_yghv_off.active_process_links);
+        cur = head->Flink;
+
+        while (cur != head && count < max && walked < YGHV_PROC_ENUM_WALK) {
+            PEPROCESS p = yghv_proc_from_links(cur);
+            ULONG_PTR pid;
+
+            walked++;
+            pid = yghv_proc_id(p);
+            if (pid != 0 && pid < YGHV_PROC_ENUM_PID_MAX)
+                pids[count++] = (uint64_t)pid;
+            cur = cur->Flink;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        /* A torn ring is not a reason to lose the pids already collected: the
+         * caller compares pids against a table scan and can act on a partial
+         * list, but it cannot act on a failed call. */
+        if (walked_out) *walked_out = walked;
+        return (int)count;
+    }
+
+    if (walked_out) *walked_out = walked;
+    return (int)count;
+}
+
 static NTSTATUS yghv_proc_snapshot(UINT64 *out, ULONG out_len, ULONG max_entries)
 {
     PLIST_ENTRY head, cur;

@@ -5,6 +5,10 @@
  * a test can read. */
 static volatile LONG64 g_npt_pt_miss;
 
+/* 9.677: how often an island path asked for a split that would have allocated a
+ * page table. A refusal is a lost hide/arm (visible as "the operation did not
+ * take"); the alternative was 0x139 from inside an exit. Read at unload. */
+static volatile LONG g_npt_split_refusals;
 #include "npt.h"
 #include "debug.h"
 /* YGHV_DEBUG_LOG is provided by build.bat; do not redefine locally. */
@@ -78,6 +82,155 @@ static npt_entry_t *npt_alloc_table(void) {
     return t;
 }
 static uint64_t npt_va_to_pa(void*va){return MmGetPhysicalAddress(va).QuadPart;}
+
+/*
+ * 9.677: A POOL OF PAGE-TABLE PAGES THE ISLAND CAN TAKE FROM WITHOUT ALLOCATING.
+ *
+ * The first shape of this fix refused to split whenever the caller had APCs
+ * disabled -- and irql_contract_check.ps1 rejected it by name, for the reason it
+ * was written: at DISPATCH that predicate is always true, so an island function
+ * built on it answers the same thing whether there is work to do or not. The
+ * gate was right and the mechanism was wrong.
+ *
+ * The real requirement is not "detect the island", it is "the island must not
+ * allocate". So the pages are allocated HERE, once, at PASSIVE load time, and an
+ * island split takes one off this list instead of calling the allocator. No
+ * context test exists anywhere in the path, so nothing can be misdetected: when
+ * the pool is empty the split is REFUSED and counted, at any IRQL, and a caller
+ * that is about to lose a hide/arm says so through the refusal count.
+ *
+ * Unused pages are freed by npt_reserve_release() at unload; pages already taken
+ * are ordinary page tables by then and are freed by npt_cleanup's walk, which is
+ * why release only walks what is still in the array.
+ */
+#define YGHV_NPT_RESERVE_PAGES 512
+static npt_entry_t *g_npt_res_va[YGHV_NPT_RESERVE_PAGES];
+static volatile LONG g_npt_res_free;
+
+void npt_reserve_init(void) {
+    LONG i;
+    for (i = 0; i < YGHV_NPT_RESERVE_PAGES; i++) {
+        npt_entry_t *p = (npt_entry_t *)MmAllocateContiguousMemory(HV_PAGE_SIZE,
+                            (PHYSICAL_ADDRESS){.QuadPart = 0xFFFFFFFF});
+        if (!p) break;
+        RtlZeroMemory(p, HV_PAGE_SIZE);
+        g_npt_res_va[i] = p;
+    }
+    InterlockedExchange(&g_npt_res_free, i);
+}
+
+int npt_reserve_free_count(void) {
+    return (int)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
+}
+
+/*
+ * 9.678: THE POOL HAD NO WAY BACK UP.
+ *
+ * 9.677 made the island allocation-free by taking page-table pages off a pool
+ * filled once at load. That closed the reboot, and it left a slower failure in
+ * its place: every split that happens after the 512th one is REFUSED, for the
+ * rest of the session, with nothing to distinguish "we are out of pages" from
+ * "this split is illegal". A hide or an arm that keeps working for an hour and
+ * then stops is harder to explain than one that never worked.
+ *
+ * So there is a refill, and its shape is the whole point: it runs at PASSIVE,
+ * from the IOCTL entry, because that is the only context in this driver where
+ * waiting and allocating is allowed. It cannot be reached from a VMEXIT and
+ * island_alloc_check.ps1 would fail the build if it were.
+ *
+ * It only runs below a low-water mark. Refilling on every IOCTL would allocate
+ * 2MB of contiguous memory per call in the worst case for no reason: the pool is
+ * consumed in bursts (an arm splits the pages it needs), so the useful moment to
+ * refill is after a burst, not before each request.
+ */
+#define YGHV_NPT_RESERVE_LOW 64
+static volatile LONG64 g_npt_res_refills;
+static volatile LONG64 g_npt_res_refill_fail;
+static volatile LONG g_npt_res_busy;
+static volatile LONG64 g_npt_res_busy_skips;
+
+/*
+ * 9.679: TWO IOCTLS CAN ARRIVE AT THE SAME TIME, AND THIS IS NOT A QUEUE.
+ *
+ * Dispatch is not serialized - two threads can be inside npt_reserve_topup at
+ * once - and the 9.678 version had each of them start at the same free index and
+ * walk the same slots. The second writer overwrote g_npt_res_va[i] with a fresh
+ * page and dropped the first one (4 KB of contiguous memory leaked per overlap),
+ * and both incremented g_npt_res_free for the same slot, so the count claimed
+ * pages that were never stored. A caller then took a NULL slot - refused, at
+ * random, while the pool looked full. That is the same shape as the bug the pool
+ * was built to remove: a refusal whose reason does not match reality.
+ *
+ * One filler at a time, and the loser leaves immediately instead of waiting: a
+ * second thread that blocks here would be holding an IRP while the first one is
+ * inside the allocator. The skip is counted, so "the refill ran but found the
+ * pool already being filled" is a reading and not a guess.
+ */
+void npt_reserve_topup(void) {
+    LONG have;
+    LONG i;
+    if (InterlockedCompareExchange(&g_npt_res_busy, 1, 0) != 0) {
+        InterlockedIncrement64(&g_npt_res_busy_skips);
+        return;
+    }
+    have = (LONG)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
+    if (have < 0) have = 0;
+    if (have >= YGHV_NPT_RESERVE_PAGES) {
+        InterlockedExchange(&g_npt_res_busy, 0);
+        return;
+    }
+    if (have < YGHV_NPT_RESERVE_LOW) {
+        for (i = have; i < YGHV_NPT_RESERVE_PAGES; i++) {
+            npt_entry_t *p = (npt_entry_t *)MmAllocateContiguousMemory(HV_PAGE_SIZE,
+                                (PHYSICAL_ADDRESS){.QuadPart = 0xFFFFFFFF});
+            if (!p) { InterlockedIncrement64(&g_npt_res_refill_fail); break; }
+            RtlZeroMemory(p, HV_PAGE_SIZE);
+            g_npt_res_va[i] = p;
+            InterlockedIncrement(&g_npt_res_free);
+        }
+        InterlockedIncrement64(&g_npt_res_refills);
+    }
+    InterlockedExchange(&g_npt_res_busy, 0);
+}
+
+int npt_reserve_busy_skip_count(void) {
+    return (int)InterlockedCompareExchange64(&g_npt_res_busy_skips, 0, 0);
+}
+
+int npt_reserve_refill_count(void) {
+    return (int)InterlockedCompareExchange64(&g_npt_res_refills, 0, 0);
+}
+
+int npt_reserve_refill_fail_count(void) {
+    return (int)InterlockedCompareExchange64(&g_npt_res_refill_fail, 0, 0);
+}
+
+void npt_reserve_release(void) {
+    LONG i, n = (LONG)InterlockedCompareExchange(&g_npt_res_free, 0, 0);
+    if (n < 0) n = 0;
+    if (n > YGHV_NPT_RESERVE_PAGES) n = YGHV_NPT_RESERVE_PAGES;
+    for (i = 0; i < n; i++) {
+        if (g_npt_res_va[i]) { MmFreeContiguousMemory(g_npt_res_va[i]); g_npt_res_va[i] = NULL; }
+    }
+    InterlockedExchange(&g_npt_res_free, 0);
+}
+
+/* Take one page off the pool. Non-blocking, allocation-free, safe with GIF=0. */
+static npt_entry_t *npt_reserve_take(void) {
+    LONG n = InterlockedDecrement(&g_npt_res_free);
+    npt_entry_t *p;
+    if (n < 0 || n >= YGHV_NPT_RESERVE_PAGES) {
+        InterlockedIncrement(&g_npt_res_free);
+        return NULL;
+    }
+    p = g_npt_res_va[n];
+    g_npt_res_va[n] = NULL;
+    if (!p) {
+        InterlockedIncrement(&g_npt_res_free);
+        return NULL;
+    }
+    return p;
+}
 
 static npt_entry_t *npt_get_pdpt(npt_mgr_t *m, uint32_t p4) {
     if (!m || !m->pml4_va || !m->pml4_va[p4].present) return NULL;
@@ -228,11 +381,32 @@ int npt_identity_map_range(npt_mgr_t*m,uint64_t s,uint64_t e){
     return STATUS_SUCCESS;
 }
 
+/*
+ * 9.677: the last steps of a split, shared by the two entry points below.
+ *
+ * The two differ in ONE respect -- where the PT page comes from -- and that is
+ * the whole fix, so it is the only thing not shared: npt_split_2mb_to_4kb()
+ * allocates (PASSIVE callers, load-time mapping), npt_split_4k_safe() takes
+ * from the pool. Keeping the rest identical means a fix to the fill logic cannot
+ * reach one caller and miss the other.
+ */
+static void npt_split_fill(npt_mgr_t*m,npt_entry_t*pd,uint32_t p1,npt_entry_t*pt){
+    uint64_t base_pa, common;
+    uint32_t i;
+
+    base_pa=NPT_PFN_2MB(pd[p1].all)<<21;
+    common=pd[p1].all & ((1ULL<<0)|(1ULL<<1)|(1ULL<<2)|(1ULL<<3)|
+                          (1ULL<<4)|(1ULL<<5)|(1ULL<<6)|(1ULL<<8)|(1ULL<<63));
+    for(i=0;i<512;i++){
+        pt[i].all=(base_pa+((uint64_t)i<<12))|common;
+    }
+    pd[p1].all=npt_va_to_pa(pt)|NPT_4K_PAGE_FLAGS;
+    npt_reg_pt(m,pd[p1].pfn<<12,pt);
+}
+
 int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g){
     npt_entry_t *pd, *pt;
     uint32_t p4=(uint32_t)NPT_PML4_INDEX(g),p2=(uint32_t)NPT_PDPT_INDEX(g),p1=(uint32_t)NPT_PD_INDEX(g);
-    uint64_t base_pa, common;
-    uint32_t i;
 
     if(!m||!m->pml4_va)return STATUS_INVALID_PARAMETER;
     pd=npt_get_pd(m,p4,p2);
@@ -243,14 +417,7 @@ int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g){
     pt=npt_alloc_table();
     if(!pt)return STATUS_INSUFFICIENT_RESOURCES;
 
-    base_pa=NPT_PFN_2MB(pd[p1].all)<<21;
-    common=pd[p1].all & ((1ULL<<0)|(1ULL<<1)|(1ULL<<2)|(1ULL<<3)|
-                          (1ULL<<4)|(1ULL<<5)|(1ULL<<6)|(1ULL<<8)|(1ULL<<63));
-    for(i=0;i<512;i++){
-        pt[i].all=(base_pa+((uint64_t)i<<12))|common;
-    }
-    pd[p1].all=npt_va_to_pa(pt)|NPT_4K_PAGE_FLAGS;
-    npt_reg_pt(m,pd[p1].pfn<<12,pt);
+    npt_split_fill(m,pd,p1,pt);
     return STATUS_SUCCESS;
 }
 
@@ -269,13 +436,64 @@ int npt_page_is_large(npt_mgr_t*m,uint64_t g){
     return pd[p1].large_page?1:0;
 }
 
+/*
+ * 9.677: SPLIT, OR REFUSE -- the island must never allocate.
+ *
+ * 9.676 fixed ONE call site (the #BP leaf flip) by asking npt_page_is_large()
+ * and refusing. The same allocation stayed reachable from four other island
+ * paths -- yghv_guard_remap_bare, yghv_guard_decoy_bare,
+ * yghv_guard_reopen_bare and yghv_protect_arm_page_bare / yghv_bp_rearm_bare --
+ * each of which calls npt_split_2mb_to_4kb() (or npt_map_page(), which calls it)
+ * directly. They worked only because the arming path happened to split the page
+ * earlier at PASSIVE; nothing checked that, and a page armed by any path that
+ * skipped the split would reboot the machine from inside an exit -- the 10:02
+ * crash shape, with shadow_switches still 0.
+ *
+ * So the rule moves out of the call sites and into the primitive: a page still
+ * under a 2MB entry is split only from the pre-allocated pool, and an empty pool
+ * is a refusal, not an allocation. The first version of this gate tested
+ * KeAreAllApcsDisabled() and irql_contract_check.ps1 refused it by name -- at
+ * DISPATCH that test is always true, so it could not distinguish "nothing to do"
+ * from "cannot do it", which is the 15th crash's shape. The pool removes the
+ * question instead of answering it.
+ */
+int npt_split_4k_safe(npt_mgr_t*m,uint64_t g){
+    npt_entry_t *pd, *pt;
+    uint32_t p4=(uint32_t)NPT_PML4_INDEX(g),p2=(uint32_t)NPT_PDPT_INDEX(g),p1=(uint32_t)NPT_PD_INDEX(g);
+
+    if(!m||!m->pml4_va)return STATUS_INVALID_PARAMETER;
+    pd=npt_get_pd(m,p4,p2);
+    if(!pd)return STATUS_NOT_FOUND;
+    if(!pd[p1].present)return STATUS_NOT_FOUND;
+    /* Nothing to split: the common case, and it costs one PD read. */
+    if(!pd[p1].large_page)return STATUS_SUCCESS;
+
+    /*
+     * Nothing here asks what context it is in -- see the pool comment above. The
+     * page comes from memory that already exists, so this is safe with GIF=0, and
+     * an empty pool is an ordinary error return rather than a way to tell
+     * contexts apart.
+     */
+    pt=npt_reserve_take();
+    if(!pt){
+        InterlockedIncrement((volatile LONG*)&g_npt_split_refusals);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    npt_split_fill(m,pd,p1,pt);
+    return STATUS_SUCCESS;
+}
+
+int npt_split_refusal_count(void){
+    return (int)InterlockedCompareExchange((volatile LONG*)&g_npt_split_refusals,0,0);
+}
+
 int npt_map_page(npt_mgr_t*m,uint64_t g,uint64_t spa,uint64_t flags){
     npt_entry_t *pd, *pt;
     uint32_t p4=(uint32_t)NPT_PML4_INDEX(g),p2=(uint32_t)NPT_PDPT_INDEX(g),p1=(uint32_t)NPT_PD_INDEX(g),p0=(uint32_t)NPT_PT_INDEX(g);
     int st;
 
     if(!m||!m->pml4_va)return STATUS_INVALID_PARAMETER;
-    st=npt_split_2mb_to_4kb(m,g);
+    st=npt_split_4k_safe(m,g);
     if(!NT_SUCCESS(st))return st;
     pd=npt_get_pd(m,p4,p2);
     if(!pd||!pd[p1].present)return STATUS_NOT_FOUND;
