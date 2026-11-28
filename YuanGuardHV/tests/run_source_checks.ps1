@@ -175,6 +175,19 @@ $scripts = @(
     # contract -- header defines them, yghv_view_add_ex() can produce them, the
     # client describes each one -- and this gate refuses any drift between sides.
     'view_reason_check.ps1',
+    # 9.695: the third generation of one shape. 9.693 sent the reverse lookup to
+    # the wrong device function; 9.694 then answered a DIFFERENT question than it
+    # asked -- '0 hits across 1 address space, 32768 tables' is a real scan of a
+    # real budget, and it reads exactly like 'nobody maps this frame'. The kernel
+    # half was inside the first process and alone asked for the whole budget, so
+    # every later address space was never entered. This gate keeps the order a
+    # property (user halves first), keeps the third state nameable
+    # (KERNEL_SKIPPED declared, produced on both exits, read back by the client),
+    # and refuses a verdict that prints a maybe as a plain zero. Verified to FAIL
+    # on the pre-9.695 order, on a driver that never sets the bit, on a header
+    # that never declares it, on a header that reuses TABLE_FULL's value, and on
+    # a client that reads nothing.
+    'rev_order_check.ps1',
     'view_op_exempt_check.ps1',
     # 9.659: control_device.c passes its own a/b/c into a helper as
     # (action, a, b, out), so inside the helper 'a' is the caller's b and 'b'

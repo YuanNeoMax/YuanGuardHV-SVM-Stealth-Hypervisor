@@ -7540,6 +7540,10 @@ try {
                 $rstat   = [BitConverter]::ToUInt64($out, 24)
                 $hitFull = (($rstat -band 1) -ne 0)
                 $tblFull = (($rstat -band 2) -ne 0)
+                # 9.695: the kernel half runs last, so a budget that dies in the
+                # user halves (or inside that pass) leaves it unseen -- a zero
+                # then does not mean "nobody maps it" for kernel-half frames.
+                $kernSkip = (($rstat -band 4) -ne 0)
 
                 Write-Host ("pt rev: pa=0x{0:X} -> {1} hit(s) across {2} address space(s) entered, {3} table(s)" -f
                             $tpa, $rhits, $rprocs, $rtables)
@@ -7555,8 +7559,13 @@ try {
                     Write-Host ("  pid={0,-6} va=0x{1:X16}  leaf={2} {3}  base=0x{4:X}" -f
                                 $rpid, $rva, $lvlName, $(if ($rw) { 'W' } else { 'R' }), $rpa)
                 }
+                if ($kernSkip) {
+                    Write-Host '  the kernel half (PML4 256..511) was not fully scanned: raise the budget or name a pid'
+                }
                 if ($rhits -eq 0 -and $tblFull) {
                     Write-Host '  VERDICT: NOT FOUND, AND NOT FINISHED - the table budget ran out; raise it or narrow the question'
+                } elseif ($rhits -eq 0 -and $kernSkip) {
+                    Write-Host ("  VERDICT: no leaf entry in {0} address space(s) maps this frame, BUT the kernel half was not finished ({1} tables read)" -f $rprocs, $rtables)
                 } elseif ($rhits -eq 0) {
                     Write-Host ("  VERDICT: no leaf entry in {0} address space(s) maps this frame ({1} tables read)" -f $rprocs, $rtables)
                 } elseif ($hitFull) {
