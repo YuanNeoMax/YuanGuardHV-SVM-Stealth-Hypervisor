@@ -300,7 +300,14 @@ $scripts = @(
     # It resolves every include to the FILE it lands on (the spelling does not matter)
     # and reports the edges that cross a boundary. control/ is exempt by design -- it is
     # the assembly layer whose job IS to reach into the others.
-    'layer_dep_check.ps1'
+    'layer_dep_check.ps1',
+    # 9.709: layer_dep says which layer may INCLUDE which; this says how much of
+    # itself each translation unit EXPORTS. A function only its own file uses has
+    # no business being visible -- the name joins the image symbol table, and the
+    # next reader cannot tell an API from a helper. Measured: 540 externally linked
+    # definitions, 7 of which were used nowhere else. Four exclusions were needed
+    # first: kernel entry points, the vendored Sv* mainline, macros, assembly.
+    'tu_export_check.ps1'
 )
 
 # 9.583: COUNT THE PASSES INSTEAD OF LETTING PEOPLE WRITE THE NUMBER DOWN.

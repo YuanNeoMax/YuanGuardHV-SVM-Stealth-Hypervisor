@@ -336,8 +336,8 @@ static void yghv_init_device_names(void)
     LOG_INFO("dev: dynamic name %wZ", &g_dev_name_ustr);
 }
 
-const WCHAR *yghv_get_device_name(void) { return g_dynname_ready ? g_dev_name_buf : YGHV_DEVICE_NAME_STRING; }
-const WCHAR *yghv_get_link_name(void)   { return g_dynname_ready ? g_link_name_buf : YGHV_DOS_DEVICE_NAME_STRING; }
+static const WCHAR *yghv_get_device_name(void) { return g_dynname_ready ? g_dev_name_buf : YGHV_DEVICE_NAME_STRING; }
+static const WCHAR *yghv_get_link_name(void)   { return g_dynname_ready ? g_link_name_buf : YGHV_DOS_DEVICE_NAME_STRING; }
 
 extern LONG yghv_link_hide_op(ULONG op)
 {

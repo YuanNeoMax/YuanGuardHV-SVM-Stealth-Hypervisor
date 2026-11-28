@@ -1605,6 +1605,10 @@ int yghv_bp_on_npf(uint64_t gpa, uint64_t rip, uint32_t kind, uint32_t cpl,
     return 1;
 }
 
+/* 9.709: the definition is static now, so this has to stay at FILE scope --
+ * the compiler rejected it inside the caller, where a static declaration is illegal. */
+static int yghv_bp_find_int3_page(uint64_t page);
+
 /* ============================================================================
  * 9.373: ISLAND-SAFE shadow switch
  * ==========================================================================*/
@@ -1633,8 +1637,6 @@ int yghv_bp_on_npf(uint64_t gpa, uint64_t rip, uint32_t kind, uint32_t cpl,
  * shadow for this page, no NPT entry, split failed). A 0 means the caller must
  * NOT pretend the instruction ran - it should reflect the #BP to the guest.
  */
-int yghv_bp_find_int3_page(uint64_t page);   /* defined below */
-
 int yghv_bp_shadow_switch(uint64_t gpa, int to_shadow) {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     int slot;
@@ -1643,6 +1645,7 @@ int yghv_bp_shadow_switch(uint64_t gpa, int to_shadow) {
         BP_SHADOW_REFUSE(1);
         return 0;
     }
+
 
     slot = yghv_bp_find_int3_page(page);
     if (slot < 0) {
@@ -1695,7 +1698,7 @@ int yghv_bp_shadow_switch(uint64_t gpa, int to_shadow) {
 
 /* Which INT3 slot owns this PAGE? The shadow switch is page-granular, but slots
  * are keyed by VA, so this walks for a matching gpa. */
-int yghv_bp_find_int3_page(uint64_t page) {
+static int yghv_bp_find_int3_page(uint64_t page) {
     int i;
     /*
      * 9.485: DO NOT BOUND THE SCAN BY g_bp_count - IT IS A CENSUS, NOT AN EXTENT.
