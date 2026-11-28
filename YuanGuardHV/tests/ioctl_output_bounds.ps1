@@ -32,7 +32,10 @@ $ErrorActionPreference = 'Stop'
 # driver side; this check's job is narrower and honest - "there is a guard at all".
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$dev = Join-Path $repoRoot 'hv\control_device.c'
+# 9.705: control_device.c moved out of hv/ -- look it up instead of assuming a depth.
+$controldevicecPath = @(Get-ChildItem -Path (Join-Path $repoRoot 'hv') -Recurse -Filter "control_device.c" -File | Select-Object -First 1)
+if ($controldevicecPath.Count -eq 0) { throw "control_device.c not found under hv/" }
+$dev = $controldevicecPath.FullName
 
 if (-not (Test-Path $dev)) { throw "ioctl_output_bounds: cannot find $dev" }
 

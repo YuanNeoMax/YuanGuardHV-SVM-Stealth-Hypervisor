@@ -130,7 +130,7 @@ rem Until now they were two hand-kept lists, so every new translation unit had t
 rem added in BOTH places. Missing the second one is not a compile error -- it is
 rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
 rem in 9.697 and yghv_pmem.obj in 9.701.
-set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
+set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control/control_device loader/loader_stealth yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
 set "YGHV_OBJS="
 for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
 for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%~nf.obj""

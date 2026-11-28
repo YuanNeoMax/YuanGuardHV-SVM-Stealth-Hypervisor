@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，14 条）
+## 记录索引（9.691 起，15 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -78,6 +78,7 @@
 | 9.702 清理收尾：9.698 漏掉的那两类 s206 —— 小写前缀与日志标签 | 25 |
 | 9.703 构建脚本里那两条清单终于合成了一条：LNK2019 的坑它自己填了 | 44 |
 | 9.704 目录分层第一步：15 个内存引擎搬进 hv/mem/，而五个门禁在静默通过和假报错之间各站一边 | 52 |
+| 9.705 control/ 与 loader/ 各自一间：四个门禁写死了路径，而我自己在单引号里写了一个不会展开的变量 | 51 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -773,6 +774,57 @@ for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%f.obj""
 
 ---
 
+#### 9.705 control/ 与 loader/ 各自一间：四个门禁写死了路径，而我自己在单引号里写了一个不会展开的变量
+
+**搬的**：`control_device.c` → `hv/control/`，`loader_stealth.c` → `hv/loader/`。`hv/` 顶层 41 → **39 个文件**，
+镜像 **331,136 字节 / `9AC691C0…`** —— 与 9.703、9.704 **三次构建逐位相同**。
+
+到这一轮，目录分层的代价已经能写成一个可复用的清单了。
+
+**搬之前先查「谁写死了这个名字」**，五个门禁中招：
+
+| 门禁 | 写死的形态 |
+|---|---|
+| `ioctl_buffer_size` | `Join-Path $repoRoot 'hv\control_device.c'`（两处）|
+| `ioctl_output_bounds` | 同上 |
+| `shifted_arg_check` | `Join-Path $hv 'control_device.c'` |
+| `view_op_exempt_check` | `Join-Path $hv 'control_device.c'` |
+| `README.md` 树 | 41 → 39 |
+
+**改法统一**：不拼路径，按文件名递归找。
+
+```powershell
+$p = @(Get-ChildItem -Path $hv -Recurse -Filter 'control_device.c' -File | Select-Object -First 1)
+if ($p.Count -eq 0) { throw 'control_device.c not found under hv/' }
+```
+
+那句 `if ($p.Count -eq 0)` 不是防御性编程 —— **它就是 9.704 学到的那个教训的反面**：
+文件找不到时必须**喊出来**，不能安静地扫到一个空集合、然后报 PASS。
+
+**我自己犯的错，比门禁那几个更值得记**：
+
+生成补丁时我把 `-Path $hv` 写成了 `-Path '$hv'` —— **PowerShell 的单引号不展开变量**，
+于是这两个门禁会去找一个字面叫 `$hv` 的目录。它不会报「变量未定义」，它报的是「找不到文件」，
+**而这正是我刚给它们加上的那句 throw 会说出来的话** —— 也就是说，这个错误会以「门禁正确地报了一个假故障」的形态出现，
+看上去像文件真的丢了。
+
+发现方式是**搬完立刻单独跑那四个门禁**，而不是等构建。四个里两个立刻报 `control_device.c not found under hv/`，
+而文件明明在 `hv/control/` 里 —— 一查是我引号写错了。**先跑最便宜的那个检查。**
+
+**另一个错还是行尾**：补丁的 `patch()` 往 CRLF 文件里插了 LF，`shifted_arg_check.ps1` 变成 134 CRLF + 3 LF，
+`eol_check` 抓住。这是**连续第三轮**（9.703 / 9.704 / 9.705）由我自己的补丁脚本造成同一个错。
+这不是巧合，是流水线的形状问题：我用 node 生成补丁、用 `\n` 拼接、往 CRLF 的 PowerShell 文件里写。
+下一轮起，补丁脚本统一改成「读原文 → 检测主导行尾 → 用它拼接」，而不是硬写 `\n`。
+
+**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS`（42 / 166 / 120）+ `ALL MAP CHECKS PASS`；
+188 条 `[PASS]`；`docs_check` PASS（65 md / 14 records）。镜像未部署。
+
+**剩下的目录**：`arch/`（yghv_hv.cpp + yghv_hv_x64.asm + yghv_core.c + npt_core.c）、
+`vmexit/`（vmexit.c + vmmcall.c + mem_island.c 的岛内部分）、`features/`（24 个 `yghv_*` 里的功能件）。
+`features/` 那 24 个文件还挤在一层，是最后一大块重构 —— 但每一步都按这个清单走，代价是可预期的。
+
+---
+
 ## 发布流程（三件套，缺一不可）
 
 > 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
@@ -798,7 +850,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–704 | `HANDOFF.md` | 14 |
+| 691–705 | `HANDOFF.md` | 15 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -862,7 +914,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.704
+最新编号      : 9.705
 ```
 
 ---

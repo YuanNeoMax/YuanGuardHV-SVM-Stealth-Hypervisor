@@ -210,7 +210,10 @@ if ($selfFailures.Count -gt 0) {
 }
 
 # ---------------------------------------------------------------- the tree
-$target = Join-Path $hv 'control_device.c'
+# 9.705: control_device.c moved out of hv/ -- look it up instead of assuming a depth.
+$controldevicecPath = @(Get-ChildItem -Path $hv -Recurse -Filter "control_device.c" -File | Select-Object -First 1)
+if ($controldevicecPath.Count -eq 0) { throw "control_device.c not found under hv/" }
+$target = $controldevicecPath.FullName
 if (-not (Test-Path -LiteralPath $target)) {
     throw ('view_op_exempt_check: {0} not found' -f $target)
 }

@@ -90,7 +90,10 @@ function Get-RequiredBytes([string]$code) {
 # a case body that divides `out_len` by sizeof(UINT64) inside a loop bound is
 # adaptive. A case that tests `out_len >= N * sizeof(UINT64)` as a gate is not.
 # ---------------------------------------------------------------------------
-$drvText = Get-Content (Join-Path $repoRoot 'hv\control_device.c') -Raw
+# 9.705: control_device.c moved out of hv/ -- look it up instead of assuming a depth.
+$controldevicecPath = @(Get-ChildItem -Path (Join-Path $repoRoot 'hv') -Recurse -Filter "control_device.c" -File | Select-Object -First 1)
+if ($controldevicecPath.Count -eq 0) { throw "control_device.c not found under hv/" }
+$drvText = Get-Content $controldevicecPath.FullName -Raw
 $adaptiveCodes = @{}
 #
 # 9.483c: SCAN BY LINES, NOT BY A LOOKAHEAD REGEX.
@@ -106,7 +109,7 @@ $adaptiveCodes = @{}
 # by sizeof(UINT64) inside a loop bound, the handler ADAPTS its reply to the
 # caller's buffer instead of gating on it.
 #
-$drvLines = Get-Content (Join-Path $repoRoot 'hv\control_device.c')
+$drvLines = Get-Content $controldevicecPath.FullName
 $caseStarts = @()
 for ($i = 0; $i -lt $drvLines.Count; $i++) {
     if ($drvLines[$i] -match '^\s+case\s+IOCTL_YGHV_([A-Z0-9_]+)\s*:') {
