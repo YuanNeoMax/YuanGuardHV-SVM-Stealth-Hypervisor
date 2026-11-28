@@ -12,6 +12,12 @@ $ErrorActionPreference = 'Stop'
 
 $scripts = @(
     'ioctl_parity.ps1',
+    # 9.692: ioctl_parity compares the two CLIENTS against each other. This asks a
+    # different question -- does every op the header defines reach a handler, and
+    # does every case label still name a define? A define with no handler compiles,
+    # answers STATUS_INVALID_PARAMETER, and reads as "the driver refused"; a case
+    # whose define moved silently changes meaning. Both were audited by hand once.
+    'op_table_check.ps1',
     'command_parity.ps1',
     'safety_checks.ps1',
     'irql_contract_check.ps1',

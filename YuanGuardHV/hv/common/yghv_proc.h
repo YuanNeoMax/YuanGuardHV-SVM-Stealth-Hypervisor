@@ -94,4 +94,24 @@ void yghv_proc_stats2(uint64_t *out);
  * with no frame of ours on the stack. Read still works; write never will. */
 #define YGHV_PROC_E_TOKEN_UNSAFE 5
 
+/*
+ * 9.692 -- the active process list as PIDS, for callers that need to know which
+ * address spaces exist rather than what is inside one of them.
+ *
+ * The list walk used to exist only inside the snapshot op. A reverse physical
+ * page lookup needs the same walk with a different reply shape, and a second
+ * copy of the list arithmetic would be a second place for the filter documented
+ * in yghv_proc.c above yghv_proc_sane() to empty the list without anyone
+ * noticing.
+ *
+ * Returns the number of pids written (<= max). *walked_out receives the number
+ * of list nodes VISITED: a caller that sees three pids and three nodes knows the
+ * system is small, while three pids and four thousand nodes means the walk is
+ * reading something that is not a process list. Nodes whose pid reads 0 or
+ * >= 0x100000 are visited but not written: an untrustworthy pid cannot be
+ * handed to PsLookupProcessByProcessId, which is the only thing this list is
+ * for.
+ */
+int yghv_proc_pids(uint64_t *pids, uint32_t max, uint32_t *walked_out);
+
 #endif /* YGHV_PROC_H */

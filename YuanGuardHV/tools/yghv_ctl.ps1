@@ -1947,6 +1947,7 @@ try {
             # usage:
             #   mem-pte reset                    clear walk statistics
             #   mem-pte <pid> <hex_va>           resolve one VA
+            #   mem-pte rev <hex_pa> [max] [full]  who maps this frame (9.692)
             #
             # Reported: PA, page size (4K/2M/1G), depth, attribute bits, and
             # cumulative walk stats (so large-page awareness is observable).
@@ -1956,6 +1957,78 @@ try {
             if ($Arg1 -eq 'reset') {
                 Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x815)) -InBytes @() | Out-Null
                 Write-Host 'mem-pte: stats reset'
+                return
+            }
+            if ($Arg1 -eq 'rev') {
+                #
+                # 9.692 -- the other direction: given a physical frame, which
+                # page-table leaves point at it, in whose address space, and at
+                # which VA. Everything else in mem-pte goes VA -> PA for one
+                # pid; this walks EVERY process, because the interesting answer
+                # is usually a process you did not name.
+                #
+                # The two numbers that decide how to read the result are hits and
+                # tables: zero hits after 30000 tables is a finding, zero hits
+                # after 40 tables because the budget ran out is not.
+                #
+                if ($null -eq $Arg2) {
+                    throw 'mem-pte: usage: mem-pte rev <hex_pa> [max] [full]'
+                }
+                $tpa = [Convert]::ToUInt64(($Arg2 -replace '^0[xX]', ''), 16)
+                $tmax = 64
+                if (-not [string]::IsNullOrWhiteSpace($Arg3)) {
+                    $tmax = [uint32]::Parse($Arg3)
+                }
+                $tflags = 0
+                if ($Arg4 -eq 'full' -or $Arg4 -eq '1') { $tflags = 1 }
+
+                # 32 bytes: op, pid (unused by REV), target PA in the va slot,
+                # end, max, flags. The driver copies the whole struct, so a
+                # 16-byte request would leave max/flags uninitialised.
+                $req = New-Object byte[] 32
+                [BitConverter]::GetBytes([uint32]5).CopyTo($req, 0)
+                [BitConverter]::GetBytes([uint64]$tpa).CopyTo($req, 8)
+                [BitConverter]::GetBytes([uint64]0).CopyTo($req, 16)
+                [BitConverter]::GetBytes([uint32]$tmax).CopyTo($req, 24)
+                [BitConverter]::GetBytes([uint32]$tflags).CopyTo($req, 28)
+
+                $rout = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x815)) `
+                                         -InBytes $req -OutputLength 2080
+                if ($rout.Length -lt 32) { throw "mem-pte: short reply ($($rout.Length) bytes)" }
+
+                $rhits   = [BitConverter]::ToUInt64($rout, 0)
+                $rprocs  = [BitConverter]::ToUInt64($rout, 8)
+                $rtables = [BitConverter]::ToUInt64($rout, 16)
+                $rstat   = [BitConverter]::ToUInt64($rout, 24)
+                $hitFull = (($rstat -band 1) -ne 0)
+                $tblFull = (($rstat -band 2) -ne 0)
+
+                Write-Host ("mem-pte rev: pa=0x{0:X} -> {1} hit(s) across {2} process(es), {3} table(s)" -f
+                            $tpa, $rhits, $rprocs, $rtables)
+                $rowBase = 32
+                for ($i = 0; $i -lt [int]$rhits; $i++) {
+                    $o2 = $rowBase + $i * 32
+                    if ($o2 + 32 -gt $rout.Length) { break }
+                    $rpid = [BitConverter]::ToUInt64($rout, $o2)
+                    $rva  = [BitConverter]::ToUInt64($rout, $o2 + 8)
+                    $rpa  = [BitConverter]::ToUInt64($rout, $o2 + 16)
+                    $rlvl = [BitConverter]::ToUInt32($rout, $o2 + 24)
+                    $rw   = [BitConverter]::ToUInt32($rout, $o2 + 28)
+                    $lvlName = switch ($rlvl) { 1 { '4K' } 2 { '2M' } 3 { '1G' } default { '?' } }
+                    $perm = if ($rw) { 'W' } else { 'R' }
+                    Write-Host ("  pid={0,-6} va=0x{1:X16}  leaf={2} {3}  base=0x{4:X}" -f
+                                $rpid, $rva, $lvlName, $perm, $rpa)
+                }
+                if ($rhits -eq 0 -and $tblFull) {
+                    Write-Host '  VERDICT: NOT FOUND, AND NOT FINISHED - the table budget ran out; raise it or narrow the question'
+                } elseif ($rhits -eq 0) {
+                    Write-Host ("  VERDICT: no leaf entry in {0} address space(s) maps this frame ({1} tables read)" -f $rprocs, $rtables)
+                } elseif ($hitFull) {
+                    Write-Host '  VERDICT: hit list truncated at max - there are more (writable leaves come first in no particular order)'
+                }
+                if ($tflags -eq 0) {
+                    Write-Host '  note: kernel half scanned once (shared tables); add "full" to rescan it per process'
+                }
                 return
             }
             if ($null -eq $Arg2) {

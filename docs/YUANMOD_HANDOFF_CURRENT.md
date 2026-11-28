@@ -66,7 +66,7 @@
 
 ---
 
-## 记录索引（9.691 重新测量，73 条）
+## 记录索引（9.692 重新测量，74 条）
 
 > 本文档自己的目录。行数是该记录占的篇幅。
 
@@ -145,6 +145,7 @@
 | 9.689 注册与注销必须成对 —— 这条现在由机器判，而且判到「风味」 | 78 |
 | 9.690 卸载时释放不了的东西，会以「功能坏了」的方式回来（影子帧与克隆 NPT 表的账）| 59 |
 | 9.691 归还的不只是帧和表：映射类资源也在账上，而它们从不以「泄漏」的样子出现 | 73 |
+| 9.692 物理页反查：给定一页，问出谁映射了它 | 48 |
 
 ---
 
@@ -3853,6 +3854,54 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 - 两个 KEEP 是人为声明：门禁只要求它们**带着标记**，标记本身对不对得靠人读理由。
 - 家族表只覆盖五个家族。`MmAllocateMappingAddress`、`_vsnprintf` 之外的缓存页、以及将来新加的分配 API 都不在表里 —— 新 API 出现时门禁不会自己长出规则。
 
+#### 9.692 物理页反查：给定一页，问出谁映射了它
+
+**为什么先做这一条。** PLAN 的「三、页表分析」第 44 条（P1，⬜）是「物理页反查 VA+进程」。
+它不是我随手挑的：9.668 判死 271 的用法（重映射枚举者自己的缓冲）之后，剩下两条候选都要先回答
+同一个问题 —— 这个物理帧到底被谁的哪条 VA 指着；第三次 0x1C7 的判读（内存压缩 chunk 的
+hash 对不上）问的也是它。此前每一次都只能临时写一段 cdb 或 PowerShell，用完即弃。
+
+**做法。** 新增 `yghv_proc_pids()`（hv/yghv_proc.c:755）把「active process list 走一遍取 pid」
+从 snapshot op 里提出来共用：pid 读成 0 或 >= 0x100000 的节点只计数不写入（不可信的 pid 不能
+交给 PsLookupProcessByProcessId），`__except` 里把已收集的 pid 交回去 —— 链表撕裂不该让已经
+读到的答案消失。
+
+扫描器 `yghv_pt_reverse()`（hv/yghv_pt.c:549）对每个 pid 取 CR3，从 PML4 往下逐表整页读
+（一次 `yghv_pa_read` 一页，不逐项走 `yghv_pte_read_entry`），命中判据是 **4K 精确等于目标 PA**、
+2M/1G 大页按区间包含（报的是大页基址，`level` 告诉调用者是哪一级）。四级各自的缓冲互不复用
+（`bufs+0` PT / `+1` PML4 / `+2` PDPT / `+3` PD），因为 pd 递归进 pt 时两块同时在用。
+
+两处预算：`YGHV_PT_REV_MAX_TABLES`（32768 张表，约 128MB 页读）与调用方给的 `max` 行数。
+任一撞满都置 status 位（`YGHV_PT_REV_S_TABLE_FULL` / `_HIT_FULL`）—— 「没找到」和「还没找完」
+必须能分开，这条是 9.663 立下的判据界线。
+
+**内核半部只扫一次的根据与代价。** 默认只对第一个进程扫 PML4 后半（256..511），因为本机
+`FeatureSettingsOverride=0x3` / Mask=0x3 让 KVA shadow 不生效，内核半部在所有进程共享同一批表；
+一旦这个前提不成立，后半就会漏。所以后面留了开关：`flags` bit0 让每个进程都扫完整张 PML4。
+把「只在某台机器上成立的前提」写成默认值、并且给它一个开关，比写成假设更诚实。
+
+**门禁：op 号与 handler 是双向的。** 新门禁 `tests/op_table_check.ps1` 三条规则：同一族里一个
+op 号只能出现一次（R1）；每个 `#define YGHV_*_OP_*` 必须被驱动源码引用（R2，判据是「被引用」
+而不是「有 case 标签」—— 9.643 把 inject write 移出 switch 用 if 派发，按 case 判会误报三处）；
+每个 `case YGHV_*_OP_*` 标签必须还有对应的 define（R3）。双向证伪都做过：把
+`#define YGHV_PT_OP_REV` 临时改成 4，报 `R1 duplicate op number` 并 exit 1；在 yghv_pt.c 临时插
+`case YGHV_PT_OP_GHOST`，报 `R3 stale case` 并 exit 1。树扫描 `[PASS] op table: 70 op define(s)
+in 8 families, one number each and one handler each (67 distinct case label(s))`。
+
+**接口。** `YGHV_PT_OP_REV` = 5，请求沿用 `yghv_ioctl_pt_req_t`：目标 PA 放在 `va` 字段（这个 op
+不取 pid），`max` 限行数，`flags` bit0 换内核半部逐进程重扫；回复 `o[0]=hits / o[1]=procs /
+o[2]=tables / o[3]=status`，行从 `o[4]` 起每行 4 qword `{pid, va, pa, level|writable}` ——
+wire 结构与 `yghv_pt_rev_hit_t` 同形，所以行指针可以直接指向回复缓冲，不需要中间拷贝。
+客户端 `mem-pte rev <hex_pa> [max] [full]`，两种「没找到」分开报文案。
+
+**构建与检查。** 镜像 323,456 字节，SHA256 BCECDD114B24CD9437A94A92F9F62E6416572A0C7FF1C8C85F164377D35938D2（未部署）。静态检查 41 脚本 / 157 条 PASS / 112 条自检（新增 `op_table_check.ps1`，4 条自检）。
+docs_check PASS（74 条记录，最高 9.692）。
+
+**未证四条。** ① 未上机：反查本身没有在真机跑过，第一次跑要拿一个已知页（比如 hide_check 用的
+那个）对答案；② 2M/1G 命中只报基址，调用方自己算偏移；③ pid 上限 1024、表预算 32768，
+超过就靠 status 位说明「没扫完」；④ 内核半部只扫一次依赖本机 KVA shadow 关闭，换机器要开
+`full`。
+
 ## 本次会话结束时状态
 
 > 这一段的「最新编号」由 `docs_check.ps1` 的第 6 项机械核对：
@@ -3861,7 +3910,7 @@ return PsGetContextThread(thread, ctx, UserMode);   /* 9.685 前 */
 ```
 驱动          : STOPPED（yghvpa；STATE=1 / WIN32_EXIT_CODE=1077；15:33:52 第八次非预期关机后未再启动）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.691 构建，320,384 字节，15638B1906B9C3A83FB1B56BAE20071723A4297BF4F06A5120937C1C43DD748E，已签名；未部署（部署态仍是 9.687 的 319,872 字节 / AF910E41…）
+镜像          : 9.692 构建，323,456 字节，BCECDD114B24CD9437A94A92F9F62E6416572A0C7FF1C8C85F164377D35938D2，已签名；未部署（部署态仍是 9.687 的 319,872 字节 / AF910E41…）
 部署          : C:\yghv_pa.sys == 9.687 的 AF910E41…34C4D（319,872 字节，15:33:46 落盘；6 秒后 0xA 重启，至今没有过一次含 ioctl 的加载）；上一个 9.685 备份在 C:\yghv_pa.sys.9_685.bak（46439D26…）
 设备名        : \.\YuanGuardHV_3c34c9bc（9.687 那次加载；每次启动随机，从 yghv_progress.log 读）
 boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52 的 0xA（NtTerminateProcess 清扫句柄表时碰上一个锁字段为空的内核对象，见 9.688）
@@ -3902,9 +3951,11 @@ boot          : 2026-11-22 15:34 之后 —— 上一个 boot 结束于 15:33:52
                 9.689 起门禁 teardown_pair_check 判「每个注册在卸载路径上都有注销」，notify 类按 routine+风味逐条判（门禁常驻）
                 9.690 起卸载路径也交还运行期拿走的资源（mem_bp 影子帧 + 克隆 NPT 表 g_npt_alt），门禁 teardown_ownership_check 常驻
                 9.691 起映射类资源也在账上（APIC 两个 MmMapIoSpace + 一个影子页、selfmap 的 MDL 与映射都在卸载路径归还），门禁 unload_resource_check 常驻
+                9.692 起 `mem-pte rev <hex_pa> [max] [full]` 反查一个物理页被哪些进程的哪条 VA 指着（逐进程四级表整页读，2M/1G 报基址与级别，撞预算会置 TABLE_FULL 而不是说「找不到」），
+                门禁 op_table_check 判「每个 op 号唯一、每个 define 有 handler、每个 case 还有 define」
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
-静态检查      : 40 脚本 / 156 条 PASS（含 112 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
-文档检查      : docs_check PASS（73 条记录）
-最新编号      : 9.691
+静态检查      : 41 脚本 / 157 条 PASS（含 112 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
+文档检查      : docs_check PASS（74 条记录）
+最新编号      : 9.692
 ```
 

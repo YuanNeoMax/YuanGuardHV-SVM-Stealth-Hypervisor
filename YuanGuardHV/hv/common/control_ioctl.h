@@ -1064,9 +1064,17 @@ typedef struct {
  *   op 2 MAP    pid, va (start), end       -> counts, page sizes, first gap
  *   op 3 PAGES  pid, va (start), end, max  -> mapped page rows
  *   op 4 STATS  --                         -> 8 counters
+ *   op 5 REV     va = target PA, max, flags -> who maps this frame (9.692)
  *
  * Reply header is 4 qwords, rows follow at YGHV_PT_HDR_QWORDS.
  * PAGES rows are 4 qwords each: va | pa | size | flags<<32|pad.
+ * REV   rows are 4 qwords each: pid | va | pa | level|writable.
+ *
+ * 9.692 -- op 5 REV does not take a pid: it walks EVERY address space and
+ * reports which leaf entries point at the frame. The target physical page goes
+ * in `va` (there is no spare field, and adding one would move every existing
+ * offsets), `max` caps the rows, and flags bit0 asks for the kernel half to be
+ * rescanned per process instead of once.
  */
 #define IOCTL_YGHV_PT \
     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x83A, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
@@ -1080,6 +1088,7 @@ typedef struct {
 #define YGHV_PT_OP_MAP   2
 #define YGHV_PT_OP_PAGES 3
 #define YGHV_PT_OP_STATS 4
+#define YGHV_PT_OP_REV   5
 
 typedef struct {
     ULONG     op;

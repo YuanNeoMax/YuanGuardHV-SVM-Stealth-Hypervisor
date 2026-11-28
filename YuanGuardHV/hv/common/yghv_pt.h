@@ -109,4 +109,50 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
  *           [4] failures  [5] cr3 lookups [6] truncated scans [7] reserved */
 void yghv_pt_stats(uint64_t *out);
 
+/* ------------------------------------------------------------------ 9.692 */
+/*
+ * REVERSE: which address spaces map this physical page, and where.
+ *
+ * Everything else in this module goes VA -> PA for one process. This goes the
+ * other way: given a frame, find every leaf page-table entry that translates to
+ * it. It answers the question two open items in this tree both reduce to --
+ * "who else can see this frame" (the 271-274 view question) and "whose page was
+ * it that the store-data checker found corrupted" (the 0x1C7 crashes).
+ *
+ * The scan cost is the number of PAGE TABLES, not the number of mapped bytes,
+ * so two budgets bound it: YGHV_PT_REV_MAX_TABLES per call, and the caller's
+ * max on hits. Both are reported back in status -- a lookup that ran out of
+ * budget has NOT answered "nobody maps it".
+ */
+typedef struct {
+    uint64_t pid;       /* process whose CR3 owns this entry      */
+    uint64_t va;        /* virtual address that maps the frame    */
+    uint64_t pa;        /* page base the leaf translates to       */
+    uint32_t level;     /* 1 = 4K leaf, 2 = 2M leaf, 3 = 1G leaf  */
+    uint32_t writable;  /* leaf writable bit                      */
+} yghv_pt_rev_hit_t;
+
+/* One hit row on the wire: pid | va | pa | level|writable. */
+#define YGHV_PT_REV_HIT_QWORDS 4u
+#define YGHV_PT_REV_MAX_PROCS  1024u
+#define YGHV_PT_REV_MAX_TABLES 32768u
+
+/* status bits */
+#define YGHV_PT_REV_S_HIT_FULL   1u  /* stopped because the hit list filled      */
+#define YGHV_PT_REV_S_TABLE_FULL 2u  /* stopped at the budget: INCOMPLETE answer */
+
+/*
+ * flags bit0: scan every process's full PML4. Clear (the default) scans the
+ * user half for every process and the kernel half ONCE, because the kernel half
+ * is the same tables in every address space -- rescanning it per process
+ * multiplies the cost by the process count and adds no information.
+ *
+ * Returns the number of hits written. Zero hits with
+ * (status & YGHV_PT_REV_S_TABLE_FULL) means "not found, and not finished".
+ */
+int yghv_pt_reverse(uint64_t target_pa, uint32_t flags,
+                    yghv_pt_rev_hit_t *hits, uint32_t max,
+                    uint32_t *procs_out, uint32_t *tables_out,
+                    uint32_t *status_out);
+
 #endif /* YGHV_PT_H */
