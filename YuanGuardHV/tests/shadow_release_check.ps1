@@ -54,8 +54,8 @@ function Get-SourceSet {
     param([string]$Base)
     $hv = Join-Path $Base 'hv'
     if (-not (Test-Path $hv)) { throw "shadow_release_check: no hv directory under $Base" }
-    $files = @(Get-ChildItem -Path $hv -Filter '*.c' -File) +
-             @(Get-ChildItem -Path $hv -Filter '*.cpp' -File)
+    $files = @(Get-ChildItem -Path $hv -Recurse -Filter '*.c' -File) +
+             @(Get-ChildItem -Path $hv -Recurse -Filter '*.cpp' -File)
     return @($files | ForEach-Object {
         [pscustomobject]@{ Name = $_.Name; Text = (Get-Content -Raw -LiteralPath $_.FullName) }
     })

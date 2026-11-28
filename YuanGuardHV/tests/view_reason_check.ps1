@@ -35,7 +35,11 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $headerPath = Join-Path (Join-Path $root 'hv') (Join-Path 'common' 'mem_view.h')
-$driverPath = Join-Path (Join-Path $root 'hv') 'mem_view.c'
+# 9.704: mem_view.c moved into hv/mem/, so look it up instead of assuming a depth.
+$driverPath = @(Get-ChildItem -Path (Join-Path $root 'hv') -Recurse -Filter 'mem_view.c' -File |
+    Select-Object -First 1)
+if ($driverPath.Count -eq 0) { throw 'view_reason_check: mem_view.c not found under hv/' }
+$driverPath = $driverPath[0].FullName
 $clientPath = Join-Path (Join-Path $root 'tools') 'yghv_ctl.ps1'
 
 $definePattern = '#define\s+YGHV_VIEW_ADD_([A-Z_]+)\s+(\d+)\b'

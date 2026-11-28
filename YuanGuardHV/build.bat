@@ -55,7 +55,13 @@ set "WDK_VER=10.0.19041.0"
 set "INCLUDES=/I"%WDK_ROOT%\Include\%WDK_VER%\km""
 set "INCLUDES=%INCLUDES% /I"%WDK_ROOT%\Include\%WDK_VER%\shared""
 set "INCLUDES=%INCLUDES% /I"%WDK_ROOT%\Include\%WDK_VER%\um""
-set "INCLUDES=%INCLUDES% /I"%HV_DIR%\common""
+rem 9.704: hv/ itself is on the include path too. The memory sources moved into
+rem hv/mem/, and their #include "mem_bench.h" style neighbours (three headers still
+rem live at the top of hv/) no longer resolve from the source directory. Adding the
+rem directory is one line; rewriting fifteen include lines is fifteen chances to
+rem miss one. Checked: no header name exists in both hv/ and hv/common, so this
+rem cannot shadow a different file.
+set "INCLUDES=%INCLUDES% /I"%HV_DIR%\common" /I"%HV_DIR%""
 set "INCLUDES=%INCLUDES% /I"%HV_DIR%\pool""
 
 set "CFLAGS=/nologo /O2 /kernel /GR- /EHs-c- /Zl /GS-"
@@ -124,10 +130,10 @@ rem Until now they were two hand-kept lists, so every new translation unit had t
 rem added in BOTH places. Missing the second one is not a compile error -- it is
 rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
 rem in 9.697 and yghv_pmem.obj in 9.701.
-set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
+set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
 set "YGHV_OBJS="
 for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
-for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%f.obj""
+for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%~nf.obj""
 
 echo   yghv_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\yghv_trampoline.obj" "%HV_DIR%\yghv_trampoline.S"
@@ -197,7 +203,7 @@ exit /b 0
 
 :compile
 echo   %1.c
-"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\%1.obj" "%HV_DIR%\%1.c"
+"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\%~n1.obj" "%HV_DIR%\%1.c"
 if errorlevel 1 exit /b 1
 exit /b 0
 

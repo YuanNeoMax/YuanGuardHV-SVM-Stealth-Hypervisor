@@ -114,7 +114,7 @@ if ($selftest -ne 0) {
 
 # ------------------------------------------------------------- tree scan
 $texts = @()
-foreach ($f in (Get-ChildItem -Path $hv -Filter '*.c' -File)) {
+foreach ($f in (Get-ChildItem -Path $hv -Recurse -Filter '*.c' -File)) {
     $texts += [System.IO.File]::ReadAllText($f.FullName)
 }
 $ctrlPath = Join-Path $hv 'control_device.c'
