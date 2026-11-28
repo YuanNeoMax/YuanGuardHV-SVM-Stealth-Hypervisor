@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，8 条）
+## 记录索引（9.691 起，9 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -72,6 +72,7 @@
 | 9.696 七份文档互相指着对方：入口只剩一份，历史进归档，门禁跟着换锚点 | 47 |
 | 9.697 那 486 行自测坐在加载路径中间：搬出去之后镜像大了 6 KB，而这正是它在说话的证明 | 32 |
 | 9.698 simplevm206 这个名字从仓库里消失：文件、符号、全局、宏一次改到位 | 41 |
+| 9.699 客户端的 7,750 行不是靠按 case 切拆开的：那一刀试了四次，最后只切开传输层 | 35 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -516,6 +517,41 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 
 ---
 
+#### 9.699 客户端的 7,750 行不是靠「按 case 切」拆开的：那一刀试了四次，最后只切开传输层
+
+**目标**：`tools/yghv_ctl.ps1` 7,750 行、86 条命令挤在一个 `switch` 里。想做的是把 dispatch 表留下、
+每个域的 case 体搬进自己的文件。
+
+**四次尝试，四次不同的失败 —— 这一段值得记，因为它们不是手滑**
+
+| # | 切法 | 结果 | 真因 |
+|---|---|---|---|
+| 1 | 按「case 标签到下一 case 标签」切片，`slice(end-1)` | 抽出 7 个域，`yghv_ctl.ps1` 仍解析失败 | 拼接时把 case 的收尾 `}` 留在了原地，与调用块自己的 `}` 撞成一对 |
+| 2 | 改用花括号计数（深度归零即结束） | `sys-guard` 提前 12 行结束 | **注释里写了 `{`** —— 深度计数把行文当成了代码 |
+| 3 | 剥掉 `#` 注释后再计数 | `mem-selfmap` 在函数体中间闭嘴 | 它的 `switch` 分支与 case 标签**同缩进**，边界正则匹配到了 case 体内部的 `'init' { ... }` |
+| 4 | 改用 PowerShell AST 取 `SwitchStatementAst` 的 `Clause.Body` | 24 个 clause 里 `Body` **全是 null** | 这个脚本的 switch 用了 inline 形态，clause 的 body 是空语句块，AST 不提供 case 体本身 |
+
+**这一轮真正落地的切分**：传输层。
+
+| | 旧 | 新 |
+|---|---|---|
+| 行数 | `yghv_ctl.ps1` 7,750 | `yghv_ctl.ps1` 7,460 + `tools/core.ps1` 293 行 |
+| 内容 | IOCTL 调用、qword 拆分、请求构造、状态读取与 dispatch 混在一起 | `core.ps1`：`Invoke-YghvIoctl` / `Get-QwordLo32` / `New-ProcReq` / `Read-Yghv*` / `Format-YghvMemValue` / `New-YghvHookInstallBuffer` 等 15 个函数 |
+| 主脚本 | — | dot-source + dispatch 表 |
+
+**验证方式（这次没有编译可依，全是运行期）**：`Parser::ParseFile` 逐文件语法检查 + 40 条命令的冒烟。
+其中冒烟要区分两类失败：**缺参数的 usage 报错是正常行为**（`mmf-hold` 没给 path、`exec-page` 没给动作），
+真正的缺陷是 `is not recognized` / `unexpected token` 这一种。最终读数：**hard failures 0 / 40**。
+
+**第一次 dot-source 还落错了地方**：它被插进了一个 `while` 循环体里（第 907 行），于是只有循环跑过一次才加载；
+冒烟立刻报 `Read-YghvState is not recognized`。搬到顶层（第 1,047 行）后全绿。**这是「切分正确但接入错误」的典型形态 —— 只有跑起来才看得见。**
+
+**留给下一次的结论**：按 case 切分需要「保留缩进与注释的 token 级重建」，不能用文本切片，
+也不能只靠 AST 的 `Clause.Body`。可行路线是按 token 流（`Parser.ParseFile` 的 `$tokens`）定位每个 case 的
+`SwitchClause` 起止 token，再用行号区间切原文。这件事的工时比本轮大一个量级，**不应塞进同一个提交**。
+
+---
+
 ## 发布流程（三件套，缺一不可）
 
 > 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
@@ -541,7 +577,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–698 | `HANDOFF.md` | 8 |
+| 691–699 | `HANDOFF.md` | 9 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -605,7 +641,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.698
+最新编号      : 9.699
 ```
 
 ---
