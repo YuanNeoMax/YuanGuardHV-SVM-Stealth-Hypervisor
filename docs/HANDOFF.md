@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，16 条）
+## 记录索引（9.691 起，17 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -80,6 +80,7 @@
 | 9.704 目录分层第一步：15 个内存引擎搬进 hv/mem/，而五个门禁在静默通过和假报错之间各站一边 | 52 |
 | 9.705 control/ 与 loader/ 各自一间：四个门禁写死了路径，而我自己在单引号里写了一个不会展开的变量 | 51 |
 | 9.706 arch/ 成型：五次搬完之后，批量加 -Recurse 这个动作本身开始出错 | 55 |
+| 9.707 目录分层收口：25 个文件进 features/ 与 vmexit/，顶层只剩 9 个，镜像第五次逐位相同 | 45 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -881,6 +882,51 @@ foreach ($f in @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.c' -File) +
 
 ---
 
+#### 9.707 目录分层收口：25 个文件进 features/ 与 vmexit/，顶层只剩 9 个，镜像第五次逐位相同
+
+**这一步把剩下的一起搬完了**：
+
+| 目录 | 文件数 | 内容 |
+|---|---|---|
+| `arch/` | 5 | `yghv_hv.cpp` + `.hpp` + `_x64.asm` + `yghv_core.c` + `npt_core.c` |
+| `vmexit/` | 2 | `vmexit.c` + `vmmcall.c` |
+| `mem/` | 15 | 内存引擎 |
+| `features/` | 23 | `guard`/`sentry`/`pt`/`inject`/`auth`/`proc`/`sig`/`crypto`/... |
+| `control/` | 1 | `control_device.c` |
+| `loader/` | 1 | `loader_stealth.c` |
+| `common/` | 51 | 头文件 |
+| **`hv/` 顶层** | **9** | `main.c` `protect.c` `multi_core.c` `selftest.c` + 5 个顶层头 |
+
+**镜像 331,136 字节 / `9AC691C0…`** —— 这是**第五次逐位相同**（9.703 / 9.704 / 9.705 / 9.706 / 9.707）。
+25 个文件换了目录、`hpp` 换了位置、include 路径重写了，而产物一个字节没动。
+
+**顶层为什么留这四个**：`main.c` 是入口、`protect.c` 是保护引擎、`multi_core.c` 是每核 plumbing、`selftest.c` 是驱动内自测。
+它们**不属于任何功能件**，也不属于架构层 —— 把它们塞进某个目录，那个目录的名字就得改。
+这一条不是「剩下的」而是「刻意的」：目录分层的目的是让读代码的人能按意图找文件，不是把所有文件都塞进某个格子。
+
+**这一轮门禁只出错了三处，而且全是同一类**
+
+| 门禁 | 报错 | 真因 |
+|---|---|---|
+| `page_layout_check` | 找不到 `yghv_guard.c` | 两处 `Join-Path ... 'hv\yghv_guard.c'` |
+| `rev_order_check` | 找不到 `yghv_pt.c` | `Join-Path (Join-Path $root 'hv') 'yghv_pt.c'` |
+| `inject_status_check` | `hv\yghv_inject.c is missing` | `$target = 'yghv_inject.c'` 再 `Join-Path hv $target` |
+
+三处都是「目录 + 文件名」，而文件名本身是对的 —— 所以**搜索文件名找不到它们**（我第一次 grep 就是搜文件名，只找到变量名），
+得搜**拼接点**。这是这一轮唯一的教训，而且它很小：前五轮把「查写死的名字」这个动作做熟了，
+到这一轮它已经退化成例行公事，只剩「搜索的锚点选错了」这点余量。
+
+**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS`（42 / 166 / 120）+ `ALL MAP CHECKS PASS`；188 条 `[PASS]`。
+镜像未部署。
+
+**目录分层到此收口**（阶段 4.5 的主体）。剩下的两件是**不同的工作**，不是「还没搬完」：
+
+1. **三张新门禁**（`layer_dep_check` / `island_entry_check` / `tu_export_check`）—— 现在目录有了名字，
+   「哪一层可以 include 哪一层」才成为一条能写下来的规则。**没有这三张，目录只是一堆文件夹。**
+2. **`protect.c` 的状态归拢** —— 3,132 行、31 个全局，按 9.701 判据整体不可切。
+
+---
+
 ## 发布流程（三件套，缺一不可）
 
 > 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
@@ -906,7 +952,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–706 | `HANDOFF.md` | 16 |
+| 691–707 | `HANDOFF.md` | 17 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -970,7 +1016,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.706
+最新编号      : 9.707
 ```
 
 ---

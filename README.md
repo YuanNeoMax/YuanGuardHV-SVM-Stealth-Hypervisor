@@ -131,16 +131,15 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（34 个文件）
-│   ├── arch/                 虚拟化主线（5 个文件：yghv_hv.cpp + .hpp + _x64.asm + yghv_core.c + npt_core.c），9.706 搬入
-│   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽），9.697 从 main.c 搬出
+├── hv/                       内核源码（9 个文件）
+│   ├── arch/                 虚拟化主线（5：yghv_hv.cpp + .hpp + _x64.asm + yghv_core.c + npt_core.c）
+│   ├── vmexit/               VMEXIT 处理（2：vmexit.c + vmmcall.c），9.707 搬入
+│   ├── mem/                  内存引擎（15：read/write/pte/bp/cache/frame/watch/...）
+│   ├── features/             功能件（23：guard/sentry/pt/inject/auth/sentry/proc/...），9.707 搬入
+│   ├── control/              IOCTL 控制面（1：control_device.c）
+│   ├── loader/               加载期反检测（1：loader_stealth.c）
+│   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽）
 │   ├── protect.c             页写保护（同步守卫）
-│   ├── mem/                  内存引擎（15 个文件：read/write/pte/bp/cache/frame/watch/...），9.704 搬入
-│   ├── control/              IOCTL 控制面（control_device.c，9.705 搬入）
-│   ├── loader/               加载期反检测（loader_stealth.c，9.705 搬入）
-│   ├── yghv_pmem.c           物理内存读写 + 两个结构探测（9.701 从 yghv_proc.c 搬出）
-│   ├── yghv_guard.c          隐藏表完整性（SHA-256）
-│   ├── yghv_sentry.c         攻击面清单与 escape 记录
 │   └── common/               头文件（51 个）
 ├── tests/  检查器（44 个脚本 + 2 个运行器）
 ├── tools/

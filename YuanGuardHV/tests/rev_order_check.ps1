@@ -43,7 +43,10 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $headerPath = Join-Path (Join-Path $root 'hv') (Join-Path 'common' 'yghv_pt.h')
-$driverPath = Join-Path (Join-Path $root 'hv') 'yghv_pt.c'
+# 9.707: yghv_pt.c moved into hv/features/ -- resolve it by name.
+$driverPath = @(Get-ChildItem -Path (Join-Path $root 'hv') -Recurse -Filter 'yghv_pt.c' -File | Select-Object -First 1)
+if ($driverPath.Count -eq 0) { throw 'yghv_pt.c not found under hv/' }
+$driverPath = $driverPath[0].FullName
 $clientPath = Join-Path (Join-Path $root 'tools') 'yghv_ctl.ps1'
 $fnName = 'yghv_pt_reverse'
 
