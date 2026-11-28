@@ -147,10 +147,18 @@ typedef struct {
  * is the same tables in every address space -- rescanning it per process
  * multiplies the cost by the process count and adds no information.
  *
- * Returns the number of hits written. Zero hits with
- * (status & YGHV_PT_REV_S_TABLE_FULL) means "not found, and not finished".
+ * hint_pid (9.693): scan that address space FIRST. The usual caller just
+ * translated a VA to this frame, so the answer is in one address space -- but
+ * on a 186-process machine the budget is spent before the scan reaches it, and
+ * the reply becomes "not found, and not finished". Pass 0 for no preference;
+ * an unknown pid is inserted at the front (it may be exiting).
+ *
+ * Returns the number of hits written. *procs_out is how many address spaces
+ * were actually entered, not how many exist: with
+ * (status & YGHV_PT_REV_S_TABLE_FULL) set, the difference is the work that
+ * did not happen, and zero hits is NOT "nobody maps it".
  */
-int yghv_pt_reverse(uint64_t target_pa, uint32_t flags,
+int yghv_pt_reverse(uint64_t target_pa, uint32_t flags, uint32_t hint_pid,
                     yghv_pt_rev_hit_t *hits, uint32_t max,
                     uint32_t *procs_out, uint32_t *tables_out,
                     uint32_t *status_out);

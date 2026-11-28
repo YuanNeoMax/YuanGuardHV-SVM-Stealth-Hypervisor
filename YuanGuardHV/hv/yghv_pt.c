@@ -546,14 +546,14 @@ static uint32_t yghv_pt_rev_pml4(uint64_t pid, uint64_t pml4_pa,
     return n;
 }
 
-int yghv_pt_reverse(uint64_t target_pa, uint32_t flags,
+int yghv_pt_reverse(uint64_t target_pa, uint32_t flags, uint32_t hint_pid,
                     yghv_pt_rev_hit_t *hits, uint32_t max,
                     uint32_t *procs_out, uint32_t *tables_out,
                     uint32_t *status_out)
 {
     uint8_t *pool;
     uint64_t *pids;
-    uint32_t procs = 0, tables = 0, status = 0, walked = 0;
+    uint32_t procs = 0, tables = 0, status = 0, walked = 0, scanned = 0;
     uint32_t n = 0, k;
     uint64_t want = target_pa & YGHV_PTE_ADDR_MASK;
     int kernel_done = 0;
@@ -573,15 +573,41 @@ int yghv_pt_reverse(uint64_t target_pa, uint32_t flags,
 
     procs = (uint32_t)yghv_proc_pids(pids, YGHV_PT_REV_MAX_PROCS, &walked);
 
+    /* 9.693: scan the address space the caller named first (see yghv_pt.h). */
+    if (hint_pid) {
+        uint32_t j, at = procs;
+
+        for (j = 0; j < procs; j++) {
+            if ((uint32_t)pids[j] == hint_pid) { at = j; break; }
+        }
+        if (at == procs) {
+            if (procs < YGHV_PT_REV_MAX_PROCS) {
+                RtlMoveMemory(&pids[1], &pids[0], (SIZE_T)procs * sizeof(uint64_t));
+                pids[0] = hint_pid;
+                procs++;
+            }
+        } else if (at != 0) {
+            uint64_t tmp = pids[0];
+            pids[0] = pids[at];
+            pids[at] = tmp;
+        }
+    }
+
     for (k = 0; k < procs && n < max; k++) {
         yghv_pt_cr3_t c;
         uint64_t pml4_pa;
 
+        /* The budget is spent across address spaces, so once it is gone every
+         * further call would return without reading: stop and count only what
+         * was really entered. */
+        if (status & YGHV_PT_REV_S_TABLE_FULL)
+            break;
         if (!yghv_pt_cr3_of((unsigned long)pids[k], &c))
             continue;
         pml4_pa = c.dtb & YGHV_PTE_ADDR_MASK;
         if (!pml4_pa)
             continue;
+        scanned++;
 
         n += yghv_pt_rev_pml4(pids[k], pml4_pa, 0, 255, want, pool,
                               hits + n, max - n, &tables, &status);
@@ -602,7 +628,7 @@ int yghv_pt_reverse(uint64_t target_pa, uint32_t flags,
 
     ExFreePoolWithTag(pool, 'PTRV');
 
-    if (procs_out) *procs_out = procs;
+    if (procs_out) *procs_out = scanned;   /* 9.693: entered, not listed */
     if (tables_out) *tables_out = tables;
     if (status_out) *status_out = status;
     return (int)n;
@@ -744,7 +770,7 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         if (cap == 0)
             return STATUS_BUFFER_TOO_SMALL;
 
-        got = yghv_pt_reverse((uint64_t)r.va, r.flags,
+        got = yghv_pt_reverse((uint64_t)r.va, r.flags, r.pid,
                               (yghv_pt_rev_hit_t *)(void *)((uint8_t *)out
                                   + YGHV_PT_HDR_QWORDS * sizeof(uint64_t)),
                               cap, &procs, &tables, &status);

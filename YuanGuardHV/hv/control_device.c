@@ -972,8 +972,20 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             status = STATUS_SUCCESS;
             break;
         }
-        if (in_len >= sizeof(yghv_ioctl_pte_probe_t) &&
-            out_len >= YGHV_PTE_PROBE_OUT_QWORDS * sizeof(UINT64)) {
+        /*
+         * 9.693: the length must be EXACTLY the probe request.
+         *
+         * A 32-byte request from a client that meant to talk to a different
+         * device function used to be accepted here, and this handler would
+         * answer its own question with the other request's fields -- pid 5's
+         * CR3 and the VA echoed back, read as procs and tables. Refusing the
+         * shape turns a wrong question into an error instead of an answer.
+         */
+        if (in_len != sizeof(yghv_ioctl_pte_probe_t)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (out_len >= YGHV_PTE_PROBE_OUT_QWORDS * sizeof(UINT64)) {
             yghv_ioctl_pte_probe_t *req = (yghv_ioctl_pte_probe_t *)buf;
             UINT64 *out = (UINT64 *)buf;
             PEPROCESS proc = NULL;
