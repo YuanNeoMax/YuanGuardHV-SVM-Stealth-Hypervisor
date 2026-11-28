@@ -18,10 +18,24 @@ function Get-CIoctlFunctions {
 }
 
 function Get-PSFunctions {
-    $text = Get-Content -LiteralPath $psClient -Raw
+    # 9.700: the client is no longer ONE file. 9.699 moved the transport (and the
+    # six reader helpers that name their own codes) into tools/core.ps1, and this
+    # check kept reading only yghv_ctl.ps1 -- so it reported six C-side codes as
+    # missing from the client while they were sitting in the new file. That is the
+    # general shape of "the code moved, the checker's field of view did not".
     $set = @{}
-    foreach ($m in [regex]::Matches($text, 'IoCtl\((0x[0-9A-Fa-f]+)\)')) {
-        $set[[Convert]::ToInt64($m.Groups[1].Value, 16)] = $true
+    $files = @(Get-Item -LiteralPath $psClient -ErrorAction SilentlyContinue)
+    $modDir = Join-Path (Split-Path -Parent $psClient) 'ctl'
+    if (Test-Path -LiteralPath $modDir) {
+        $files += @(Get-ChildItem -LiteralPath $modDir -Filter '*.ps1' -File)
+    }
+    $core = Join-Path (Split-Path -Parent $psClient) 'core.ps1'
+    if (Test-Path -LiteralPath $core) { $files += @(Get-Item -LiteralPath $core) }
+    foreach ($f in $files) {
+        $text = Get-Content -LiteralPath $f.FullName -Raw
+        foreach ($m in [regex]::Matches($text, 'IoCtl\((0x[0-9A-Fa-f]+)\)')) {
+            $set[[Convert]::ToInt64($m.Groups[1].Value, 16)] = $true
+        }
     }
     return @($set.Keys | Sort-Object)
 }

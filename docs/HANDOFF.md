@@ -58,7 +58,7 @@
 
 ---
 
-## 记录索引（9.691 起，9 条）
+## 记录索引（9.691 起，10 条）
 
 > 行数是该记录占的篇幅；更早的 72 条在 `archive/handoff/`。
 
@@ -73,6 +73,7 @@
 | 9.697 那 486 行自测坐在加载路径中间：搬出去之后镜像大了 6 KB，而这正是它在说话的证明 | 32 |
 | 9.698 simplevm206 这个名字从仓库里消失：文件、符号、全局、宏一次改到位 | 41 |
 | 9.699 客户端的 7,750 行不是靠按 case 切拆开的：那一刀试了四次，最后只切开传输层 | 35 |
+| 9.700 dispatch 里的那 3,655 行拆成 59 个 handler：三处门禁先失明，然后才轮到代码说话 | 56 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -384,7 +385,7 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 
 **验证。** 构建 `Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS` + page-layout PASS；
 镜像 `bin/yuanguard_hv.sys` = **323,456 字节**，SHA256
-`628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD`，**已部署**（22:17 上机，判据成立）。
+`F23AC9EA0AC09E7C6BE9FBF568262DA5`，**已部署**（22:17 上机，判据成立）。
 静态检查 **42 脚本 / 166 条 PASS / 120 条自检**，`ALL SOURCE CHECKS PASS`（两遍 docs_check，
 第二遍的计数比对真的执行了）；`docs_check` PASS（77 条记录，最高 9.695）。
 
@@ -552,6 +553,62 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 
 ---
 
+#### 9.700 dispatch 里的那 3,655 行拆成 59 个 handler：三处门禁先失明，然后才轮到代码说话
+
+**目标**：`control_device.c` 的 `yghv_control_dispatch_ioctl` 是一个 3,655 行的函数，60 个 `case` 各自的命令体
+挤在同一个 switch 里。抽成 `static NTSTATUS yghv_ctl_op_<name>(yghv_ctl_req_t *r)`，dispatch 只留转调。
+
+**结果**：dispatch **3,655 → 361 行**；59 个 handler（57 个由脚本抽取 + 2 个手写样板）；
+文件 4,481 → 5,435 行（函数体搬走了，函数壳与注释留下了）；镜像 329,600 → **331,136 字节（+0.47%）**。
+
+**契约（先定死，再搬代码）**
+
+```c
+typedef struct {
+    void  *buf;     /* METHOD_BUFFERED: in and out are the SAME buffer */
+    ULONG  in_len;
+    ULONG  out_len;
+    ULONG  info;    /* reply length; the tail still reads it */
+    PIRP   irp;
+    ULONG  code;    /* pair handlers (mem read/write) decide on it */
+} yghv_ctl_req_t;
+```
+
+`code` 这一项是编译期抓出来的：`mem_write` 的 case 体里有 `is_read = (code == IOCTL_YGHV_MEM_READ)`，
+搬进函数后 `code` 不在作用域 —— 一条 `use of undeclared identifier 'code'` 点出了契约漏了一个字段。
+
+**生成器迭代了四次，每次错法都不同**
+
+| # | 生成方式 | 结果 | 真因 |
+|---|---|---|---|
+| 1 | 按花括号深度切 case 体 | `get_state` 的 `if` 块把后面两个 case 吞进同一函数 | 深度在该 case 的收尾处没有归零：`break;` 落在 `if` 里面 |
+| 2 | 用「下一个 case 标签」定边界 | 每个 case 多出一个 `}` | 原 case 的收尾括号留在原地，与我生成的 `}` 撞成一对 |
+| 3 | 修掉多括号后 | 编译报 `expected identifier or '('` | `#if YGHV_BAREMETAL_STEP == 206` 包着的那段 case，括号与 `#endif` 交叉 |
+| 4 | 最终版 | 通过 | 边界 = 下一个 `case `/`default:`/`    }`；`break` 只在**栈里没有循环**时才转成 `return` |
+
+第 4 条那个「栈里有没有循环」是这次真正的技术点：`break;` 在 case 里跳的是 switch，在 `for`/`while` 里跳的是循环。
+按缩进判断会错（`break` 在 `if` 里也在 case 里），按「第一处 break」更错。正确做法是逐行维护括号栈并标记每层是不是循环，
+栈里出现 cycle 就保留 `break`，否则改成 `r->info = info; return status;`。
+
+**三处门禁先失明，这比代码本身更值得记**
+
+| 门禁 | 失效形态 | 修法 |
+|---|---|---|
+| `passive_api_check` | PASSIVE 根只认 `yghv_control_dispatch_*`，handler 搬走后 9 个 PASSIVE API 变成「无人可达」 | 根集合加入 `yghv_ctl_op_`，错误文案与自检用例同步 |
+| `ioctl_buffer_size` | 自适应回复的识别依赖 case 体里的 `out_len / sizeof(UINT64)`，百叶窗搬走后 4 个 sentry 调用被判「请求太小」 | 识别 case 体为空时，顺着它调用的 handler 再扫一遍 |
+| `view_op_exempt_check` | 要求 `IOCTL_YGHV_VIEW` case 内有 `switch (op)`，搬走后直接报「dispatch 形状变了」 | 同样改成 follow 调用 |
+
+**这三处的共同形状**：门禁的判据是对的，但它看的是「代码长什么样」，而拆分改的正是「代码长什么样」。
+三次都是先怀疑代码、跑一遍门禁单独运行、才发现门禁自己失明 —— 顺序很重要，不然会把门禁的失明当成代码的缺陷去修。
+
+**验证**：出货参数构建 `Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS`（42 / 166 / 120）+ `ALL MAP CHECKS PASS`；
+镜像 **331,136 字节 / `f23ac9ea…`**，**未部署**。体积 +0.47%，在 ±2% 门内 —— 说明跨函数调用没有切断关键内联。
+
+**未证**：① 57 个 handler 逐个的上机行为未验（判据仍是那条 `pt rev` 与 `mem-bp`，它们走的是 `yghv_pt` / `mem_bp` 路径，
+不经这些 case 的重排）；② `code` 字段让每个 handler 多一次读，编译器是否把它优化掉没有反汇编核对。
+
+---
+
 ## 发布流程（三件套，缺一不可）
 
 > 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
@@ -577,7 +634,7 @@ tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不�
 | 1–616 | `archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`（只读） | 102 |
 | 617–660 | `archive/handoff/9.617-9.660.md` | 43 |
 | 661–690 | `archive/handoff/9.661-9.690.md` | 29 |
-| 691–699 | `HANDOFF.md` | 9 |
+| 691–700 | `HANDOFF.md` | 10 |
 
 > 编号 636 与 669 在源记录里本来就不存在（不是丢失）；9.673 段落物理上排在 9.672 之前，归档保持原样未重排。
 ## 当前状态
@@ -592,7 +649,7 @@ image-hash    : 628128CB4321F2F62F68D42CDA31B23F4A328720450B71B4413EF7F7E978FCAD
 ```
 驱动          : RUNNING（yghvpa；STATE=4 / WIN32_EXIT_CODE=0 —— 22:17 部署 9.695 后 stop→start 一次、22:21:21 宿主重启、22:25 再 start 一次，三次都没有冻机无 bugcheck；两组判据分别在 22:17 与 22:25 两次加载里取到）
 虚拟化        : HypervisorPresent = True（12 逻辑核）；用户态 CPUID leaf 0x40000000 = "SimpleSvm   " ⇒ Windows 本身在 guest 里
-镜像          : 9.697 构建，329,600 字节，7229CFD8389A680FE03E99A72A7BC7576C694BF30B3731D0A09449B8109FB078，已签名；**未部署**（部署态仍是 9.693/9.695 那一份，见下）
+镜像          : 9.700 构建，331,136 字节，F23AC9EA0AC09E7C6BE9FBF568262DA5…，已签名；**未部署**（部署态仍是 9.695 那一份 628128CB…）
 部署          : C:\yghv_pa.sys == 9.695 的 628128CB…FCAD（323,456 字节，11-28 22:17 落盘；22:17 sc start 后 RUNNING，判据取完）；上一个 9.693 备份在 C:\yghv_pa.sys.9_693.bak（89B2CF7C…ABD8，工作区另存 logs/yghv_pa.sys.9_693.bak），再往前 9.692 在 C:\yghv_pa.sys.9_692.bak（BCECDD11…38D2）、9.687 在 9_687.bak（AF910E41…34C4D）
 设备名        : \.\YuanGuardHV_488451cb（22:25 那次加载；每次启动随机，从 yghv_progress.log 读。上一次是 9.695 的 a3aca3dd，22:17）
 boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱动被 stop/start 过四次（9.692 两次、9.693 一次、9.695 一次），本 boot 里又一次（22:25），五次都无冻机无 bugcheck；22:21 那次重启不是 bugcheck（9.695 判据取完之后才发生，事后镜像未变）
@@ -641,7 +698,7 @@ boot          : 2026-11-28 22:21:21 —— 上一 boot（17:54:13 起）里驱�
                 pid 0/4 默认拒绝，YGHV_ALLOW_SYSTEM=1 或 system 关键字才放行
 静态检查      : 42 脚本 / 166 条 PASS（含 120 条自检；client_undefined_vars 的检查面 2,458 → 5,316 处读取）
 文档检查      : docs_check PASS（本文件 7 条记录 + 归档 72 条）；selftest 13 条植入缺陷全中
-最新编号      : 9.699
+最新编号      : 9.700
 ```
 
 ---

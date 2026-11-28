@@ -105,7 +105,11 @@ function Get-Findings([hashtable]$defs) {
     $svRoots = @($defs.Keys | Where-Object { $_ -cmatch '^Sv' })
     $island = Get-Closure $defs $svRoots
 
-    $passiveRoots = @($defs.Keys | Where-Object { $_ -cmatch '^(DriverEntry|DriverUnload|SvDriverUnload|yghv_control_dispatch_)' })
+    # 9.700: the IOCTL handlers moved out of the dispatch switch into yghv_ctl_op_*,
+    # so they are PASSIVE roots in their own right. Without this the walk finds no
+    # root for anything the handlers call and reports it as unreachable -- the
+    # failure mode is "the code moved, the gate's notion of a root did not".
+    $passiveRoots = @($defs.Keys | Where-Object { $_ -cmatch '^(DriverEntry|DriverUnload|SvDriverUnload|yghv_control_dispatch_|yghv_ctl_op_)' })
     $passiveReach = Get-Closure $defs $passiveRoots
 
     $sites = 0
@@ -120,7 +124,7 @@ function Get-Findings([hashtable]$defs) {
             continue
         }
         if (-not $passiveReach.ContainsKey($name)) {
-            $found.Add(('{0} calls {1} but is reachable from no PASSIVE root (DriverEntry, DriverUnload, SvDriverUnload, yghv_control_dispatch_*) -- nothing in the tree shows who runs it, or at what IRQL' -f $name, $apis))
+            $found.Add(('{0} calls {1} but is reachable from no PASSIVE root (DriverEntry, DriverUnload, SvDriverUnload, yghv_control_dispatch_*, yghv_ctl_op_*) -- nothing in the tree shows who runs it, or at what IRQL' -f $name, $apis))
         }
     }
     return @{ Findings = $found; Sites = $sites; Island = $island.Count; PassiveReach = $passiveReach.Count }
