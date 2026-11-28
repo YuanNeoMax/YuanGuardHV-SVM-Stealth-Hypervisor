@@ -1,0 +1,14 @@
+# GitHub 自动生成 Release Notes 时的分类规则。
+# 手写的小节在 release 正文里优先；这份配置只负责把 PR/合并按类别归堆。
+changelog:
+  categories:
+    - title: 能力面
+      labels: ["capability", "feature"]
+    - title: 稳定性
+      labels: ["stability", "bug", "crash"]
+    - title: 门禁 / 工具链
+      labels: ["tests", "ci", "tooling"]
+    - title: 文档
+      labels: ["docs"]
+    - title: 其它
+      labels: ["*"]

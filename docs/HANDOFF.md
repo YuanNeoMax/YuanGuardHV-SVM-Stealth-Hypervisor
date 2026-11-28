@@ -441,6 +441,24 @@ KVA shadow 关闭时内核半部只扫一次（9.692 的设计），但那一次
 
 ---
 
+## 发布流程（三件套，缺一不可）
+
+> 这一节的目的是让「发一个版本」不再是凭记忆的动作。9.605–9.696 之所以积了 92 条没有版本面，
+> 就是因为没有任何一步写着「该打 tag 了」。
+
+| 步骤 | 做什么 | 判据 |
+|---|---|---|
+| 1 | `CHANGELOG.md` 加一个小节，覆盖本版全部编号 | 小节标题带编号区间；`Removed`/`Breaking` 单独成条 |
+| 2 | 构建并记镜像 | `Build SUCCESS` + 签名 + `ALL MAP CHECKS PASS`；记下字节数与 SHA256 |
+| 3 | 打 annotated tag | `git tag -a vX.Y.Z -m "..."`，说明里写该 tag 重建出来的镜像 hash |
+| 4 | 上机取证 | 至少一条判据有读数（`pt rev` / `mem-bp` / `inject`），读数写进 tag 说明或 CHANGELOG 的 Verification |
+
+**为什么 tag 必须能重建出同一个 hash**：镜像 hash 是这个项目唯一贯穿文档、CHANGELOG 与部署现场的数字。
+tag 指向的提交若重建出别的 hash，说明 tag 与 CHANGELOG 记的不是同一份代码 —— 那正是 v0.4.3 曾经出过的错
+（tag 被改指，文档里的 hash 是另一代构建的）。
+
+---
+
 ## 历史归档
 
 | 编号区间 | 位置 | 条数 |
