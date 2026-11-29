@@ -62,10 +62,49 @@ uint64_t g_guest_hb_va = 0;
 uint64_t g_guest_npt_va = 0;
 HANDLE g_trace_file = NULL;
 volatile LONG g_os_guest_test_active = 0;
-volatile LONG g_os_guest_counter = 0;
-volatile ULONG64 g_os_guest_cpuid_acc = 0;
+/*
+ * 9.714: ten of the OS-as-guest flags, collected where they can be seen together.
+ *
+ * WHY TEN AND NOT SEVENTEEN. The first attempt collected seventeen and the link
+ * failed: yghv_trampoline.S reads four of them with [rip + g_os_guest_*], and
+ * vmexit.c declares three more with a local extern. The scan that said "used only
+ * in this file" had walked the tree with a recursive glob that silently skipped
+ * subdirectories on Windows -- so vmexit/ and the .S files were never looked at.
+ *
+ * With os.walk the count is honest: 89 globals here, 50 referenced from other
+ * translation units, 39 local. These ten are the local ones from this family.
+ *
+ * A volatile member stays volatile -- the qualifier travels with the member, so the
+ * ISR-side reads and writes are exactly what they were.
+ */
+typedef struct _YGHV_OS_GUEST_STATE
+{
+    volatile LONG          counter;
+    volatile ULONG64       cpuid_acc;
+    volatile BOOLEAN       intr_intercept;
+    volatile BOOLEAN       delay_quiet;
+    volatile BOOLEAN       tlb_hygiene;
+    volatile BOOLEAN       tlb_flush_all;
+    volatile BOOLEAN       clone_cr3;
+    HANDLE                 resident_thread;
+    HANDLE                 alive_thread;
+    KEVENT                 done_events[SVM_MAX_CORES];
+} YGHV_OS_GUEST_STATE;
+
+static YGHV_OS_GUEST_STATE g_osGuest =
+{
+    .counter                = 0,
+    .cpuid_acc              = 0,
+    .intr_intercept         = FALSE,
+    .delay_quiet            = FALSE,
+    .tlb_hygiene            = TRUE,
+    .tlb_flush_all          = TRUE,
+    .clone_cr3              = TRUE,
+    .resident_thread        = NULL,
+    .alive_thread           = NULL,
+    /* done_events: zero-initialised, as before */
+};
 volatile BOOLEAN g_os_resident_mode = FALSE;
-volatile BOOLEAN g_os_guest_intr_intercept = FALSE;
 volatile BOOLEAN g_os_guest_host_isr = FALSE;
 volatile BOOLEAN g_os_guest_inject_intr = FALSE;
 volatile BOOLEAN g_os_guest_avic_irr_inject = FALSE;
@@ -78,13 +117,11 @@ typedef struct __attribute__((packed)) {
 } yghv_idtr_desc_t;
 yghv_idtr_desc_t g_avic_eoi_idtr;
 yghv_idtr_desc_t g_avic_old_idtr;
-volatile BOOLEAN g_os_guest_delay_quiet = FALSE;
 /* 9.159: OS-as-guest ASID/TLB hygiene switch.  Default ON.  When set, every
    OS-as-guest vcpu gets a per-core unique guest ASID (host keeps ASID 0) and
    requests FLUSH_BY_ASID on each VMRUN, testing whether the guest/host TLB
    aliasing behind the 9.152 shared-CR3 freeze can be avoided for OS-as-guest
    (which cannot use a dedicated minimal guest CR3). */
-volatile BOOLEAN g_os_guest_tlb_hygiene = TRUE;
 /* 9.172: FLUSH_ALL variant of TLB hygiene.  When TRUE (and tlb_hygiene TRUE),
    every OS-as-guest VMRUN requests a FULL TLB flush (tlb_control=2) instead of
    FLUSH_BY_ASID (1).  Rationale: the 9.152 shared-CR3 freeze was judged to be
@@ -93,13 +130,11 @@ volatile BOOLEAN g_os_guest_tlb_hygiene = TRUE;
    behind.  FLUSH_ALL clears the whole TLB (host included) before the guest
    runs, so guest TLB never coexists with host entries — the last untested
    TLB-level variable for the OS-as-guest resident freeze. */
-volatile BOOLEAN g_os_guest_tlb_flush_all = TRUE;
 /* 9.177: dedicated guest CR3 root for OS-as-guest.  When TRUE, each OS-as-guest
    vcpu gets a new PML4 (copy of the host PML4's 512 entries) so the guest runs
    under its own CR3 root value, avoiding the 9.152 shared-CR3 TLB aliasing
    freeze.  Lower page tables are shared with the host on purpose (the guest IS
    Windows; guest PTE updates must stay visible to the host). */
-volatile BOOLEAN g_os_guest_clone_cr3 = TRUE;
 /* 9.180 MSV: minimal shadow validation mode.  When TRUE (YGHV_BAREMETAL_STEP=200),
    the OS-as-guest blocking delay thread runs on a DEEP-copied fully independent
    page table (yghv_clone_host_cr3_deep), CR3 writes fail-close (stop the guest
@@ -250,8 +285,6 @@ fail:
    (spin guests VMEXIT on every CPUID).  The resident thread handles are owned
    by DriverUnload so sc stop can join them before tearing down. */
 volatile BOOLEAN g_os_guest_stop_requested = FALSE;
-HANDLE g_os_guest_resident_thread = NULL;   /* spin/block OS-as-guest thread */
-HANDLE g_os_guest_alive_thread = NULL;      /* resident alive logger */
 HANDLE g_os_guest_watchdog_thread = NULL;   /* resident watchdog (0xE2 guard) */
 volatile BOOLEAN g_v96_apic_tpr_stress = FALSE;
 void *g_v96_apic_tpr_va = NULL;
@@ -324,7 +357,6 @@ volatile BOOLEAN g_v102_catchall = FALSE;
 volatile BOOLEAN g_r1_diag = FALSE;
 volatile ULONG g_r1_diag_count = 0;
 volatile ULONG g_r1_entry_seq = 0;
-static KEVENT g_os_guest_done_events[SVM_MAX_CORES];
 static KEVENT g_os_resident_stop_event;
 
 extern const uint8_t yghv_tramp_test_guest[];
@@ -628,8 +660,8 @@ static __declspec(noinline) void yghv_os_guest_main(void) {
     for (;;) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
                                  : "a"(1) : "memory");
-        InterlockedIncrement(&g_os_guest_counter);
-        g_os_guest_cpuid_acc += a;
+        InterlockedIncrement(&g_osGuest.counter);
+        g_osGuest.cpuid_acc += a;
         (void)__rdtsc();
     }
 }
@@ -639,12 +671,12 @@ static __declspec(noinline) void yghv_os_guest_main(void) {
    a per-core unique ASID with a by-ASID TLB flush requested on every VMRUN.
    The goal is to decouple the guest TLB (ASID != 0) from the host TLB (ASID 0)
    that both translate the same host kernel addresses — the aliasing that the
-   9.152 shared-CR3 freeze implicated.  gated by g_os_guest_tlb_hygiene. */
+   9.152 shared-CR3 freeze implicated.  gated by g_osGuest.tlb_hygiene. */
 static void yghv_os_guest_tlb_hygiene_apply(svm_vcpu_t *v, uint32_t core) {
-    if (!v || !g_os_guest_tlb_hygiene)
+    if (!v || !g_osGuest.tlb_hygiene)
         return;
     v->vmcb->control.guest_asid = core + 1;   /* per-core unique; host keeps 0 */
-    v->vmcb->control.tlb_control = g_os_guest_tlb_flush_all
+    v->vmcb->control.tlb_control = g_osGuest.tlb_flush_all
                                        ? SVM_TLB_CONTROL_FLUSH_ALL  /* 2 */
                                        : SVM_TLB_CONTROL_FLUSH;     /* 1 */
 }
@@ -697,11 +729,11 @@ static void yghv_os_guest_cr3_intercept_apply(svm_vcpu_t *v) {
    (guest may fault on newly-mapped pages).  This first step is a mechanism
    test: does a different CR3 value change the freeze into something
    diagnosable (e.g. triple-fault / NPF) rather than a hard lock?  gated by
-   g_os_guest_clone_cr3. */
+   g_osGuest.clone_cr3. */
 static void yghv_os_guest_clone_cr3_apply(svm_vcpu_t *v) {
     uint64_t cloned;
 
-    if (!v || !g_os_guest_clone_cr3)
+    if (!v || !g_osGuest.clone_cr3)
         return;
     cloned = g_msv_test ? yghv_clone_host_cr3_deep() : yghv_clone_host_cr3();
     if (!cloned) {
@@ -728,8 +760,13 @@ void yghv_os_guest_host_done(svm_vcpu_t *vcpu) {
         yghv_trace_u64("v101 gp ss", vcpu ? vcpu->vmcb->state.ss_selector : 0);
     }
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
+    /* 9.713: PsTerminateSystemThread is not declared noreturn in every WDK
+     * release, so the compiler cannot see that this function never returns and
+     * warns that a noreturn function does. It cannot, but saying so is what makes
+     * the next reader's analysis agree with the declaration. */
+    __assume(0);
 }
 
 static VOID yghv_os_guest_thread(PVOID ctx) {
@@ -740,7 +777,7 @@ static VOID yghv_os_guest_thread(PVOID ctx) {
     v = svm_core_get_vcpu(core);
     if (!v || g_vcpu_count <= core) {
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
 
@@ -768,7 +805,7 @@ static VOID yghv_os_guest_thread(PVOID ctx) {
     yghv_tramp_os_enter(v, 0);
     /* Trampoline exits via yghv_os_guest_host_done; this is a fallback. */
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -782,7 +819,7 @@ static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
     v = svm_core_get_vcpu(core);
     if (!v || g_vcpu_count <= core) {
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
     svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
@@ -809,7 +846,7 @@ static VOID yghv_os_guest_seamless_thread(PVOID ctx) {
     for (i = 0; i < 5000; i++) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
                                  : "a"(1) : "memory");
-        InterlockedIncrement(&g_os_guest_counter);
+        InterlockedIncrement(&g_osGuest.counter);
         (void)__rdtsc();
     }
     for (;;) {
@@ -831,7 +868,7 @@ static VOID yghv_os_guest_resident_thread(PVOID ctx) {
     v = svm_core_get_vcpu(core);
     if (!v || g_vcpu_count <= core) {
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
     svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
@@ -841,7 +878,7 @@ static VOID yghv_os_guest_resident_thread(PVOID ctx) {
         INTERCEPT_CPUID | INTERCEPT_RDTSC |
         INTR_GEN1(SVM_INTERCEPT_SHUTDOWN) |
         INTR_GEN1(SVM_INTERCEPT_MSR_PROT);
-    if (g_os_guest_intr_intercept) {
+    if (g_osGuest.intr_intercept) {
         v->vmcb->control.general1_intercepts |=
             INTR_GEN1(SVM_INTERCEPT_INTR) | INTR_GEN1(SVM_INTERCEPT_NMI);
     }
@@ -914,7 +951,7 @@ static VOID yghv_os_guest_resident_thread(PVOID ctx) {
     g_os_resident_mode = TRUE;
     yghv_trace_u64("os resident enter", core);
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     yghv_tramp_os_enter(v, 1);
     /* Guest continuation: block forever so the scheduler keeps this core
        running the rest of Windows in guest mode. */
@@ -1237,7 +1274,7 @@ static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     v = svm_core_get_vcpu(core);
     if (!v || g_vcpu_count <= core) {
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
     svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
@@ -1247,7 +1284,7 @@ static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
         INTERCEPT_CPUID | INTERCEPT_RDTSC |
         INTR_GEN1(SVM_INTERCEPT_SHUTDOWN) |
         INTR_GEN1(SVM_INTERCEPT_MSR_PROT);
-    if (g_os_guest_intr_intercept) {
+    if (g_osGuest.intr_intercept) {
         v->vmcb->control.general1_intercepts |=
             INTR_GEN1(SVM_INTERCEPT_INTR) | INTR_GEN1(SVM_INTERCEPT_NMI);
     }
@@ -1273,7 +1310,7 @@ static VOID yghv_os_guest_resident_spin_thread(PVOID ctx) {
     g_os_resident_mode = TRUE;
     yghv_trace_u64("os resident spin enter", core);
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     yghv_tramp_os_enter(v, 1);
     /* Guest continuation: spin without blocking so the scheduler never
        switches this core to another thread while in guest mode. */
@@ -1296,7 +1333,7 @@ static VOID yghv_os_guest_allcore_thread(PVOID ctx) {
     if (!v || g_vcpu_count <= core) {
         InterlockedExchange(&g_v99_allcore_abort, 1);
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
     svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
@@ -1344,13 +1381,13 @@ static VOID yghv_os_guest_allcore_thread(PVOID ctx) {
     if (g_v99_allcore_abort) {
         yghv_trace_u64("allcore abort", core);
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
     }
 
     yghv_trace_u64("allcore enter", core);
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     yghv_tramp_os_enter(v, 1);
     /* Guest continuation: block so the scheduler switches threads on this core. */
     KeWaitForSingleObject(&g_os_resident_stop_event, Executive,
@@ -1434,7 +1471,7 @@ static VOID yghv_os_guest_simplevm_thread(PVOID ctx) {
     if (!v || g_vcpu_count <= core) {
         InterlockedExchange(&g_s203_abort, 1);
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
     svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
@@ -1462,13 +1499,13 @@ static VOID yghv_os_guest_simplevm_thread(PVOID ctx) {
     if (g_s203_abort) {
         yghv_trace_u64("s203 abort", core);
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
     }
 
     yghv_trace_u64("s203 enter", core);
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     /* 9.229: write the exact VMCB state going into VMRUN so a frozen boot can
      * be diffed offline against SimpleSvm's VMCB (the only known-good AMD
      * OS-as-guest on this silicon). Only the first core logs the full dump to
@@ -1538,7 +1575,7 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
     v = svm_core_get_vcpu(core);
     if (!v || g_vcpu_count <= core) {
         if (core < SVM_MAX_CORES)
-            KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
         PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
     }
     svm_prepare_vcpu(v, (uint64_t)svm_os_seamless_cont);
@@ -1548,7 +1585,7 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
         INTERCEPT_CPUID | INTERCEPT_RDTSC |
         INTR_GEN1(SVM_INTERCEPT_SHUTDOWN) |
         INTR_GEN1(SVM_INTERCEPT_MSR_PROT);
-    if (g_os_guest_intr_intercept) {
+    if (g_osGuest.intr_intercept) {
         v->vmcb->control.general1_intercepts |=
             INTR_GEN1(SVM_INTERCEPT_INTR) | INTR_GEN1(SVM_INTERCEPT_NMI);
     }
@@ -1588,16 +1625,16 @@ static VOID yghv_os_guest_resident_delay_thread(PVOID ctx) {
     yghv_trace_u64("os resident delay enter", core);
     g_v100_guest_entered = TRUE;
     if (core < SVM_MAX_CORES)
-        KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_osGuest.done_events[core], IO_NO_INCREMENT, FALSE);
     yghv_tramp_os_enter(v, 1);
     /* Guest continuation: block once so the scheduler performs at least one
        real context switch inside guest mode, then return to the proven spin
        shape with the host-ISR path. */
     delay.QuadPart = -1LL * 10000000LL;
-    if (!g_os_guest_delay_quiet)
+    if (!g_osGuest.delay_quiet)
         yghv_trace("os resident delay guest block");
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    if (!g_os_guest_delay_quiet)
+    if (!g_osGuest.delay_quiet)
         yghv_trace("os resident delay guest wake");
     for (;;) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
@@ -1859,7 +1896,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
     g_os_guest_avic_irr_inject = FALSE;
     g_os_guest_avic_eoi_only = FALSE;
     g_os_guest_avic_timer_emu = FALSE;
-    g_os_guest_delay_quiet = FALSE;
+    g_osGuest.delay_quiet = FALSE;
     g_v96_apic_tpr_stress = FALSE;
     g_v97_hlt_intercept = FALSE;
     g_v98_apic_shadow = FALSE;
@@ -1916,12 +1953,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         g_msv_cr3_seen = FALSE;
         g_msv_cr3_writes = 0;
         g_msv_helper_stop = FALSE;
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
-        g_os_guest_delay_quiet = TRUE;   /* no guest-mode file I/O (0x139 lesson) */
+        g_osGuest.delay_quiet = TRUE;   /* no guest-mode file I/O (0x139 lesson) */
         g_v97_hlt_intercept = TRUE;      /* MSV-2: intercept HLT/MWAIT so guest
                                             idle never actually halts in guest
                                             mode (0x101 fix direction) */
@@ -1966,14 +2003,14 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
                switches, so we must time out and stop it cleanly, otherwise
                DriverEntry would hang in START_PENDING forever. */
             msv_timeout.QuadPart = -60LL * 10000000LL;   /* 60 s */
-            wait_st = KeWaitForSingleObject(&g_os_guest_done_events[1],
+            wait_st = KeWaitForSingleObject(&g_osGuest.done_events[1],
                                             Executive, KernelMode, FALSE,
                                             &msv_timeout);
             if (wait_st == STATUS_TIMEOUT) {
                 yghv_trace("msv survived 60s timeout - H1 supported");
                 g_os_guest_stop_requested = TRUE;
                 msv_timeout.QuadPart = -10LL * 10000000LL;   /* 10 s grace */
-                KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                                       KernelMode, FALSE, &msv_timeout);
             } else {
                 yghv_trace("msv stopped by guest event");
@@ -1993,9 +2030,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             if (helpers[h]) ZwClose(helpers[h]);
         g_msv_test = FALSE;
         g_os_resident_mode = FALSE;
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_guest_host_isr = FALSE;
-        g_os_guest_delay_quiet = FALSE;
+        g_osGuest.delay_quiet = FALSE;
         g_v97_hlt_intercept = FALSE;
         g_os_resident_log_active = FALSE;
         yghv_trace("bm msv done");
@@ -2005,9 +2042,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         g_msv_test = FALSE;
         g_msv_helper_stop = TRUE;
         g_os_resident_mode = FALSE;
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_guest_host_isr = FALSE;
-        g_os_guest_delay_quiet = FALSE;
+        g_osGuest.delay_quiet = FALSE;
         g_v97_hlt_intercept = FALSE;
         g_os_resident_log_active = FALSE;
         if (thread) ZwClose(thread);
@@ -2057,9 +2094,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         g_last_npf_err = 0;
         g_last_npf_rip = 0;
         g_intr_exit_count = 0;
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         /* D3: host ISR services the real clock (machine stays alive, polling
            works); a controlled injector thread re-injects ONE intercepted
            interrupt into the guest every 100ms to test guest-mode ISR handling
@@ -2112,14 +2149,14 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
                before the trampoline); survival is measured by the alive thread
                logging "resident alive" every 5 s on core 0. */
             b0_timeout.QuadPart = -60LL * 10000000LL;   /* 60 s cap */
-            wait_st = KeWaitForSingleObject(&g_os_guest_done_events[1],
+            wait_st = KeWaitForSingleObject(&g_osGuest.done_events[1],
                                             Executive, KernelMode, FALSE,
                                             &b0_timeout);
             if (wait_st == STATUS_TIMEOUT) {
                 yghv_trace("b0 waited 60s");
                 g_os_guest_stop_requested = TRUE;
                 b0_timeout.QuadPart = -10LL * 10000000LL;
-                KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+                KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                                       KernelMode, FALSE, &b0_timeout);
             } else {
                 yghv_trace("b0 guest entered");
@@ -2133,7 +2170,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         g_msv_test = FALSE;
         g_v98_apic_shadow = FALSE;
         g_os_resident_mode = FALSE;
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_host_isr = FALSE;
         g_os_resident_log_active = FALSE;
@@ -2146,7 +2183,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         g_msv_test = FALSE;
         g_v98_apic_shadow = FALSE;
         g_os_resident_mode = FALSE;
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_host_isr = FALSE;
         g_os_resident_log_active = FALSE;
@@ -2349,9 +2386,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         LARGE_INTEGER timeout;
 
         yghv_trace("bm os guest start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         g_os_guest_test_active = 1;
-        g_os_guest_counter = 0;
+        g_osGuest.counter = 0;
         st12 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
                                     NULL, yghv_os_guest_thread,
                                     (PVOID)(uintptr_t)1);
@@ -2360,15 +2397,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st12;
         }
         timeout.QuadPart = -60LL * 10000000LL;
-        st12 = KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        st12 = KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                                      KernelMode, FALSE, &timeout);
         ZwClose(thread);
         g_os_guest_test_active = 0;
-        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace_u64("os guest counter", g_osGuest.counter);
         yghv_trace("bm os guest done");
         if (st12 == STATUS_TIMEOUT)
             return st12;
-        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        return g_osGuest.counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
     if (step == 13) {
@@ -2381,10 +2418,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
         yghv_trace("bm os guest multi start");
         g_os_guest_test_active = 1;
-        g_os_guest_counter = 0;
+        g_osGuest.counter = 0;
         timeout.QuadPart = -60LL * 10000000LL;
         for (i = 1; i <= bm_cores; i++) {
-            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            KeInitializeEvent(&g_osGuest.done_events[i], NotificationEvent, FALSE);
             st13 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
                                         NULL, NULL, yghv_os_guest_thread,
                                         (PVOID)(uintptr_t)i);
@@ -2400,7 +2437,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st13;
         }
         for (i = 1; i <= bm_cores; i++) {
-            st13 = KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+            st13 = KeWaitForSingleObject(&g_osGuest.done_events[i], Executive,
                                          KernelMode, FALSE, &timeout);
             if (st13 == STATUS_TIMEOUT)
                 break;
@@ -2413,11 +2450,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             yghv_trace_u64(i == 1 ? "os guest c1 exits" : "os guest c2 exits",
                            g_vcpus[i]->resident_exits);
         }
-        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace_u64("os guest counter", g_osGuest.counter);
         yghv_trace("bm os guest multi done");
         if (st13 == STATUS_TIMEOUT)
             return st13;
-        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        return g_osGuest.counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
     if (step == 14) {
@@ -2430,10 +2467,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
         yghv_trace("bm os guest all start");
         g_os_guest_test_active = 1;
-        g_os_guest_counter = 0;
+        g_osGuest.counter = 0;
         timeout.QuadPart = -120LL * 10000000LL;
         for (i = 0; i < bm_cores; i++) {
-            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            KeInitializeEvent(&g_osGuest.done_events[i], NotificationEvent, FALSE);
             st14 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
                                         NULL, NULL, yghv_os_guest_thread,
                                         (PVOID)(uintptr_t)i);
@@ -2449,7 +2486,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st14;
         }
         for (i = 0; i < bm_cores; i++) {
-            st14 = KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+            st14 = KeWaitForSingleObject(&g_osGuest.done_events[i], Executive,
                                          KernelMode, FALSE, &timeout);
             if (st14 == STATUS_TIMEOUT)
                 break;
@@ -2461,11 +2498,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             if (!g_vcpus[i]) continue;
             yghv_trace_u64("os guest exits", g_vcpus[i]->resident_exits);
         }
-        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace_u64("os guest counter", g_osGuest.counter);
         yghv_trace("bm os guest all done");
         if (st14 == STATUS_TIMEOUT)
             return st14;
-        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        return g_osGuest.counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
     if (step == 15) {
@@ -2474,9 +2511,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         LARGE_INTEGER timeout;
 
         yghv_trace("bm os seamless start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         g_os_guest_test_active = 1;
-        g_os_guest_counter = 0;
+        g_osGuest.counter = 0;
         st15 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
                                     NULL, yghv_os_guest_seamless_thread,
                                     (PVOID)(uintptr_t)1);
@@ -2485,15 +2522,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st15;
         }
         timeout.QuadPart = -60LL * 10000000LL;
-        st15 = KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        st15 = KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                                      KernelMode, FALSE, &timeout);
         ZwClose(thread);
         g_os_guest_test_active = 0;
-        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace_u64("os guest counter", g_osGuest.counter);
         yghv_trace("bm os seamless done");
         if (st15 == STATUS_TIMEOUT)
             return st15;
-        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        return g_osGuest.counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
     if (step == 16) {
@@ -2506,10 +2543,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
         yghv_trace("bm os seamless all start");
         g_os_guest_test_active = 1;
-        g_os_guest_counter = 0;
+        g_osGuest.counter = 0;
         timeout.QuadPart = -120LL * 10000000LL;
         for (i = 0; i < bm_cores; i++) {
-            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            KeInitializeEvent(&g_osGuest.done_events[i], NotificationEvent, FALSE);
             st16 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
                                         NULL, NULL,
                                         yghv_os_guest_seamless_thread,
@@ -2526,7 +2563,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st16;
         }
         for (i = 0; i < bm_cores; i++) {
-            st16 = KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+            st16 = KeWaitForSingleObject(&g_osGuest.done_events[i], Executive,
                                          KernelMode, FALSE, &timeout);
             if (st16 == STATUS_TIMEOUT)
                 break;
@@ -2538,11 +2575,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             if (!g_vcpus[i]) continue;
             yghv_trace_u64("os seamless exits", g_vcpus[i]->resident_exits);
         }
-        yghv_trace_u64("os guest counter", g_os_guest_counter);
+        yghv_trace_u64("os guest counter", g_osGuest.counter);
         yghv_trace("bm os seamless all done");
         if (st16 == STATUS_TIMEOUT)
             return st16;
-        return g_os_guest_counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        return g_osGuest.counter > 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
     if (step == 17) {
@@ -2557,9 +2594,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
            跨核 IPI 死锁（9.216/9.217）。单核下 alive/watchdog 线程 pin core0 与
            guest 竞争同一 vCPU，无法运行——观测靠 guest 态交互/heartbeat。 */
 #ifdef YGHV_SINGLECORE
-        KeInitializeEvent(&g_os_guest_done_events[0], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[0], NotificationEvent, FALSE);
 #else
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
 #endif
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
         g_os_resident_mode = TRUE;
@@ -2568,7 +2605,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         /* 9.215 变体 F: host ISR 服务时钟（step20 的 PASS 组合）——拦截 INTR/NMI，
            host 侧服务中断，guest 态不需要自己处理时钟中断（变体 E"有画面无响应"
            的可能根源 = guest 态时钟/中断服务断）。 */
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
 #endif
@@ -2614,10 +2651,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st17;
         }
 #ifdef YGHV_SINGLECORE
-        KeWaitForSingleObject(&g_os_guest_done_events[0], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[0], Executive,
                               KernelMode, FALSE, NULL);
 #else
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
 #endif
         ZwClose(thread);
@@ -2634,9 +2671,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st18;
 
         yghv_trace("bm os resident spin start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st18 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -2667,7 +2704,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             g_os_resident_log_active = FALSE;
             return st18;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -2683,9 +2720,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st19;
 
         yghv_trace("bm os resident spin intr start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st19 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -2694,7 +2731,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st19)) {
             LOG_ERROR("bm step 19: thread create failed 0x%x", st19);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_resident_log_active = FALSE;
             return st19;
         }
@@ -2704,7 +2741,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 19: alive thread create failed 0x%x", st19);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_resident_log_active = FALSE;
             return st19;
         }
@@ -2715,11 +2752,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_resident_log_active = FALSE;
             return st19;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -2735,9 +2772,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st20;
 
         yghv_trace("bm os resident spin host-isr start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
@@ -2747,7 +2784,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st20)) {
             LOG_ERROR("bm step 20: thread create failed 0x%x", st20);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st20;
@@ -2758,7 +2795,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 20: alive thread create failed 0x%x", st20);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st20;
@@ -2770,17 +2807,17 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st20;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         /* 9.162: transfer handles to globals so DriverUnload can request stop
            and join the threads before teardown (fixes 0xCE on sc stop). */
-        g_os_guest_resident_thread = thread;
-        g_os_guest_alive_thread = alive;
+        g_osGuest.resident_thread = thread;
+        g_osGuest.alive_thread = alive;
         g_os_guest_watchdog_thread = watchdog;
         yghv_trace("bm os resident spin host-isr running");
         return STATUS_SUCCESS;
@@ -2793,9 +2830,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st21;
 
         yghv_trace("bm os resident spin inject start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_inject_intr = TRUE;
         g_os_guest_host_isr = FALSE;
         g_os_resident_mode = TRUE;
@@ -2806,7 +2843,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st21)) {
             LOG_ERROR("bm step 21: thread create failed 0x%x", st21);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_inject_intr = FALSE;
             g_os_resident_log_active = FALSE;
             return st21;
@@ -2817,7 +2854,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 21: alive thread create failed 0x%x", st21);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_inject_intr = FALSE;
             g_os_resident_log_active = FALSE;
             return st21;
@@ -2829,12 +2866,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_inject_intr = FALSE;
             g_os_resident_log_active = FALSE;
             return st21;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -2850,9 +2887,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st22;
 
         yghv_trace("bm os resident block host-isr start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = FALSE;
         g_os_guest_inject_intr = FALSE;
         g_os_resident_mode = TRUE;
@@ -2863,7 +2900,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st22)) {
             LOG_ERROR("bm step 22: thread create failed 0x%x", st22);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st22;
@@ -2874,7 +2911,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 22: alive thread create failed 0x%x", st22);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st22;
@@ -2886,12 +2923,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st22;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -2907,9 +2944,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st23;
 
         yghv_trace("bm os resident block delay start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_resident_mode = TRUE;
@@ -2920,7 +2957,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st23)) {
             LOG_ERROR("bm step 23: thread create failed 0x%x", st23);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st23;
@@ -2931,7 +2968,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 23: alive thread create failed 0x%x", st23);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st23;
@@ -2943,12 +2980,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             return st23;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -2964,12 +3001,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         NTSTATUS st24;
 
         yghv_trace("bm os resident block delay quiet start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st24 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -2978,9 +3015,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st24)) {
             LOG_ERROR("bm step 24: thread create failed 0x%x", st24);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             return st24;
         }
@@ -2990,9 +3027,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 24: alive thread create failed 0x%x", st24);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             return st24;
         }
@@ -3003,13 +3040,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             return st24;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3036,12 +3073,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st25;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st25 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3050,9 +3087,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st25)) {
             LOG_ERROR("bm step 25: thread create failed 0x%x", st25);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st25;
@@ -3063,9 +3100,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 25: alive thread create failed 0x%x", st25);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st25;
@@ -3077,14 +3114,14 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st25;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3111,12 +3148,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st26;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st26 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3125,9 +3162,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st26)) {
             LOG_ERROR("bm step 26: thread create failed 0x%x", st26);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st26;
@@ -3138,9 +3175,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 26: alive thread create failed 0x%x", st26);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st26;
@@ -3152,14 +3189,14 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st26;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3186,12 +3223,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st27;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_guest_host_isr = FALSE;
         g_os_guest_inject_intr = FALSE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st27 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3200,7 +3237,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st27)) {
             LOG_ERROR("bm step 27: thread create failed 0x%x", st27);
             g_os_resident_mode = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st27;
@@ -3211,7 +3248,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 27: alive thread create failed 0x%x", st27);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st27;
@@ -3223,12 +3260,12 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st27;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3255,13 +3292,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st28;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = TRUE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st28 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3270,10 +3307,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st28)) {
             LOG_ERROR("bm step 28: thread create failed 0x%x", st28);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st28;
@@ -3284,10 +3321,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 28: alive thread create failed 0x%x", st28);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st28;
@@ -3299,15 +3336,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st28;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3334,13 +3371,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st29;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = TRUE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st29 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3349,10 +3386,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st29)) {
             LOG_ERROR("bm step 29: thread create failed 0x%x", st29);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st29;
@@ -3363,10 +3400,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 29: alive thread create failed 0x%x", st29);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st29;
@@ -3378,15 +3415,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st29;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3413,13 +3450,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st30;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = TRUE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st30 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3428,10 +3465,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st30)) {
             LOG_ERROR("bm step 30: thread create failed 0x%x", st30);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st30;
@@ -3442,10 +3479,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 30: alive thread create failed 0x%x", st30);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st30;
@@ -3457,15 +3494,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st30;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3492,13 +3529,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st31;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = TRUE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st31 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3507,10 +3544,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st31)) {
             LOG_ERROR("bm step 31: thread create failed 0x%x", st31);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st31;
@@ -3521,10 +3558,10 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 31: alive thread create failed 0x%x", st31);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st31;
@@ -3536,15 +3573,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st31;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3578,14 +3615,14 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             return st32;
         }
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = FALSE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = TRUE;
         g_os_guest_avic_eoi_only = TRUE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st32 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3594,11 +3631,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st32)) {
             LOG_ERROR("bm step 32: thread create failed 0x%x", st32);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
             g_os_guest_avic_eoi_only = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_restore_idt(av);
             yghv_avic_cleanup(av);
@@ -3610,11 +3647,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 32: alive thread create failed 0x%x", st32);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
             g_os_guest_avic_eoi_only = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_restore_idt(av);
             yghv_avic_cleanup(av);
@@ -3627,17 +3664,17 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
             g_os_guest_avic_eoi_only = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_restore_idt(av);
             yghv_avic_cleanup(av);
             return st32;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3676,15 +3713,15 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         WRITE_REGISTER_ULONG(
             (PULONG)((ULONG_PTR)av->avic_host_apic_va + APIC_OFFSET_TDCR), 0);
 
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = TRUE;
         g_os_guest_avic_eoi_only = FALSE;
         g_os_guest_avic_timer_emu = TRUE;
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
         st33 = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3697,11 +3734,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
                 av->avic_timer_armed = FALSE;
             }
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
             g_os_guest_avic_timer_emu = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st33;
@@ -3716,11 +3753,11 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             }
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
             g_os_guest_avic_timer_emu = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st33;
@@ -3736,16 +3773,16 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_guest_avic_irr_inject = FALSE;
             g_os_guest_avic_timer_emu = FALSE;
-            g_os_guest_delay_quiet = FALSE;
+            g_osGuest.delay_quiet = FALSE;
             g_os_resident_log_active = FALSE;
             yghv_avic_cleanup(av);
             return st33;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -3765,7 +3802,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
         yghv_trace("bm os allcore resident start");
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_resident_mode = TRUE;
         g_os_resident_log_active = TRUE;
@@ -3775,7 +3812,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         InterlockedExchange(&g_v99_allcore_online, (LONG)bm_cores);
 
         for (i = 0; i < bm_cores; i++) {
-            KeInitializeEvent(&g_os_guest_done_events[i], NotificationEvent, FALSE);
+            KeInitializeEvent(&g_osGuest.done_events[i], NotificationEvent, FALSE);
             st99 = PsCreateSystemThread(&threads[i], THREAD_ALL_ACCESS, NULL,
                                         NULL, NULL,
                                         yghv_os_guest_allcore_thread,
@@ -3788,7 +3825,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st99)) {
             InterlockedExchange(&g_v99_allcore_abort, 1);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             for (j = 0; j < bm_cores; j++)
@@ -3802,7 +3839,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 99: alive thread create failed 0x%x", st99);
             InterlockedExchange(&g_v99_allcore_abort, 1);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             for (j = 0; j < bm_cores; j++)
@@ -3816,7 +3853,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             InterlockedExchange(&g_v99_allcore_abort, 1);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             for (j = 0; j < bm_cores; j++)
@@ -3826,7 +3863,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
         InterlockedExchange(&g_v99_allcore_go, 1);
         for (i = 0; i < bm_cores; i++) {
-            KeWaitForSingleObject(&g_os_guest_done_events[i], Executive,
+            KeWaitForSingleObject(&g_osGuest.done_events[i], Executive,
                                   KernelMode, FALSE, NULL);
         }
         ZwClose(alive);
@@ -3863,7 +3900,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
         /* 203 减法要点：不拦 INTR/NMI、不跑宿主 ISR、不注入——guest 原生服务
          * 中断（与 v99/step17 的分水岭，SimpleSvm/HelloAmdHv 同款语义）。 */
-        g_os_guest_intr_intercept = FALSE;
+        g_osGuest.intr_intercept = FALSE;
         g_os_guest_host_isr = FALSE;
         g_os_guest_inject_intr = FALSE;
         g_os_guest_avic_irr_inject = FALSE;
@@ -3903,7 +3940,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
 
         for (i = 0; i < bm_cores; i++) {
             ULONG c = s203_base + i;
-            KeInitializeEvent(&g_os_guest_done_events[c], NotificationEvent, FALSE);
+            KeInitializeEvent(&g_osGuest.done_events[c], NotificationEvent, FALSE);
             st203 = PsCreateSystemThread(&g_s203_threads[i], THREAD_ALL_ACCESS,
                                          NULL, NULL, NULL,
                                          yghv_os_guest_simplevm_thread,
@@ -3935,7 +3972,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
                                              yghv_resident_alive_thread, NULL)))
             LOG_ERROR("bm step 203: alive thread create failed");
         else
-            g_os_guest_alive_thread = alive;
+            g_osGuest.alive_thread = alive;
         if (!NT_SUCCESS(PsCreateSystemThread(&watchdog, THREAD_ALL_ACCESS, NULL,
                                              NULL, NULL,
                                              yghv_resident_watchdog_thread, NULL)))
@@ -3956,7 +3993,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         /* Release the barrier: every core enters guest mode together. */
         InterlockedExchange(&g_s203_go, 1);
         for (i = 0; i < bm_cores; i++) {
-            KeWaitForSingleObject(&g_os_guest_done_events[s203_base + i], Executive,
+            KeWaitForSingleObject(&g_osGuest.done_events[s203_base + i], Executive,
                                   KernelMode, FALSE, NULL);
         }
         yghv_trace("bm os simplevm resident running");
@@ -3971,9 +4008,9 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         svm_vcpu_t *mv;
 
         yghv_trace("bm os resident freeze-site start");
-        KeInitializeEvent(&g_os_guest_done_events[1], NotificationEvent, FALSE);
+        KeInitializeEvent(&g_osGuest.done_events[1], NotificationEvent, FALSE);
         KeInitializeEvent(&g_os_resident_stop_event, NotificationEvent, FALSE);
-        g_os_guest_intr_intercept = TRUE;
+        g_osGuest.intr_intercept = TRUE;
         g_os_guest_host_isr = TRUE;
         g_os_guest_inject_intr = FALSE;
         g_os_resident_mode = TRUE;
@@ -3987,7 +4024,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
            FALSE to validate the GS-selector fix against the v100 0x139
            shape — result was hard freeze, confirming GS selector is not
            the hard-freeze root cause; restored to TRUE.) */
-        g_os_guest_delay_quiet = TRUE;
+        g_osGuest.delay_quiet = TRUE;
         mv = svm_core_get_vcpu(1);
         if (mv) {
             RtlZeroMemory(mv->v100_ring, sizeof(mv->v100_ring));
@@ -3999,7 +4036,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
         if (!NT_SUCCESS(st100)) {
             LOG_ERROR("bm step 100: thread create failed 0x%x", st100);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             g_v100_monitor_active = FALSE;
@@ -4011,7 +4048,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             LOG_ERROR("bm step 100: alive thread create failed 0x%x", st100);
             ZwClose(thread);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             g_v100_monitor_active = FALSE;
@@ -4024,13 +4061,13 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
             ZwClose(thread);
             ZwClose(alive);
             g_os_resident_mode = FALSE;
-            g_os_guest_intr_intercept = FALSE;
+            g_osGuest.intr_intercept = FALSE;
             g_os_guest_host_isr = FALSE;
             g_os_resident_log_active = FALSE;
             g_v100_monitor_active = FALSE;
             return st100;
         }
-        KeWaitForSingleObject(&g_os_guest_done_events[1], Executive,
+        KeWaitForSingleObject(&g_osGuest.done_events[1], Executive,
                               KernelMode, FALSE, NULL);
         ZwClose(thread);
         ZwClose(alive);
@@ -4818,8 +4855,8 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
        any teardown so no thread runs in the unloaded module (fixes 0xCE). */
     g_os_guest_stop_requested = TRUE;
     yghv_ut_mark(YGHV_UT_STOP_REQUESTED);
-    yghv_join_system_thread(g_os_guest_resident_thread);
-    yghv_join_system_thread(g_os_guest_alive_thread);
+    yghv_join_system_thread(g_osGuest.resident_thread);
+    yghv_join_system_thread(g_osGuest.alive_thread);
     yghv_join_system_thread(g_os_guest_watchdog_thread);
     /* 9.227 step203: join the all-core simplevm threads.  Each core's guest
      * continuation VMEXITs on its ~10ms CPUID poll once stop_requested is set
@@ -4841,8 +4878,8 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     g_s203_lean = FALSE;
     g_s203_unexpected_exit = 0;
     g_v100_monitor_active = FALSE;
-    g_os_guest_resident_thread = NULL;
-    g_os_guest_alive_thread = NULL;
+    g_osGuest.resident_thread = NULL;
+    g_osGuest.alive_thread = NULL;
     g_os_guest_watchdog_thread = NULL;
     g_os_guest_stop_requested = FALSE;
     yghv_ut_mark(YGHV_UT_STOP_RESIDENTS);

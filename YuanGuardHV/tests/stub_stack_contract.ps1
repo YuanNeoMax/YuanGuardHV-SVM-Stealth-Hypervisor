@@ -38,7 +38,10 @@ $ErrorActionPreference = 'Stop'
 # FAIL. A checker whose pattern cannot reach its own target is worthless (9.466).
 
 $root = Split-Path -Parent $PSScriptRoot
-$asm = Join-Path $root 'hv\yghv_hv_x64.asm'
+# 9.706: 'yghv_hv_x64.asm' moved into hv/arch/ -- look it up by name instead of by path.
+$__arch = @(Get-ChildItem -Path (Join-Path $root 'hv') -Recurse -Filter 'yghv_hv_x64.asm' -File | Select-Object -First 1)
+if ($__arch.Count -eq 0) { throw 'yghv_hv_x64.asm' + " not found under hv/" }
+$asm = $__arch.FullName
 
 if (-not (Test-Path -LiteralPath $asm)) {
     throw "stub_stack_contract: cannot find $asm"

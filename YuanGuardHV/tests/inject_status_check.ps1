@@ -195,7 +195,10 @@ if ($selfFailures.Count -gt 0) {
 
 # ---------------------------------------------------------------- the file
 $root = Split-Path -Parent $PSScriptRoot
-$file = Join-Path (Join-Path $root 'hv') $target
+# 9.707: yghv_inject.c moved into hv/features/ -- resolve by name, not by depth.
+$file = @(Get-ChildItem -Path (Join-Path $root 'hv') -Recurse -Filter $target -File | Select-Object -First 1)
+if ($file.Count -eq 0) { throw ($target + ' not found under hv/') }
+$file = $file[0].FullName
 if (-not (Test-Path -LiteralPath $file)) {
     Write-Host ("[FAIL] inject status: {0} is missing -- this gate has nothing to read" -f $file)
     exit 1

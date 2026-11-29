@@ -35,7 +35,10 @@ $ErrorActionPreference = 'Stop'
 # hole, and it was invisible because nothing enumerated the cases.
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$svm = Join-Path $repoRoot 'hv\yghv_hv.cpp'
+# 9.706: 'yghv_hv.cpp' moved into hv/arch/ -- look it up by name instead of by path.
+$__arch = @(Get-ChildItem -Path (Join-Path $repoRoot 'hv') -Recurse -Filter 'yghv_hv.cpp' -File | Select-Object -First 1)
+if ($__arch.Count -eq 0) { throw 'yghv_hv.cpp' + " not found under hv/" }
+$svm = $__arch.FullName
 
 # 9.470: the self-test at the end of this file plants a defect in a COPY and
 # re-runs this script against it through this variable. Reading the path from an

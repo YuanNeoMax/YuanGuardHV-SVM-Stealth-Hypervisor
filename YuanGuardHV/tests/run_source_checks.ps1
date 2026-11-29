@@ -293,7 +293,23 @@ $scripts = @(
     # whole point is that no capability name survives. Source-level, so it names
     # the file and line. Verified to fail in both directions: a planted literal
     # is caught, a clean one stays silent.
-    'log_api_name_check.ps1'
+    'log_api_name_check.ps1',
+    # 9.708: the directories finally have names, so "which layer may include which"
+    # is a rule that can be written down and enforced. Without this the layering is a
+    # pile of folders: nothing stops a features/ file from reaching into mem/ tomorrow.
+    # It resolves every include to the FILE it lands on (the spelling does not matter)
+    # and reports the edges that cross a boundary. control/ is exempt by design -- it is
+    # the assembly layer whose job IS to reach into the others.
+    'layer_dep_check.ps1',
+    # 9.709: layer_dep says which layer may INCLUDE which; this says how much of
+    # itself each translation unit EXPORTS. A function only its own file uses has
+    # no business being visible -- the name joins the image symbol table, and the
+    # next reader cannot tell an API from a helper. Measured: 540 externally linked
+    # definitions, 7 of which were used nowhere else. Four exclusions were needed
+    # first: kernel entry points, the vendored Sv* mainline, macros, assembly.
+    'tu_export_check.ps1',
+    'island_entry_check.ps1',
+    'script_call_check.ps1'
 )
 
 # 9.583: COUNT THE PASSES INSTEAD OF LETTING PEOPLE WRITE THE NUMBER DOWN.
@@ -450,7 +466,13 @@ $env:YGHV_DEFER_DOC_COUNTS = $null
 # fails only when the claim matches neither the deployed copy nor bin, which is a
 # stale claim by definition. The deadlock was demanding a hash the author could not
 # know yet; docs_check accepting ANY existing artifact is what removed it.
-$env:YGHV_BUILD_IN_PROGRESS = $null
+    # 9.711: DO NOT clear YGHV_BUILD_IN_PROGRESS here. This runner is invoked by
+    # build.bat BEFORE the compiler runs, so neither pass can honestly compare a hash
+    # against an artifact that does not exist yet. Clearing it made the second pass
+    # fail the build before the linker had ever been called -- measured, and it stayed
+    # invisible for six builds only because the image hash had not changed. The real
+    # comparison happens in build.bat after the link, where it can be true.
+    # $env:YGHV_BUILD_IN_PROGRESS = $null
 $statsPath = Join-Path $PSScriptRoot 'check_stats.txt'
 $line = "scripts=$($scripts.Count) passes=$passCount selftests=$selfTestCount"
 [IO.File]::WriteAllText($statsPath, $line, (New-Object Text.UTF8Encoding($false)))

@@ -5,9 +5,9 @@
 #include "mem_pte.h"      /* Phase 1: page-table walk (Engine B foundation) */
 #include "mem_engine.h"   /* Phase 3: dual-engine typed access */
 #include "mem_pa.h"       /* Phase 2: physical frame primitives */
-#include "mem_bench.h"    /* Phase 5 (Tier 1.5): Engine A vs B measurement */
-#include "mem_share.h"    /* Tier 2.4: zero-copy shared window */
-#include "yghv_sections.h" /* Tier 7.1: own PE sections (read-only) */
+#include "mem/mem_bench.h"    /* Phase 5 (Tier 1.5): Engine A vs B measurement */
+#include "mem/mem_share.h"    /* Tier 2.4: zero-copy shared window */
+#include "features/yghv_sections.h" /* Tier 7.1: own PE sections (read-only) */
 #include "mem_selfmap.h"  /* Phase 2b: self-built mapping window */
 #include "mem_coop.h"     /* Phase 7: guard cooperation */
 #include "mem_island.h"   /* Phase 6: island (direct-map) access */
@@ -315,8 +315,8 @@ static void yghv_init_device_names(void)
     seed = (ULONG)(tick.LowPart ^ tick.HighPart) ^ (ULONG)(ULONG_PTR)&tick;
 
     /* Build \Device\YuanGuardHV_XXXXXXXX */
-    wcscpy(g_dev_name_buf, L"\\Device\\YuanGuardHV_");
-    wcscpy(g_link_name_buf, L"\\DosDevices\\YuanGuardHV_");
+    wcscpy_s(g_dev_name_buf, sizeof(g_dev_name_buf) / sizeof(g_dev_name_buf[0]), L"\\Device\\YuanGuardHV_");
+    wcscpy_s(g_link_name_buf, sizeof(g_link_name_buf) / sizeof(g_link_name_buf[0]), L"\\DosDevices\\YuanGuardHV_");
 
     for (i = 0; i < 8; i++) {
         WCHAR ch;
@@ -336,8 +336,8 @@ static void yghv_init_device_names(void)
     LOG_INFO("dev: dynamic name %wZ", &g_dev_name_ustr);
 }
 
-const WCHAR *yghv_get_device_name(void) { return g_dynname_ready ? g_dev_name_buf : YGHV_DEVICE_NAME_STRING; }
-const WCHAR *yghv_get_link_name(void)   { return g_dynname_ready ? g_link_name_buf : YGHV_DOS_DEVICE_NAME_STRING; }
+static const WCHAR *yghv_get_device_name(void) { return g_dynname_ready ? g_dev_name_buf : YGHV_DEVICE_NAME_STRING; }
+static const WCHAR *yghv_get_link_name(void)   { return g_dynname_ready ? g_link_name_buf : YGHV_DOS_DEVICE_NAME_STRING; }
 
 extern LONG yghv_link_hide_op(ULONG op)
 {
@@ -497,8 +497,9 @@ static void yghv_ioctl_log(const char *dir, ULONG code) {
         FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(st))
         return;
-    while (dir[n] && n < sizeof(buf) - 3)
-        buf[n++] = dir[n];
+    while (n < sizeof(buf) - 3 && dir[n])
+        buf[n] = dir[n];
+        n++;
     buf[n++] = ' ';
     buf[n++] = 'i'; buf[n++] = 'o'; buf[n++] = 'c'; buf[n++] = 't';
     buf[n++] = 'l'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';

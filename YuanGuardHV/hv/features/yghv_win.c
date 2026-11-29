@@ -198,7 +198,7 @@ int yghv_win_get(uint64_t hwnd, uint32_t *out_affinity)
  * Typical uses: WM_CLOSE to close a window, WM_SETTEXT to change its title,
  * WM_COPYDATA to deliver structured data, or a custom app-defined message.
  */
-int yghv_win_post(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam)
+static int yghv_win_post(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam)
 {
     if (!yghv_win_ready() && yghv_win_init() < 3) return YGHV_WIN_E_NO_MODULE;
     if (hwnd == 0 || hwnd > 0xFFFFFFFFULL) return YGHV_WIN_E_BAD_ARG;

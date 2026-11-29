@@ -129,7 +129,7 @@ function Test-Image {
 # enough to make this check stay green -- and adding a literal is not.
 $importAllow = @{}
 $srcRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'hv'
-foreach ($f in @(Get-ChildItem -LiteralPath $srcRoot -Filter '*.c' -File) + @(Get-ChildItem -LiteralPath $srcRoot -Filter '*.cpp' -File)) {
+foreach ($f in @(Get-ChildItem -LiteralPath $srcRoot -Recurse -Filter '*.c' -File) + @(Get-ChildItem -LiteralPath $srcRoot -Recurse -Filter '*.cpp' -File)) {
     $txt = [IO.File]::ReadAllText($f.FullName)
     foreach ($n in $names) {
         # a direct call: name followed by '(' somewhere in a .c/.cpp

@@ -13,6 +13,13 @@ rem build's map. Measured: aligning four guard globals to their own pages change
 rem nothing that the check could see, so it kept reporting the old layout and
 rem failing the build it had not yet produced.
 echo [YuanGuardHV] Running source-level checks...
+rem 9.711: docs_check.ps1 defers its image-hash comparison while this flag is set,
+rem and its comment said run_source_checks.ps1 set it -- that line never existed. It
+rem went unnoticed because the hash had not changed in six builds; the moment source
+rem changed, the pre-build pass compared the claim against the PREVIOUS artifact and
+rem failed the build before the compiler ran. The flag belongs here: this script runs
+rem the checks BEFORE linking, so at that point the artifact does not exist yet.
+set "YGHV_BUILD_IN_PROGRESS=1"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\run_source_checks.ps1"
 if errorlevel 1 (
     echo [ERROR] Static checks failed
@@ -24,7 +31,7 @@ if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
 echo [YuanGuardHV] Building AMD-V Hypervisor Driver...
 
 rem Find LLVM
-set "LLVM_DIR=C:\Program Files\LLVM\bin"
+set "LLVM_DIR=C:\LLVM\bin"
 if exist "%LLVM_DIR%\clang-cl.exe" (
     set "CLANG_CL=%LLVM_DIR%\clang-cl.exe"
 ) else (
@@ -55,7 +62,13 @@ set "WDK_VER=10.0.19041.0"
 set "INCLUDES=/I"%WDK_ROOT%\Include\%WDK_VER%\km""
 set "INCLUDES=%INCLUDES% /I"%WDK_ROOT%\Include\%WDK_VER%\shared""
 set "INCLUDES=%INCLUDES% /I"%WDK_ROOT%\Include\%WDK_VER%\um""
-set "INCLUDES=%INCLUDES% /I"%HV_DIR%\common""
+rem 9.704: hv/ itself is on the include path too. The memory sources moved into
+rem hv/mem/, and their #include "mem_bench.h" style neighbours (three headers still
+rem live at the top of hv/) no longer resolve from the source directory. Adding the
+rem directory is one line; rewriting fifteen include lines is fifteen chances to
+rem miss one. Checked: no header name exists in both hv/ and hv/common, so this
+rem cannot shadow a different file.
+set "INCLUDES=%INCLUDES% /I"%HV_DIR%\common" /I"%HV_DIR%""
 set "INCLUDES=%INCLUDES% /I"%HV_DIR%\pool""
 
 set "CFLAGS=/nologo /O2 /kernel /GR- /EHs-c- /Zl /GS-"
@@ -73,7 +86,19 @@ rem Making the ones that mean "this code has no defined behaviour" fatal is:
 rem such a value cannot be a warning to skim past, because the caller receives
 rem something arbitrary that looks plausible.
 set "CFLAGS=%CFLAGS% -Werror=return-type"
-set "CFLAGS=%CFLAGS% -Werror=implicit-function-declaration"
+rem 9.713: THE ONE WARNING CLASS THAT BELONGS TO THE HEADERS, SWITCHED OFF BY NAME.
+rem
+rem The WDK marks every intrinsic we cannot call with #pragma intrinsic, and clang-cl
+rem answers each with 'is not a recognized builtin' -- 1,421 of them, once per
+rem translation unit. That is the headers talking, not us. Turning it off BY NAME is
+rem what makes -Werror usable: every other diagnostic still stops the build.
+set "CFLAGS=%CFLAGS% -Wno-ignored-pragma-intrinsic"
+
+rem 9.713: OUR WARNINGS ARE ERRORS NOW. Measured before this line went in: 8 warnings
+rem from our own files, 0 after fixing them. A warning is how a real bug announces
+rem itself long before it crashes a machine -- control_device.c had an unsequenced
+rem read-and-write of an index that was off by one and had been working for months.
+set "CFLAGS=%CFLAGS% -Werror"
 set "CFLAGS=%CFLAGS% /D_KERNEL_MODE /D_AMD64_ /DNTDDI_VERSION=0x0A000005 /DYGHV_DEBUG_LOG"
 if "%YGHV_BAREMETAL_NO_RESIDENT%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_NO_RESIDENT=1"
 if not "%YGHV_BAREMETAL_STEP%"=="" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
@@ -124,10 +149,10 @@ rem Until now they were two hand-kept lists, so every new translation unit had t
 rem added in BOTH places. Missing the second one is not a compile error -- it is
 rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
 rem in 9.697 and yghv_pmem.obj in 9.701.
-set "HV_MODULES=main yghv_core npt_core vmexit vmmcall multi_core protect control_device loader_stealth yghv_port mem_pte mem_pa mem_engine mem_scan mem_bench mem_share yghv_sections mem_selfmap mem_coop mem_island mem_view selftest mem_watch mem_time mem_cache mem_bp mem_frame yghv_fail yghv_guard yghv_crypto yghv_auth yghv_channel yghv_unload_trace yghv_sentry yghv_offsets yghv_sig yghv_pmem yghv_proc yghv_inject yghv_pt yghv_obguard yghv_win yghv_safe yghv_pe yghv_map yghv_cid yghv_vprobe yghv_integrity"
+set "HV_MODULES=main arch/yghv_core arch/npt_core vmexit/vmexit vmexit/vmmcall multi_core protect control/control_device loader/loader_stealth features/yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share features/yghv_sync features/yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame features/yghv_fail features/yghv_guard features/yghv_crypto features/yghv_auth features/yghv_channel features/yghv_unload_trace features/yghv_sentry features/yghv_offsets features/yghv_sig features/yghv_pmem features/yghv_proc features/yghv_inject features/yghv_pt features/yghv_obguard features/yghv_win features/yghv_safe features/yghv_pe features/yghv_map features/yghv_cid features/yghv_vprobe features/yghv_integrity"
 set "YGHV_OBJS="
 for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
-for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%f.obj""
+for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%~nf.obj""
 
 echo   yghv_trampoline.S
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\yghv_trampoline.obj" "%HV_DIR%\yghv_trampoline.S"
@@ -145,14 +170,14 @@ set "MSVC_DIR=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\
 set "SS_INC=%WDK_ROOT%\Include\10.0.26100.0\km\crt;%WDK_ROOT%\Include\10.0.26100.0\km;%WDK_ROOT%\Include\10.0.26100.0\shared;%WDK_ROOT%\Include\10.0.26100.0\shared\win32;%WDK_ROOT%\Include\10.0.26100.0\ucrt;%MSVC_DIR%\include"
 set "SS_LIB=%WDK_ROOT%\Lib\10.0.26100.0\km\x64;%MSVC_DIR%\lib\x64"
 echo   yghv_hv_x64.asm (ml64)...
-"%MSVC_DIR%\bin\Hostx64\x64\ml64.exe" /nologo /c /Fo"%BIN_DIR%\yghv_hv_asm.obj" "%HV_DIR%\yghv_hv_x64.asm"
+"%MSVC_DIR%\bin\Hostx64\x64\ml64.exe" /nologo /c /Fo"%BIN_DIR%\yghv_hv_asm.obj" "%HV_DIR%\arch\yghv_hv_x64.asm"
 if errorlevel 1 goto :error
 echo   yghv_hv.cpp (cl)...
-set "INCLUDE=%SS_INC%"
+set "INCLUDE=%HV_DIR%;%HV_DIR%\common;%SS_INC%"
 set "YGHV_HV_DEFS=/D_AMD64_ /DNDEBUG /DNTDDI_VERSION=0x0A000005 /D_WIN32_WINNT=0x0A00 /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
 if "%YGHV_206B_COEXIST%"=="1" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% /DYGHV_206B_COEXIST=1"
 if "%YGHV_206B_GNPT%"=="1" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% /DYGHV_206B_GNPT=1"
-"%MSVC_DIR%\bin\Hostx64\x64\cl.exe" /nologo /c /kernel /O2 /GS- /GR- /EHs-c- /Zl /std:c++17 /utf-8 %YGHV_HV_DEFS% /Fo"%BIN_DIR%\yghv_hv.obj" "%HV_DIR%\yghv_hv.cpp"
+"%MSVC_DIR%\bin\Hostx64\x64\cl.exe" /nologo /c /kernel /O2 /GS- /GR- /EHs-c- /Zl /std:c++17 /utf-8 %YGHV_HV_DEFS% /Fo"%BIN_DIR%\yghv_hv.obj" "%HV_DIR%\arch\yghv_hv.cpp"
 if errorlevel 1 goto :error
 set "YGHV_HV_OBJS="%BIN_DIR%\yghv_hv.obj" "%BIN_DIR%\yghv_hv_asm.obj""
 :no206
@@ -193,11 +218,31 @@ if errorlevel 1 (
     goto :error
 )
 certutil -hashfile "%BIN_DIR%\yuanguard_hv.sys" SHA256
+rem 9.711: THE COMPARISON MUST SEE THE SIGNED ARTIFACT.
+rem
+rem docs_check compares the claimed hash against the built image. signtool appends
+rem the certificate, which changes the file (+1408 bytes measured), so a comparison made
+rem before signing reads a DIFFERENT artifact than the one HANDOFF records. Measured: it
+rem failed a build over a hash that was correct all along, in the other direction.
+rem 9.711: the second half of that deferral. run_source_checks.ps1 is documented to
+rem re-run docs_check AFTER the compiler produced the artifact, where the hash claim can
+rem actually be checked. Nothing did that either. Here it is.
+rem 9.711: CLEAR the flag for this one call. While it is set the checker defers the
+rem hash comparison, so re-running it here with the flag still set would print PASS
+rem without comparing anything -- the same shape as a gate that measures nothing.
+set "YGHV_BUILD_IN_PROGRESS="
+echo [YuanGuardHV] Re-checking docs against the artifact just built...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\docs_check.ps1"
+if errorlevel 1 (
+    echo [ERROR] Docs disagree with the artifact just built
+    exit /b 1
+)
+
 exit /b 0
 
 :compile
 echo   %1.c
-"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\%1.obj" "%HV_DIR%\%1.c"
+"%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\%~n1.obj" "%HV_DIR%\%1.c"
 if errorlevel 1 exit /b 1
 exit /b 0
 

@@ -151,7 +151,7 @@ if ($selfFailures.Count -gt 0) {
 $root = Split-Path -Parent $PSScriptRoot
 $hv = Join-Path $root 'hv'
 $sources = @()
-foreach ($f in @(Get-ChildItem -LiteralPath $hv -Filter '*.c' -File) + @(Get-ChildItem -LiteralPath $hv -Filter '*.cpp' -File)) {
+foreach ($f in @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.c' -File) + @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.cpp' -File)) {
     $sources += [pscustomobject]@{ Name = $f.Name; Text = ([IO.File]::ReadAllText($f.FullName)) }
 }
 

@@ -127,7 +127,7 @@ $appendOnly = 0
 $allowed    = 0
 $files      = 0
 
-foreach ($file in Get-ChildItem -Path $hvDir -Filter *.c) {
+foreach ($file in Get-ChildItem -Path $hvDir -Recurse -Filter *.c) {
     $files += 1
     $lines = Get-Content $file.FullName
     $text = $lines -join "`n"
@@ -228,11 +228,15 @@ $copyDir = $null
 try {
     $copyDir = Join-Path $env:TEMP ("count_extent_selftest_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $copyDir -Force | Out-Null
-    Copy-Item -Path (Join-Path $repoRoot 'hv\*.c') -Destination $copyDir -Force
-    Copy-Item -Path (Join-Path $repoRoot 'hv\*.h')  -Destination $copyDir -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $repoRoot 'hv\*.hpp') -Destination $copyDir -Force -ErrorAction SilentlyContinue
+    # 9.704: the sources are no longer flat under hv/ (mem_*.c moved into hv/mem/),
+    # so the copy has to follow the tree instead of globbing one level. Copying
+    # recursively into a flat destination keeps every file name unique here, and the
+    # lookup below finds mem_bp.c wherever it now lives.
+    Get-ChildItem -Path (Join-Path $repoRoot 'hv') -Recurse -File -Include '*.c', '*.h', '*.hpp' |
+        Copy-Item -Destination $copyDir -Force -ErrorAction SilentlyContinue
 
-    $bpPath = Join-Path $copyDir 'mem_bp.c'
+    $bpPath = @(Get-ChildItem -Path $copyDir -Recurse -Filter 'mem_bp.c' -File | Select-Object -First 1)
+    $bpPath = if ($bpPath.Count -gt 0) { $bpPath[0].FullName } else { Join-Path $copyDir 'mem_bp.c' }
     if (-not (Test-Path $bpPath)) {
         $selfTestFailures += 'mem_bp.c not found in the copy - cannot plant the defect'
     }

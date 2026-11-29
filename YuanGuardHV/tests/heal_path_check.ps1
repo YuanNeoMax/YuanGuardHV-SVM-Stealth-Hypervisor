@@ -93,9 +93,9 @@ function Get-SourceSet {
     param([string]$Base)
     $hv = Join-Path $Base 'hv'
     if (-not (Test-Path $hv)) { throw "heal_path_check: no hv directory under $Base" }
-    $files = @(Get-ChildItem -Path $hv -Filter '*.c' -File) +
-             @(Get-ChildItem -Path $hv -Filter '*.cpp' -File) +
-             @(Get-ChildItem -Path (Join-Path $hv 'common') -Filter '*.h' -File -ErrorAction SilentlyContinue)
+    $files = @(Get-ChildItem -Path $hv -Recurse -Filter '*.c' -File) +
+             @(Get-ChildItem -Path $hv -Recurse -Filter '*.cpp' -File) +
+             @(Get-ChildItem -Path (Join-Path $hv 'common') -Recurse -Filter '*.h' -File -ErrorAction SilentlyContinue)
     return @($files | ForEach-Object {
         [pscustomobject]@{ Name = $_.Name; Text = (Get-Content -Raw -LiteralPath $_.FullName) }
     })

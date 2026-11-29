@@ -131,20 +131,23 @@ CPU 占用：自旋版 100% → **阻塞版 21–29%**（tick 循环用 `KeDelay
 ```
 YuanGuardHV/
 ├── build.bat                 构建（源级检查 → clang-cl → link → 签名）
-├── hv/                       内核源码（56 个文件）
-│   ├── yghv_hv.cpp   206 主线（vendored SimpleSvm + 4 处缝合）
-│   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽），9.697 从 main.c 搬出
-│   ├── yghv_hv_x64.asm  VMRUN 循环 / 桩 / 退出 thunk
-│   ├── npt_core.c            NPT 映射与权限
+├── hv/                       内核源码（6 个文件）
+│   ├── arch/                 虚拟化主线（5：yghv_hv.cpp + .hpp + _x64.asm + yghv_core.c + npt_core.c）
+│   ├── vmexit/               VMEXIT 处理（2：vmexit.c + vmmcall.c），9.707 搬入
+│   ├── mem/                  内存引擎（15：read/write/pte/bp/cache/frame/watch/...）
+│   ├── features/             功能件（23：guard/sentry/pt/inject/auth/sentry/proc/...），9.707 搬入
+│   ├── control/              IOCTL 控制面（1：control_device.c）
+│   ├── loader/               加载期反检测（1：loader_stealth.c）
+│   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽）
 │   ├── protect.c             页写保护（同步守卫）
-│   ├── mem_*.c               内存引擎（read/write/pte/bp/cache/frame/watch/...）
-│   ├── yghv_pmem.c           物理内存读写 + 两个结构探测（9.701 从 yghv_proc.c 搬出）
-│   ├── yghv_guard.c          隐藏表完整性（SHA-256）
-│   ├── yghv_sentry.c         攻击面清单与 escape 记录
 │   └── common/               头文件（51 个）
-├── tests/  检查器（44 个脚本 + 2 个运行器）
+├── tests/  检查器（48 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
+│   ├── yghv_ctl_native.cs    P/Invoke 与 SeDebugPrivilege（9.716 抽出）
+│   ├── yghv_ctl_mmf.cs       文件支撑的内存映射视图（9.716 抽出）
+│   ├── yghv_ctl_tsc.cs       TSC 与 CPUID 视图（9.716 抽出）
+│   ├── yghv_ctl_mem.cs       MEMORY_BASIC_INFORMATION（9.716 抽出）
 │   └── yghv_client/          Java 客户端（18 条命令）
 └── docs/                     HANDOFF.md（唯一入口）+ PLAN.md（路线图）
 tools/                        独立工具
@@ -264,7 +267,7 @@ build.bat
 
 流程（`build.bat`）：
 
-1. 先运行 `tests\run_source_checks.ps1`（**42 个脚本 / 166 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
+1. 先运行 `tests\run_source_checks.ps1`（**46 个脚本 / 170 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
 2. clang-cl 编译 `hv\*.c` / `hv\*.cpp` + `yghv_trampoline.S`；
 3. MSVC link 链接为 `bin\yuanguard_hv.sys`，**同时产出 `bin\yuanguard_hv.map`**；
 4. 运行 `tests\run_map_checks.ps1`（页布局检查，必须链接后跑）；

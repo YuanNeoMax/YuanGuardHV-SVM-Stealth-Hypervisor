@@ -163,7 +163,10 @@ $problems = @()
 # Which symbols does yghv_guard_state_page() refuse? Read them from the source,
 # so a change in C is automatically reflected here.
 $stateRefusedSymbols = @()
-$guardSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'hv\yghv_guard.c'
+# 9.707: yghv_guard.c moved into hv/features/ -- resolve it by name.
+$guardSrc = @(Get-ChildItem -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'hv') -Recurse -Filter 'yghv_guard.c' -File | Select-Object -First 1)
+if ($guardSrc.Count -eq 0) { throw 'yghv_guard.c not found under hv/' }
+$guardSrc = $guardSrc[0].FullName
 if (Test-Path $guardSrc) {
     $gs = [IO.File]::ReadAllText($guardSrc)
     # 9.366: TWO functions now hold the answer, and the check must read BOTH.
@@ -336,7 +339,10 @@ foreach ($n in $mustStayReachable) {
         # So the NOTE now states WHICH of the two cases it is:
         #   refused by state_page  -> benign, with the mechanism named
         #   not refused            -> a real exposure, counted as a problem
-        $guardSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'hv\yghv_guard.c'
+        # 9.707: yghv_guard.c moved into hv/features/ -- resolve it by name.
+$guardSrc = @(Get-ChildItem -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'hv') -Recurse -Filter 'yghv_guard.c' -File | Select-Object -First 1)
+if ($guardSrc.Count -eq 0) { throw 'yghv_guard.c not found under hv/' }
+$guardSrc = $guardSrc[0].FullName
         # 9.361: THE REFUSAL LIST IS READ FROM THE SOURCE, so the check and the
         # implementation cannot disagree about which pages are refused.
         #

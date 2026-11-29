@@ -114,10 +114,13 @@ if ($selftest -ne 0) {
 
 # ------------------------------------------------------------- tree scan
 $texts = @()
-foreach ($f in (Get-ChildItem -Path $hv -Filter '*.c' -File)) {
+foreach ($f in (Get-ChildItem -Path $hv -Recurse -Filter '*.c' -File)) {
     $texts += [System.IO.File]::ReadAllText($f.FullName)
 }
-$ctrlPath = Join-Path $hv 'control_device.c'
+# 9.705: control_device.c moved out of hv/ -- look it up instead of assuming a depth.
+$controldevicecPath = @(Get-ChildItem -Path $hv -Recurse -Filter "control_device.c" -File | Select-Object -First 1)
+if ($controldevicecPath.Count -eq 0) { throw "control_device.c not found under hv/" }
+$ctrlPath = $controldevicecPath.FullName
 if (-not (Test-Path $ctrlPath)) {
     Write-Host "[FAIL] shifted args: control_device.c not found"
     exit 1

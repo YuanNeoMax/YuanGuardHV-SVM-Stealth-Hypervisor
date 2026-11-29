@@ -3949,6 +3949,442 @@ static UINT32 HvDecodeStoreGva(
 
     @result         TRUE when virtualization is terminated; otherwise FALSE.
  */
+/*
+ * 9.712: two VMEXIT cases lifted out of SvHandleVmExit.
+ *
+ * WHY THESE TWO: of the cases in the dispatch switch, #BP and #DB borrow NOTHING from
+ * the enclosing frame -- measured, they reference VpData (8 and 26 times) and
+ * guestContext / GuestRegisters / oldIrql exactly zero times. A case that touches the
+ * dispatcher's locals cannot become a function without inventing a parameter for each
+ * one, and that is a rewrite wearing a move's clothes. The big ones (NPF 536 lines,
+ * RDTSC/RDTSCP 180) read the preamble's off / want_armed, so they stay in the switch
+ * until those are passed deliberately rather than incidentally.
+ *
+ * The bodies are copied VERBATIM -- only the four-space case indentation is removed.
+ * A break left inside one belongs to a nested block and stays a break; the case's own
+ * break stays in the switch, so dispatch reads the way it always did.
+ *
+ * THESE SIT AT FILE SCOPE, ABOVE THE DISPATCHER AND ABOVE ITS SAL ANNOTATIONS. Two
+ * earlier attempts put them elsewhere and the compiler named each mistake: inside the
+ * switch it is C2267 'static function with block scope is illegal'; between NTAPI and
+ * the function name it is C2062 'unexpected type void', because the signature was
+ * split in half.
+ */
+static VOID
+SvHandleExceptionBp(
+    _Inout_ PVIRTUAL_PROCESSOR_DATA VpData
+    )
+{
+    //
+    // 9.327 (Tier 4.4, INT3 mode): the guest executed a 0xCC we placed.
+    //
+    // The saved RIP points AT the 0xCC (a fault, not a trap), so the
+    // original instruction is the one about to run. The loop mirrors the
+    // NPF ALLOW path:
+    //   1. record (CR3, RIP, VA, CPL) - island-safe
+    //   2. restore the original byte we displaced
+    //   3. set TF so #DB fires after the real instruction executes
+    //   4. remember the VA in GuestPaOfGhcb with bit1 set, so the #DB
+    //      handler re-patches instead of re-arming an NPT page
+    // bit0 of that slot already means "fake-write shadow" (9.275), so
+    // INT3 uses bit1 and the two cannot collide.
+    //
+    {
+        UINT64 bpVa = VpData->GuestVmcb.StateSaveArea.Rip;
+        UINT8 origByte = 0;
+
+        /* 9.676 stage 1: we are in #BP. Everything below is island work and
+         * may not allocate. A dump that says 1 never got past the lookup. */
+        yghv_bp_island_stage(1);
+        /*
+         * 9.669: TRANSLATE FIRST, THEN LOOK UP.
+         *
+         * The handler used to translate AFTER the lookup, so a #BP whose
+         * page could not be translated and a #BP that simply matched no
+         * slot produced the same two readings: one hit, no leaf flip, no
+         * ring record. On a machine where every such run costs a load, that
+         * ambiguity is the whole cost of the experiment.
+         *
+         * Passing the translation in makes the ring say which one happened:
+         * a recorded gpa of 0 next to a non-zero cr3 means the exit's CR3
+         * could not walk the RIP, and that is a different bug from "the
+         * split refused".
+         */
+        UINT64 bpCr3 = VpData->HostStackLayout.Padding1;
+        UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
+        int gpaFromArm = 0;
+
+        /*
+         * 9.680: WHEN THE LIVE WALK FAILS, THE SLOT STILL KNOWS.
+         *
+         * 2026-11-22 11:34, MEMORY.DMP: stage 8, slot0 armed at
+         * va/rip 0x1a6ee720000 with gpa 0x3ef971000 recorded at arm time,
+         * and the walk in this very exit returned 0. The handler then
+         * reflected a #BP for an address whose page still held our 0xCC -
+         * an instruction the guest can never get past - and the reflect
+         * encoding itself was illegal (see below), so the machine went
+         * down instead of the guest reporting anything.
+         *
+         * The arm-time gpa is not a guess: arm holds that page and its
+         * shadow frame for the breakpoint's whole life, so servicing the
+         * flip from it cannot touch a frame that is not ours. What it can
+         * be is out of date if the page was remapped after arm - the
+         * counters yghv_bp_translate_stats() exposes are there so the next
+         * dump says whether this ever happened, rather than having to
+         * guess from a reboot.
+         */
+        if (!bpGpa) {
+            UINT64 armGpa = 0;
+            yghv_bp_translate_miss();
+            if (yghv_bp_int3_gpa(bpVa, &armGpa) && armGpa) {
+                bpGpa = armGpa;
+                gpaFromArm = 1;
+                yghv_bp_translate_arm_gpa(armGpa);
+            }
+        }
+
+        if (yghv_bp_on_int3(bpVa,
+                            (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
+                            bpCr3,
+                            bpGpa) &&
+            yghv_bp_int3_orig(bpVa, &origByte)) {
+            /* 9.676 stage 3: slot matched AND the original byte came back.
+             * stage 4: the live walk translated.
+             * stage 9: the walk failed and the arm-time gpa is being used.
+             * stage 8: neither - there is nothing to flip, reflect. */
+            yghv_bp_island_stage(bpGpa ? (gpaFromArm ? 9 : 4) : 8);
+            /*
+             * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
+             *
+             * The old code called yghv_pa_write(bpGpa, &origByte, 1), which
+             * builds an MDL and maps it - a call that may block, executed
+             * inside a #BP exit at DISPATCH with GIF=0. One firing was
+             * survivable; the same 0xCC at 20 Hz produced 0x139
+             * MISSING_GSFRAME_STACKPTR and a reboot.
+             *
+             * Now the page's NPT leaf is pointed at the shadow frame, which
+             * already carries the ORIGINAL byte at this offset. The
+             * instruction fetches real bytes and executes, so the breakpoint
+             * keeps its semantics; #DB points the leaf back. Both are 8-byte
+             * table writes.
+             *
+             * If there is no shadow for this page (arm refused, or the copy
+             * failed), the switch fails and the #BP is REFLECTED to the guest
+             * rather than silently pretending the instruction ran.
+             */
+            /* 9.676 stage 5: about to flip the leaf - the exact call that
+             * took the machine down on 2026-11-22 10:02 by splitting a 2MB
+             * entry in here. Stage 5 with shadow_switches still 0 is that
+             * failure and nothing else. */
+            if (bpGpa) {
+                yghv_bp_island_stage(5);
+                if (yghv_bp_shadow_switch(bpGpa, 1)) {
+                    yghv_bp_island_stage(6);   /* leaf -> shadow frame */
+                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                    yghv_bp_island_stage(7);   /* TF + marker published */
+                    return;
+                }
+            }
+            /* No shadow: fall through to the reflect branch below, so the
+             * guest still sees its own #BP semantics instead of a silently
+             * skipped instruction. */
+        }
+
+        /* No INT3 breakpoint here: this #BP is the guest's own.
+         * Reflect it as a real #BP so Windows raises the usual exception.
+         *
+         * 9.680: AND WITHOUT AN ERROR CODE.
+         *
+         * The old value was (1<<31)|(3<<8)|(1<<11)|0x03: vector 3, type 3,
+         * and bit 11 - "error code valid" - set with code 3. #BP does not
+         * push an error code, so the CPU pushed eight bytes too many onto
+         * the guest stack; the guest's dispatcher then read its own frame
+         * one qword off, RtlDispatchException saw a garbage stack range,
+         * and the whole machine died in KiFastFailDispatch with 0x139
+         * subcode 4 (MISSING_GSFRAME_STACKPTR). That is the 2026-11-22
+         * 10:02 and 11:34 crashes: a reflected breakpoint, not the NPT.
+         *
+         * The #DB reflect below (:5287) has always been written the legal
+         * way - vector 1, type 3, no error code - and #PF (:4479 and
+         * friends) keeps its error code because #PF really pushes one.
+         */
+        yghv_bp_island_stage(8);   /* 9.676: reflecting, no flip happened */
+        VpData->GuestVmcb.ControlArea.EventInj =
+            (1ULL << 31) | (3ULL << 8) | 0x03ULL;
+    }
+}
+
+static VOID
+SvHandleExceptionDb(
+    _Inout_ PVIRTUAL_PROCESSOR_DATA VpData
+    )
+{
+    //
+    // 9.249: after an ALLOWed protected write, we set TF; the #DB fires on
+    // the instruction AFTER the write — re-arm the page (W->NX) here, clear
+    // TF, and resume at NRip (the #DB is a trap: it already advanced).
+    // Lock-free: same bare discipline as the NPF path.
+    //
+    {
+        /* 9.255: #DB telemetry — (rip, rearmSlot, rflags, DR6) BEFORE
+         * anything consumes the slot; proves whether the ALLOW aftermath
+         * reached here and with which RIP/TF state. 9.258: DR6 added
+         * (BS vs B0-B3 bits identify the #DB source). */
+        /* 9.448c: atomic reservation — see the deny ring note. */
+        {
+            ULONG slot = (ULONG)InterlockedAdd(
+                (volatile LONG *)&g_yghv_hvDbgIdx, 4) - 4;
+
+            if (slot + 4 <= 128) {
+                g_yghv_hvDbgLog[slot] =
+                    VpData->GuestVmcb.StateSaveArea.Rip;
+                g_yghv_hvDbgLog[slot + 1] =
+                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb;
+                g_yghv_hvDbgLog[slot + 2] =
+                    VpData->GuestVmcb.StateSaveArea.Rflags;
+                g_yghv_hvDbgLog[slot + 3] =
+                    VpData->GuestVmcb.StateSaveArea.Dr6;
+            }
+        }
+        VpData->GuestVmcb.ControlArea.TlbControl = 1;
+        /* 9.588: set when this #DB was one WE caused and have now handled.
+         * GuestPaOfGhcb is our TF marker, so it also settles "is this #DB
+         * ours?" - every site that sets TF sets that field with it
+         * (4045, 4103, 4165, 4238, 4324, 4652 before this change). */
+        int dbConsumed = 0;
+        /* 9.588: TF is cleared only for a #DB OUR OWN TF produced. dbConsumed
+         * also covers a DR slot of ours firing, and that one is a different
+         * exception: a guest single-stepping itself can trip our data
+         * breakpoint on the same instruction, and clearing TF there would
+         * silently end its single-step. Kept separate on purpose. */
+        int dbTfOurs = 0;
+        if (VpData->GuestVmcb.ControlArea.GuestPaOfGhcb != 0) {
+            UINT64 slot = VpData->GuestVmcb.ControlArea.GuestPaOfGhcb;
+            /* 9.275: bit0 set = fake-write shadow (C6) — restore the
+             * saved real NPT entry instead of plain re-arm. */
+            if (slot & 1ULL) {
+                /* C6 v2: switch NCr3 back to main (different value =
+                 * architectural NPT TLB flush) before resuming.
+                 * 9.285: VmcbClean=0 (see the FAKE branch). */
+                VpData->GuestVmcb.ControlArea.NCr3 =
+                    yghv_protect_fake_main_pa();
+                VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                yghv_protect_fake_restore(slot & ~1ULL);
+            } else if (slot & 4ULL) {
+                /*
+                /*
+                 * 9.350 FIX: re-hide with the SAME mechanism that hid it.
+                 *
+                 * 9.348 used yghv_guard_decoy_bare() unconditionally. But
+                 * hidecore hides with UNMAP, so re-hiding with DECOY left
+                 * the page present-but-zeroed: every read of g_bp saw an
+                 * empty table, mem-bp add() wrote into a discarded decoy and
+                 * reported OK, no breakpoint ever matched, and the guest
+                 * store spun forever inside this handler. mmf-write never
+                 * returned while the driver kept answering — a guest-side
+                 * spin, not a deadlock.
+                 *
+                 * yghv_guard_rehide_bare() reads the entry's recorded
+                 * hide_mode and applies the matching mechanism.
+                 */
+                if (yghv_guard_hiding_armed()) {
+                    (void)yghv_guard_rehide_bare(slot & ~7ULL);
+                }
+            } else if (slot & 2ULL) {
+                /*
+                 * 9.327 (INT3 mode): the #BP handler restored the real
+                 * instruction and set TF; the instruction has now run, so
+                 * put the 0xCC back for the next visit. bit1 marks this
+                 * slot, so it cannot be confused with an NPT page (whose
+                 * slot is a plain GPA with bit0 clear).
+                 */
+                UINT64 int3Va = slot & ~3ULL;
+                /* 9.676 stage 10: our TF #DB arrived for an INT3 slot. */
+                yghv_bp_island_stage(10);
+                UINT64 int3Gpa = yghv_protect_guest_va_to_pa(
+                                     VpData->HostStackLayout.Padding1,
+                                     int3Va);
+                /*
+                 * 9.373: PUT THE LEAF BACK, DO NOT REWRITE THE BYTE.
+                 *
+                 * This is the second of the two MDL writes on the INT3 hot
+                 * path (the first is in the #BP branch). Both had to go: they
+                 * map a page to write one byte, and mapping may block, from
+                 * inside an exit at DISPATCH with GIF=0.
+                 *
+                 * Pointing the leaf back at the real frame restores the page
+                 * exactly - the 0xCC is still there, because the shadow copy
+                 * was the thing that had it removed, not the guest page. So
+                 * the breakpoint is armed again for the next visit with no
+                 * byte written anywhere.
+                 */
+                if (int3Gpa) {
+                    (void)yghv_bp_shadow_switch(int3Gpa, 0);
+                    yghv_bp_island_stage(11);   /* 9.676: leaf back on real */
+                }
+                VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                VpData->GuestVmcb.ControlArea.TlbControl = 1;
+            } else {
+                yghv_protect_arm_page_bare(slot);
+                /*
+                 * Tier 4.4: if the page is not in g_protect it may be an
+                 * instruction-level breakpoint - those live in mem_bp's own
+                 * table and need their own re-arm, or the page stays
+                 * writable after the first hit.
+                 */
+                /*
+                 * 9.672: ASK WHO OWNS THE PAGE BEFORE PROTECTING IT.
+                 *
+                 * yghv_bp_rearm_bare() has no table of its own: it revokes
+                 * WRITE on whatever page it is handed. The marker in
+                 * GuestPaOfGhcb is cleared by the #DB that CONSUMES it, not
+                 * by the teardown, so a marker can outlive `mem-bp clear`
+                 * by one single-step. Re-arming then write-protected a page
+                 * nobody owned; the guest faulted on a page it believed
+                 * writable, no slot matched, and the generic path served the
+                 * fault. Measured 2026-11-22 08:52: 0x139 at
+                 * nt!KiFastFailDispatch on the first `mem-bp clear 1`
+                 * after 13 recorded NPF hits on that page.
+                 *
+                 * A page with no live slot is left alone: the stale marker
+                 * then costs exactly nothing, which is what a teardown is
+                 * supposed to cost.
+                 */
+                if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL &&
+                    yghv_bp_owns_page(slot & ~1ULL))
+                    yghv_bp_rearm_bare(slot & ~1ULL);
+            }
+            VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
+            dbConsumed = 1;
+            dbTfOurs = 1;
+        }
+
+        /*
+         * 9.588 (P1-1): DR-mode breakpoints, and the #DB that is not ours.
+         *
+         * WHAT WAS WRONG BEFORE. This case consumed EVERY #DB: it cleared TF
+         * and resumed. A guest that single-stepped itself, or that used its
+         * own DR0-DR3, never saw a debug exception. And DR-mode breakpoints
+         * could not work at all, because nothing ever programmed Dr7 - see
+         * the long note in mem_bp.c (9.506/9.507, closed here).
+         *
+         * THE TEST IS DR6, AND THE BITS ARE OURS TO CLEAR. The processor sets
+         * bit n of DR6 for a breakpoint that hit in DRn and leaves it set;
+         * clearing is the handler's job. We clear it for the slots we own,
+         * because the guest never sees this exception - leaving the bit set
+         * would make the guest's next real #DB blame the wrong register.
+         *
+         * EXECUTION BREAKPOINT vs DATA BREAKPOINT. An instruction breakpoint
+         * raises #DB as a FAULT: the saved RIP still points AT the
+         * instruction, so resuming without RF faults again forever. RF
+         * suppresses breakpoint checking for exactly one instruction and the
+         * processor clears it itself. A data breakpoint raises #DB as a TRAP:
+         * the store already happened, RIP has moved on, and consuming it is
+         * the whole job.
+         *
+         * EVERYTHING ELSE BELONGS TO THE GUEST. If our TF marker is clear and
+         * no slot of ours fired, this #DB is the guest's own (its DRs, or its
+         * TF) and is reflected in the architectural encoding: vector 1, type
+         * 3 = exception, valid, and NO error code because #DB pushes none.
+         * The old code never reflected it at all.
+         */
+        {
+            UINT64 dbDr6 = VpData->GuestVmcb.StateSaveArea.Dr6;
+            int dbIdx;
+
+            if (!dbConsumed && (dbDr6 & 0xFULL) != 0) {
+                dbIdx = yghv_bp_on_dr(dbDr6,
+                                      VpData->GuestVmcb.StateSaveArea.Rip,
+                                      (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
+                                      VpData->HostStackLayout.Padding1);
+            } else {
+                dbIdx = -1;
+            }
+
+            if (dbIdx >= 0) {
+                int dbSlot = yghv_bp_dr_slot_at(dbIdx);
+                UINT32 dbKinds = yghv_bp_dr_kinds_at(dbIdx);
+
+                dbConsumed = 1;
+                InterlockedIncrement64(&g_DrHits);
+
+                if (dbSlot >= 0) {
+                    /* DR6 puts B0-B3 in bits 0-3, one bit per register - NOT
+                     * at 2*n like DR7's enable bits. Clear only OUR bit: the
+                     * others may belong to the guest. */
+                    VpData->GuestVmcb.StateSaveArea.Dr6 &= ~(1ULL << dbSlot);
+                    /* execution breakpoints faulted - one free instruction */
+                    if (dbKinds & YGHV_HV_BP_KIND_EXEC)
+                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x10000ULL; /* RF */
+                }
+                VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+            }
+
+            if (!dbConsumed) {
+                /*
+                 * A B0-B3 bit with no entry behind it is OUR stale enable:
+                 * remove/clear reprogram every core, so this is the narrow
+                 * race in between. It cannot be the guest's breakpoint - a
+                 * guest write to DR7 lands in the physical register and VMRUN
+                 * reloads Dr7 from the VMCB on the next entry, so a guest
+                 * enable never survives long enough to fire.
+                 *
+                 * Clear the bits and skip exactly one instruction (RF). Do
+                 * NOT inject: there is no breakpoint left to report, and an
+                 * injected #DB for an execution breakpoint would return to
+                 * the same instruction and fault again - a spin, not a
+                 * delivered exception.
+                 */
+                if ((dbDr6 & 0xFULL) != 0) {
+                    VpData->GuestVmcb.StateSaveArea.Dr6 &= ~0xFULL;
+                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x10000ULL; /* RF */
+                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
+                    InterlockedIncrement64(&g_DrStale);
+                } else {
+                    /*
+                     * No breakpoint of ours is involved, so this #DB is the
+                     * guest's own: its single-step trap (DR6.BS) or a spurious
+                     * exception. Reflect it in the architectural encoding -
+                     * vector 1, type 3 = exception, valid, and NO error code
+                     * because #DB pushes none. The old code swallowed every
+                     * one of these.
+                     */
+                    VpData->GuestVmcb.ControlArea.EventInj =
+                        (1ULL << 31) | (3ULL << 8) | 0x01ULL;
+                    InterlockedIncrement64(&g_DrInjected);
+                }
+            }
+        }
+
+        /*
+         * 9.588: clear TF ONLY when we consumed this #DB ourselves.
+         *
+         * TF raises #DB as a trap, so if we leave TF set the very next
+         * instruction raises it again - which is why this used to be
+         * unconditional. But an unconditional clear also eats the guest's own
+         * TF: a debugger single-stepping inside the guest would lose the flag
+         * on its first step. Every one of our paths sets TF and sets
+         * GuestPaOfGhcb with it, so dbTfOurs tracks exactly those.
+         *
+         * It is NOT the same question as dbConsumed. A guest single-stepping
+         * itself can trip one of our DATA breakpoints on the same instruction
+         * its TF would have trapped on; consuming our breakpoint must not end
+         * its single-step, so the two flags stay separate.
+         */
+        if (dbTfOurs)
+            VpData->GuestVmcb.StateSaveArea.Rflags &= ~0x100ULL; /* clear TF */
+        // 9.254: do NOT touch RIP. A TF-induced #DB is a TRAP — the saved
+        // RIP already points at the next instruction. APM: NRIP for
+        // exception VMEXITs = RIP+1 (ONE BYTE), so the old RIP=NRip
+        // resumed mid-instruction -> corrupted guest stream -> the stable
+        // AccessViolationException both selftest rounds died on.
+    }
+}
+
 _IRQL_requires_same_
 EXTERN_C
 BOOLEAN
@@ -4962,409 +5398,10 @@ tsc_policy_done:;
         }
         break;
     case VMEXIT_EXCEPTION_BP:
-        //
-        // 9.327 (Tier 4.4, INT3 mode): the guest executed a 0xCC we placed.
-        //
-        // The saved RIP points AT the 0xCC (a fault, not a trap), so the
-        // original instruction is the one about to run. The loop mirrors the
-        // NPF ALLOW path:
-        //   1. record (CR3, RIP, VA, CPL) - island-safe
-        //   2. restore the original byte we displaced
-        //   3. set TF so #DB fires after the real instruction executes
-        //   4. remember the VA in GuestPaOfGhcb with bit1 set, so the #DB
-        //      handler re-patches instead of re-arming an NPT page
-        // bit0 of that slot already means "fake-write shadow" (9.275), so
-        // INT3 uses bit1 and the two cannot collide.
-        //
-        {
-            UINT64 bpVa = VpData->GuestVmcb.StateSaveArea.Rip;
-            UINT8 origByte = 0;
-
-            /* 9.676 stage 1: we are in #BP. Everything below is island work and
-             * may not allocate. A dump that says 1 never got past the lookup. */
-            yghv_bp_island_stage(1);
-            /*
-             * 9.669: TRANSLATE FIRST, THEN LOOK UP.
-             *
-             * The handler used to translate AFTER the lookup, so a #BP whose
-             * page could not be translated and a #BP that simply matched no
-             * slot produced the same two readings: one hit, no leaf flip, no
-             * ring record. On a machine where every such run costs a load, that
-             * ambiguity is the whole cost of the experiment.
-             *
-             * Passing the translation in makes the ring say which one happened:
-             * a recorded gpa of 0 next to a non-zero cr3 means the exit's CR3
-             * could not walk the RIP, and that is a different bug from "the
-             * split refused".
-             */
-            UINT64 bpCr3 = VpData->HostStackLayout.Padding1;
-            UINT64 bpGpa = yghv_protect_guest_va_to_pa(bpCr3, bpVa);
-            int gpaFromArm = 0;
-
-            /*
-             * 9.680: WHEN THE LIVE WALK FAILS, THE SLOT STILL KNOWS.
-             *
-             * 2026-11-22 11:34, MEMORY.DMP: stage 8, slot0 armed at
-             * va/rip 0x1a6ee720000 with gpa 0x3ef971000 recorded at arm time,
-             * and the walk in this very exit returned 0. The handler then
-             * reflected a #BP for an address whose page still held our 0xCC -
-             * an instruction the guest can never get past - and the reflect
-             * encoding itself was illegal (see below), so the machine went
-             * down instead of the guest reporting anything.
-             *
-             * The arm-time gpa is not a guess: arm holds that page and its
-             * shadow frame for the breakpoint's whole life, so servicing the
-             * flip from it cannot touch a frame that is not ours. What it can
-             * be is out of date if the page was remapped after arm - the
-             * counters yghv_bp_translate_stats() exposes are there so the next
-             * dump says whether this ever happened, rather than having to
-             * guess from a reboot.
-             */
-            if (!bpGpa) {
-                UINT64 armGpa = 0;
-                yghv_bp_translate_miss();
-                if (yghv_bp_int3_gpa(bpVa, &armGpa) && armGpa) {
-                    bpGpa = armGpa;
-                    gpaFromArm = 1;
-                    yghv_bp_translate_arm_gpa(armGpa);
-                }
-            }
-
-            if (yghv_bp_on_int3(bpVa,
-                                (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
-                                bpCr3,
-                                bpGpa) &&
-                yghv_bp_int3_orig(bpVa, &origByte)) {
-                /* 9.676 stage 3: slot matched AND the original byte came back.
-                 * stage 4: the live walk translated.
-                 * stage 9: the walk failed and the arm-time gpa is being used.
-                 * stage 8: neither - there is nothing to flip, reflect. */
-                yghv_bp_island_stage(bpGpa ? (gpaFromArm ? 9 : 4) : 8);
-                /*
-                 * 9.373: NO MEMORY WRITE HERE. THE LEAF IS FLIPPED INSTEAD.
-                 *
-                 * The old code called yghv_pa_write(bpGpa, &origByte, 1), which
-                 * builds an MDL and maps it - a call that may block, executed
-                 * inside a #BP exit at DISPATCH with GIF=0. One firing was
-                 * survivable; the same 0xCC at 20 Hz produced 0x139
-                 * MISSING_GSFRAME_STACKPTR and a reboot.
-                 *
-                 * Now the page's NPT leaf is pointed at the shadow frame, which
-                 * already carries the ORIGINAL byte at this offset. The
-                 * instruction fetches real bytes and executes, so the breakpoint
-                 * keeps its semantics; #DB points the leaf back. Both are 8-byte
-                 * table writes.
-                 *
-                 * If there is no shadow for this page (arm refused, or the copy
-                 * failed), the switch fails and the #BP is REFLECTED to the guest
-                 * rather than silently pretending the instruction ran.
-                 */
-                /* 9.676 stage 5: about to flip the leaf - the exact call that
-                 * took the machine down on 2026-11-22 10:02 by splitting a 2MB
-                 * entry in here. Stage 5 with shadow_switches still 0 is that
-                 * failure and nothing else. */
-                if (bpGpa) {
-                    yghv_bp_island_stage(5);
-                    if (yghv_bp_shadow_switch(bpGpa, 1)) {
-                        yghv_bp_island_stage(6);   /* leaf -> shadow frame */
-                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
-                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = bpVa | 2ULL;
-                        VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                        VpData->GuestVmcb.ControlArea.TlbControl = 1;
-                        yghv_bp_island_stage(7);   /* TF + marker published */
-                        break;
-                    }
-                }
-                /* No shadow: fall through to the reflect branch below, so the
-                 * guest still sees its own #BP semantics instead of a silently
-                 * skipped instruction. */
-            }
-
-            /* No INT3 breakpoint here: this #BP is the guest's own.
-             * Reflect it as a real #BP so Windows raises the usual exception.
-             *
-             * 9.680: AND WITHOUT AN ERROR CODE.
-             *
-             * The old value was (1<<31)|(3<<8)|(1<<11)|0x03: vector 3, type 3,
-             * and bit 11 - "error code valid" - set with code 3. #BP does not
-             * push an error code, so the CPU pushed eight bytes too many onto
-             * the guest stack; the guest's dispatcher then read its own frame
-             * one qword off, RtlDispatchException saw a garbage stack range,
-             * and the whole machine died in KiFastFailDispatch with 0x139
-             * subcode 4 (MISSING_GSFRAME_STACKPTR). That is the 2026-11-22
-             * 10:02 and 11:34 crashes: a reflected breakpoint, not the NPT.
-             *
-             * The #DB reflect below (:5287) has always been written the legal
-             * way - vector 1, type 3, no error code - and #PF (:4479 and
-             * friends) keeps its error code because #PF really pushes one.
-             */
-            yghv_bp_island_stage(8);   /* 9.676: reflecting, no flip happened */
-            VpData->GuestVmcb.ControlArea.EventInj =
-                (1ULL << 31) | (3ULL << 8) | 0x03ULL;
-        }
+        SvHandleExceptionBp(VpData);
         break;
     case VMEXIT_EXCEPTION_DB:
-        //
-        // 9.249: after an ALLOWed protected write, we set TF; the #DB fires on
-        // the instruction AFTER the write — re-arm the page (W->NX) here, clear
-        // TF, and resume at NRip (the #DB is a trap: it already advanced).
-        // Lock-free: same bare discipline as the NPF path.
-        //
-        {
-            /* 9.255: #DB telemetry — (rip, rearmSlot, rflags, DR6) BEFORE
-             * anything consumes the slot; proves whether the ALLOW aftermath
-             * reached here and with which RIP/TF state. 9.258: DR6 added
-             * (BS vs B0-B3 bits identify the #DB source). */
-            /* 9.448c: atomic reservation — see the deny ring note. */
-            {
-                ULONG slot = (ULONG)InterlockedAdd(
-                    (volatile LONG *)&g_yghv_hvDbgIdx, 4) - 4;
-
-                if (slot + 4 <= 128) {
-                    g_yghv_hvDbgLog[slot] =
-                        VpData->GuestVmcb.StateSaveArea.Rip;
-                    g_yghv_hvDbgLog[slot + 1] =
-                        VpData->GuestVmcb.ControlArea.GuestPaOfGhcb;
-                    g_yghv_hvDbgLog[slot + 2] =
-                        VpData->GuestVmcb.StateSaveArea.Rflags;
-                    g_yghv_hvDbgLog[slot + 3] =
-                        VpData->GuestVmcb.StateSaveArea.Dr6;
-                }
-            }
-            VpData->GuestVmcb.ControlArea.TlbControl = 1;
-            /* 9.588: set when this #DB was one WE caused and have now handled.
-             * GuestPaOfGhcb is our TF marker, so it also settles "is this #DB
-             * ours?" - every site that sets TF sets that field with it
-             * (4045, 4103, 4165, 4238, 4324, 4652 before this change). */
-            int dbConsumed = 0;
-            /* 9.588: TF is cleared only for a #DB OUR OWN TF produced. dbConsumed
-             * also covers a DR slot of ours firing, and that one is a different
-             * exception: a guest single-stepping itself can trip our data
-             * breakpoint on the same instruction, and clearing TF there would
-             * silently end its single-step. Kept separate on purpose. */
-            int dbTfOurs = 0;
-            if (VpData->GuestVmcb.ControlArea.GuestPaOfGhcb != 0) {
-                UINT64 slot = VpData->GuestVmcb.ControlArea.GuestPaOfGhcb;
-                /* 9.275: bit0 set = fake-write shadow (C6) — restore the
-                 * saved real NPT entry instead of plain re-arm. */
-                if (slot & 1ULL) {
-                    /* C6 v2: switch NCr3 back to main (different value =
-                     * architectural NPT TLB flush) before resuming.
-                     * 9.285: VmcbClean=0 (see the FAKE branch). */
-                    VpData->GuestVmcb.ControlArea.NCr3 =
-                        yghv_protect_fake_main_pa();
-                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
-                    yghv_protect_fake_restore(slot & ~1ULL);
-                } else if (slot & 4ULL) {
-                    /*
-                    /*
-                     * 9.350 FIX: re-hide with the SAME mechanism that hid it.
-                     *
-                     * 9.348 used yghv_guard_decoy_bare() unconditionally. But
-                     * hidecore hides with UNMAP, so re-hiding with DECOY left
-                     * the page present-but-zeroed: every read of g_bp saw an
-                     * empty table, mem-bp add() wrote into a discarded decoy and
-                     * reported OK, no breakpoint ever matched, and the guest
-                     * store spun forever inside this handler. mmf-write never
-                     * returned while the driver kept answering — a guest-side
-                     * spin, not a deadlock.
-                     *
-                     * yghv_guard_rehide_bare() reads the entry's recorded
-                     * hide_mode and applies the matching mechanism.
-                     */
-                    if (yghv_guard_hiding_armed()) {
-                        (void)yghv_guard_rehide_bare(slot & ~7ULL);
-                    }
-                } else if (slot & 2ULL) {
-                    /*
-                     * 9.327 (INT3 mode): the #BP handler restored the real
-                     * instruction and set TF; the instruction has now run, so
-                     * put the 0xCC back for the next visit. bit1 marks this
-                     * slot, so it cannot be confused with an NPT page (whose
-                     * slot is a plain GPA with bit0 clear).
-                     */
-                    UINT64 int3Va = slot & ~3ULL;
-                    /* 9.676 stage 10: our TF #DB arrived for an INT3 slot. */
-                    yghv_bp_island_stage(10);
-                    UINT64 int3Gpa = yghv_protect_guest_va_to_pa(
-                                         VpData->HostStackLayout.Padding1,
-                                         int3Va);
-                    /*
-                     * 9.373: PUT THE LEAF BACK, DO NOT REWRITE THE BYTE.
-                     *
-                     * This is the second of the two MDL writes on the INT3 hot
-                     * path (the first is in the #BP branch). Both had to go: they
-                     * map a page to write one byte, and mapping may block, from
-                     * inside an exit at DISPATCH with GIF=0.
-                     *
-                     * Pointing the leaf back at the real frame restores the page
-                     * exactly - the 0xCC is still there, because the shadow copy
-                     * was the thing that had it removed, not the guest page. So
-                     * the breakpoint is armed again for the next visit with no
-                     * byte written anywhere.
-                     */
-                    if (int3Gpa) {
-                        (void)yghv_bp_shadow_switch(int3Gpa, 0);
-                        yghv_bp_island_stage(11);   /* 9.676: leaf back on real */
-                    }
-                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
-                } else {
-                    yghv_protect_arm_page_bare(slot);
-                    /*
-                     * Tier 4.4: if the page is not in g_protect it may be an
-                     * instruction-level breakpoint - those live in mem_bp's own
-                     * table and need their own re-arm, or the page stays
-                     * writable after the first hit.
-                     */
-                    /*
-                     * 9.672: ASK WHO OWNS THE PAGE BEFORE PROTECTING IT.
-                     *
-                     * yghv_bp_rearm_bare() has no table of its own: it revokes
-                     * WRITE on whatever page it is handed. The marker in
-                     * GuestPaOfGhcb is cleared by the #DB that CONSUMES it, not
-                     * by the teardown, so a marker can outlive `mem-bp clear`
-                     * by one single-step. Re-arming then write-protected a page
-                     * nobody owned; the guest faulted on a page it believed
-                     * writable, no slot matched, and the generic path served the
-                     * fault. Measured 2026-11-22 08:52: 0x139 at
-                     * nt!KiFastFailDispatch on the first `mem-bp clear 1`
-                     * after 13 recorded NPF hits on that page.
-                     *
-                     * A page with no live slot is left alone: the stale marker
-                     * then costs exactly nothing, which is what a teardown is
-                     * supposed to cost.
-                     */
-                    if (yghv_protect_find_page_bare(slot & ~1ULL) == NULL &&
-                        yghv_bp_owns_page(slot & ~1ULL))
-                        yghv_bp_rearm_bare(slot & ~1ULL);
-                }
-                VpData->GuestVmcb.ControlArea.GuestPaOfGhcb = 0;
-                dbConsumed = 1;
-                dbTfOurs = 1;
-            }
-
-            /*
-             * 9.588 (P1-1): DR-mode breakpoints, and the #DB that is not ours.
-             *
-             * WHAT WAS WRONG BEFORE. This case consumed EVERY #DB: it cleared TF
-             * and resumed. A guest that single-stepped itself, or that used its
-             * own DR0-DR3, never saw a debug exception. And DR-mode breakpoints
-             * could not work at all, because nothing ever programmed Dr7 - see
-             * the long note in mem_bp.c (9.506/9.507, closed here).
-             *
-             * THE TEST IS DR6, AND THE BITS ARE OURS TO CLEAR. The processor sets
-             * bit n of DR6 for a breakpoint that hit in DRn and leaves it set;
-             * clearing is the handler's job. We clear it for the slots we own,
-             * because the guest never sees this exception - leaving the bit set
-             * would make the guest's next real #DB blame the wrong register.
-             *
-             * EXECUTION BREAKPOINT vs DATA BREAKPOINT. An instruction breakpoint
-             * raises #DB as a FAULT: the saved RIP still points AT the
-             * instruction, so resuming without RF faults again forever. RF
-             * suppresses breakpoint checking for exactly one instruction and the
-             * processor clears it itself. A data breakpoint raises #DB as a TRAP:
-             * the store already happened, RIP has moved on, and consuming it is
-             * the whole job.
-             *
-             * EVERYTHING ELSE BELONGS TO THE GUEST. If our TF marker is clear and
-             * no slot of ours fired, this #DB is the guest's own (its DRs, or its
-             * TF) and is reflected in the architectural encoding: vector 1, type
-             * 3 = exception, valid, and NO error code because #DB pushes none.
-             * The old code never reflected it at all.
-             */
-            {
-                UINT64 dbDr6 = VpData->GuestVmcb.StateSaveArea.Dr6;
-                int dbIdx;
-
-                if (!dbConsumed && (dbDr6 & 0xFULL) != 0) {
-                    dbIdx = yghv_bp_on_dr(dbDr6,
-                                          VpData->GuestVmcb.StateSaveArea.Rip,
-                                          (UINT32)VpData->GuestVmcb.StateSaveArea.Cpl,
-                                          VpData->HostStackLayout.Padding1);
-                } else {
-                    dbIdx = -1;
-                }
-
-                if (dbIdx >= 0) {
-                    int dbSlot = yghv_bp_dr_slot_at(dbIdx);
-                    UINT32 dbKinds = yghv_bp_dr_kinds_at(dbIdx);
-
-                    dbConsumed = 1;
-                    InterlockedIncrement64(&g_DrHits);
-
-                    if (dbSlot >= 0) {
-                        /* DR6 puts B0-B3 in bits 0-3, one bit per register - NOT
-                         * at 2*n like DR7's enable bits. Clear only OUR bit: the
-                         * others may belong to the guest. */
-                        VpData->GuestVmcb.StateSaveArea.Dr6 &= ~(1ULL << dbSlot);
-                        /* execution breakpoints faulted - one free instruction */
-                        if (dbKinds & YGHV_HV_BP_KIND_EXEC)
-                            VpData->GuestVmcb.StateSaveArea.Rflags |= 0x10000ULL; /* RF */
-                    }
-                    VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                }
-
-                if (!dbConsumed) {
-                    /*
-                     * A B0-B3 bit with no entry behind it is OUR stale enable:
-                     * remove/clear reprogram every core, so this is the narrow
-                     * race in between. It cannot be the guest's breakpoint - a
-                     * guest write to DR7 lands in the physical register and VMRUN
-                     * reloads Dr7 from the VMCB on the next entry, so a guest
-                     * enable never survives long enough to fire.
-                     *
-                     * Clear the bits and skip exactly one instruction (RF). Do
-                     * NOT inject: there is no breakpoint left to report, and an
-                     * injected #DB for an execution breakpoint would return to
-                     * the same instruction and fault again - a spin, not a
-                     * delivered exception.
-                     */
-                    if ((dbDr6 & 0xFULL) != 0) {
-                        VpData->GuestVmcb.StateSaveArea.Dr6 &= ~0xFULL;
-                        VpData->GuestVmcb.StateSaveArea.Rflags |= 0x10000ULL; /* RF */
-                        VpData->GuestVmcb.ControlArea.VmcbClean = 0;
-                        InterlockedIncrement64(&g_DrStale);
-                    } else {
-                        /*
-                         * No breakpoint of ours is involved, so this #DB is the
-                         * guest's own: its single-step trap (DR6.BS) or a spurious
-                         * exception. Reflect it in the architectural encoding -
-                         * vector 1, type 3 = exception, valid, and NO error code
-                         * because #DB pushes none. The old code swallowed every
-                         * one of these.
-                         */
-                        VpData->GuestVmcb.ControlArea.EventInj =
-                            (1ULL << 31) | (3ULL << 8) | 0x01ULL;
-                        InterlockedIncrement64(&g_DrInjected);
-                    }
-                }
-            }
-
-            /*
-             * 9.588: clear TF ONLY when we consumed this #DB ourselves.
-             *
-             * TF raises #DB as a trap, so if we leave TF set the very next
-             * instruction raises it again - which is why this used to be
-             * unconditional. But an unconditional clear also eats the guest's own
-             * TF: a debugger single-stepping inside the guest would lose the flag
-             * on its first step. Every one of our paths sets TF and sets
-             * GuestPaOfGhcb with it, so dbTfOurs tracks exactly those.
-             *
-             * It is NOT the same question as dbConsumed. A guest single-stepping
-             * itself can trip one of our DATA breakpoints on the same instruction
-             * its TF would have trapped on; consuming our breakpoint must not end
-             * its single-step, so the two flags stay separate.
-             */
-            if (dbTfOurs)
-                VpData->GuestVmcb.StateSaveArea.Rflags &= ~0x100ULL; /* clear TF */
-            // 9.254: do NOT touch RIP. A TF-induced #DB is a TRAP — the saved
-            // RIP already points at the next instruction. APM: NRIP for
-            // exception VMEXITs = RIP+1 (ONE BYTE), so the old RIP=NRip
-            // resumed mid-instruction -> corrupted guest stream -> the stable
-            // AccessViolationException both selftest rounds died on.
-        }
+        SvHandleExceptionDb(VpData);
         break;
     case VMEXIT_RDTSC:
     case VMEXIT_RDTSCP:

@@ -118,7 +118,7 @@ static uint64_t yg_read_cr4(void) {
 }
 
 /* --- SVM detection --- */
-int cpu_has_svm(void) {
+static int cpu_has_svm(void) {
     int cpu_info[4];
     __cpuidex(cpu_info, CPUID_AMD_EXTENDED, 0);
     if ((uint32_t)cpu_info[0] < CPUID_AMD_SVM)

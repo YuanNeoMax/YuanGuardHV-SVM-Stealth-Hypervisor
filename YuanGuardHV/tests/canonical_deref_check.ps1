@@ -49,8 +49,8 @@ $problems = New-Object 'System.Collections.Generic.List[string]'
 $checked = 0
 $exempt = 0
 
-$files = @(Get-ChildItem -LiteralPath $hv -Filter '*.c' -File) +
-         @(Get-ChildItem -LiteralPath $hv -Filter '*.cpp' -File)
+$files = @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.c' -File) +
+         @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.cpp' -File)
 
 foreach ($f in $files) {
     # the layer itself is exempt by construction

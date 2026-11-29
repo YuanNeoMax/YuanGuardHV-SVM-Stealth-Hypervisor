@@ -117,7 +117,7 @@ if ($selfFailures.Count -gt 0) {
 
 # ---------------------------------------------------------------- the tree
 $sources = @()
-foreach ($f in @(Get-ChildItem -LiteralPath $hv -Filter '*.c' -File) + @(Get-ChildItem -LiteralPath $hv -Filter '*.cpp' -File)) {
+foreach ($f in @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.c' -File) + @(Get-ChildItem -LiteralPath $hv -Recurse -Filter '*.cpp' -File)) {
     $sources += [pscustomobject]@{ Name = $f.Name; Text = ([IO.File]::ReadAllText($f.FullName)) }
 }
 if ($sources.Count -lt 10) { throw ('eventinj_encoding_check: only {0} source files found under {1}' -f $sources.Count, $hv) }

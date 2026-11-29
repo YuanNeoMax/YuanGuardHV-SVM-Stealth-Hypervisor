@@ -173,6 +173,10 @@ void yghv_protect_set_registry_path(PUNICODE_STRING registry_path);
 void yghv_protect_config_save(void);
 void yghv_protect_config_load(void);
 int  yghv_protect_sync_arm(uint64_t gpa);
+/* 9.711: arm_page_locked and disarm_page_locked in protect.c call the locked form, and
+ * the guard that implements it now lives in features/yghv_sync.c. The caller must hold
+ * g_protect_lock, same contract as before the move. */
+int  yghv_protect_sync_arm_locked(uint64_t gpa);
 void yghv_protect_sync_disarm(uint64_t gpa);
 int  yghv_protect_sync_resnapshot(uint64_t gpa);   /* Phase 7: cooperative write */
 int  yghv_protect_sync_is_guarded(uint64_t gpa);   /* Phase 7: guard query */
@@ -235,6 +239,8 @@ int yghv_protect_validate_hook_target(uint64_t func_va);
 int yghv_protect_state_page(uint64_t gpa);
 
 extern yghv_protect_state_t g_protect;
+/* 9.711: the sync guard lives in features/yghv_sync.c and takes this lock. */
+extern FAST_MUTEX g_protect_lock;
 extern yghv_protect_hook_t g_protect_hooks[YGHV_PROTECT_MAX_HOOKS];
 
 #endif

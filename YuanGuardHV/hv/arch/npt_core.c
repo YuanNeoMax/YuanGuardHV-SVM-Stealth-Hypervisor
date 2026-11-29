@@ -37,7 +37,7 @@ static volatile LONG g_npt_split_refusals;
 static volatile LONG64 g_npt_pa_count;
 static DECLSPEC_ALIGN(8) uint64_t g_npt_pa[YGHV_NPT_PA_MAX];
 
-void yghv_npt_note_pa(uint64_t pa) {
+static void yghv_npt_note_pa(uint64_t pa) {
     LONG i = InterlockedIncrement64(&g_npt_pa_count) - 1;
     if (i >= 0 && i < YGHV_NPT_PA_MAX)
         g_npt_pa[i] = pa;

@@ -83,6 +83,10 @@ while ($stack.Count -gt 0) {
 
 # --------------------------------------------------------------- cited lines
 $documents = @()
+# 9.706: NOT recursive -- docs/archive/ holds the historical log, and this gate would
+# then audit citations recorded against the tree as it was years ago. Measured: recursing
+# here produced 43 findings from archived reviews whose line numbers point at code that
+# has since moved. Those documents are history; the citations in them are history too.
 foreach ($p in @(Get-ChildItem -LiteralPath $docsRoot -File -Filter '*.md')) { $documents += $p.FullName }
 $repoReadme = Join-Path $repoRoot 'README.md'
 if ((Test-Path -LiteralPath $repoReadme) -and -not ($documents -contains $repoReadme)) { $documents += $repoReadme }

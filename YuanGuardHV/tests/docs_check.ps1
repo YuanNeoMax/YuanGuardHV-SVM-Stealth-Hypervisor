@@ -602,7 +602,10 @@ else {
             Write-Host "[SKIP] docs: no $($tc.Dir) beside docs/, $($tc.What) unverified"
             continue
         }
-        $actual = @(Get-ChildItem -LiteralPath $dir -File -Filter $tc.Filter |
+        $actual = @(# 9.706: NOT recursive on purpose -- this counts the files of ONE directory and the
+# README tree prints that number. Recursing here made it answer 107 for hv/ instead of
+# the 39 files sitting at the top of it, which is the number the tree shows.
+        Get-ChildItem -LiteralPath $dir -File -Filter $tc.Filter |
                 Where-Object { $_.Name -notmatch '^run_' }).Count
         foreach ($m in $ms) {
             if ([int]$m.Groups[1].Value -ne $actual) {
