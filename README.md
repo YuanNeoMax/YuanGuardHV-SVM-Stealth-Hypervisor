@@ -144,6 +144,10 @@ YuanGuardHV/
 ├── tests/  检查器（47 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
+│   ├── yghv_ctl_native.cs    P/Invoke 与 SeDebugPrivilege（9.716 抽出）
+│   ├── yghv_ctl_mmf.cs       文件支撑的内存映射视图（9.716 抽出）
+│   ├── yghv_ctl_tsc.cs       TSC 与 CPUID 视图（9.716 抽出）
+│   ├── yghv_ctl_mem.cs       MEMORY_BASIC_INFORMATION（9.716 抽出）
 │   └── yghv_client/          Java 客户端（18 条命令）
 └── docs/                     HANDOFF.md（唯一入口）+ PLAN.md（路线图）
 tools/                        独立工具
