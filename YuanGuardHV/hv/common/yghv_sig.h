@@ -150,24 +150,19 @@ int yghv_sig_branch_target(uint64_t site, uint64_t *target);
  * specific accessor passes the shape it observed.
  */
 /*
- * 9.591: these four are already defined by yghv_accessor.h, which yghv_nt.h
- * pulls in. A translation unit that includes both (yghv_proc.c does, because it
- * needs offsets and signatures) got eight -Wmacro-redefined warnings, which is
- * exactly the kind of noise that hides a real diagnostic. Guarded rather than
- * removed so a caller that includes only yghv_sig.h still compiles.
+ * 9.713: THE SHAPE CONSTANTS HAVE ONE HOME AND IT IS yghv_accessor.h.
+ *
+ * 9.591 kept a guarded fallback copy here so a caller that includes only this
+ * header would still compile. The guard was on THIS side only: when this header
+ * was reached first it defined MOV64 as 1, and yghv_accessor.h then defined the
+ * same name as 1u with no guard, which is the -Wmacro-redefined warning Clang
+ * has been printing at every build.
+ *
+ * Two definitions of a constant that must agree is a divergence waiting for the
+ * day someone edits one. Include the owner instead of copying it: accessor.h
+ * pulls in nothing but <stdint.h>, so there is no cycle to worry about.
  */
-#ifndef YGHV_ACC_MOV64
-#define YGHV_ACC_MOV64   1   /* 48 8B 81 dd dd dd dd C3  (8 bytes) */
-#endif
-#ifndef YGHV_ACC_LEA64
-#define YGHV_ACC_LEA64   2   /* 48 8D 81 dd dd dd dd C3  (8 bytes) */
-#endif
-#ifndef YGHV_ACC_MOV8
-#define YGHV_ACC_MOV8    3   /* 8A 81 dd dd dd dd C3     (7 bytes) */
-#endif
-#ifndef YGHV_ACC_MOV64_8
-#define YGHV_ACC_MOV64_8 4   /* 48 8B 41 dd C3           (5 bytes, disp < 0x80) */
-#endif
+#include "yghv_accessor.h"
 
 /*
  * Build the machine code of one accessor shape from a derived offset.

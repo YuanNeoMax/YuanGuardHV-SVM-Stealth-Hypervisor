@@ -315,8 +315,8 @@ static void yghv_init_device_names(void)
     seed = (ULONG)(tick.LowPart ^ tick.HighPart) ^ (ULONG)(ULONG_PTR)&tick;
 
     /* Build \Device\YuanGuardHV_XXXXXXXX */
-    wcscpy(g_dev_name_buf, L"\\Device\\YuanGuardHV_");
-    wcscpy(g_link_name_buf, L"\\DosDevices\\YuanGuardHV_");
+    wcscpy_s(g_dev_name_buf, sizeof(g_dev_name_buf) / sizeof(g_dev_name_buf[0]), L"\\Device\\YuanGuardHV_");
+    wcscpy_s(g_link_name_buf, sizeof(g_link_name_buf) / sizeof(g_link_name_buf[0]), L"\\DosDevices\\YuanGuardHV_");
 
     for (i = 0; i < 8; i++) {
         WCHAR ch;
@@ -497,8 +497,9 @@ static void yghv_ioctl_log(const char *dir, ULONG code) {
         FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(st))
         return;
-    while (dir[n] && n < sizeof(buf) - 3)
-        buf[n++] = dir[n];
+    while (n < sizeof(buf) - 3 && dir[n])
+        buf[n] = dir[n];
+        n++;
     buf[n++] = ' ';
     buf[n++] = 'i'; buf[n++] = 'o'; buf[n++] = 'c'; buf[n++] = 't';
     buf[n++] = 'l'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';

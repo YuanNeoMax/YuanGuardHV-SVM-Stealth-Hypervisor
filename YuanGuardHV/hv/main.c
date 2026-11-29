@@ -730,6 +730,11 @@ void yghv_os_guest_host_done(svm_vcpu_t *vcpu) {
     if (core < SVM_MAX_CORES)
         KeSetEvent(&g_os_guest_done_events[core], IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
+    /* 9.713: PsTerminateSystemThread is not declared noreturn in every WDK
+     * release, so the compiler cannot see that this function never returns and
+     * warns that a noreturn function does. It cannot, but saying so is what makes
+     * the next reader's analysis agree with the declaration. */
+    __assume(0);
 }
 
 static VOID yghv_os_guest_thread(PVOID ctx) {
