@@ -6592,6 +6592,11 @@ try {
                 [BitConverter]::GetBytes([uint32]$max).CopyTo($req, 24)
                 return ,$req
             }
+            # 9.717: these three calls said ConvertTo-U64, which is defined nowhere in this
+            # tree -- 'win set' and 'win get' threw CommandNotFoundException the moment they
+            # were reached, and nothing exercised them, so it stayed invisible. ConvertTo-HexVa
+            # three hundred lines up does exactly the same thing (strip 0x, parse base 16);
+            # pointing at it beats adding a second function that does one job twice.
             function ConvertTo-HexVa([string]$s) {
                 return [Convert]::ToUInt64(($s -replace '^0[xX]', ''), 16)
             }
@@ -6830,9 +6835,9 @@ try {
             $v = "$Arg1".ToLower()
             if ($v -eq 'set') {
                 if ($null -eq $Arg2) { throw 'win set: usage: win set <hwnd-hex> [affinity-hex]' }
-                $h = ConvertTo-U64 "$Arg2"
+                $h = ConvertTo-HexVa "$Arg2"
                 $a = 0x11
-                if ($null -ne $Arg3) { $a = ConvertTo-U64 "$Arg3" }
+                if ($null -ne $Arg3) { $a = ConvertTo-HexVa "$Arg3" }
                 $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 0 $h $a 0) -OutputLength 4096
                 if ([BitConverter]::ToUInt64($r,8) -ne 0) {
                     throw ('win set failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,16))))
@@ -6842,7 +6847,7 @@ try {
             }
             if ($v -eq 'get') {
                 if ($null -eq $Arg2) { throw 'win get: usage: win get <hwnd-hex>' }
-                $h = ConvertTo-U64 "$Arg2"
+                $h = ConvertTo-HexVa "$Arg2"
                 $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 1 $h 0 0) -OutputLength 4096
                 if ([BitConverter]::ToUInt64($r,8) -ne 0) {
                     throw ('win get failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,16))))

@@ -308,7 +308,8 @@ $scripts = @(
     # definitions, 7 of which were used nowhere else. Four exclusions were needed
     # first: kernel entry points, the vendored Sv* mainline, macros, assembly.
     'tu_export_check.ps1',
-    'island_entry_check.ps1'
+    'island_entry_check.ps1',
+    'script_call_check.ps1'
 )
 
 # 9.583: COUNT THE PASSES INSTEAD OF LETTING PEOPLE WRITE THE NUMBER DOWN.
