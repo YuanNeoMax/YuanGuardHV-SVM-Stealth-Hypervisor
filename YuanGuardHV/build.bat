@@ -13,6 +13,13 @@ rem build's map. Measured: aligning four guard globals to their own pages change
 rem nothing that the check could see, so it kept reporting the old layout and
 rem failing the build it had not yet produced.
 echo [YuanGuardHV] Running source-level checks...
+rem 9.711: docs_check.ps1 defers its image-hash comparison while this flag is set,
+rem and its comment said run_source_checks.ps1 set it -- that line never existed. It
+rem went unnoticed because the hash had not changed in six builds; the moment source
+rem changed, the pre-build pass compared the claim against the PREVIOUS artifact and
+rem failed the build before the compiler ran. The flag belongs here: this script runs
+rem the checks BEFORE linking, so at that point the artifact does not exist yet.
+set "YGHV_BUILD_IN_PROGRESS=1"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\run_source_checks.ps1"
 if errorlevel 1 (
     echo [ERROR] Static checks failed
@@ -24,7 +31,7 @@ if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
 echo [YuanGuardHV] Building AMD-V Hypervisor Driver...
 
 rem Find LLVM
-set "LLVM_DIR=C:\Program Files\LLVM\bin"
+set "LLVM_DIR=C:\LLVM\bin"
 if exist "%LLVM_DIR%\clang-cl.exe" (
     set "CLANG_CL=%LLVM_DIR%\clang-cl.exe"
 ) else (
@@ -130,7 +137,7 @@ rem Until now they were two hand-kept lists, so every new translation unit had t
 rem added in BOTH places. Missing the second one is not a compile error -- it is
 rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
 rem in 9.697 and yghv_pmem.obj in 9.701.
-set "HV_MODULES=main arch/yghv_core arch/npt_core vmexit/vmexit vmexit/vmmcall multi_core protect control/control_device loader/loader_stealth features/yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share features/yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame features/yghv_fail features/yghv_guard features/yghv_crypto features/yghv_auth features/yghv_channel features/yghv_unload_trace features/yghv_sentry features/yghv_offsets features/yghv_sig features/yghv_pmem features/yghv_proc features/yghv_inject features/yghv_pt features/yghv_obguard features/yghv_win features/yghv_safe features/yghv_pe features/yghv_map features/yghv_cid features/yghv_vprobe features/yghv_integrity"
+set "HV_MODULES=main arch/yghv_core arch/npt_core vmexit/vmexit vmexit/vmmcall multi_core protect control/control_device loader/loader_stealth features/yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share features/yghv_sync features/yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame features/yghv_fail features/yghv_guard features/yghv_crypto features/yghv_auth features/yghv_channel features/yghv_unload_trace features/yghv_sentry features/yghv_offsets features/yghv_sig features/yghv_pmem features/yghv_proc features/yghv_inject features/yghv_pt features/yghv_obguard features/yghv_win features/yghv_safe features/yghv_pe features/yghv_map features/yghv_cid features/yghv_vprobe features/yghv_integrity"
 set "YGHV_OBJS="
 for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
 for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%~nf.obj""
@@ -199,6 +206,26 @@ if errorlevel 1 (
     goto :error
 )
 certutil -hashfile "%BIN_DIR%\yuanguard_hv.sys" SHA256
+rem 9.711: THE COMPARISON MUST SEE THE SIGNED ARTIFACT.
+rem
+rem docs_check compares the claimed hash against the built image. signtool appends
+rem the certificate, which changes the file (+1408 bytes measured), so a comparison made
+rem before signing reads a DIFFERENT artifact than the one HANDOFF records. Measured: it
+rem failed a build over a hash that was correct all along, in the other direction.
+rem 9.711: the second half of that deferral. run_source_checks.ps1 is documented to
+rem re-run docs_check AFTER the compiler produced the artifact, where the hash claim can
+rem actually be checked. Nothing did that either. Here it is.
+rem 9.711: CLEAR the flag for this one call. While it is set the checker defers the
+rem hash comparison, so re-running it here with the flag still set would print PASS
+rem without comparing anything -- the same shape as a gate that measures nothing.
+set "YGHV_BUILD_IN_PROGRESS="
+echo [YuanGuardHV] Re-checking docs against the artifact just built...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\docs_check.ps1"
+if errorlevel 1 (
+    echo [ERROR] Docs disagree with the artifact just built
+    exit /b 1
+)
+
 exit /b 0
 
 :compile

@@ -465,7 +465,13 @@ $env:YGHV_DEFER_DOC_COUNTS = $null
 # fails only when the claim matches neither the deployed copy nor bin, which is a
 # stale claim by definition. The deadlock was demanding a hash the author could not
 # know yet; docs_check accepting ANY existing artifact is what removed it.
-$env:YGHV_BUILD_IN_PROGRESS = $null
+    # 9.711: DO NOT clear YGHV_BUILD_IN_PROGRESS here. This runner is invoked by
+    # build.bat BEFORE the compiler runs, so neither pass can honestly compare a hash
+    # against an artifact that does not exist yet. Clearing it made the second pass
+    # fail the build before the linker had ever been called -- measured, and it stayed
+    # invisible for six builds only because the image hash had not changed. The real
+    # comparison happens in build.bat after the link, where it can be true.
+    # $env:YGHV_BUILD_IN_PROGRESS = $null
 $statsPath = Join-Path $PSScriptRoot 'check_stats.txt'
 $line = "scripts=$($scripts.Count) passes=$passCount selftests=$selfTestCount"
 [IO.File]::WriteAllText($statsPath, $line, (New-Object Text.UTF8Encoding($false)))
