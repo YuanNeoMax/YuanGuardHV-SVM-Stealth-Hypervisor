@@ -89,7 +89,7 @@
 | 9.713 代码质量第一刀：1,429 条警告里只有 8 条是我们的 | 92 |
 | 9.714 main.c 的第一组共享状态收拢 —— 而我第一次数错了，链接替我发现了 | 62 |
 | 9.715 main.c 的第二组共享状态 —— 放弃，并写清为什么（判据对、前提不成立） | 47 |
-| 9.716 客户端脚本瘦身：601 行内嵌 C# 搬出来，脚本 7,462 → 6,865 行 | 45 |
+| 9.716 客户端脚本瘦身：601 行内嵌 C# 搬出来，脚本 7,462 → 6,865 行 | 79 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -1457,6 +1457,40 @@ CreateFile \.\YuanGuardHV failed, Win32 error 0x00000002
 **早期**直接抛 `CS####`，根本走不到 445 行。能走到 CreateFile，说明 6 个类全部编译并加载成功。
 
 **用 `$PSScriptRoot` 而不是相对路径** —— 否则从别的目录调用就找不到那 4 个文件。
+
+
+**两个门禁跟着搬了家 —— 而且第二个是我自己的改动打破的**
+
+抽走 C# 之后第一次构建，`ioctl_parity.ps1` 立刻红了：
+
+```
+IOCTL parity FAIL: device-type drift C=0x5947 PS=0xFFFFFFFF Java=0x5947 JNI=0x5947
+```
+
+**设备的类型常量 `0x5947` 跟着 C# 一起搬走了**，门禁还在 ps1 里找它。
+
+修完这个又红第二次：**函数号集合对不上**（C 侧 60 个，PS 侧只剩 6 个）——
+因为那些 IOCTL 常量**本来就定义在 C# 块里**。
+
+**这是同一个错误的第三次发生**，而 9.700 就已经把它写进注释了：
+
+> 「9.700: the client is no longer ONE file... this check kept reading only yghv_ctl.ps1 —
+>  so it reported six C-side codes as missing from the client while they were sitting in
+>  the new file. **That is the general shape of「代码搬了，检查器的视野没搬」。**」
+
+这次我踩的是同一句话，只是往外又走了一层。**门禁的扫描面必须和代码一起搬** ——
+这不是第一次，也不会是最后一次，所以修法写成了不依赖文件名的形式：
+
+```
+$psClient         = tools\yghv_ctl_native.cs     # 常量现在在这里
+$psClientFallback = tools\yghv_ctl.ps1           # 找不到就回退到脚本
+Get-PSFunctions   → 两个文件都扫
+```
+
+**结果**：`[PASS] IOCTL parity: C=60 PowerShell=60 Java=60`。
+
+**验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS` + `ALL MAP CHECKS PASS`；
+镜像 `289,664 / 17E…` 未变（这轮只动客户端，没碰驱动），**未部署**。
 
 **记录教训**：这一轮我在 bash 里内联写 PowerShell 做语法检查，变量被 shell 吃掉，
 得到一串假的语法错误。**改用 .ps1 文件跑，结果就是 0 错误** —— 和之前几次一样：
