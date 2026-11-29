@@ -78,3 +78,12 @@ thirdparty/legacy/*.sys
 # the same two, under their new names
 /yghv_port.asm
 /yghv_trampoline.asm
+
+# 9.719: docs/ is the working notebook, not a deliverable.
+#
+# HANDOFF.md and PLAN.md are how this work is handed off between sessions -- they are
+# full of session-local detail (which build failed which way, what the next step is)
+# that means nothing to someone reading the repository. They stay on disk and out of
+# the published tree. What belongs in the repository is README.md (what this is and
+# how to build it) and CHANGELOG.md (what changed between versions).
+/docs/
