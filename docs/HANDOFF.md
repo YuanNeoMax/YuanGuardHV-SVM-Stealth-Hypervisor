@@ -86,7 +86,7 @@
 | 9.710 第四张新门禁，而它是唯一一张不禁止任何东西的：岛内有多少扇门 | 42 |
 | 9.711 sync guard 搬出 protect.c，外加三个文档说做了、代码没做的修复 | 78 |
 | 9.712 最后一块：两个 VMEXIT case 抽出来（三次失败，第四次才对） | 45 |
-| 9.713 代码质量第一刀：1,429 条警告里只有 8 条是我们的 | 68 |
+| 9.713 代码质量第一刀：1,429 条警告里只有 8 条是我们的 | 92 |
 
 ## 最近记录（9.691 起，倒序补充在下方）
 
@@ -1279,7 +1279,31 @@ while (n < sizeof(buf) - 3 && dir[n])
 **验证**：`Build SUCCESS` + 签名 + `ALL SOURCE CHECKS PASS` + `ALL MAP CHECKS PASS`；
 镜像 290,176 → **290,176 字节**（大小不变，改动只在语句顺序和头文件包含），两次构建逐位相同 `F9BFDA40…`，**未部署**。
 
-**下一步**：把 `/Werror` 限定在**自有文件**上（系统头保持静音），这样新警告从今往后就进不来了。
+**第二部分：-Werror 开起来了，而且是「按名字关掉噪声」而不是「整体放宽」**
+
+要让 -Werror 可用，必须先处理那 1,421 条。做法在 build.bat 里写清楚：
+
+    set "CFLAGS=%CFLAGS% -Wno-ignored-pragma-intrinsic"   rem 只关这一类别
+    set "CFLAGS=%CFLAGS% -Werror"                          rem 我们的一条都不放过
+
+**为什么是按名字，不是 -w**：-w 会连我们自己的警告一起关掉，那等于把仪表盘砸了。
+-Wno-ignored-pragma-intrinsic 只关掉「WDK 的 #pragma intrinsic 里那些 clang 不认的内建」，
+**其余每一条诊断仍然能把构建停住**。
+
+**而且验证过它真的会响** —— 写一个带未使用变量的 .c 单独编译：
+
+    wt.c(2,9): error: unused variable 'unused' [-Werror,-Wunused-variable]
+    compiler exit: 1
+
+退出码 1，build.bat 的 errorlevel 才会接住。**一张不会响的门禁比没有门禁更糟**，
+所以这一条必须单独证明，不能只看「构建通过了」。
+
+**副作用值得记**：构建日志从 **4,873 行降到 428 行**。
+那 1,421 条噪声本来占满了整份日志 —— **一个人是不可能在 4,873 行里看见那 8 行的**。
+清零的意义不只是「干净」，是**让下一次真警告出现在第一屏**。
+
+**验证**：Build SUCCESS + 签名 + ALL SOURCE CHECKS PASS + ALL MAP CHECKS PASS + 编译后 docs_check；
+**警告 0 条**（连系统头的都没有了），镜像 F9BFDA40… 未变，**未部署**。
 
 ---
 

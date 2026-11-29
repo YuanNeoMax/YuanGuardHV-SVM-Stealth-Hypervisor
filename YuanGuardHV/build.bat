@@ -86,7 +86,19 @@ rem Making the ones that mean "this code has no defined behaviour" fatal is:
 rem such a value cannot be a warning to skim past, because the caller receives
 rem something arbitrary that looks plausible.
 set "CFLAGS=%CFLAGS% -Werror=return-type"
-set "CFLAGS=%CFLAGS% -Werror=implicit-function-declaration"
+rem 9.713: THE ONE WARNING CLASS THAT BELONGS TO THE HEADERS, SWITCHED OFF BY NAME.
+rem
+rem The WDK marks every intrinsic we cannot call with #pragma intrinsic, and clang-cl
+rem answers each with 'is not a recognized builtin' -- 1,421 of them, once per
+rem translation unit. That is the headers talking, not us. Turning it off BY NAME is
+rem what makes -Werror usable: every other diagnostic still stops the build.
+set "CFLAGS=%CFLAGS% -Wno-ignored-pragma-intrinsic"
+
+rem 9.713: OUR WARNINGS ARE ERRORS NOW. Measured before this line went in: 8 warnings
+rem from our own files, 0 after fixing them. A warning is how a real bug announces
+rem itself long before it crashes a machine -- control_device.c had an unsequenced
+rem read-and-write of an index that was off by one and had been working for months.
+set "CFLAGS=%CFLAGS% -Werror"
 set "CFLAGS=%CFLAGS% /D_KERNEL_MODE /D_AMD64_ /DNTDDI_VERSION=0x0A000005 /DYGHV_DEBUG_LOG"
 if "%YGHV_BAREMETAL_NO_RESIDENT%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_NO_RESIDENT=1"
 if not "%YGHV_BAREMETAL_STEP%"=="" set "CFLAGS=%CFLAGS% /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
