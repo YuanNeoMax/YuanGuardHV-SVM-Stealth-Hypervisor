@@ -174,6 +174,23 @@ int yghv_bp_int3_armed(uint64_t va);
 int yghv_bp_int3_orig(uint64_t va, uint8_t *out);
 /* 9.680: the gpa the slot recorded at arm time, for when the live walk fails. */
 int yghv_bp_int3_gpa(uint64_t va, uint64_t *out);
+/*
+ * 9.736 -- the shadow frame's PHYSICAL address for an armed INT3 slot.
+ *
+ * The INT3 mechanism never writes the guest page: it puts 0xCC there and copies
+ * the page (with the ORIGINAL byte) into a shadow frame that the NPT leaf is
+ * pointed at. That means the guest's own page and the shadow are supposed to
+ * differ in EXACTLY the breakpoint byte -- and until now nothing checked it.
+ *
+ * A single wrong byte in the copy would mean the guest is running on a page that
+ * is subtly not its own, which is indistinguishable from "the target did
+ * something unexpected" to every observer above this layer. diffing the two is
+ * the only way to see it.
+ *
+ * Returns 1 and the shadow frame PA, or 0 when the VA is not armed (a zero PA
+ * must never be diffed against a real page).
+ */
+int yghv_bp_shadow_pa_for_va(uint64_t va, uint64_t *out);
 void yghv_bp_translate_miss(void);
 void yghv_bp_translate_arm_gpa(uint64_t gpa);
 int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa);

@@ -27,6 +27,7 @@
 #include "common/mem_pa.h"
 #include "common/yghv_proc.h"
 #include "common/yghv_tlb.h"   /* 9.734: op 8 reports our own invalidations */
+#include "common/mem_bp.h"      /* 9.736: op 9 diffs a guest page against its INT3 shadow */
 #include "common/control_ioctl.h"
 #include "debug.h"
 
@@ -945,6 +946,88 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         /* 9.734: no pid, no VA -- this is about our own flushes, not a guest's. */
         yghv_tlb_stats(o);
         *info = 8 * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_SHADOWDIFF: {
+        /*
+         * 9.736: byte-for-byte comparison of a guest page against the INT3 shadow
+         * frame the NPT leaf was pointed at. See the op define for what the
+         * mechanism promises and why a count alone cannot check it.
+         *
+         * Both pages are read with yghv_pa_read (MmCopyMemory over a physical
+         * address), NOT through any window: this runs on a live machine where the
+         * guest may be executing, and MmCopyMemory reports failure instead of
+         * faulting. That is the same lesson 9.735 recorded the hard way.
+         */
+        uint64_t gpa = 0, sha = 0;
+        uint64_t want = (uint64_t)r.max;
+        uint32_t cap, got = 0, diffs = 0;
+        UINT8 origByte = 0;
+        UINT8 *gpage = NULL, *spage = NULL;
+        uint32_t i;
+
+        if (want > 32) want = 32;
+        cap = (uint32_t)want;
+
+        if (!yghv_bp_int3_armed((uint64_t)r.va) ||
+            !yghv_bp_int3_gpa((uint64_t)r.va, &gpa) ||
+            !yghv_bp_shadow_pa_for_va((uint64_t)r.va, &sha)) {
+            /* name the failure: not armed / no gpa / no shadow frame are three
+             * different situations and a caller must not read one as another. */
+            o[0] = 0;
+            o[1] = 0;
+            o[2] = yghv_bp_int3_armed((uint64_t)r.va) ? 0 : 1;
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        (void)yghv_bp_int3_orig((uint64_t)r.va, &origByte);
+
+        gpage = (UINT8 *)ExAllocatePoolWithTag(NonPagedPool, 0x1000, 'DFSH');
+        spage = (UINT8 *)ExAllocatePoolWithTag(NonPagedPool, 0x1000, 'DFSH');
+        if (!gpage || !spage) {
+            if (gpage) ExFreePoolWithTag(gpage, 'DFSH');
+            if (spage) ExFreePoolWithTag(spage, 'DFSH');
+            o[0] = 0;
+            o[1] = 0;
+            o[2] = 2;   /* reason 2: allocation failed */
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        if (!yghv_pa_read(gpa & ~(uint64_t)0xFFFULL, gpage, 0x1000) ||
+            !yghv_pa_read(sha & ~(uint64_t)0xFFFULL, spage, 0x1000)) {
+            ExFreePoolWithTag(gpage, 'DFSH');
+            ExFreePoolWithTag(spage, 'DFSH');
+            o[0] = 0;
+            o[1] = gpa;
+            o[2] = 3;   /* reason 3: a page could not be read */
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+
+        for (i = 0; i < 0x1000; i++) {
+            if (gpage[i] != spage[i]) {
+                if (got < cap) {
+                    o[8 + got] = (uint64_t)(i & 0xFFFFFFFFu) |
+                                 ((uint64_t)gpage[i] << 32) |
+                                 ((uint64_t)spage[i] << 40);
+                    got++;
+                }
+                diffs++;
+            }
+        }
+
+        o[0] = 1;
+        o[1] = gpa;
+        o[2] = sha;
+        o[3] = (uint64_t)origByte;
+        o[4] = (uint64_t)diffs;
+        o[5] = (uint64_t)got;
+        o[6] = 0;
+        o[7] = 0;
+        *info = (8 + (ULONG)got) * sizeof(uint64_t);
+        ExFreePoolWithTag(gpage, 'DFSH');
+        ExFreePoolWithTag(spage, 'DFSH');
         return STATUS_SUCCESS;
     }
 

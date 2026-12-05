@@ -1206,6 +1206,38 @@ typedef struct {
  * Reply: 8 qwords, see yghv_tlb_stats.
  */
 #define YGHV_PT_OP_TLBF   8
+/*
+ * 9.736 -- op 9 SHADOWDIFF: is the INT3 shadow frame a byte-identical copy apart
+ * from the breakpoint itself.
+ *
+ * WHAT THE INT3 MECHANISM PROMISES
+ *   The guest page keeps 0xCC where the breakpoint is; a shadow frame holds the
+ *   page with the ORIGINAL byte, and the NPT leaf is pointed at the shadow. So
+ *   shadow == original except at ONE offset, and that offset must differ by
+ *   exactly (0xCC vs orig_byte).
+ *
+ * WHY A DIFF AND NOT A COUNT
+ *   A single wrong byte in the copy means the guest executes on a page that is
+ *   not its own, and every observer above this layer sees that as "the target
+ *   behaved unexpectedly" -- the hardest possible symptom to trace back. The
+ *   only way to see it is to compare the two frames byte for byte.
+ *
+ *   Reporting the FIRST few differing offsets (with both values) is deliberate:
+ *   "4096 bytes differ" and "1 byte differs" are different stories, and the
+ *   offsets tell which one you are looking at.
+ *
+ *   r.va   = the armed GVA
+ *   r.max  = how many differing offsets to report (0 = summary only, cap 32)
+ *
+ * Reply 8 + 2*max qwords:
+ *   [0] ok            [1] gpa of the guest page   [2] shadow frame PA
+ *   [3] orig byte     [4] diff count (up to 4096) [5] reported (<= max)
+ *   [6] reserved      [7] reserved
+ *   [8..] pairs: (offset | value_guest<<32) , (value_shadow<<32) ...
+ *         packed as offset in the low 32 bits, guest byte in bits 32-39,
+ *         shadow byte in bits 40-47.
+ */
+#define YGHV_PT_OP_SHADOWDIFF 9
 
 typedef struct {
     ULONG     op;

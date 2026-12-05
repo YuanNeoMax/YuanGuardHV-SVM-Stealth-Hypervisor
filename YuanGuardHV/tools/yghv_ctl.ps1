@@ -6806,6 +6806,91 @@ public static class YghvTokOracle {
                 }
                 return
             }
+            if ($Arg1 -eq 'shadowdiff') {
+                #
+                # 9.736: did the INT3 shadow frame copy the page correctly?
+                #
+                # The mechanism promises: guest page keeps 0xCC, shadow holds the
+                # page with the ORIGINAL byte, NPT leaf points at the shadow. So
+                # the two differ at exactly one offset, and only in that byte.
+                #
+                # Nothing checked that until now. One wrong byte in the copy means
+                # the guest runs on a page that is subtly not its own, and every
+                # layer above reports that as "the target behaved unexpectedly" --
+                # the hardest symptom to trace backwards.
+                #
+                # usage: pt shadowdiff <pid> <hex_va> [max]
+                #
+                if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                    throw 'pt shadowdiff: usage: pt shadowdiff <pid> <hex_va> [max]'
+                }
+                $sdPid = [uint32]::Parse($Arg2)
+                $sdVa  = ConvertTo-HexVa $Arg3
+                $sdMax = 8
+                if ($null -ne $Arg4 -and "$Arg4" -ne '') { $sdMax = [uint32]::Parse($Arg4) }
+                $req = New-PtReq 9 $sdPid $sdVa 0 $sdMax
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 64) { throw "pt shadowdiff: short reply ($($out.Length) bytes)" }
+                $sdOk  = [BitConverter]::ToUInt64($out, 0)
+                if ($sdOk -eq 0) {
+                    $why = [BitConverter]::ToUInt64($out, 16)
+                    $whyText = switch ($why) {
+                        1 { 'the VA is not an armed INT3 slot' }
+                        2 { 'allocation failed' }
+                        3 { 'one of the two pages could not be read' }
+                        default { ('reason ' + $why) }
+                    }
+                    Write-Host ('pt shadowdiff: pid={0} va=0x{1:X} -> cannot diff: {2}' -f $sdPid, $sdVa, $whyText)
+                    return
+                }
+                $sdGpa  = [BitConverter]::ToUInt64($out, 8)
+                $sdSha  = [BitConverter]::ToUInt64($out, 16)
+                $sdOrig = [BitConverter]::ToUInt64($out, 24)
+                $sdDiff = [BitConverter]::ToUInt64($out, 32)
+                $sdRep  = [BitConverter]::ToUInt64($out, 40)
+                Write-Host ('pt shadowdiff: pid={0} va=0x{1:X}' -f $sdPid, $sdVa)
+                Write-Host ('  guest page gpa=0x{0:X}   shadow frame=0x{1:X}   orig byte=0x{2:X2}' -f $sdGpa, $sdSha, $sdOrig)
+                Write-Host ('  differing bytes = {0}  (reported {1})' -f $sdDiff, $sdRep)
+                if ($sdDiff -eq 0) {
+                    Write-Host '  NO DIFFERENCES: the shadow is a byte-identical copy. For an armed INT3 this'
+                    Write-Host '  is itself suspicious -- the breakpoint byte should differ.'
+                }
+                # 9.736: SPLIT THE QWORD THROUGH ITS BYTES -- the third time this exact
+                # trap has been hit in this tree (9.732 was 'pt bits', and the same
+                # '-band 0xFFFFFFFF' overflow appears here).
+                #
+                # PowerShell's -band converts its operands to Int32 when neither is a
+                # small constant, so masking the low 32 bits of 0x4DCC00000000 threw
+                # 'Cannot convert 85538568667136 to System.UInt32'. The value was
+                # RIGHT -- offset 0, guest 0xCC, shadow 0x4D -- and the line that
+                # printed it died. Again: the criterion breaks, the data is fine.
+                #
+                # GetBytes + explicit little-endian field extraction has no
+                # conversion at all, so there is nothing to overflow.
+                for ($k = 0; $k -lt [int]$sdRep; $k++) {
+                    $packed = [BitConverter]::ToUInt64($out, 64 + $k * 8)
+                    $pb = [BitConverter]::GetBytes($packed)
+                    $off   = [uint32][BitConverter]::ToUInt32($pb, 0)   # bits 0..31
+                    $gByte = [byte]$pb[4]                               # bits 32..39
+                    $sByte = [byte]$pb[5]                               # bits 40..47
+                    Write-Host ('  +0x{0:X4}  guest=0x{1:X2}  shadow=0x{2:X2}' -f $off, $gByte, $sByte)
+                }
+                if ($sdDiff -eq 1 -and $sdRep -ge 1) {
+                    $p0 = [BitConverter]::ToUInt64($out, 64)
+                    $p0b = [BitConverter]::GetBytes($p0)
+                    $g0 = [byte]$p0b[4]
+                    $s0 = [byte]$p0b[5]
+                    if ($g0 -eq 0xCC -and $s0 -eq [byte]$sdOrig) {
+                        Write-Host '  VERDICT: exactly one differing byte, guest=0xCC and shadow=the original'
+                        Write-Host '           byte -- this is precisely what the mechanism promises.'
+                    } else {
+                        Write-Host ('  VERDICT: one differing byte but it is NOT the expected pair' +
+                                    ' (guest=0x{0:X2} shadow=0x{1:X2} orig=0x{2:X2})' -f $g0, $s0, $sdOrig)
+                    }
+                }
+                return
+            }
+
             if ($Arg1 -eq 'tlbf') {
                 #
                 # 9.734: what our OWN TLB invalidations did.

@@ -537,6 +537,23 @@ int yghv_bp_int3_gpa(uint64_t va, uint64_t *out) {
     return 1;
 }
 
+/*
+ * 9.736 -- the shadow frame behind an armed INT3 slot. See mem_bp.h for why the
+ * two pages are supposed to differ in exactly one byte, and why nothing checked.
+ */
+int yghv_bp_shadow_pa_for_va(uint64_t va, uint64_t *out) {
+    int slot = yghv_bp_find_int3(va);
+    if (slot < 0 || !out)
+        return 0;
+    /* A zero PA means the arm never got a frame; diffing that against a real
+     * page would report 4096 differences and look like a catastrophic copy bug
+     * instead of a missing shadow. Refuse by name. */
+    if (!g_shadow_pa[slot])
+        return 0;
+    *out = g_shadow_pa[slot];
+    return 1;
+}
+
 void yghv_bp_translate_miss(void) {
     InterlockedIncrement64(&g_bp_live_miss);
 }
