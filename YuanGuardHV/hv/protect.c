@@ -733,7 +733,6 @@ static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
     p->target_va = target_va;
     p->flags = YGHV_PROTECT_MEM;
     p->armed = 0;
-    yghv_armed_mirror_del(p->gpa);   /* 9.719 */
     t->page_count++;
 #if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
     /* 9.253: island ring only (was 9.252 progress.log traces — file I/O under
