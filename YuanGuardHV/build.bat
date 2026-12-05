@@ -20,6 +20,19 @@ rem changed, the pre-build pass compared the claim against the PREVIOUS artifact
 rem failed the build before the compiler ran. The flag belongs here: this script runs
 rem the checks BEFORE linking, so at that point the artifact does not exist yet.
 set "YGHV_BUILD_IN_PROGRESS=1"
+rem 9.719: CLEAR PSModulePath BEFORE LAUNCHING THE RUNNER.
+rem
+rem Windows PowerShell finds its built-in modules (Microsoft.PowerShell.Utility and
+rem friends) by walking PSModulePath. If the value this script inherits is damaged, the
+rem cmdlets that live in those modules stop resolving -- measured here: a PSModulePath
+rem beginning with a stray backslash made Get-FileHash and Get-AuthenticodeSignature
+rem resolve to nothing, and script_call_check reported eight calls "to commands nothing
+rem defines" while the same gate passed when run by hand. The build was red for a
+rem reason that had nothing to do with the tree.
+rem
+rem Clearing it makes powershell.exe fall back to its own default module path, which is
+rem what it needs. The session this script starts does not use modules otherwise.
+set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\run_source_checks.ps1"
 if errorlevel 1 (
     echo [ERROR] Static checks failed

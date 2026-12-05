@@ -57,10 +57,18 @@ function Test-Tree([string]$Root) {
     if ($defined.Count -eq 0) {
         return @{ Error = 'no function definitions parsed -- the walk saw nothing' }
     }
-    $builtin = @{}
-    foreach ($c in (Get-Command -CommandType Cmdlet, Function, Alias, Application -ErrorAction SilentlyContinue)) {
-        $builtin[$c.Name] = $true
-    }
+    # 9.719: DO NOT ENUMERATE EVERY COMMAND UP FRONT.
+    #
+    # This used to build a hashtable from one Get-Command call and treat anything
+    # missing as undefined. The size of that enumeration depends on which modules the
+    # host has loaded: measured 2,727 entries in one session and fewer in another, and
+    # under build.bat (powershell.exe, child process per gate) Get-FileHash was not in
+    # it -- so four files were reported as calling an undefined command while the very
+    # same gate passed when run by hand from pwsh. A gate whose verdict depends on the
+    # host it runs in is worse than no gate.
+    #
+    # Resolve the specific name instead. That answer does not depend on enumeration.
+    $builtinCache = @{}
     $missing = New-Object 'System.Collections.Generic.List[string]'
     foreach ($f in $asts.Keys) {
         $leaf = Split-Path $f -Leaf
@@ -69,7 +77,11 @@ function Test-Tree([string]$Root) {
             if (-not $name) { continue }
             if ($name -match '^[.\$]') { continue }
             if ($external -contains $name) { continue }
-            if ($defined.ContainsKey($name) -or $builtin.ContainsKey($name)) { continue }
+            if ($defined.ContainsKey($name)) { continue }
+            if (-not $builtinCache.ContainsKey($name)) {
+                $builtinCache[$name] = ($null -ne (Get-Command -Name $name -ErrorAction SilentlyContinue))
+            }
+            if ($builtinCache[$name]) { continue }
             $missing.Add(('{0}:{1} {2}' -f $leaf, $c.Extent.StartLineNumber, $name))
         }
     }
