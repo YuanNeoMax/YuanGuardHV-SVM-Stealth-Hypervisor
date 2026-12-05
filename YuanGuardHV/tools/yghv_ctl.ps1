@@ -5757,6 +5757,95 @@ try {
                 return
             }
 
+            if ($v -eq 'tokfields') {
+                #
+                # 9.733: LOCATE the three token fields, do not claim them.
+                #
+                # Measured history of this op, both shapes wrong:
+                #   - three adjacent dwords with tiny ranges matched base=+0xC0 and
+                #     reported Low(1)/8192 while Windows said High/session 1;
+                #   - requiring all three to equal an oracle refused, proving the
+                #     three fields are not adjacent dwords.
+                # So the driver now reports WHERE each oracle value occurs and draws
+                # no conclusion; this side prints the lists.
+                #
+                if ($null -eq $Arg2) { throw 'proc tokfields: usage: proc tokfields <pid>' }
+                $tfpid = [uint32]::Parse($Arg2)
+                if (-not ('YghvTokOracle' -as [type])) {
+                    $null = Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class YghvTokOracle {
+    [DllImport("advapi32.dll", SetLastError=true)] public static extern bool OpenProcessToken(IntPtr h, uint a, out IntPtr t);
+    [DllImport("advapi32.dll", SetLastError=true)] public static extern bool GetTokenInformation(IntPtr t, int c, IntPtr b, uint l, out uint r);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool i, int p);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    public static string Read(int pid) {
+        IntPtr hp = OpenProcess(0x1000, false, pid);
+        if (hp == IntPtr.Zero) return "ERR|OpenProcess|" + Marshal.GetLastWin32Error();
+        IntPtr ht = IntPtr.Zero;
+        try {
+            if (!OpenProcessToken(hp, 0x0008, out ht)) return "ERR|OpenProcessToken|" + Marshal.GetLastWin32Error();
+            int integ = -1, sess = -1, ttype = -1;
+            uint n1 = 0; GetTokenInformation(ht, 25, IntPtr.Zero, 0, out n1);
+            if (n1 > 0) {
+                IntPtr b = Marshal.AllocHGlobal((int)n1);
+                try {
+                    uint g = 0;
+                    if (GetTokenInformation(ht, 25, b, n1, out g)) {
+                        IntPtr sid = Marshal.ReadIntPtr(b);
+                        if (sid != IntPtr.Zero) { int c = Marshal.ReadByte(sid, 1); if (c > 0) integ = Marshal.ReadInt32(sid, 8 + (c - 1) * 4); }
+                    }
+                } finally { Marshal.FreeHGlobal(b); }
+            }
+            uint n2 = 0; GetTokenInformation(ht, 12, IntPtr.Zero, 0, out n2);
+            if (n2 >= 4) {
+                IntPtr b2 = Marshal.AllocHGlobal((int)n2);
+                try { uint g2 = 0; if (GetTokenInformation(ht, 12, b2, n2, out g2)) sess = Marshal.ReadInt32(b2); } finally { Marshal.FreeHGlobal(b2); }
+            }
+            uint n3 = 0; GetTokenInformation(ht, 8, IntPtr.Zero, 0, out n3);
+            if (n3 >= 4) {
+                IntPtr b3 = Marshal.AllocHGlobal((int)n3);
+                try { uint g3 = 0; if (GetTokenInformation(ht, 8, b3, n3, out g3)) ttype = Marshal.ReadInt32(b3); } finally { Marshal.FreeHGlobal(b3); }
+            }
+            return "OK|" + integ + "|" + sess + "|" + ttype;
+        } finally { if (ht != IntPtr.Zero) CloseHandle(ht); CloseHandle(hp); }
+    }
+}
+'@
+                }
+                $oracle = [YghvTokOracle]::Read([int]$tfpid) -split '\|', 4
+                if ($oracle[0] -ne 'OK') { throw ('proc tokfields: oracle unavailable for pid ' + $tfpid + ': ' + $oracle[1] + ' (Win32 ' + $oracle[2] + ')') }
+                $integRid = [uint32]$oracle[1]
+                $integIdx = [uint32](($integRid -shr 12) -band 0xF)
+                $sessId   = [uint32]$oracle[2]
+                $typeId   = [uint32]$oracle[3]
+                $arg0 = ([uint64]$sessId -shl 32) -bor [uint64]$integIdx
+                $req = New-ProcReq 16 $tfpid $arg0 $typeId 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x838)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 40) { throw "proc tokfields: short reply ($($out.Length) bytes)" }
+                $tfOk = [BitConverter]::ToUInt64($out, 0)
+                if ($tfOk -eq 0) {
+                    Write-Host ('proc tokfields: pid={0} REFUSED -- reason {1} (2 = no oracle supplied)' -f $tfpid, [BitConverter]::ToUInt64($out, 16))
+                    return
+                }
+                Write-Host ('proc tokfields: pid={0} oracle says integrity RID={1} (index {2}), session {3}, type {4}' -f $tfpid, $integRid, $integIdx, $sessId, $typeId)
+                $lbl = @('IntegrityLevel', 'SessionId', 'TokenType')
+                $cnt = @([BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24), [BitConverter]::ToUInt64($out,32))
+                $bas = @(40, 104, 168)
+                for ($f = 0; $f -lt 3; $f++) {
+                    if ($cnt[$f] -eq 0) { Write-Host ('  {0,-14} : not present in the window' -f $lbl[$f]); continue }
+                    $at = @()
+                    for ($k = 0; $k -lt [int]$cnt[$f] -and $k -lt 8; $k++) {
+                        $enc = [BitConverter]::ToUInt64($out, $bas[$f] + $k * 8)
+                        if ($enc -eq 0) { break }
+                        $at += ('+0x{0:X}' -f ($enc - 1))
+                    }
+                    Write-Host ('  {0,-14} : {1} offset(s): {2}' -f $lbl[$f], $cnt[$f], ($at -join ', '))
+                }
+                return
+            }
+
             if ($v -eq 'token') {
                 if ($null -eq $Arg2) { throw 'proc token: usage: proc token <src_pid> [dst_pid]' }
                 $src = [uint32]::Parse($Arg2)

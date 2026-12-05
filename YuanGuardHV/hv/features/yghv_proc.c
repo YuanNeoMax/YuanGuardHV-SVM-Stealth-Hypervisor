@@ -2265,7 +2265,14 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
      * afterwards is zero and every call silently becomes a snapshot.
      */
     RtlCopyMemory(&r, in, sizeof(r));
-    if (r.op > YGHV_PROC_OP_NOTIFY) return STATUS_INVALID_PARAMETER;
+    /*
+     * 9.733 -- this line was "> YGHV_PROC_OP_NOTIFY", pinned to the last op of
+     * the day. Adding op 16 made every call answer 0x57 without ever entering the
+     * switch: define present, case present, client sending 16, request unable to
+     * arrive. YGHV_PROC_OP_MAX moves with the table, and tests/op_table_check R5
+     * now fails when a gate points at anything but the family's highest op.
+     */
+    if (r.op > YGHV_PROC_OP_MAX) return STATUS_INVALID_PARAMETER;
 
     InterlockedIncrement64(&g_proc_ops);
 
@@ -2796,6 +2803,86 @@ NTSTATUS yghv_proc_dispatch(const void *in, ULONG in_len,
         }
         PsDereferencePrimaryToken(tok);
         ObDereferenceObject(proc);
+        break;
+    }
+
+    case YGHV_PROC_OP_TOKFIELDS: {
+        /*
+         * 9.733: PER-FIELD LOCATOR. Both earlier shapes of this op were wrong,
+         * and both produced a NUMBER instead of a question (see the op define):
+         *   - three adjacent 4-byte fields with tiny ranges matched base=+0xC0
+         *     and reported Low(1)/8192 against Windows' High/session 1;
+         *   - requiring a triple agreement with the caller's oracle refused,
+         *     which proves the three fields are NOT three adjacent dwords.
+         *
+         * So this reports WHERE each oracle value occurs (up to 8 offsets each).
+         * It states no conclusion -- the caller compares the three lists against
+         * what it already knows about _TOKEN. A field whose value appears once
+         * has a candidate offset; one that appears nowhere cannot be found by
+         * scanning at all, and that is worth knowing too.
+         *
+         *   o[0] 1 = the scan ran        o[1] stride used (4)
+         *   o[2] hit count for integrity o[3] session  o[4] type
+         *   o[5..12]  integrity offsets + 1   (0 = end of list)
+         *   o[13..20] session offsets + 1
+         *   o[21..28] type offsets + 1
+         */
+        PEPROCESS tfproc = NULL;
+        PVOID tftok = NULL;
+        NTSTATUS tfst;
+        if (r.pid == 0) { st = STATUS_INVALID_PARAMETER; break; }
+        tfst = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)r.pid, &tfproc);
+        if (!NT_SUCCESS(tfst)) { st = tfst; break; }
+        tftok = PsReferencePrimaryToken(tfproc);
+        if (!tftok) { ObDereferenceObject(tfproc); st = STATUS_UNSUCCESSFUL; break; }
+        {
+            UCHAR *tb = (UCHAR *)tftok;
+            uint32_t wantInteg = (uint32_t)(r.arg0 & 0xFFFFFFFFu);
+            uint32_t wantSess  = (uint32_t)((r.arg0 >> 32) & 0xFFFFFFFFu);
+            uint32_t wantType  = (uint32_t)r.arg1;
+            uint32_t nI = 0, nS = 0, nT = 0;
+            ULONG off;
+            uint32_t k;
+
+            RtlZeroMemory(o, 32 * sizeof(uint64_t));
+            if (wantType != 1 && wantType != 2) {
+                /* no oracle: refuse to invent one */
+                o[0] = 0;
+                o[1] = 0;
+                o[2] = 2;
+                *info = 32 * sizeof(uint64_t);
+                PsDereferencePrimaryToken(tftok);
+                ObDereferenceObject(tfproc);
+                st = STATUS_SUCCESS;
+                break;
+            }
+            /* 8-byte aligned reads only (yghv_p_read64 refuses va & 7); each
+             * qword supplies two 4-byte candidates, so every 4-aligned field
+             * offset in the window is examined. */
+            for (off = 0x10; off + 8 <= 0x200; off += 8) {
+                uint64_t w;
+                uint32_t lo, hi;
+                if (!yghv_p_read64((uint64_t)(ULONG_PTR)tb + off, &w)) continue;
+                lo = (uint32_t)(w & 0xFFFFFFFFu);
+                hi = (uint32_t)(w >> 32);
+                for (k = 0; k < 2; k++) {
+                    uint32_t v  = (k == 0) ? lo : hi;
+                    uint64_t at = (uint64_t)(off + k * 4) + 1;
+                    if (v == wantInteg && nI < 8) { o[5 + nI]  = at; nI++; }
+                    if (v == wantSess  && nS < 8) { o[13 + nS] = at; nS++; }
+                    if (v == wantType  && nT < 8) { o[21 + nT] = at; nT++; }
+                }
+            }
+            o[0] = 1;
+            o[1] = 4;
+            o[2] = (uint64_t)nI;
+            o[3] = (uint64_t)nS;
+            o[4] = (uint64_t)nT;
+            *info = 32 * sizeof(uint64_t);
+        }
+        PsDereferencePrimaryToken(tftok);
+        ObDereferenceObject(tfproc);
+        st = STATUS_SUCCESS;
         break;
     }
 

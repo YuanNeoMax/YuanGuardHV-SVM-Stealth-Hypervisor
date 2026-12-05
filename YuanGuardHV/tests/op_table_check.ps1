@@ -59,7 +59,7 @@ function Get-Cases([string]$text) {
     return $out
 }
 
-function Get-Findings([object[]]$defs, [string]$driverSource) {
+function Get-Findings([object[]]$defs, [string]$driverSource, [string]$headerText = '') {
     $findings = @()
 
     # R1: one number per family, once.
@@ -92,7 +92,61 @@ function Get-Findings([object[]]$defs, [string]$driverSource) {
         }
     }
 
+    # R5: a range gate must move with its table.
+    #
+    # 9.733 -- the defect this exists for. yghv_proc.c carried
+    #     if (r.op > YGHV_PROC_OP_NOTIFY) return STATUS_INVALID_PARAMETER;
+    # and adding op 16 made EVERY call answer 0x57 before the switch was even
+    # reached: the define was there, the case was there, the client sent 16, and
+    # the request could not arrive. R1-R3 all passed, because an op has a THIRD
+    # home that none of them looked at.
+    #
+    # ALIASES COUNT AS CORRECT. A gate written against YGHV_PROC_OP_MAX is the
+    # right shape even though that name carries no number: the first version of
+    # this rule flagged it and would have made the correct fix look like a
+    # defect. So a symbolic value is RESOLVED first (define X Y, one level, which
+    # is all this tree uses) and then compared.
+    #
+    # The rule stays narrow: it looks only at gates that already exist and asks
+    # only whether the name resolves to the family's highest value. A criterion
+    # that fires on working code is worse than none -- measured immediately
+    # before this one, when a reachability rule flagged PT_OP_BITS, an op that
+    # answers correctly on the machine.
+    $aliasOf = @{}
+    foreach ($m in [regex]::Matches($headerText, '(?m)^\s*#define\s+(YGHV_[A-Z0-9_]+)\s+(YGHV_[A-Z0-9_]+)\s*$')) {
+        $aliasOf[$m.Groups[1].Value] = $m.Groups[2].Value
+    }
+    $familyMax = @{}
+    foreach ($d in $defs) {
+        if (-not $familyMax.ContainsKey($d.Family) -or $d.Value -gt $familyMax[$d.Family].Value) {
+            $familyMax[$d.Family] = $d
+        }
+    }
+    foreach ($m in [regex]::Matches($driverSource, 'r\.op\s*>\s*(YGHV_[A-Z0-9_]+)')) {
+        $gateName = $m.Groups[1].Value
+        # resolve one alias level
+        $resolved = $gateName
+        if ($aliasOf.ContainsKey($resolved)) { $resolved = $aliasOf[$resolved] }
+        if ($resolved -notmatch '^(YGHV_[A-Z0-9_]+?)_(OP|ACT)_') { continue }
+        $fam = $Matches[1]
+        if (-not $familyMax.ContainsKey($fam)) { continue }
+        if ($resolved -eq $familyMax[$fam].Name) { continue }
+        $findings += ('R5 stale range gate: a dispatch compares op > {0} (which resolves to {1}), but {2} = {3} is the highest in {4} -- requests for the ops above the gate answer STATUS_INVALID_PARAMETER before the switch' -f
+                      $gateName, $resolved, $familyMax[$fam].Name, $familyMax[$fam].Value, $fam)
+    }
     return $findings
+}
+
+function Get-TreeHeaderText {
+    # 9.733: R5 needs the #define lines INCLUDING the symbolic ones, because a
+    # gate written against an alias is the correct shape and must resolve.
+    # Get-Defines deliberately keeps only numeric values, so the aliases have to
+    # be read from the raw text.
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($h in (Get-ChildItem -Path $hvDir -Recurse -Include *.h)) {
+        $null = $sb.AppendLine([IO.File]::ReadAllText($h.FullName))
+    }
+    return $sb.ToString()
 }
 
 function Get-TreeDefinitions {
@@ -113,8 +167,8 @@ function Get-TreeDriverSource {
 
 if ($args -contains '-SelfTest') {
     $fails = 0
-    function Want([string]$label, [int]$expect, [object[]]$defs, [string]$src) {
-        $got = @(Get-Findings $defs $src)
+    function Want([string]$label, [int]$expect, [object[]]$defs, [string]$src, [string]$hdr = '') {
+        $got = @(Get-Findings $defs $src $hdr)
         if ($got.Count -ne $expect) {
             Write-Host ('[FAIL] selftest {0}: expected {1} finding(s), got {2}' -f $label, $expect, $got.Count)
             foreach ($g in $got) { Write-Host ('       ' + $g) }
@@ -147,12 +201,33 @@ if ($args -contains '-SelfTest') {
 #define YGHV_FAKE_OP_A 0
 '@
 
+    # 9.733: R5's own self-test. The fixtures must carry the symbolic alias,
+    # because a rule that silently resolves nothing looks identical to a rule
+    # that finds nothing wrong -- which is the failure mode it exists to catch,
+    # one level up.
+    $hdrStale = @'
+#define YGHV_FAKE_OP_MAX YGHV_FAKE_OP_OLD
+'@
+    $hdrFresh = @'
+#define YGHV_FAKE_OP_MAX YGHV_FAKE_OP_NEW
+'@
+    $fTwo = @'
+#define YGHV_FAKE_OP_OLD 0
+#define YGHV_FAKE_OP_NEW 1
+'@
+    $srcGateStale = @'
+    case YGHV_FAKE_OP_OLD: { return 0; }
+    case YGHV_FAKE_OP_NEW: { return 0; }
+    if (r.op > YGHV_FAKE_OP_MAX) return 1;
+'@
     $fails += Want 'clean' 0 (Get-Defines $fGap) $srcGood
+    $fails += Want 'stale-range-gate' 1 (Get-Defines $fTwo) $srcGateStale $hdrStale
+    $fails += Want 'fresh-range-gate' 0 (Get-Defines $fTwo) $srcGateStale $hdrFresh
     $fails += Want 'duplicate-number' 1 (Get-Defines $fDup) $srcGood
     $fails += Want 'unhandled-define' 1 (Get-Defines $fGap) $srcMissing
     $fails += Want 'stale-case' 1 (Get-Defines $fOne) $srcGhost
     if ($fails -ne 0) { exit 1 }
-    Write-Host 'op table: selftest passed (4 cases)'
+    Write-Host 'op table: selftest passed (6 cases)'
     exit 0
 }
 
@@ -166,7 +241,8 @@ if ($caseCount -lt 10) {
     throw ('op_table_check: found only {0} op case labels - the parser is wrong, not the code' -f $caseCount)
 }
 
-$problems = @(Get-Findings $defs $src)
+$hdr = Get-TreeHeaderText
+$problems = @(Get-Findings $defs $src $hdr)
 if ($problems.Count -gt 0) {
     foreach ($p in $problems) { Write-Host ('[FAIL] op table: ' + $p) }
     exit 1

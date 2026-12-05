@@ -159,3 +159,112 @@ if ($Json) {
     Write-Output ('pid={0} count={1} enabled={2}' -f $TargetPid, $count, $enabled)
     foreach ($n in $names) { Write-Output ('  ' + $n) }
 }
+# ---------------------------------------------------------------------------
+# 9.733: ALSO READ THE THREE FIELDS 293/294/296 ASK ABOUT, SO THE KERNEL SIDE
+# HAS SOMETHING INDEPENDENT TO DISAGREE WITH.
+#
+# Same reasoning as the privilege list above: a driver that reads IntegrityLevel
+# and then reports it has told you what it computed, not what Windows thinks.
+# GetTokenInformation is the kernel's own answer for all three:
+#
+#   TokenIntegrityLevel (25) -> TOKEN_MANDATORY_LABEL: an SID whose RID at
+#                              +0x20 is the integrity level (SECURITY_MANDATORY_*)
+#   TokenSessionId      (12) -> ULONG
+#   TokenType           (8)  -> TOKEN_TYPE: 1 primary, 2 impersonation
+#
+# Reported even when one of them fails: a failure names itself instead of
+# collapsing into a zero that reads like a value.
+$sig3 = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class YghvTok3 {
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetTokenInformation(IntPtr tok, int cls, IntPtr buf, uint len, out uint ret);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr h);
+
+    public static string Read(int pid) {
+        IntPtr hp = OpenProcess(0x1000, false, pid);
+        if (hp == IntPtr.Zero) return "ERR|OpenProcess|" + Marshal.GetLastWin32Error();
+        IntPtr ht = IntPtr.Zero;
+        try {
+            if (!OpenProcessToken(hp, 0x0008, out ht))
+                return "ERR|OpenProcessToken|" + Marshal.GetLastWin32Error();
+
+            string integ = "?";
+            string sess  = "?";
+            string ttype = "?";
+
+            // TokenIntegrityLevel = 25
+            uint need = 0;
+            GetTokenInformation(ht, 25, IntPtr.Zero, 0, out need);
+            if (need > 0) {
+                IntPtr b = Marshal.AllocHGlobal((int)need);
+                try {
+                    uint got = 0;
+                    if (GetTokenInformation(ht, 25, b, need, out got)) {
+                        IntPtr sid = Marshal.ReadIntPtr(b);
+                        if (sid != IntPtr.Zero) {
+                            // SID: revision, count, auth[6], then subauth RIDs.
+                            int subCount = Marshal.ReadByte(sid, 1);
+                            if (subCount > 0) {
+                                int last = Marshal.ReadInt32(sid, 8 + (subCount - 1) * 4);
+                                integ = "RID=" + last;
+                            }
+                        }
+                    } else integ = "err=" + Marshal.GetLastWin32Error();
+                }
+                finally { Marshal.FreeHGlobal(b); }
+            }
+
+            // TokenSessionId = 12
+            uint need2 = 0;
+            GetTokenInformation(ht, 12, IntPtr.Zero, 0, out need2);
+            if (need2 >= 4) {
+                IntPtr b2 = Marshal.AllocHGlobal((int)need2);
+                try {
+                    uint got2 = 0;
+                    if (GetTokenInformation(ht, 12, b2, need2, out got2))
+                        sess = Marshal.ReadInt32(b2).ToString();
+                    else sess = "err=" + Marshal.GetLastWin32Error();
+                }
+                finally { Marshal.FreeHGlobal(b2); }
+            }
+
+            // TokenType = 8
+            uint need3 = 0;
+            GetTokenInformation(ht, 8, IntPtr.Zero, 0, out need3);
+            if (need3 >= 4) {
+                IntPtr b3 = Marshal.AllocHGlobal((int)need3);
+                try {
+                    uint got3 = 0;
+                    if (GetTokenInformation(ht, 8, b3, need3, out got3)) {
+                        int tv = Marshal.ReadInt32(b3);
+                        ttype = (tv == 1) ? "primary(1)" : ((tv == 2) ? "impersonation(2)" : ("other(" + tv + ")"));
+                    } else ttype = "err=" + Marshal.GetLastWin32Error();
+                }
+                finally { Marshal.FreeHGlobal(b3); }
+            }
+
+            return "OK|" + integ + "|" + sess + "|" + ttype;
+        }
+        finally {
+            if (ht != IntPtr.Zero) CloseHandle(ht);
+            CloseHandle(hp);
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $sig3 -ErrorAction Stop
+
+$r3 = [YghvTok3]::Read($TargetPid)
+$p3 = $r3 -split '\|', 4
+if ($p3[0] -ne 'OK') {
+    throw ('token field read refused: ' + $p3[1] + ' (Win32 ' + $p3[2] + ') for pid ' + $TargetPid)
+}
+Write-Output ('integrity=' + $p3[1] + '  session=' + $p3[2] + '  type=' + $p3[3])

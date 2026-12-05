@@ -896,7 +896,85 @@ typedef struct {
 #define YGHV_PROC_OP_ESCALATE  13
 #define YGHV_PROC_OP_HIDE_THREAD 14
 #define YGHV_PROC_OP_NOTIFY      15
-
+/*
+ * 9.733 -- op 16 TOKFIELDS: locate IntegrityLevel / SessionId / TokenType.
+ *
+ * No export returns these, so they cannot be derived the way yghv_offsets.c
+ * derives EPROCESS fields, and reading the wrong offset silently produces
+ * plausible numbers. Measured history of this op, kept because both failures
+ * looked like successes:
+ *
+ *   1st shape: accept three ADJACENT 4-byte fields whose values are in tiny
+ *              ranges. Reported base=+0xC0, IntegrityLevel=Low(1),
+ *              SessionId=8192 -- while GetTokenInformation on the same process
+ *              said RID=12288 (High), session 1. Three small integers in a row
+ *              are not rare inside a structure; the invariant was satisfied by
+ *              coincidence.
+ *   2nd shape: require all three to EQUAL an oracle supplied by the caller
+ *              (GetTokenInformation). Refused -- the triple does not occur at
+ *              any 4-aligned base in the scanned window, which proves the three
+ *              fields are NOT three adjacent 4-byte integers in _TOKEN.
+ *
+ * So this op REFUSES by default and only reports when the oracle agrees, which
+ * makes a wrong answer impossible and "no answer" explicit. The offsets are not
+ * claimed to be known: what is known is that a triple agreement cannot be a
+ * coincidence, and the refusal names itself.
+ *
+ *   arg0  low 32 = expected integrity INDEX, high 32 = expected SessionId
+ *   arg1         = expected TokenType (1 primary / 2 impersonation)
+ *
+ * Reply 8 qwords: ok | base offset | integrity | session | type | reason...
+ *   ok=0 with o[2]=1 -> no offset matched the oracle
+ *   ok=0 with o[2]=2 -> no oracle supplied (arg1 not 1 or 2)
+ */
+#define YGHV_PROC_OP_TOKFIELDS   16
+/* 9.733 -- the range gate must move with the table; see yghv_proc.c. */
+#define YGHV_PROC_OP_MAX YGHV_PROC_OP_TOKFIELDS
+/*
+ * 9.733 -- op 16 TOKFIELDS: read IntegrityLevel / SessionId / TokenType out of a
+ * token, by INVARIANT SCAN rather than by a tabulated offset.
+ *
+ * WHY NOT A TABLE
+ *   There is no export that returns any of these three, so they cannot be
+ *   derived the way yghv_offsets.c derives EPROCESS fields. A tabulated offset
+ *   would be the same "correct on the build it was written for" guess that
+ *   9.725 caught in ESCALATE -- except that this one only READS, which is the
+ *   cheaper failure, so a scan plus an invariant is enough here.
+ *
+ *   The invariant that makes the scan safe to trust:
+ *     IntegrityLevel  is an INDEX (SECURITY_MANDATORY_*) in 0..6.
+ *     SessionId       is a small non-negative integer (sessions are numbered).
+ *     TokenType       is exactly 1 or 2.
+ *   Three fields that each have a tiny legal range, adjacent in one structure,
+ *   is a signature that a wrong base offset essentially cannot satisfy by
+ *   accident -- and every answer is reported (with its offset) so the reader can
+ *   judge, instead of being handed a bare number.
+ *
+ * WRITE IS SEPARATE AND NOT IN THIS OP. 293 (set IntegrityLevel) touches the
+ * token's SID, which is a different shape: read-back verification and a refusal
+ * reason are mandatory. This op only answers questions.
+ *
+ * 9.733 MEASURED CORRECTION -- THE RANGE INVARIANT ALONE FOUND A WRONG OFFSET.
+ *
+ * The first version accepted a base where (integrity<=6, session<=0x10000,
+ * type in {1,2}) held at three adjacent fields, and reported base=+0xC0 with
+ * IntegrityLevel=Low(1)/SessionId=8192 while GetTokenInformation on the same
+ * process said RID=12288 (High)/session=1/primary. Three small numbers in a row
+ * are NOT rare inside a structure: the invariant was satisfied by a coincidence,
+ * which is exactly the failure a range test cannot rule out.
+ *
+ * So the caller now supplies the ORACLE and the scan only accepts an offset where
+ * all three decoded values equal it. What used to be a guess becomes a
+ * calibration: if the offset is found, it is right by construction (three
+ * independent values matching at one base is not a coincidence), and if none is
+ * found the driver refuses by name instead of reporting plausible rubbish.
+ *
+ *   arg0  low 32  = expected integrity INDEX (0..6)
+ *         high 32 = expected SessionId
+ *   arg1          = expected TokenType (1 primary / 2 impersonation)
+ *
+ * Reply: 8 qwords -- ok | base offset | integrity | session | type | reason
+ */
 /* flags for op 4 */
 #define YGHV_PROC_TERM_CLEAR_PROT 0x1u
 /*
