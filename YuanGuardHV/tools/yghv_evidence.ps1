@@ -28,10 +28,10 @@
   USAGE
     powershell -NoProfile -ExecutionPolicy Bypass -File yghv_evidence.ps1 -NoStart
     powershell -NoProfile -ExecutionPolicy Bypass -File yghv_evidence.ps1
-    ... -Only view,inject      run a subset (names: view, inject, membp)
+    ... -Only view,inject      run a subset (names: view, inject, exec, membp)
 #>
 param(
-    [string]$Only = 'view,inject,membp',
+    [string]$Only = 'view,inject,exec,membp',
     [switch]$NoStart,
     [string]$Report = ''
 )
@@ -175,7 +175,8 @@ if ($NoStart) {
     Write-Host 'PLAN (-NoStart, nothing below was run):'
     Write-Host '  1. view    yghv_hide_check.ps1 -Stage both     271-274 mechanism premise, from the guest'
     Write-Host '  2. inject  yghv_probe9645.ps1                  write / ctx / hijack / early'
-    Write-Host '  3. membp   yghv_probe_membp.ps1                NPF then INT3 -- the leg that has rebooted'
+    Write-Host '  3. exec    yghv_probe_exec.ps1                  op3 thread + op4 APC: did the bytes RUN'
+    Write-Host '  4. membp   yghv_probe_membp.ps1                NPF then INT3 -- the leg that has rebooted'
     Write-Host ('  files would land in ' + $outDir)
     Write-Host ('  selected: ' + $Only)
     exit 0
@@ -212,7 +213,19 @@ if ($wanted -contains 'inject') {
     Write-Host ('    ' + (Save-Progress 'after_inject'))
 }
 
-# ---------------------------------------------------------------- step 3: membp
+# --------------------------------------------------------------- step 3: exec
+# 9.726: op3/op4 execution proof. It sits AFTER inject (which reads what the
+# driver wrote) and BEFORE membp, because membp is the leg that has rebooted
+# four times -- everything that can be read gets read first. ISSUES P1-5 kept
+# "no evidence the code ever executed" open for two years of records; this is
+# the reading that closes it, and it belongs on the same loaded image as the
+# mem-bp verdict or the two prove different things.
+if ($wanted -contains 'exec') {
+    $results += Invoke-Step 'exec' (Join-Path $here 'yghv_probe_exec.ps1') @()
+    Write-Host ('    ' + (Save-Progress 'after_exec'))
+}
+
+# ---------------------------------------------------------------- step 4: membp
 if ($wanted -contains 'membp') {
     $results += Invoke-Step 'membp' (Join-Path $here 'yghv_probe_membp.ps1') @()
     Write-Host ('    ' + (Save-Progress 'after_membp'))
