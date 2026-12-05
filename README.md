@@ -37,12 +37,14 @@
 
 ## 一句话现状
 
-**真实 Windows 以 guest 态运行在全部 12 个逻辑核上，12 线程性能 1.05×，G25 功能验证 17/17，卸载 0.07 秒且判据干净。**
+**真实 Windows 以 guest 态运行在全部 12 个逻辑核上；页写保护、注入、内存引擎与卸载都在真机上验过。**
 
 ```
 默认配置      : 真 guest + 全核（9.577 起）
 12 线程吞吐   : 840-860 ms（基线 794-804 ms）≈ 1.05-1.08×
-功能验证      : G25 17/17 ALL PASS
+虚拟化计数    : entries=12  early-returns=12  cores-marked=12  disagrees=0
+页写保护      : armed 页的用户态写入被拒（998 ERROR_NOACCESS），值不变
+注入          : alloc/write/thread/free 全链，线程真的跑起来（tid 有效、running）
 卸载          : 0.07 s，invmrun at unload = 0x0
 ```
 
@@ -135,13 +137,13 @@ YuanGuardHV/
 │   ├── arch/                 虚拟化主线（5：yghv_hv.cpp + .hpp + _x64.asm + yghv_core.c + npt_core.c）
 │   ├── vmexit/               VMEXIT 处理（2：vmexit.c + vmmcall.c），9.707 搬入
 │   ├── mem/                  内存引擎（15：read/write/pte/bp/cache/frame/watch/...）
-│   ├── features/             功能件（23：guard/sentry/pt/inject/auth/sentry/proc/...），9.707 搬入
+│   ├── features/             功能件（24：guard/sentry/pt/inject/auth/sentry/proc/...），9.707 搬入
 │   ├── control/              IOCTL 控制面（1：control_device.c）
 │   ├── loader/               加载期反检测（1：loader_stealth.c）
 │   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽）
 │   ├── protect.c             页写保护（同步守卫）
 │   └── common/               头文件（51 个）
-├── tests/  检查器（48 个脚本 + 2 个运行器）
+├── tests/  检查器（46 个脚本 / 170 条 PASS / 120 条自检）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   ├── yghv_ctl_native.cs    P/Invoke 与 SeDebugPrivilege（9.716 抽出）
@@ -149,7 +151,7 @@ YuanGuardHV/
 │   ├── yghv_ctl_tsc.cs       TSC 与 CPUID 视图（9.716 抽出）
 │   ├── yghv_ctl_mem.cs       MEMORY_BASIC_INFORMATION（9.716 抽出）
 │   └── yghv_client/          Java 客户端（18 条命令）
-└── docs/                     HANDOFF.md（唯一入口）+ PLAN.md（路线图）
+└── （docs/ 与 .zcode/ 是本地工作区，不入仓库）
 tools/                        独立工具
 ├── bench_core.cs             CPU 基准（固定工作量 + 正确性门）
 └── bench_load.ps1            早期 PowerShell 版（慢 400 倍，留作对照）
@@ -441,6 +443,13 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 | **[`CHANGELOG.md`](CHANGELOG.md)** | 版本级变更摘要（两个版本之间发生了什么，含 Breaking 标注）|
 | `docs/archive/` | 历史：`handoff/` 逐条记录 9.617–9.690，`v0.4.2/` 9.1–9.616，`v0.4.3/` 能力面与问题清单，`reference/` 外部样本解剖 |
 ---
+
+
+> **以下三条是 2026-12-05 实机测出来的，它们解释为什么某个命令会失败：**
+
+1. **inject early 对空闲线程必然失败**：它走 PsGetContextThread，而这个 API 只捕获已填充的 KTHREAD trap frame —— 挂在等待里的线程没有可捕获的帧。实测 notepad 全部十九个线程、冻结与不冻结都返回 STATUS_UNSUCCESSFUL。inject ctx 和 inject hijack 用直接读写 trap frame，同样条件下成功 —— 这不是实现缺陷，是 API 的边界。
+2. **config auto-disarm 0 在保护激活时被拒**：驱动有意为之。严格拒绝模式会让每次 armed 页写入注入 #PF，而没有 #PF 处理器的持久负载 guest 会挂。正确顺序是先 config 再 start。
+3. **mem-write 到 armed 页返回 STATUS_INVALID_DEVICE_REQUEST**：这是 9.719 加的守卫，此前该写入会让 ioctl 永不返回、sc stop 停在 STOP_PENDING、进程杀不掉，只能重启。保护本身不受影响：用户态 cpl=3 写入由 NPT 正确拒绝（998 ERROR_NOACCESS）。
 
 ## 已知限制与路线图
 

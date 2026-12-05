@@ -87,3 +87,6 @@ thirdparty/legacy/*.sys
 # the published tree. What belongs in the repository is README.md (what this is and
 # how to build it) and CHANGELOG.md (what changed between versions).
 /docs/
+# 9.722: .zcode/ is the local assistant workspace, not part of the product.
+# It stays on disk; the published tree does not carry it.
+/.zcode/
