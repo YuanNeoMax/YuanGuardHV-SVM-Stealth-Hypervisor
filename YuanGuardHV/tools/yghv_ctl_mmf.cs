@@ -187,7 +187,6 @@ public static class YghvMmf
      * transferring control would make the INT3 test pass while never fetching the
      * 0xCC, which is exactly the defect C1 exists to remove.
      */
-    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
     [System.Security.SecurityCritical]
     public static string CallAddress(ulong va)
     {
@@ -220,7 +219,6 @@ public static class YghvMmf
     /* 9.286: the AVE must be caught INSIDE this C# frame - PowerShell's
      * dynamic call site cannot catch cross-boundary AVEs even with the CSE
      * attributes (the mmf-write child died unhandled in run_c18). */
-    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
     [System.Security.SecurityCritical]
     public static string TryRead(IntPtr view, out long value)
     {
@@ -239,7 +237,6 @@ public static class YghvMmf
     /* 9.284: CSE-protected - a read right after a DENY-injected #PF can
      * still catch an in-flight AV; without the attribute the mmf-write
      * child dies unhandled before printing BLOCKED (run_c18 gate2). */
-    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
     [System.Security.SecurityCritical]
     public static long ReadVal(IntPtr view)
     {
@@ -310,7 +307,6 @@ public static class YghvMmf
      * catchable from a method marked HandleProcessCorruptedStateExceptions.
      * Windows PowerShell 5.1 (.NET Framework) honours the attribute; pwsh 7
      * fail-fasts instead, so this must run under powershell.exe. */
-    [System.Runtime.ExceptionServices.HandleProcessCorruptedStateExceptions]
     [System.Security.SecurityCritical]
     public static string TryWrite(IntPtr view, long value)
     {

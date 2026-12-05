@@ -104,6 +104,73 @@ uint64_t g_protect_cr3_list[YGHV_PROTECT_MAX_TARGETS];
 FAST_MUTEX g_protect_lock;   /* 9.711: extern -- the sync guard runs under it too */
 
 /*
+ * 9.719: the armed physical pages, mirrored where the write path can read them
+ * WITHOUT touching g_protect.
+ *
+ * WHY A MIRROR EXISTS AT ALL. Three attempts to answer this question by reading
+ * g_protect from the PTE write path each hung the machine -- through the locked
+ * lookup, through the lock-free _bare lookup, and through the owner-span helper.
+ * A write aimed at an armed page is the case that killed it, and asking the table
+ * while the store is in flight is what turned one bad write into STOP_PENDING and
+ * a required reboot, four times.
+ *
+ * So the question is answered from a separate array that lives in this module's
+ * .data, takes no lock, allocates nothing, and shares no cache line with the
+ * protection state. Reading it cannot fault, so the store path cannot recurse.
+ *
+ * CONSERVATIVE BY CONSTRUCTION: entries are added on arm and removed on a clean
+ * disarm, but the island-side auto-disarm path (9.280) runs where a table write is
+ * not allowed, so it leaves its entry behind. A page disarmed that way stays listed
+ * and keeps being refused for PTE writes until the session ends. That costs a
+ * diagnostic command and never a wrong allow -- the right direction to err in.
+ */
+#define YGHV_ARMED_MIRROR_MAX YGHV_PROTECT_MAX_PAGES
+static volatile uint64_t g_armed_pa[YGHV_ARMED_MIRROR_MAX];
+static volatile LONG     g_armed_pa_n;
+
+static void yghv_armed_mirror_add(uint64_t pa) {
+    uint64_t page = pa & ~(uint64_t)0xFFFULL;
+    LONG n, i;
+    if (!page)
+        return;
+    n = g_armed_pa_n;
+    for (i = 0; i < n; i++) {
+        if (g_armed_pa[i] == page)
+            return;
+    }
+    if (n >= YGHV_ARMED_MIRROR_MAX)
+        return;
+    g_armed_pa[n] = page;
+    InterlockedIncrement(&g_armed_pa_n);
+}
+
+static void yghv_armed_mirror_del(uint64_t pa) {
+    uint64_t page = pa & ~(uint64_t)0xFFFULL;
+    LONG n, i;
+    n = g_armed_pa_n;
+    for (i = 0; i < n; i++) {
+        if (g_armed_pa[i] == page) {
+            g_armed_pa[i] = 0;
+            return;
+        }
+    }
+}
+
+/* The one question the PTE write path is allowed to ask. No lock, no g_protect. */
+int yghv_protect_pa_is_armed(uint64_t pa) {
+    uint64_t page = pa & ~(uint64_t)0xFFFULL;
+    LONG n = g_armed_pa_n, i;
+    if (!page)
+        return 0;
+    for (i = 0; i < n; i++) {
+        if (g_armed_pa[i] == page)
+            return 1;
+    }
+    return 0;
+}
+
+
+/*
  * 9.368 (A1): THE OBJECT'S OWN SPAN, ANSWERED HERE.
  *
  * 9.366 made this page-aligned and made yghv_guard_state_page() compare against
@@ -666,6 +733,7 @@ static NTSTATUS yghv_protect_add_page_for_locked(yghv_protect_target_t *t,
     p->target_va = target_va;
     p->flags = YGHV_PROTECT_MEM;
     p->armed = 0;
+    yghv_armed_mirror_del(p->gpa);   /* 9.719 */
     t->page_count++;
 #if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)
     /* 9.253: island ring only (was 9.252 progress.log traces — file I/O under
@@ -806,6 +874,7 @@ static int yghv_protect_arm_page_locked(yghv_protect_page_t *p) {
         if (st)
             return st;
         p->armed = 1;
+        yghv_armed_mirror_add(p->gpa);   /* 9.719 */
         /* 9.299 FIX: _locked form — the caller already holds g_protect_lock. */
         (void)yghv_protect_sync_arm_locked(p->gpa);
         return 0;
@@ -817,6 +886,7 @@ static int yghv_protect_arm_page_locked(yghv_protect_page_t *p) {
     st = npt_set_page_perm(&g_npt, p->gpa, NPT_PERM_PRESENT);
     if (!st) {
         p->armed = 1;
+        yghv_armed_mirror_add(p->gpa);   /* 9.719 */
         /* 9.280: mirror into the alt NPT when fake mode is on — the alt
          * maps armed pages to their scratch buffers so a foreign kernel
          * write during a fake window lands in scratch. */
@@ -849,6 +919,7 @@ static int yghv_protect_disarm_page_locked(yghv_protect_page_t *p) {
         /* Sync mode never flipped anything, so there is no permission to put
          * back — just clear the armed flag. */
         p->armed = 0;
+        yghv_armed_mirror_del(p->gpa);   /* 9.719 */
         return 0;
     }
 
@@ -856,6 +927,7 @@ static int yghv_protect_disarm_page_locked(yghv_protect_page_t *p) {
         NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
     if (!st) {
         p->armed = 0;
+        yghv_armed_mirror_del(p->gpa);   /* 9.719 */
         /* 9.280: disarm mirror — the alt maps the page back to identity RW
          * (no longer protected; writes land for real). */
         if (InterlockedCompareExchange(&g_fake_mode, 0, 0) && g_npt_alt_ready) {

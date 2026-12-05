@@ -20,6 +20,7 @@
 #include "mem_bp.h"
 #include "mem_selfmap.h"
 #include "mem_coop.h"
+#include "protect.h"   /* 9.719: yghv_protect_pa_is_armed */
 
 NTKERNELAPI NTSTATUS MmCopyVirtualMemory(
     PEPROCESS SourceProcess, PVOID SourceAddress,
@@ -224,6 +225,26 @@ static NTSTATUS pte_write(PEPROCESS proc, uint64_t va, const void *buf, SIZE_T l
          * instead of a bugcheck.
          */
         if (yghv_bp_is_armed(pi.pa)) {
+            InterlockedIncrement64(&g_pte_wfail_bp);
+            InterlockedIncrement64(&g_pte_fail);
+            if (done)
+                *done = off;
+            return STATUS_ACCESS_DENIED;
+        }
+
+        /*
+         * 9.719: same refusal for a page the protect subsystem has armed.
+         *
+         * FOUR ATTEMPTS TO GET THIS RIGHT, and the three that failed all failed the
+         * same way: they asked g_protect. Locked lookup, lock-free lookup, owner-span
+         * helper -- each one hung the machine on a write, and each hang cost a reboot
+         * because the ioctl never completed and DriverUnload then waited forever.
+         *
+         * yghv_protect_pa_is_armed() reads a standalone array that no other path
+         * takes a lock for and that no NPT mapping covers. That is the whole trick:
+         * the check must not live inside the thing it checks.
+         */
+        if (yghv_protect_pa_is_armed(pi.pa)) {
             InterlockedIncrement64(&g_pte_wfail_bp);
             InterlockedIncrement64(&g_pte_fail);
             if (done)

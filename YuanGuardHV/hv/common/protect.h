@@ -237,6 +237,8 @@ int yghv_protect_validate_hook_target(uint64_t func_va);
  * only), so the NPF handler may call it.
  */
 int yghv_protect_state_page(uint64_t gpa);
+/* 9.719: answered from a standalone mirror, safe to call from the write path. */
+int yghv_protect_pa_is_armed(uint64_t pa);
 
 extern yghv_protect_state_t g_protect;
 /* 9.711: the sync guard lives in features/yghv_sync.c and takes this lock. */
