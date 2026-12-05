@@ -301,6 +301,25 @@ $scripts = @(
     # and reports the edges that cross a boundary. control/ is exempt by design -- it is
     # the assembly layer whose job IS to reach into the others.
     'layer_dep_check.ps1',
+    # 9.729: the offsets rule, as a gate instead of a habit.
+    #
+    # hv/features/yghv_offsets.c derives every EPROCESS/ETHREAD offset from the
+    # running kernel and cross-checks it against a second export, and its header
+    # says why: a hard-coded offset is correct on the build it was written for and
+    # afterwards reads a neighbouring field, "which is a plausible value of the
+    # right width, so nothing complains".
+    #
+    # The ESCALATE case was the one place that ignored that and ALSO WROTE. It
+    # indexed a 24-byte SEP_TOKEN_PRIVILEGES with a 16-byte stride, which puts
+    # element 1 outside the block -- a blind write into whatever follows. Nobody
+    # had run it, which is the only reason it never fired.
+    #
+    # Two rules: indexing an opaque block by a literal stride and storing is a
+    # hard FAIL (that is the shape that runs off the end); a plain literal-offset
+    # store is counted against a budget, because building a documented WDK
+    # structure in a stack buffer field by field is legitimate and just looks the
+    # same from a distance.
+    'kernel_offset_check.ps1',
     # 9.709: layer_dep says which layer may INCLUDE which; this says how much of
     # itself each translation unit EXPORTS. A function only its own file uses has
     # no business being visible -- the name joins the image symbol table, and the

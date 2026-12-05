@@ -256,29 +256,99 @@ try {
     }
 
     # ---------------------------------------------------------------- exec-apc
-    Show-Head '[exec-apc] inject apc onto a live thread -> does the flag change'
-    if (-not (Clear-Flag $tpid $flagVa)) {
-        Write-Host 'the flag did not read back as zero; this leg could not separate its own execution from the last'
-        $vApc = 'FAIL'
+    #
+    # 9.729: THIS LEG GETS A TARGET OF ITS OWN, AND A PAGE OF ITS OWN.
+    #
+    # Two things were wrong with aiming this at the notepad thread, and only one
+    # of them was obvious.
+    #
+    # (a) THE THREAD. A user APC is delivered at the next ALERTABLE wait; a
+    #     thread inside a message loop is not in one at any predictable instant.
+    #     Two runs said 'QUEUED, never ran', and neither reading was about op4.
+    #
+    # (b) THE ADDRESS SPACE. An APC runs in the CONTEXT OF THE THREAD IT IS
+    #     QUEUED TO. The routine above embeds an absolute address, and that
+    #     address was allocated in the FIRST target -- in a different process it
+    #     names whatever happens to live there, or nothing at all. Reading the
+    #     first target's flag would then prove only that the write had not
+    #     happened, which is not the same claim.
+    #
+    # So this leg brings its own target (tools/yghv_alertable_target.ps1: prints
+    # its tid, parks in SleepEx(INFINITE, TRUE)) and allocates ITS OWN page in it,
+    # builds a second stamp routine around THAT address, and reads THAT flag.
+    # The two legs now share no state, so a FAIL here is about op4 alone.
+    Show-Head '[exec-apc] inject apc onto a thread parked in an alertable wait'
+    $alertScript = Join-Path (Split-Path -Parent $PSCommandPath) 'yghv_alertable_target.ps1'
+    $apcPid = 0
+    $apcTid = 0
+    $apcVa = 0
+    if (-not (Test-Path -LiteralPath $alertScript)) {
+        Write-Host ('alertable target not found: ' + $alertScript)
+        $vApc = 'SKIPPED'
     } else {
-        $ap = Invoke-Client @('inject', 'apc', "$tpid", "$ttid", ('0x' + $codeVa.ToString('X')))
-        $queued = ($ap -match 'QUEUED')
-        if (-not $queued) { Write-Host 'the APC was refused: op4 failing, which is a different finding from execution' }
-        $seen = Wait-Flag $tpid $flagVa $WaitMs
-        if ($seen.Seen) {
-            Write-Host ('the flag reads the magic after ' + $seen.Samples + ' sample(s): a thread ran the routine')
-            $vApc = 'PASS'
-            $apcReturned = $true
-        } else {
-            Write-Host ''
-            if ($queued) {
-                Write-Host ('op4 said QUEUED and nothing ran within ' + $WaitMs + ' ms.')
-                Write-Host 'A user APC is delivered at an alertable wait, so a thread that never enters one never gets it.'
-                Write-Host 'That is a property of the target, not of the primitive: retry against a target whose thread waits.'
-            } else {
-                Write-Host 'no queue and no flag: op4 refused the request outright.'
+        $tidFile = Join-Path ([IO.Path]::GetTempPath()) ('yghv_alert_' + [guid]::NewGuid().ToString('N').Substring(0,8) + '.tid')
+        $alertProc = Start-Process -FilePath 'powershell.exe' -PassThru `
+            -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File', $alertScript) `
+            -RedirectStandardOutput $tidFile -WindowStyle Hidden
+        $apcPid = $alertProc.Id
+        # The tid is printed BEFORE the park, so the wait only has to cover
+        # process start; poll instead of sleeping a fixed time.
+        for ($i = 0; $i -lt 50; $i++) {
+            Start-Sleep -Milliseconds 100
+            if (Test-Path -LiteralPath $tidFile) {
+                $txt = (Get-Content -LiteralPath $tidFile -Raw -ErrorAction SilentlyContinue)
+                if ($txt -and $txt.Trim() -match '^([0-9]+)$') { $apcTid = [int]$Matches[1]; break }
             }
-            $vApc = 'FAIL'
+        }
+        Write-Host ('alertable target pid=' + $apcPid + ' tid=' + $apcTid + '  (SleepEx INFINITE, alertable)')
+        if ($apcTid -eq 0) {
+            Write-Host 'the target never announced a tid; this leg cannot aim at a specific thread'
+            $vApc = 'SKIPPED'
+        } else {
+            # A page in the ALERTABLE process, not in the first target.
+            $aAlloc = Invoke-Client @('inject', 'alloc', "$apcPid", "$PageSize", '0x40')
+            if ($aAlloc -match 'va=0x([0-9A-Fa-f]+)') { $apcVa = [Convert]::ToUInt64($Matches[1], 16) }
+            if ($apcVa -eq 0) {
+                Write-Host 'could not allocate a page inside the alertable target'
+                $vApc = 'FAIL'
+            } else {
+                $apcCodeVa = $apcVa + $CodeOff
+                $apcFlagVa = $apcVa + $FlagOff
+                $apcCode = New-StampCode $apcFlagVa
+                Write-Host ('page va=0x' + $apcVa.ToString('X') + '  routine writes 0x' + ('{0:X8}' -f $Magic) + ' to 0x' + $apcFlagVa.ToString('X'))
+                $aWrite = Invoke-Client @('inject', 'write', "$apcPid", ('0x' + $apcCodeVa.ToString('X')), (ConvertTo-Hex $apcCode))
+                if ($aWrite -match 'FAILED') {
+                    Write-Host 'the routine was not written into the alertable target'
+                    $vApc = 'FAIL'
+                } elseif (-not (Clear-Flag $apcPid $apcFlagVa)) {
+                    Write-Host 'the flag in the alertable target did not read back as zero; nothing below would separate its execution'
+                    $vApc = 'FAIL'
+                } else {
+                    $ap = Invoke-Client @('inject', 'apc', "$apcPid", "$apcTid", ('0x' + $apcCodeVa.ToString('X')))
+                    $queued = ($ap -match 'QUEUED')
+                    if (-not $queued) { Write-Host 'the APC was refused: op4 failing, which is a different finding from execution' }
+                    $seen = Wait-Flag $apcPid $apcFlagVa $WaitMs
+                    if ($seen.Seen) {
+                        Write-Host ('the flag reads the magic after ' + $seen.Samples + ' sample(s): the parked thread ran the routine')
+                        $vApc = 'PASS'
+                        $apcReturned = $true
+                    } else {
+                        Write-Host ''
+                        if ($queued) {
+                            Write-Host ('op4 said QUEUED and nothing ran within ' + $WaitMs + ' ms, against a thread parked')
+                            Write-Host 'in an alertable wait for the whole window, with the routine in that same process.'
+                            Write-Host 'That reading is about op4, not about the target.'
+                        } else {
+                            Write-Host 'no queue and no flag: op4 refused the request outright.'
+                        }
+                        $vApc = 'FAIL'
+                    }
+                }
+            }
+        }
+        if ($apcPid -ne 0) {
+            Stop-Process -Id $apcPid -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tidFile -Force -ErrorAction SilentlyContinue
         }
     }
 }
