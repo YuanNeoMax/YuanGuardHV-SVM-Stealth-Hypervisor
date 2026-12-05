@@ -143,7 +143,7 @@ YuanGuardHV/
 │   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽）
 │   ├── protect.c             页写保护（同步守卫）
 │   └── common/               头文件（51 个）
-├── tests/  检查器（46 个脚本 / 170 条 PASS / 120 条自检）
+├── tests/  检查器（48 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   ├── yghv_ctl_native.cs    P/Invoke 与 SeDebugPrivilege（9.716 抽出）

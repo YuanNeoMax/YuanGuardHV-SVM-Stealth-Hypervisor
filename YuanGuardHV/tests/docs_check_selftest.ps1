@@ -261,9 +261,18 @@ try {
     # heading and the table, and the row must be a THREE-DIGIT record key: the
     # '## bianhao tixi' section also carries '| 9.1 - 9.499 |', which a looser
     # '9\.' matched, and that heading has no trailing count (measured, first run).
-    $head = [regex]::Match($t, '(?m)^##[^\n]*\n(?:[^\n]*\n){0,15}?\|\s*9\.[0-9]{3}')
+    # 9.724: '^##' ALSO MATCHES '###'. docs_check.ps1 locates the index heading with
+    # '^##[^#]' and stops at any '##' line; this mutator used '^##[^\n]*$' and a window
+    # that walked through sub-headings. Once the handoff grew a top section with a
+    # 9.x table under it (the 9.719-9.723 recap), the mutator latched onto
+    # '### 一句话状态' -- a heading with no trailing count -- and threw 'the index
+    # heading carries no trailing count' about a document that was fine. The
+    # mutator, not the checker, was broken; same shape as every earlier failure
+    # listed at the top of this file. Mirror the checker's own anchor: a level-2
+    # heading that is not level 3, and a window that refuses to cross ANY heading.
+    $head = [regex]::Match($t, '(?m)^##[^#\n][^\n]*\n(?:(?!#)[^\n]*\n){0,15}?\|\s*9\.[0-9]{3}')
     if (-not $head.Success) { throw 'selftest: cannot locate the handoff index heading to mutate' }
-    $line = [regex]::Match($head.Value, '(?m)^##[^\n]*$')
+    $line = [regex]::Match($head.Value, '(?m)^##[^#\n][^\n]*$')
     $digits = [regex]::Match($line.Value, '([0-9]+)[^0-9]*$')
     if (-not $digits.Success) { throw 'selftest: the index heading carries no trailing count' }
     $wrong = [int]$digits.Groups[1].Value + 1
