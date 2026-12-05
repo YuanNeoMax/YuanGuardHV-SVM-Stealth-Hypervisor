@@ -40,10 +40,47 @@ static volatile LONG64 g_pte_wfail_pa;
 
 /* ===================== Engine A: NT API ================================ */
 
+/*
+ * 9.734 -- MEASURED BUGCHECK 0x50 TWICE, AND THIS IS WHERE IT BELONGS.
+ *
+ * mem-read(pid 4, 0xFFFFF80000000000) died with PAGE_FAULT_IN_NONPAGED_AREA and
+ * the faulting address equal to the VA we passed. The path was:
+ *
+ *   yghv_mem_auto_pick sees va >= 0xFFFF800000000000 -> "kernel VA, Engine B has
+ *   no benefit there" -> returns ENGINE_API -> api_read -> MmCopyVirtualMemory.
+ *
+ * The auto-pick rule is about PERFORMANCE and is correct as far as it goes, but
+ * it silently turned a kernel VA into an MmCopyVirtualMemory call, and that
+ * routine does not promise to validate a kernel source address the way it
+ * probes a user one: for source == the system process and a kernel VA the copy
+ * can proceed as a plain dereference in the caller's context, so an unmapped
+ * kernel address faults in kernel mode with nothing to catch it.
+ *
+ * NOTHING HERE READS KERNEL VIRTUAL ADDRESSES FOR A PROCESS-READ REQUEST.
+ * "Read another process's address space" has no meaning for the shared kernel
+ * half -- the bytes are identical in every process, so there is no cross-process
+ * semantic to preserve, and the only outcomes of trying are a fault or a
+ * pointless copy. Refusing is the honest answer, and it is the answer that
+ * cannot bugcheck.
+ *
+ * The refusal is a status, not a bugcheck, and it names which case it was.
+ */
 static NTSTATUS api_read(PEPROCESS proc, uint64_t va, void *buf, SIZE_T len,
                          SIZE_T *done) {
     SIZE_T copied = 0;
-    NTSTATUS st = MmCopyVirtualMemory(proc, (PVOID)(ULONG_PTR)va,
+    NTSTATUS st;
+
+    if (done)
+        *done = 0;
+    if (!buf || !len)
+        return STATUS_INVALID_PARAMETER;
+    /* The kernel half is shared, not per-process. See the note above: this is
+     * the 0x50 that this function used to manufacture. */
+    if (va >= 0xFFFF800000000000ULL) {
+        InterlockedIncrement64(&g_api_fail);
+        return STATUS_INVALID_PARAMETER;
+    }
+    st = MmCopyVirtualMemory(proc, (PVOID)(ULONG_PTR)va,
                                       IoGetCurrentProcess(), buf, len,
                                       KernelMode, &copied);
     if (done)
@@ -59,7 +96,23 @@ static NTSTATUS api_read(PEPROCESS proc, uint64_t va, void *buf, SIZE_T len,
 static NTSTATUS api_write(PEPROCESS proc, uint64_t va, const void *buf, SIZE_T len,
                           SIZE_T *done) {
     SIZE_T copied = 0;
-    NTSTATUS st = MmCopyVirtualMemory(IoGetCurrentProcess(), (PVOID)buf,
+    NTSTATUS st;
+
+    if (done)
+        *done = 0;
+    if (!buf || !len)
+        return STATUS_INVALID_PARAMETER;
+    /* 9.734: same refusal as api_read, and it matters MORE here. Writing into
+     * the shared kernel half on behalf of a per-process request would let a
+     * caller scribble on every process's view of the kernel through a path whose
+     * only stated purpose is modifying one process. The read side of this bug
+     * produced two bugchecks; the write side would have produced corrupted
+     * kernel state instead of a dump, which is worse. */
+    if (va >= 0xFFFF800000000000ULL) {
+        InterlockedIncrement64(&g_api_fail);
+        return STATUS_INVALID_PARAMETER;
+    }
+    st = MmCopyVirtualMemory(IoGetCurrentProcess(), (PVOID)buf,
                                       proc, (PVOID)(ULONG_PTR)va, len,
                                       KernelMode, &copied);
     if (done)
