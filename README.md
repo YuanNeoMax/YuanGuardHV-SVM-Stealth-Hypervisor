@@ -143,7 +143,7 @@ YuanGuardHV/
 │   ├── selftest.c            驱动内自测（页保护 / 三种钩子 / CPUID 隐蔽）
 │   ├── protect.c             页写保护（同步守卫）
 │   └── common/               头文件（51 个）
-├── tests/  检查器（48 个脚本 + 2 个运行器）
+├── tests/  检查器（49 个脚本 + 2 个运行器）
 ├── tools/
 │   ├── yghv_ctl.ps1          PowerShell 客户端（86 条命令）
 │   ├── yghv_ctl_native.cs    P/Invoke 与 SeDebugPrivilege（9.716 抽出）
@@ -269,7 +269,7 @@ build.bat
 
 流程（`build.bat`）：
 
-1. 先运行 `tests\run_source_checks.ps1`（**46 个脚本 / 170 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
+1. 先运行 `tests\run_source_checks.ps1`（**47 个脚本 / 171 条 PASS**，含 120 条自检；两个 docs 检查器只判门、不计入条数），失败即中止；
 2. clang-cl 编译 `hv\*.c` / `hv\*.cpp` + `yghv_trampoline.S`；
 3. MSVC link 链接为 `bin\yuanguard_hv.sys`，**同时产出 `bin\yuanguard_hv.map`**；
 4. 运行 `tests\run_map_checks.ps1`（页布局检查，必须链接后跑）；
@@ -371,7 +371,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $ctl mem-read <pid> <hex_va>
 
 ## 测试
 
-### 构建期检查器（`tests\`，46 个脚本 + 2 个运行器）
+### 构建期检查器（`tests\`，47 个脚本 + 2 个运行器）
 
 | 脚本 | 检查什么 |
 |---|---|
@@ -531,7 +531,7 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 
 ```powershell
 cd YuanGuardHV\tests
-.\run_source_checks.ps1      # 46 个脚本 / 170 条 PASS / 120 条自检
+.\run_source_checks.ps1      # 47 个脚本 / 171 条 PASS / 120 条自检
 ```
 
 任何改动都要过完整构建（`build.bat`），它会签镜像、跑全部门禁、再核对一遍文档与产物是否相符。
