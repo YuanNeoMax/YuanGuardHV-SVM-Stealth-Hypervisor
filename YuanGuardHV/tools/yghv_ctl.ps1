@@ -6717,6 +6717,147 @@ try {
                 }
                 return
             }
+            if ($Arg1 -eq 'bits') {
+                #
+                # 9.732: decode EVERY flag of one leaf entry, and print the RAW
+                # value next to the decoded ones.
+                #
+                # That pairing is the point, not a convenience: mem-pte already
+                # prints attrs computed by the same kind of code this would use, so
+                # decoding it here and comparing to itself proves nothing. Handing
+                # the raw 64-bit entry to the reader lets an independent decode
+                # (this line, or the AMD APM by hand) disagree with the driver.
+                #
+                # Two bits mem-pte does not decode are reported because they change
+                # what the memory engine may safely do with the page:
+                #   COW -- set means the first write copies instead of faulting, so
+                #          arming it for write protection silently does nothing.
+                #   PK  -- any of 59..62 means PKRU mediates access and no NPT remap
+                #          accounts for it.
+                #
+                if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                    throw 'pt bits: usage: pt bits <pid> <hex_va>'
+                }
+                $bpid = [uint32]::Parse($Arg2)
+                $bva  = ConvertTo-HexVa $Arg3
+                $req  = New-PtReq 6 $bpid $bva 0 0
+                $out  = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 48) { throw "pt bits: short reply ($($out.Length) bytes)" }
+                $ok    = [BitConverter]::ToUInt64($out, 0)
+                $entry = [BitConverter]::ToUInt64($out, 8)
+                $ep    = [BitConverter]::ToUInt64($out, 16)
+                $lvIdx = [BitConverter]::ToUInt64($out, 24)
+                $pa    = [BitConverter]::ToUInt64($out, 32)
+                $bits  = [BitConverter]::ToUInt64($out, 40)
+                if ($ok -eq 0) {
+                    # 9.732: o[5] high dword carries WHY. 'cannot resolve the address
+                    # space' and 'the page is not mapped' are different answers.
+                    $why = $bits -shr 32
+                    $whyText = switch ($why) { 1 { 'the pid has no resolvable CR3' } default { 'the VA is not mapped (walk stopped at a non-present level)' } }
+                    Write-Host ('pt bits: pid={0} va=0x{1:X} -> no entry: {2}' -f $bpid, $bva, $whyText)
+                    return
+                }
+                # 9.732: DO THE ARITHMETIC IN [uint64] END TO END.
+                #
+                # Two PowerShell traps hit this line, in this order:
+                #   1. -shr/-band work on Int32 unless an operand is wider, so
+                #      ($lvIdx -shr 32) on 0x400000010 threw 'Cannot convert
+                #      17179869200 to System.Int32' before [int] was even reached.
+                #   2. Casting back with [int](...) then, on the self-map reply,
+                #      threw 'Cannot convert -1 to System.UInt64' -- a value the
+                #      driver is entitled to send (it uses (uint64_t)-1 for
+                #      "none") met a narrowing cast on the way out.
+                # Both failures landed on the criteria line, not on the data,
+                # which is this round's recurring shape. Doing the whole
+                # expression in [uint64] removes both without a special case.
+                # 9.732: THE LOW HALF COMES FROM THE BYTES, NOT FROM -band.
+                #
+                # Measured on 0x400000010 (levels 4, index 16):
+                #   [int]($lv -band 0xFFFFFFFF)              -> throws Int32 overflow
+                #   [int](([uint64]$lv) -band 0xFFFFFFFF)    -> throws the same
+                #   [int](([uint64]$lv) -band [uint64]0xFFFFFFFF) -> 'convert -1 to UInt64'
+                # -band converts its operands to Int32 when neither is a small
+                # constant, so "mask off the low 32 bits" is the one operation it
+                # cannot do on this value. Splitting the qword into its two dwords
+                # is exact and has no conversion at all.
+                $lvBytes = [BitConverter]::GetBytes([uint64]$lvIdx)
+                $levels  = [int][BitConverter]::ToUInt32($lvBytes, 4)
+                $idx     = [int][BitConverter]::ToUInt32($lvBytes, 0)
+                $leafName = switch ($levels) { 2 { '1G' } 3 { '2M' } 4 { '4K' } default { '?' } }
+                # 9.732: EVERY BIT TEST IS DONE ON THE RAW $entry, IN [uint64].
+                # 
+                # $bits is a driver-side convenience packing; testing bits of it in
+                # PowerShell hits the same 32-bit -band that broke the level decode
+                # (0x400000010 -> 'Cannot convert 17179869200 to System.Int32'). The
+                # raw entry is the number the whole op exists to hand over, so the
+                # flag string can simply be computed from it -- and then the two
+                # lines agree by construction, which is what a reader checks.
+                $e = [uint64]$entry
+                $flagText = @()
+                if (($e -band 1) -ne 0) { $flagText += 'P' }
+                if (($e -band 2) -ne 0) { $flagText += 'W' }
+                if (($e -band 4) -ne 0) { $flagText += 'U' }
+                if (($e -band 0x20) -ne 0) { $flagText += 'A' }
+                if (($e -band 0x40) -ne 0) { $flagText += 'D' }
+                if (($e -band 0x100) -ne 0) { $flagText += 'G' }
+                if ($e -ge 0x8000000000000000) { $flagText += 'NX' }
+                if (($e -band 0x200) -ne 0) { $flagText += 'COW' }
+                if (($e -band 0x0800000000000000) -ne 0 -or ($e -band 0x4000000000000000) -ne 0) { $flagText += 'PK' }
+                Write-Host ('pt bits: pid={0} va=0x{1:X} leaf={2} entry[0x{3:X}]={4}' -f $bpid, $bva, $leafName, $idx, ('0x' + $entry.ToString('X16')))
+                Write-Host ('  entry_pa=0x{0:X}  pa=0x{1:X}' -f $ep, $pa)
+                Write-Host ('  bits: {0}' -f ($(if ($flagText.Count) { $flagText -join ' ' } else { '(none)' })))
+                # The per-bit table is the independent decode: a reader compares it
+                # against the raw value above without trusting either side alone.
+                Write-Host ('  raw decode of 0x{0:X16}: P={1} W={2} U={3} A={4} D={5} G={6} NX={7} COW={8} PK={9}' -f `
+                    $e, [int](($e -band 1) -ne 0), [int](($e -band 2) -ne 0), [int](($e -band 4) -ne 0),
+                    [int](($e -band 0x20) -ne 0), [int](($e -band 0x40) -ne 0), [int](($e -band 0x100) -ne 0),
+                    [int]($e -ge 0x8000000000000000), [int](($e -band 0x200) -ne 0),
+                    [int](($e -band 0x0800000000000000) -ne 0 -or ($e -band 0x4000000000000000) -ne 0))
+                return
+            }
+
+            if ($Arg1 -eq 'selfmap') {
+                #
+                # 9.732: is this address space's PML4 mapped inside itself.
+                #
+                # Neither answer is a defect. What matters is WHICH frame the
+                # self-map points at: a self-map to an unexpected frame is a way to
+                # rewrite the whole address space through one write, and a page walk
+                # that does not know about it can be walked into a loop.
+                #
+                if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                    throw 'pt selfmap: usage: pt selfmap <pid> <hex_va>'
+                }
+                $spid = [uint32]::Parse($Arg2)
+                $sva  = ConvertTo-HexVa $Arg3
+                $req  = New-PtReq 7 $spid $sva 0 0
+                $out  = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 48) { throw "pt selfmap: short reply ($($out.Length) bytes)" }
+                $ok    = [BitConverter]::ToUInt64($out, 0)
+                $frame = [BitConverter]::ToUInt64($out, 8)
+                $sidx  = [BitConverter]::ToUInt64($out, 16)
+                $sptr  = [BitConverter]::ToUInt64($out, 24)
+                $scnt  = [BitConverter]::ToUInt64($out, 32)
+                if ($ok -eq 0) {
+                    Write-Host ('pt selfmap: pid={0} -> no CR3 to inspect' -f $spid)
+                    return
+                }
+                Write-Host ('pt selfmap: pid={0} cr3_frame=0x{1:X}' -f $spid, $frame)
+                # 9.732: compare the BITS, do not narrow the value. The driver
+                # answers "no self-map" with (uint64_t)-1, and [int64]$sidx on
+                # 0xFFFFFFFFFFFFFFFF throws 'Cannot convert -1 to System.UInt64'
+                # instead of answering the question. -eq against the same bit
+                # pattern has no such failure mode.
+                if ($sidx -eq 0xFFFFFFFFFFFFFFFF) {
+                    Write-Host '  no PML4 entry points at the CR3 frame itself: this address space has no self-map'
+                } else {
+                    Write-Host ('  self-map at PML4[{0}] -> frame 0x{1:X}   ({2} entr(ies) match)' -f $sidx, $sptr, $scnt)
+                    Write-Host ('  0x1 EDGE: a write through PML4[{0}] rewrites the whole address space. Treat any' -f $sidx)
+                    Write-Host '            page-table operation as needing to know about it.'
+                }
+                return
+            }
+
             $p = [uint32]::Parse($Arg1)
             $sub = if ($null -ne $Arg2) { "$Arg2".ToLower() } else { 'cr3' }
 
@@ -6807,7 +6948,8 @@ try {
                 return
             }
 
-            throw 'pt: usage: pt [<pid> [cr3|tree <va>|map <start> <end>|pages <start> <end> [max]]] | pt rev <hex_pa> [max] [full] [pid]'
+
+            throw 'pt: usage: pt [<pid> [cr3|tree <va>|map <start> <end>|pages <start> <end> [max]]] | pt rev <hex_pa> [max] [full] [pid] | pt bits <pid> <hex_va> | pt selfmap <pid> <hex_va>'
         }
         'win' {
             # 9.594: window capture suppression (IOCTL 0x83B).

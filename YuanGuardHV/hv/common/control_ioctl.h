@@ -1089,6 +1089,33 @@ typedef struct {
 #define YGHV_PT_OP_PAGES 3
 #define YGHV_PT_OP_STATS 4
 #define YGHV_PT_OP_REV   5
+/*
+ * 9.732 -- op 6 BITS: decode EVERY flag of one leaf entry, and hand back the
+ * RAW 64-bit value alongside the decoded booleans.
+ *
+ * WHY THE RAW VALUE IS THE POINT
+ *   mem-pte already prints attrs as "PWUADNX", computed here, by us. A second
+ *   decoder written the same way would agree with the first one even if both
+ *   were wrong -- the same shape as the two page-table paths in this file that
+ *   once shared one bug. So this reply carries the entry itself: an independent
+ *   implementation (the client's, or a human with the AMD APM) can recompute
+ *   every bit from that number and disagree if we are wrong.
+ *
+ *   Two bits that mem-pte does NOT decode are included because they are the two
+ *   that matter for the memory engine's own correctness:
+ *     COW (bit 9)  -- on Windows this is the software bit a write-protect
+ *                     fault tests before copying; if we ever arm a page whose
+ *                     COW is set we get a copy on the first write instead of a
+ *                     fault, and the protection silently does nothing.
+ *     PK  (59..62) -- protection keys. Any of the four set means the page's
+ *                     access is mediated by PKRU, which no NPT remap accounts
+ *                     for.
+ *
+ * Reply: 12 qwords (see yghv_pt_bits_t).
+ */
+#define YGHV_PT_OP_BITS   6
+/* 9.732 -- op 7 SELFMAP: does this CR3 have a self-referencing PML4 entry. */
+#define YGHV_PT_OP_SELFMAP 7
 
 typedef struct {
     ULONG     op;

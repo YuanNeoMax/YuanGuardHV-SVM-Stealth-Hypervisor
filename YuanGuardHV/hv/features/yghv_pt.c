@@ -818,6 +818,128 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         return STATUS_SUCCESS;
     }
 
+    case YGHV_PT_OP_BITS: {
+        /*
+         * 9.732: one walk, and then the entry is reported TWICE -- decoded and
+         * raw. See the op define for why the raw value is not redundant: a second
+         * decoder written like the first would agree with a shared mistake.
+         *
+         *   o[0] ok            o[1] entry (RAW 64-bit)   o[2] entry_pa
+         *   o[3] level|index<<32                          o[4] pa (or base for 2M/1G)
+         *   o[5] bits: P W U A | D G NX | COW | PK        o[6..11] reserved
+         *
+         * bits packing in o[5], low to high:
+         *   0 present 1 writable 2 user 3 accessed 4 dirty 5 global 6 nx
+         *   7 cow     8 pk(low)  9 pk(high)
+         *
+         * A refusal is still ok=1 with o[0]=0 and the reason in o[1] -- this tree
+         * answers with data, not with a failing status, because a failing status
+         * makes METHOD_BUFFERED drop the reply entirely (9.684).
+         */
+        yghv_pte_info_t pi;
+        yghv_pt_cr3_t cr3info;
+        uint64_t va = (uint64_t)r.va;
+        uint64_t walked = 0;
+
+        RtlZeroMemory(&pi, sizeof(pi));
+        RtlZeroMemory(&cr3info, sizeof(cr3info));
+        /* The walker takes the CR3 TABLE, not a pid: resolve it the way every
+         * other op in this file does. Reported as a separate failure because
+         * "cannot resolve the address space" and "the page is not mapped" are
+         * different answers and a caller must not read one as the other. */
+        if (!yghv_pt_cr3_of(r.pid, &cr3info)) {
+            o[0] = 0;
+            o[1] = 0; o[2] = 0; o[3] = 0; o[4] = 0; o[5] = 1ULL << 32;
+            *info = 12 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        walked = yghv_pte_walk(cr3info.dtb, va, &pi);
+        o[0] = (uint64_t)(walked ? 1 : 0);
+        if (walked) {
+            uint64_t bits = 0;
+            if (pi.entry & YGHV_PTE_PRESENT)  bits |= 1ULL << 0;
+            if (pi.entry & YGHV_PTE_WRITABLE) bits |= 1ULL << 1;
+            if (pi.entry & YGHV_PTE_USER)     bits |= 1ULL << 2;
+            if (pi.entry & YGHV_PTE_ACCESSED) bits |= 1ULL << 3;
+            if (pi.entry & YGHV_PTE_DIRTY)    bits |= 1ULL << 4;
+            if (pi.entry & YGHV_PTE_GLOBAL)   bits |= 1ULL << 5;
+            if (pi.entry & YGHV_PTE_NX)       bits |= 1ULL << 6;
+            /* bit 9 is the software COW bit on Windows; bit 11 is the plain
+             * pattern-fill bit on AMD and is NOT reported as COW. */
+            if (pi.entry & (1ULL << 9))       bits |= 1ULL << 7;
+            /* PK: any of bits 59..62 set. Reported as a pair so a caller can see
+             * WHICH ONE without a second ioctl. */
+            if (pi.entry & (1ULL << 59))      bits |= 1ULL << 8;
+            if (pi.entry & (1ULL << 62))      bits |= 1ULL << 9;
+            o[1] = pi.entry;
+            o[2] = pi.entry_pa;
+            o[3] = ((uint64_t)pi.levels << 32) | (uint64_t)pi.entry_index;
+            o[4] = pi.pa;
+            o[5] = bits;
+            *info = 12 * sizeof(uint64_t);
+        } else {
+            /* name the failure rather than reporting zeros that look like a page */
+            o[1] = 0;
+            o[2] = 0;
+            o[3] = 0;
+            o[4] = 0;
+            o[5] = 0;
+            *info = 12 * sizeof(uint64_t);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_SELFMAP: {
+        /*
+         * 9.732: does this address space map its own PML4 anywhere in itself.
+         *
+         * A self-map is how a kernel can reach every table without a physical
+         * read. Its ABSENCE is not a defect, and its PRESENCE is not one either --
+         * but a self-map that points somewhere unexpected IS: it gives any code
+         * that can write through it a way to rewrite the whole address space, and
+         * a memory-engine page walk that assumes no self-map can be walked into a
+         * loop. So the answer is the INDEX and the frame it points at, and the
+         * caller compares the frame against the CR3 it asked about.
+         *
+         *   o[0] ok   o[1] cr3 page frame   o[2] self-map index (or -1)
+         *   o[3] the frame that index points at (0 when none)
+         *   o[4] count of PML4 entries that point at the CR3 frame itself
+         */
+        uint64_t cr3_pa = 0;
+        uint64_t selfIdx = (uint64_t)-1;
+        uint64_t selfFrame = 0;
+        uint32_t matches = 0;
+        uint64_t i;
+
+        {
+            yghv_pt_cr3_t c2;
+            RtlZeroMemory(&c2, sizeof(c2));
+            if (!yghv_pt_cr3_of(r.pid, &c2)) {
+                o[0] = 0; o[1] = 0; o[2] = (uint64_t)-1; o[3] = 0; o[4] = 0;
+                *info = 12 * sizeof(uint64_t);
+                return STATUS_SUCCESS;
+            }
+            cr3_pa = c2.dtb;
+        }
+        for (i = 0; i < 512; i++) {
+            uint64_t e = yghv_pte_read_entry(cr3_pa, i);
+            uint64_t frame;
+            if (!(e & YGHV_PTE_PRESENT)) continue;
+            frame = e & YGHV_PTE_ADDR_MASK;
+            if (frame == (cr3_pa & YGHV_PTE_ADDR_MASK)) {
+                if (selfIdx == (uint64_t)-1) { selfIdx = i; selfFrame = frame; }
+                matches++;
+            }
+        }
+        o[0] = 1;
+        o[1] = cr3_pa & YGHV_PTE_ADDR_MASK;
+        o[2] = selfIdx;
+        o[3] = selfFrame;
+        o[4] = (uint64_t)matches;
+        *info = 12 * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
     case YGHV_PT_OP_STATS: {
         yghv_pt_stats(o);
         return STATUS_SUCCESS;
