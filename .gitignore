@@ -50,7 +50,6 @@ YuanGuardHV/svm_simplevm_port.asm
 
 # 9.577: build artifact of tools/bench_core.cs (compile it, do not ship a binary)
 tools/bench_core.exe
-.release/
 
 # 9.582: build artifact of tools/sync_selfwrite.cs (compile it, do not ship a binary)
 tools/sync_selfwrite.exe
@@ -90,3 +89,7 @@ thirdparty/legacy/*.sys
 # 9.722: .zcode/ is the local assistant workspace, not part of the product.
 # It stays on disk; the published tree does not carry it.
 /.zcode/
+# 9.723: the release archive is the only local copy of the older images.
+# *.sys is ignored tree-wide (build output); these are not build output, they are
+# the shipped artifacts, so the rule is undone for this directory only.
+!.release/*.sys
