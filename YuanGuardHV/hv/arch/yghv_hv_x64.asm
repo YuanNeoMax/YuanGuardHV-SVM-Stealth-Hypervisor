@@ -349,11 +349,24 @@ SvLV20: ;
         jmp rbx
 YghvHvLaunchVm endp
 
-; 9.289 (C6.1): INVLPGA helper — invalidates the nested-TLB translation for
-; the guest virtual address in RCX, associated with the guest ASID in EDX,
-; under this core's current nCR3. Used by the fake-write path to make the
-; shadow mapping immediately visible (Zen3 does not flush NPT translations
-; on TlbControl=1 or on nCr3 change).
+; 9.289 (C6.1): INVLPGA helper — invalidates the GUEST-page-table translation
+; for the guest virtual address in RCX, associated with the guest ASID in EDX.
+;
+; 9.739 -- THE ORIGINAL WORDING HERE SAID "the nested-TLB translation" AND THAT IS
+; WRONG. INVLPGA flushes GVA->GPA (the guest's own TLB). It does NOT touch the
+; NPT layer (GPA->HPA). 9.297 falsified the old assumption with a four-mode sweep
+; (modes 0/1/2/3 all failed 0x12B with or without INVLPGA); protect.c:324-327 and
+; yghv_hv.cpp:5086-5088 already record the correction. This comment was written
+; before that and never updated, so anyone reading this file first would carry the
+; wrong model forward.
+;
+; Practical consequence: do not use this to make an NPT shadow remap visible. The
+; mechanisms that move NPT translations are the NCr3 switch (yghv_hv.cpp:5096)
+; and TlbControl=2. This helper is the right tool only for guest-side GVA->GPA
+; invalidation.
+;
+; Note on getting here at all: both call sites of this helper are gated off by
+; default (see control_ioctl.h's fake-TLB block). It is not on the normal path.
 SvInvlpgaByVa proc
     mov rax, rcx        ; RAX = GVA
     mov ecx, edx        ; ECX = guest ASID

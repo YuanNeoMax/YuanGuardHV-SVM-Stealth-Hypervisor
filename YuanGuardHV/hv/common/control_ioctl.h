@@ -50,11 +50,33 @@
     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x812, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
 
 /* 9.297 (A'): runtime TLB-flush strategy selector for the fake-write path.
-   Values: 0 = legacy (TlbControl=1 + INVLPGA + nCR3, current behaviour)
-           1 = TlbControl=2 (FLUSH_ALL) instead of 1
-           2 = TlbControl=2 + no INVLPGA
-           3 = TlbControl=1 + no INVLPGA (isolates INVLPGA's effect)
-   Zero-length input reads the current value back (ULONG). */
+   Values (as protect.c:354-364 ACTUALLY implements them):
+           0 = legacy        TlbControl=1 + INVLPGA   (default; g_fake_tlb_mode
+                                                       is zero-initialised)
+           1 = FLUSH_ALL     TlbControl=2 + INVLPGA
+           2 = FLUSH_ALL, no INVLPGA                  <- the arm that isolates
+                                                         INVLPGA's contribution
+           3 = legacy + INVLPGA                       <- IDENTICAL to mode 0
+           4 = FLUSH_ALL, no INVLPGA, and the write path reopens the page in the
+               main NPT instead of switching to alt (yghv_hv.cpp:5070-5075)
+   Zero-length input reads the current value back (ULONG).
+
+   9.739 -- THIS LIST WAS WRONG IN TWO WAYS, both of which would mislead anyone
+   trying to reason about TLB behaviour:
+
+     * mode 3 was documented as "TlbControl=1 + no INVLPGA (isolates INVLPGA's
+       effect)". protect.c:360 sets *use_invlpga = 1, so mode 3 is INDISTINGUISHABLE
+       from mode 0 in code. The arm that actually isolates INVLPGA is mode 2.
+       (protect.c:332 makes the same claim about VmcbClean, but yghv_hv.cpp:5097
+       writes VmcbClean = 0 unconditionally, so that difference does not exist
+       either.)
+     * mode 4 existed in the switch and was not listed here at all.
+
+   Also worth knowing before reading any TLB experiment: BOTH surviving INVLPGA
+   call sites are gated off by default (yghv_hv.cpp:5092 needs g_fake_mode==1,
+   which is zero-initialised; yghv_hv.cpp:5361 needs g_fake_alt_active, which has
+   no writer anywhere in the tree). 'A' mode selector only matters once fake mode
+   is switched on. */
 #define IOCTL_YGHV_SET_FAKE_TLB \
     YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x813, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
 

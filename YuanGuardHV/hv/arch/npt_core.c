@@ -299,8 +299,26 @@ static void npt_reg_pt(npt_mgr_t *m, uint64_t pa, npt_entry_t *va) {
     uint32_t i;
 
     /* Reuse a slot that was invalidated by npt_cleanup (S9.381) before growing.
-     * Without this, a load/unload cycle leaks one slot per split PT and after 256
-     * of them every PT lookup takes the MmGetVirtualForPhysical fallback. */
+     *
+     * 9.739 -- THE SECOND SENTENCE HERE WAS STALE AND MISLEADING. It used to say
+     * "after 256 of them every PT lookup takes the MmGetVirtualForPhysical
+     * fallback". That fallback was REMOVED by 9.381b (see npt_get_pt's comment at
+     * 259: "NO MmGetVirtualForPhysical FALLBACK"), so what actually happens past
+     * 256 registrations is:
+     *
+     *   npt_reg_pt drops the entry SILENTLY (the if below just does not fire),
+     *   npt_get_pt then returns NULL for that PT, and npt_cleanup -- which walks
+     *   pt_reg_count -- never frees the page. One contiguous 4KB page leaks at
+     *   unload, per split past the limit, with no counter anywhere.
+     *
+     * The guest side is NOT affected: npt_split_fill rewrites the PDE BEFORE
+     * calling this, so the 512 leaves are reachable from the page tables. What
+     * breaks is the driver's own bookkeeping -- which is exactly the shape this
+     * tree keeps getting bitten by ("the reading says success, the state says
+     * otherwise").
+     *
+     * The default load already consumes ~3 slots (main.c:5585, main.c:581 via
+     * npt_core.c:537, plus the hook path), so the 256 budget is not theoretical. */
     for (i = 0; i < m->pt_reg_count; i++) {
         if (m->pt_reg[i].pa == 0 && m->pt_reg[i].va == NULL) {
             m->pt_reg[i].pa = pa;
