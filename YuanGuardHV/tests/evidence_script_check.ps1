@@ -77,6 +77,25 @@ function Get-Findings([string]$text) {
         $problems.Add('Save-Progress appears ' + $saves + ' time(s) for ' + $steps.Count + ' step(s); every step needs a copy of the progress log')
     }
 
+    # 9.727: A STEP MAY NOT BE HANDED A NAMED PARAMETER THROUGH AN ARRAY SPLAT.
+    #
+    # Measured on a real run: '@('-Stage','both')' splatted into a [string[]]
+    # parameter reaches the child as $Stage = '-Stage' and $args = 'both',
+    # because an ARRAY splat passes POSITIONAL arguments only -- PowerShell does
+    # not re-read '-Stage' as a parameter name there. The child's stage guards
+    # ('$Stage -eq both -or 1') were then all false, all three stages were
+    # skipped, and the step exited 0 with a single 'final:' line in its log. The
+    # view leg reported success having measured nothing, and 'ok=True' in the
+    # journey made it look healthy.
+    #
+    # The reading that would have caught it is the step's own log, and the rule
+    # is therefore about the call shape, not about that one script: named
+    # splatting needs '@{' not '@('. A step that needs a non-default parameter
+    # passes it positionally, or the runner builds a hashtable.
+    foreach ($m in [regex]::Matches($text, '@\(\s*''-[A-Za-z]')) {
+        $problems.Add("a step argument is splatted as @('-Name', ...) -- an array splat passes it POSITIONALLY, so the child sees the dash as a value and silently takes its default path")
+    }
+
     return [pscustomobject]@{ Problems = $problems; Steps = $steps.Count }
 }
 
@@ -98,7 +117,7 @@ if ($SelfTest) {
     }
 
     $good = @'
-$r += Invoke-Step 'view' (Join-Path $here 'yghv_hide_check.ps1') @('-Stage','both')
+$r += Invoke-Step 'view' (Join-Path $here 'yghv_hide_check.ps1') @('both')
 $r += Invoke-Step 'membp' (Join-Path $here 'yghv_probe_membp.ps1') @()
 $s = & sc.exe query yghvpa
 Save-Progress 'before'
@@ -130,6 +149,12 @@ function Invoke-Step {
 
     $noSave = $good -replace 'Save-Progress [^\r\n]*', ''
     Check 'no progress-log copies' $noSave 1
+
+    # 9.727: the shape that made a whole leg measure nothing. The fixture above is
+    # the CORRECTED spelling (positional), so planting the old one must be caught
+    # and planting it must cost exactly one finding -- the same rule, both ways.
+    $splatNamed = $good.Replace("@('both')", "@('-Stage','both')")
+    Check 'a step argument is splatted as a named flag' $splatNamed 1
 
     if ($script:fail -gt 0) { exit 1 }
     Write-Host '[PASS] self-test: all evidence-runner cases behaved'

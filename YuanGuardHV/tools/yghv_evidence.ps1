@@ -203,7 +203,19 @@ $results = @()
 
 # ---------------------------------------------------------------- step 1: view
 if ($wanted -contains 'view') {
-    $results += Invoke-Step 'view' (Join-Path $here 'yghv_hide_check.ps1') @('-Stage','both')
+    # 9.727: THE ARGUMENT IS POSITIONAL ON PURPOSE, and this comment spells the
+    # bad shape with a placeholder so the checker below can keep scanning this
+    # file for it. The old call splatted an array whose first element was the
+    # string '-Stage', and AN ARRAY SPLAT PASSES POSITIONAL ARGUMENTS ONLY --
+    # PowerShell does not re-read a dash inside an array element as a parameter
+    # name. Measured on a real run: the child saw its Stage parameter equal to
+    # the literal '-Stage' and 'both' sitting in $args, so every stage guard in
+    # that script was false, all three stages were skipped, and the step still
+    # exited 0 with a single 'final:' line in its log. An entire evidence leg
+    # reported success having measured nothing, and the journey's 'ok=True'
+    # made it look healthy. Stage is that script's FIRST parameter, so the value
+    # alone binds it. Named splatting needs a hashtable, never an array.
+    $results += Invoke-Step 'view' (Join-Path $here 'yghv_hide_check.ps1') @('both')
     Write-Host ('    ' + (Save-Progress 'after_view'))
 }
 
@@ -247,8 +259,13 @@ $lines.Add('| step | log | service after | PASS | FAIL |')
 $lines.Add('|---|---|---|---|---|')
 foreach ($r in $results) {
     $body = @(Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue)
-    $p = @($body | Where-Object { $_ -match 'PASS' }).Count
-    $f = @($body | Where-Object { $_ -match 'FAIL' }).Count
+    # 9.727: '-match' is CASE-INSENSITIVE by default, so 'fail=0' counted as a
+    # FAILURE. The view log's own status line ("... fail=0") therefore made the
+    # summary claim 1 FAIL for a step that had failed nothing. Count the verdict
+    # tokens this tree actually prints -- '[FAIL]', or a FAIL verdict word in
+    # caps -- with -cmatch, and keep the reading honest in both directions.
+    $p = @($body | Where-Object { $_ -cmatch '\[PASS\]|\bPASS\b' }).Count
+    $f = @($body | Where-Object { $_ -cmatch '\[FAIL\]|\bFAIL\b' }).Count
     $lines.Add('| ' + $r.Name + ' | ' + (Split-Path -Leaf $r.Log) + ' | ' + $r.State + ' | ' + $p + ' | ' + $f + ' |')
 }
 $lines.Add('')

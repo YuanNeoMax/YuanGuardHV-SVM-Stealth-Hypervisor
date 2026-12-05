@@ -238,6 +238,75 @@ foreach ($m in [regex]::Matches($psText, '(?s)\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*I
     }
 }
 
+
+# ---------------------------------------------------------------------------
+# 9.727: A DISPATCH CASE THAT RETURNS WITHOUT SETTING info REPLIES WITH ZERO
+# BYTES, AND THE CALLER READS ITS OWN UNTOUCHED BUFFER.
+#
+# This is the same family as everything above - the driver and the client
+# disagreeing about how big the reply is - but the failure mode is worse,
+# because the client does not get an error. It gets whatever was in the shared
+# METHOD_BUFFERED buffer and prints it as readings.
+#
+# Measured: IOCTL_YGHV_VIEW case 2 (split) returned with info still 0 after
+# writing out[0..3]. tools/yghv_hide_check.ps1 therefore printed
+# 'split REFUSED reason=0 view_ready=0 alt=0x0' - and reason 0 is
+# YGHV_VIEW_ADD_OK, the one value that cannot accompany a refusal, because
+# yghv_view_add_ex assigns a reason before its single exit. Case 7 (the table
+# diff) had the same defect, so eight qwords of diagnostics never reached any
+# client.
+#
+# THE RULE
+#   Inside a dispatch switch, a 'case N:' body that ends in its own
+#   'return status;' must assign info (the reply length) before that return.
+#   Cases that merely 'break' instead fall through to the shared tail, which
+#   does set it, and are not this check's business.
+#
+# Why it is written as a text scan and not as a compiler check: this is a
+# semicolon-level omission that C accepts silently. The compiler has no idea
+# that 'info' is the field the IOCTL contract depends on.
+$ctlPath = Join-Path $repoRoot 'hv\control\control_device.c'
+if (Test-Path -LiteralPath $ctlPath) {
+    $ctl = Get-Content -LiteralPath $ctlPath -Raw
+    $caseRe = [regex]'(?m)^[ \t]*case [0-9]+: \{'
+    $starts = @($caseRe.Matches($ctl))
+    $silent = @()
+    for ($ci = 0; $ci -lt $starts.Count; $ci++) {
+        $from = $starts[$ci].Index
+        $to = if ($ci + 1 -lt $starts.Count) { $starts[$ci + 1].Index } else { [Math]::Min($ctl.Length, $from + 6000) }
+        $body = $ctl.Substring($from, $to - $from)
+        # Only bodies that return on their own are judged here.
+        if ($body -notmatch '(?m)^[ \t]*return status;') { continue }
+        $retIdx = $body.IndexOf('return status;')
+        $head = $body.Substring(0, $retIdx)
+        if ($head -notmatch '(?m)^[ \t]*info\s*=') {
+            $line = ($ctl.Substring(0, $from) -split [string][char]10).Count
+            $label = ([regex]::Match($body, 'case [0-9]+:')).Value
+            $silent += ("control_device.c:$line : '$label' returns with info still 0 -- " +
+                        'the caller gets an empty reply and reads its own buffer')
+        }
+    }
+    # A BUDGET, NOT A WHITELIST -- the same idiom island_entry_check uses, and for
+    # the same reason: 12 of these predate the rule (they are the OK path of bar
+    # and event drain ops, where a too-small reply is handled by a separate early
+    # return), and a list of their line numbers would rot on the next edit.
+    #
+    # The two this rule was WRITTEN for are fixed (IOCTL_YGHV_VIEW case 2 and 7,
+    # 9.727), so the count must stay at 12. A new one moves it and fails the build;
+    # driving it DOWN is the intended direction, and lowering this number is the
+    # only edit that should ever accompany a fix.
+    $silentBudget = 12
+    if ($silent.Count -gt $silentBudget) {
+        foreach ($s in $silent) { Write-Host "[FAIL] $s" }
+        throw ("ioctl_buffer_size: $($silent.Count) dispatch case(s) reply with no length, budget is $silentBudget. " +
+               'A case that returns on its own must set the reply length first, or the caller reads its own buffer.')
+    }
+    if ($silent.Count -lt $silentBudget) {
+        Write-Host ("  NOTE: only $($silent.Count) silent case(s) remain (budget $silentBudget) -- lower the budget to lock the gain in")
+    }
+    Write-Host ("  $($starts.Count) self-returning dispatch case(s); $($silent.Count) reply with no length (budget $silentBudget)")
+}
+
 Write-Host "  $checked PowerShell call site(s) with an OutputLength; $($qwords.Count) OUT_QWORDS constant(s)"
 
 if ($checked -eq 0) {

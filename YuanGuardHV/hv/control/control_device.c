@@ -3205,8 +3205,29 @@ static NTSTATUS yghv_ctl_op_view(yghv_ctl_req_t *r) {
             out[1] = why;
             out[2] = (UINT64)(yghv_view_ready() ? 1 : 0);
             out[3] = yghv_view_alt_pa();
-    r->info = info;
-    return status;
+            /*
+             * 9.727: THE REPLY LENGTH WAS NEVER SET ON THIS PATH.
+             *
+             * This case (and case 7 below) returned with info still 0, and this
+             * IOCTL uses that number, under METHOD_BUFFERED, to decide how many
+             * bytes of the system buffer go back to the caller. Zero means the
+             * caller's buffer is never written, so tools/yghv_hide_check.ps1 read
+             * out[1]/out[2]/out[3] as reason=0 / view_ready=0 / alt=0 -- which
+             * makes a refusal indistinguishable from "the view is not up and
+             * there is no alt table", two opposite diagnoses. Measured: stage 1
+             * of the hide check printed "split REFUSED reason=0 view_ready=0
+             * alt=0x0" on a driver where yghv_view_add_ex had necessarily set a
+             * reason, because every one of its refusals assigns one before
+             * jumping to its single exit.
+             *
+             * The size is the same constant the zero-length-input branch above
+             * uses, and it is announced unconditionally: this reply is always
+             * four qwords, and a caller that allocated less already fails the
+             * shared length check before reaching here.
+             */
+            info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            r->info = info;
+            return status;
         }
         case 3: ok = yghv_view_remove((uint64_t)a); break;
         case 4: ok = yghv_view_add_observer((uint64_t)a); break;
@@ -3232,8 +3253,11 @@ static NTSTATUS yghv_ctl_op_view(yghv_ctl_req_t *r) {
         case 7: {
             extern int yghv_view_diff(uint64_t gpa, uint64_t *out8);
             ok = yghv_view_diff((uint64_t)a, out);
-    r->info = info;
-    return status;
+            /* 9.727: the same defect as case 2 -- eight qwords were written into
+             * the system buffer while the caller was told the reply was empty. */
+            info = YGHV_VIEW_OUT_QWORDS * sizeof(UINT64);
+            r->info = info;
+            return status;
         }
         /*
          * 9.634 op 8: THE CID TABLE, AS AN INDEPENDENT ENUMERATION.
