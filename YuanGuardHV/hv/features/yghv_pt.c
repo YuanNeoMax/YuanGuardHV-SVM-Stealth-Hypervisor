@@ -26,6 +26,7 @@
 #include "common/mem_pte.h"
 #include "common/mem_pa.h"
 #include "common/yghv_proc.h"
+#include "common/yghv_tlb.h"   /* 9.734: op 8 reports our own invalidations */
 #include "common/control_ioctl.h"
 #include "debug.h"
 
@@ -937,6 +938,13 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         o[3] = selfFrame;
         o[4] = (uint64_t)matches;
         *info = 12 * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_TLBF: {
+        /* 9.734: no pid, no VA -- this is about our own flushes, not a guest's. */
+        yghv_tlb_stats(o);
+        *info = 8 * sizeof(uint64_t);
         return STATUS_SUCCESS;
     }
 

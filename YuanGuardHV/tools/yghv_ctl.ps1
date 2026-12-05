@@ -6806,6 +6806,40 @@ public static class YghvTokOracle {
                 }
                 return
             }
+            if ($Arg1 -eq 'tlbf') {
+                #
+                # 9.734: what our OWN TLB invalidations did.
+                #
+                # This is not about the guest's flushes -- INVLPG/INVLPGA are not
+                # intercepted, so we never see those. It is about the two places
+                # where WE invalidate, and both exist because a stale translation
+                # would produce a wrong answer rather than a slow one.
+                #
+                # Read it when a mapping change does not take effect. Zero here
+                # means the flush never ran; a rising count with the change still
+                # not visible means the flush ran and did not work. Those are
+                # different bugs and they look the same from outside.
+                #
+                $req = New-PtReq 8 0 0 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 64) { throw "pt tlbf: short reply ($($out.Length) bytes)" }
+                $nInv  = [BitConverter]::ToUInt64($out, 0)
+                $nInva = [BitConverter]::ToUInt64($out, 8)
+                $lastI = [BitConverter]::ToUInt64($out, 16)
+                $lastA = [BitConverter]::ToUInt64($out, 24)
+                $lastAsid = [BitConverter]::ToUInt64($out, 32)
+                $nDistinct = [BitConverter]::ToUInt64($out, 40)
+                $bm = [BitConverter]::ToUInt64($out, 48)
+                Write-Host ('pt tlbf: INVLPG={0}  INVLPGA={1}' -f $nInv, $nInva)
+                if ($nInv -gt 0) { Write-Host ('  last INVLPG  va=0x{0:X}' -f $lastI) }
+                if ($nInva -gt 0) { Write-Host ('  last INVLPGA va=0x{0:X}  asid={1}' -f $lastA, $lastAsid) }
+                Write-Host ('  distinct asids seen = {0}  (bitmap 0x{1:X8})' -f $nDistinct, $bm)
+                if ($nInv -eq 0 -and $nInva -eq 0) {
+                    Write-Host '  both zero: no flush has been issued since this load'
+                }
+                return
+            }
+
             if ($Arg1 -eq 'bits') {
                 #
                 # 9.732: decode EVERY flag of one leaf entry, and print the RAW

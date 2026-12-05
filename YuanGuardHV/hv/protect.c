@@ -1,5 +1,6 @@
 #include <ntifs.h>
 #include "protect.h"
+#include "common/yghv_tlb.h"   /* 9.734: record our own INVLPGA */
 #include "svm_vcpu.h"
 #include "debug.h"
 #include "control_plane.h"
@@ -1207,6 +1208,11 @@ void yghv_protect_fake_invpga_armeds(UINT32 asid) {
     for (t = 0; t < g_protect.target_count; t++) {
         uint32_t i;
         for (i = 0; i < g_protect.targets[t].page_count; i++) {
+            /* 9.734: record before flushing. If a mapping change does not take
+             * effect, "we never flushed" and "we flushed and it did not work" are
+             * different bugs that look identical from outside; this counter tells
+             * them apart. */
+            yghv_tlb_note_invlpga(g_protect.targets[t].pages[i].target_va, asid);
             SvInvlpgaByVa(g_protect.targets[t].pages[i].target_va, asid);
         }
     }

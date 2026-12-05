@@ -9,6 +9,7 @@
 
 #include "mem_selfmap.h"
 #include "mem_pa.h"
+#include "common/yghv_tlb.h"   /* 9.734: record our own INVLPG */
 
 /*
  * INVLPG and CR3 read, done with inline asm.
@@ -54,6 +55,7 @@ static volatile LONG64 g_sm_flushes;
  * two — that mistake is what made the earlier round's experiments ambiguous.
  */
 static void yghv_selfmap_flush(uint64_t va) {
+    yghv_tlb_note_invlpg(va);    /* 9.734: see common/yghv_tlb.h */
     yghv_invlpg((void *)(ULONG_PTR)va);
     InterlockedIncrement64(&g_sm_flushes);
 }
@@ -259,7 +261,40 @@ int yghv_selfmap_read(uint64_t pa, void *dst, SIZE_T len) {
             InterlockedIncrement64(&g_sm_fail);
             return 0;
         }
-        RtlCopyMemory((uint8_t *)dst + off, p, chunk);
+        /*
+         * 9.734 -- MEASURED BUGCHECK 0x50 (PAGE_FAULT_IN_NONPAGED_AREA), and
+         * this line was the faulting instruction.
+         *
+         * yghv_selfmap_map only RETARGETS the window PTE at the target frame; it
+         * does not and cannot promise that the frame is readable RAM. A PA that
+         * is MMIO, reserved, or simply garbage produces a valid PTE to an
+         * unreadable page, and a plain RtlCopyMemory through it raises #PF with
+         * no handler -- so the driver bugchecks instead of returning "cannot
+         * read".
+         *
+         * The irony is that the SAFE form of exactly this operation sits three
+         * lines away in mem_engine.c:146: yghv_pa_read uses
+         * MmCopyMemory(MM_COPY_MEMORY_PHYSICAL), which reports failure instead of
+         * dying. The fast path traded that safety away to save the call.
+         *
+         * Guarding it here restores the contract every caller already assumes:
+         * a failed read returns 0 and the caller falls back. One __try per copy,
+         * for the reason mem_pmem.c's header states -- a loop that aborts on the
+         * first bad page cannot tell "wrong offset" from "unmapped".
+         */
+        {
+            volatile int ok = 0;
+            __try {
+                RtlCopyMemory((uint8_t *)dst + off, p, chunk);
+                ok = 1;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                ok = 0;
+            }
+            if (!ok) {
+                InterlockedIncrement64(&g_sm_fail);
+                return 0;       /* caller falls back to MmCopyMemory */
+            }
+        }
         off += chunk;
     }
     InterlockedIncrement64(&g_sm_reads);
@@ -282,7 +317,23 @@ int yghv_selfmap_write(uint64_t pa, const void *src, SIZE_T len) {
             InterlockedIncrement64(&g_sm_fail);
             return 0;
         }
-        RtlCopyMemory(p, (const uint8_t *)src + off, chunk);
+        /* 9.734: same guard as the read path above, and MORE important here --
+         * writing through an unreadable pair of PTEs is how a driver turns a
+         * bugcheck into corrupted device state. yghv_pa_write exists for the
+         * fallback and reports failure the same way. */
+        {
+            volatile int ok = 0;
+            __try {
+                RtlCopyMemory(p, (const uint8_t *)src + off, chunk);
+                ok = 1;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                ok = 0;
+            }
+            if (!ok) {
+                InterlockedIncrement64(&g_sm_fail);
+                return 0;
+            }
+        }
         off += chunk;
     }
     InterlockedIncrement64(&g_sm_writes);

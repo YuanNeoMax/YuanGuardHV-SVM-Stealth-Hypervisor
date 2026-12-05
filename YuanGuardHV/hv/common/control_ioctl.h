@@ -1194,6 +1194,18 @@ typedef struct {
 #define YGHV_PT_OP_BITS   6
 /* 9.732 -- op 7 SELFMAP: does this CR3 have a self-referencing PML4 entry. */
 #define YGHV_PT_OP_SELFMAP 7
+/*
+ * 9.734 -- op 8 TLBF: what our own TLB invalidations did.
+ *
+ * INVLPG/INVLPGA are NOT intercepted (svm_defs.h defines the intercept bits,
+ * yghv_core.c never sets them), so vmexit.c's SVM_EXIT_INVLPG/INVLPGA cases are
+ * dead code. Intercepting them would VMEXIT on every guest invalidation, which
+ * Windows does thousands of times a second -- too expensive to answer a question
+ * a counter answers for free.
+ *
+ * Reply: 8 qwords, see yghv_tlb_stats.
+ */
+#define YGHV_PT_OP_TLBF   8
 
 typedef struct {
     ULONG     op;
