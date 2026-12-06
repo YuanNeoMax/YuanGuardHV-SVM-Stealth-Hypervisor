@@ -1307,6 +1307,45 @@ typedef struct {
  *   [7] reserved
  */
 #define YGHV_PT_OP_SPLIT   10
+/*
+ * 9.741 -- op 11 CANMERGE: can this 2MB region be collapsed back into one entry.
+ *
+ * WHY A READ-ONLY QUESTION BEFORE A WRITE
+ *   Collapsing 512 leaves back into a single 2MB entry is not "write the PS bit".
+ *   It only works if every leaf agrees on the things the 2MB entry can express:
+ *
+ *     - all 512 present (a hole means the region is not uniformly mapped)
+ *     - each leaf's frame == base + i*0x1000  (identity contiguous; a remapped
+ *       or redirected leaf would be silently discarded by a collapse)
+ *     - flags identical once A/D are cleared (a single 2MB entry carries ONE flag
+ *       set, so any per-page difference -- write protection, NX, cache bits --
+ *       would be applied to all 512 pages by the merge)
+ *     - nothing references the individual pages (an armed breakpoint, a hidden
+ *       page, a view registration all depend on 4KB granularity; collapsing
+ *       under them turns a per-page decision into a per-2MB one)
+ *
+ *   PLAN 49's real difficulty is those four conditions, not the bit flip. This
+ *   op answers them and NOTHING ELSE -- it never writes. Whatever merges later
+ *   must still use the same conditions, and having them written down once, in a
+ *   place a test can call, is the point.
+ *
+ *   r.va = any GPA inside the 2MB region
+ *
+ * Reply 8 qwords:
+ *   [0] examined (1) -- always 1 unless the manager is unusable
+ *   [1] gpa echoed        [2] 2MB base      [3] can_merge (1/0)
+ *   [4] reason (0 when can_merge=1):
+ *         1 = region is still a single 2MB entry (nothing to merge)
+ *         2 = a leaf is not present
+ *         3 = a leaf's frame is not base + i*0x1000
+ *         4 = leaf flags differ once A/D are cleared
+ *         5 = a page is referenced (armed/hidden/owned) -- see [7]
+ *         6 = the page table could not be read
+ *   [5] first failing index (or 0)
+ *   [6] detail: for reason 3 the offending frame, for reason 4 the flag xor
+ *   [7] reference bitmap: bit0 NPF-armed, bit1 INT3-owned, bit2 hidden, bit3 view-owned
+ */
+#define YGHV_PT_OP_CANMERGE 11
 
 typedef struct {
     ULONG     op;

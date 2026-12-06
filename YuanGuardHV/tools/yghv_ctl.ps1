@@ -6806,6 +6806,64 @@ public static class YghvTokOracle {
                 }
                 return
             }
+            if ($Arg1 -eq 'canmerge') {
+                #
+                # 9.741: can this 2MB region be collapsed back into one entry?
+                #
+                # Read-only. Collapsing is NOT "write the PS bit": a single 2MB
+                # entry can only express one flag set and one contiguous identity
+                # frame, so every one of the 512 leaves has to agree first. And
+                # anything holding a per-page decision (armed breakpoint, hidden
+                # page, view registration) makes the collapse unsafe regardless --
+                # it would turn a 4KB decision into a 2MB one.
+                #
+                # usage: pt canmerge <hex_gpa>
+                #
+                if ($null -eq $Arg2) { throw 'pt canmerge: usage: pt canmerge <hex_gpa>' }
+                # 9.741: ConvertTo-HexVa, not Convert-HexVa -- I wrote the name wrong
+                # and script_call_check caught it ("1 call(s) to commands nothing
+                # defines"). Left as a note because the failure mode is instructive:
+                # the command parsed fine, ran the whole build, and only the gate
+                # noticed that the function does not exist.
+                $cmGpa = ConvertTo-HexVa $Arg2
+                $req = New-PtReq 11 0 $cmGpa 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 64) { throw "pt canmerge: short reply ($($out.Length) bytes)" }
+                $cmGpa2 = [BitConverter]::ToUInt64($out, 8)
+                $cmBase = [BitConverter]::ToUInt64($out, 16)
+                $cmCan  = [BitConverter]::ToUInt64($out, 24)
+                $cmWhy  = [BitConverter]::ToUInt64($out, 32)
+                $cmIdx  = [BitConverter]::ToUInt64($out, 40)
+                $cmDet  = [BitConverter]::ToUInt64($out, 48)
+                $cmRef  = [BitConverter]::ToUInt64($out, 56)
+                $cmWhyText = switch ($cmWhy) {
+                    0 { 'all four conditions hold' }
+                    1 { 'still a single 2MB entry (nothing to merge)' }
+                    2 { ('leaf {0} is not present' -f $cmIdx) }
+                    3 { ('leaf {0} is not the identity frame (detail=0x{1:X})' -f $cmIdx, $cmDet) }
+                    4 { ('leaf {0} flags differ once A/D are cleared (xor=0x{1:X})' -f $cmIdx, $cmDet) }
+                    5 { 'a page is referenced -- merging would widen a per-page decision to 2MB' }
+                    6 { ('the page table could not be read at leaf {0}' -f $cmIdx) }
+                    default { ('reason ' + $cmWhy) }
+                }
+                Write-Host ('pt canmerge: gpa=0x{0:X}  region base=0x{1:X}' -f $cmGpa2, $cmBase)
+                Write-Host ('  can_merge = {0}' -f $(if ($cmCan -eq 1) { 'YES' } else { 'NO' }))
+                Write-Host ('  reason    : {0}' -f $cmWhyText)
+                if ($cmRef -ne 0) {
+                    $refs = @()
+                    if ($cmRef -band 1) { $refs += 'npf-armed' }
+                    if ($cmRef -band 2) { $refs += 'int3-owned' }
+                    if ($cmRef -band 4) { $refs += 'hidden' }
+                    if ($cmRef -band 8) { $refs += 'view-owned' }
+                    Write-Host ('  references: {0}' -f ($refs -join ', '))
+                }
+                if ($cmCan -eq 1) {
+                    Write-Host '  NOTE: this is a probe. Nothing was merged -- the collapse itself is'
+                    Write-Host '        not implemented, and when it is it must re-run these conditions.'
+                }
+                return
+            }
+
             if ($Arg1 -eq 'split') {
                 #
                 # 9.740: ask for the 2MB -> 4KB split that already existed.

@@ -30,6 +30,8 @@
 #include "common/mem_bp.h"      /* 9.736: op 9 diffs a guest page against its INT3 shadow */
 #include "common/protect.h"     /* 9.740: op 10 calls yghv_protect_npt_split_4k */
 #include "common/npt.h"         /* 9.740: op 10 reads npt_get_entry / alloc count */
+#include "common/yghv_guard.h"  /* 9.741: op 11 asks whether a page is hidden */
+#include "common/mem_view.h"    /* 9.741: op 11 asks whether a view owns the frame */
 
 /* 9.740: same local-extern pattern the other TUs use for these two (protect.c:9,
  * mem_bp.c:14, control_device.c:67). Not promoted to a header on purpose -- that
@@ -1128,6 +1130,127 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         o[0] = 1;
         o[2] = 0;
         o[4] = ((after >> 7) & 1ULL);
+        *info = 8 * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_CANMERGE: {
+        /*
+         * 9.741: the four conditions a collapse needs, answered read-only.
+         * See the op define -- this writes nothing, on purpose.
+         *
+         * 512 iterations of npt_get_entry, each a page-table read. No allocation,
+         * so this is safe in contexts where the split is not (still, the client
+         * calls it from PASSIVE).
+         */
+        uint64_t gpa = (uint64_t)r.va;
+        uint64_t base = gpa & ~(uint64_t)(0x200000ULL - 1);
+        uint64_t first = 0, cur = 0;
+        uint64_t refbits = 0;
+        uint32_t i;
+        uint32_t reason = 0, failIdx = 0;
+        uint64_t detail = 0;
+        uint64_t refFlags = 0;
+
+        o[0] = 1;
+        o[1] = gpa;
+        o[2] = base;
+        o[3] = 0;
+        o[4] = 0;
+        o[5] = 0;
+        o[6] = 0;
+        o[7] = 0;
+
+        /* Read leaf 0 first: it establishes both the "is it split at all" answer
+         * and the flag set every other leaf must match. */
+        if (!NT_SUCCESS(npt_get_entry(&g_npt, base, &first))) {
+            o[4] = 6;                       /* cannot read the table */
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        if ((first >> 7) & 1ULL) {
+            /* Still one 2MB entry: there is nothing to merge. This is not a
+             * failure, it is the answer. */
+            o[4] = 1;
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+
+        /*
+         * 9.741 -- MEASURED BUG IN THE FIRST VERSION, kept because the reading
+         * pointed straight at it.
+         *
+         * The first version compared the whole entry minus A/D:
+         *
+         *     refFlags = first & ~(A | D);
+         *     ... if ((cur & ~(A | D)) != refFlags) -> reason 4 "flags differ"
+         *
+         * but the PHYSICAL ADDRESS lives in bits 12..51 of the same qword, and
+         * every leaf in a split region has a different frame by construction
+         * (base + i*0x1000). So leaf 1 differed from leaf 0 immediately:
+         *
+         *     reason : leaf 1 flags differ once A/D are cleared (xor=0x1000)
+         *
+         * xor == 0x1000 IS the diagnosis -- that is exactly one page of address
+         * difference, not a permission bit. The op was right to report a
+         * mismatch; the mismatch was in my comparison, not in the tables.
+         *
+         * The fix is to compare ONLY the attribute bits: mask the address field
+         * out of BOTH sides, and clear A/D because a 2MB entry cannot carry 512
+         * different access states. What remains must be identical.
+         */
+        refFlags = first & ~0x000FFFFFFFFFF000ULL & ~((1ULL << 5) | (1ULL << 6));
+
+        for (i = 0; i < 512; i++) {
+            uint64_t g = base + ((uint64_t)i << 12);
+            if (!NT_SUCCESS(npt_get_entry(&g_npt, g, &cur))) {
+                reason = 6; failIdx = i; break;
+            }
+            if (!((cur >> 0) & 1ULL)) {
+                reason = 2; failIdx = i; break;      /* not present */
+            }
+            if ((cur >> 7) & 1ULL) {
+                /* a larger leaf appeared inside the range: cannot reason about it */
+                reason = 3; failIdx = i; detail = cur; break;
+            }
+            if ((cur & 0x000FFFFFFFFFF000ULL) != (g & 0x000FFFFFFFFFF000ULL)) {
+                /* frame is not the identity frame this index implies: a remap or
+                 * redirect lives here, and a collapse would silently drop it. */
+                reason = 3; failIdx = i;
+                detail = cur & 0x000FFFFFFFFFF000ULL;
+                break;
+            }
+            {
+                /* attribute bits only -- see the refFlags note above; comparing
+                 * the address field would flag every leaf after the first. */
+                uint64_t curFlags = cur & ~0x000FFFFFFFFFF000ULL & ~((1ULL << 5) | (1ULL << 6));
+                if (curFlags != refFlags) {
+                    /* one 2MB entry carries ONE flag set; any difference here
+                     * would be applied to all 512 pages by a merge. */
+                    reason = 4; failIdx = i;
+                    detail = curFlags ^ refFlags;
+                    break;
+                }
+            }
+        }
+
+        /* References are checked over the whole region regardless of the loop's
+         * outcome: knowing "also referenced" is worth more than stopping at the
+         * first reason. These are the APIs that know about per-page decisions. */
+        if (yghv_bp_is_armed(base))            refbits |= 1ULL;
+        if (yghv_bp_owns_page(base))           refbits |= 2ULL;
+        if (yghv_guard_is_hidden(base))        refbits |= 4ULL;
+        if (yghv_view_is_owned(base))          refbits |= 8ULL;
+
+        if (reason == 0 && refbits) {
+            reason = 5; failIdx = 0; detail = refbits;
+        }
+
+        o[3] = (reason == 0) ? 1ULL : 0ULL;
+        o[4] = (uint64_t)reason;
+        o[5] = (uint64_t)failIdx;
+        o[6] = detail;
+        o[7] = refbits;
         *info = 8 * sizeof(uint64_t);
         return STATUS_SUCCESS;
     }
