@@ -48,6 +48,21 @@ uint64_t npt_translate(npt_mgr_t*m,uint64_t g); int npt_cleanup(npt_mgr_t*m);
 uint64_t npt_read_entry(npt_mgr_t*m,uint64_t g);
 int npt_write_entry(npt_mgr_t*m,uint64_t g,uint64_t v);
 int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g);
+/*
+ * 9.742: collapse 512 leaves back into one 2MB entry (PLAN 49).
+ *
+ * Re-runs every condition itself rather than trusting a prior canmerge -- the
+ * four checks cost four page-table reads and make the primitive safe on its own.
+ *
+ * Returns STATUS_SUCCESS when the region is one 2MB entry afterwards, INCLUDING
+ * the already-merged case (idempotent, like the split). On failure *fail_idx and
+ * *detail say which leaf refused and why, so a caller can report a reason instead
+ * of a bare error.
+ *
+ * The PT page is freed here: npt_cleanup's walk only descends into
+ * present && !large_page entries, so after the rewrite it would never find it.
+ */
+int npt_merge_4kb_to_2mb(npt_mgr_t*m,uint64_t g,uint32_t*fail_idx,uint64_t*detail);
 int npt_map_page(npt_mgr_t*m,uint64_t g,uint64_t spa,uint64_t flags);
 int npt_get_entry(npt_mgr_t*m,uint64_t g,uint64_t*out);   /* 9.329: read a leaf entry back */
 /*

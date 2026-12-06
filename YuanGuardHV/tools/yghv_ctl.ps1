@@ -6806,6 +6806,50 @@ public static class YghvTokOracle {
                 }
                 return
             }
+            if ($Arg1 -eq 'merge') {
+                #
+                # 9.742: collapse 512 leaves back into one 2MB entry (PLAN 49).
+                #
+                # The write half of canmerge. The primitive re-checks all four
+                # conditions itself, so this cannot merge a region that would have
+                # been refused a moment earlier by 'pt canmerge'.
+                #
+                # usage: pt merge <hex_gpa>
+                #
+                if ($null -eq $Arg2) { throw 'pt merge: usage: pt merge <hex_gpa>' }
+                $mgGpa = ConvertTo-HexVa $Arg2
+                $req = New-PtReq 12 0 $mgGpa 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 64) { throw "pt merge: short reply ($($out.Length) bytes)" }
+                $mgGpa2 = [BitConverter]::ToUInt64($out, 8)
+                $mgBase = [BitConverter]::ToUInt64($out, 16)
+                $mgWas  = [BitConverter]::ToUInt64($out, 24)
+                $mgOk   = [BitConverter]::ToUInt64($out, 0)
+                $mgWhy  = [BitConverter]::ToUInt64($out, 32)
+                $mgIdx  = [BitConverter]::ToUInt64($out, 40)
+                $mgDet  = [BitConverter]::ToUInt64($out, 48)
+                $mgFree = [BitConverter]::ToUInt64($out, 56)
+                $mgWhyText = switch ($mgWhy) {
+                    0 { 'merged' }
+                    2 { ('leaf {0} is not present' -f $mgIdx) }
+                    3 { ('leaf {0} is not the identity frame (detail=0x{1:X})' -f $mgIdx, $mgDet) }
+                    4 { ('leaf {0} flags differ once A/D and address are cleared (xor=0x{1:X})' -f $mgIdx, $mgDet) }
+                    6 { ('page table or its registry slot not found (leaf {0})' -f $mgIdx) }
+                    7 { 'PASSIVE-only: refused in this context (the merge frees a page)' }
+                    default { ('reason ' + $mgWhy) }
+                }
+                Write-Host ('pt merge: gpa=0x{0:X}  region base=0x{1:X}' -f $mgGpa2, $mgBase)
+                Write-Host ('  result: {0}' -f $mgWhyText)
+                if ($mgOk -eq 1 -and $mgWhy -eq 0) {
+                    Write-Host ('  was_already_merged={0}  PT pages freed={1}' -f $mgWas, $mgFree)
+                    Write-Host '  VERIFY IT YOURSELF: run  pt canmerge  on the same GPA now -- it should'
+                    Write-Host '  answer reason 1 ("still a single 2MB entry"). A merge that cannot pass its'
+                    Write-Host '  own precondition afterwards did not do what it reported.'
+                    Write-Host '  NOTE: no TLB flush. This reports the TABLES.'
+                }
+                return
+            }
+
             if ($Arg1 -eq 'canmerge') {
                 #
                 # 9.741: can this 2MB region be collapsed back into one entry?

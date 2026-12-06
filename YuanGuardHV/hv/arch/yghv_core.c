@@ -584,16 +584,29 @@ int svm_core_init(void) {
     /* Allocate and prepare VCPU for current core */
     status = (NTSTATUS)svm_alloc_vcpu(core_id, &g_vcpus[core_id]);
     if (!NT_SUCCESS(status)) {
-        /* REV-016: alloc failed -> g_vcpus[core_id] is NULL so the cleanup
-           IPI cannot restore EFER.SVME on this core; restore it here (only
-           if we are the ones who set it). */
-        if (!svme_was_set) {
-            uint64_t now = yg_read_msr(MSR_EFER);
-            if (now & EFER_SVME) {
-                now &= ~EFER_SVME;
-                yg_write_msr(MSR_EFER, now);
-            }
-        }
+        /*
+         * 9.742 -- THE EFER WRITE HERE IS GONE, for the same reason 9.380 removed
+         * it from svm_core_ipi_cleanup (see the long note at 614-650).
+         *
+         * This block used to clear EFER.SVME on the alloc-failure path, with the
+         * REV-016 argument that "the cleanup IPI cannot restore it on this core
+         * because g_vcpus[core_id] is NULL". The premise is right and the action
+         * is wrong: the APM calls clearing EFER.SVME while a guest may be running
+         * UNDEFINED, and the measured shape is exactly 0x1E / P1=0xC0000096
+         * PRIVILEGED_INSTRUCTION at the wrmsr.
+         *
+         * I found this by grepping for every EFER write after reading 9.380's
+         * note: the note says the write is gone, the code still had it twelve
+         * lines above. A fix that lands in one function and leaves its twin in
+         * place reads as done and is not.
+         *
+         * What is left is what the 206 path does anyway: nothing. If SVME was set
+         * before us it stays set -- it was never ours to clear -- and if we set it,
+         * de-virtualization on this core has not happened yet, so this is not the
+         * window to turn it off either. The next core init reads the MSR and logs
+         * "already set", which is the honest state.
+         */
+        (void)svme_was_set;
         svm_core_cleanup();
         return status;
     }

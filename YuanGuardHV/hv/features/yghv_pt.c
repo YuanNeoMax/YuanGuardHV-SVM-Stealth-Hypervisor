@@ -1255,6 +1255,68 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         return STATUS_SUCCESS;
     }
 
+    case YGHV_PT_OP_MERGE: {
+        /*
+         * 9.742: the write half of op 11. npt_merge_4kb_to_2mb re-checks every
+         * condition itself, so this case is thin on purpose -- it reports what
+         * the primitive did, not what it hoped.
+         */
+        uint64_t gpa = (uint64_t)r.va;
+        uint64_t base = gpa & ~(uint64_t)(0x200000ULL - 1);
+        uint32_t failIdx = 0;
+        uint64_t detail = 0;
+        uint64_t alloc0, alloc1;
+        int st;
+        int was_large;
+
+        o[0] = 0;
+        o[1] = gpa;
+        o[2] = base;
+        o[3] = 0;
+        o[4] = 0;
+        o[5] = 0;
+        o[6] = 0;
+        o[7] = 0;
+
+        /* Ask granularity first so "already merged" is reported as such rather
+         * than inferred from a success return. */
+        was_large = npt_page_is_large(&g_npt, base);
+
+        /*
+         * PASSIVE-only, same reason as the split: this frees a page, and
+         * MmFreeContiguousMemory is not an island operation. Named separately
+         * from a failed merge because the caller cannot act on them alike.
+         */
+        if (KeAreAllApcsDisabled()) {
+            o[3] = (uint64_t)(was_large ? 1 : 0);
+            o[4] = 7;                       /* PASSIVE-only refusal */
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+
+        alloc0 = yghv_npt_alloc_count();
+        st = npt_merge_4kb_to_2mb(&g_npt, gpa, &failIdx, &detail);
+        alloc1 = yghv_npt_alloc_count();
+
+        o[5] = (uint64_t)failIdx;
+        o[6] = detail;
+        o[3] = (uint64_t)(was_large ? 1 : 0);
+
+        if (NT_SUCCESS(st)) {
+            o[0] = 1;
+            o[4] = 0;
+            /* alloc_count does not go down when a page is freed (it is a total),
+             * so it cannot witness the free. Report 1 for a merge that actually
+             * did work, 0 when we arrived already merged. */
+            o[7] = was_large ? 0ULL : 1ULL;
+            (void)alloc0; (void)alloc1;
+        } else {
+            o[4] = (uint64_t)(failIdx ? 3 : 6);
+        }
+        *info = 8 * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
     case YGHV_PT_OP_STATS: {
         yghv_pt_stats(o);
         return STATUS_SUCCESS;

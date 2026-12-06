@@ -440,6 +440,130 @@ int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g){
 }
 
 /*
+ * 9.742: COLLAPSE 512 LEAVES BACK INTO ONE 2MB ENTRY -- the thing PLAN 49 was
+ * waiting for. The bit flip is the easy part; the conditions are the work.
+ *
+ * WHY IT RE-CHECKS INSTEAD OF TRUSTING THE CALLER
+ *   Sharing "the caller already asked canmerge" works exactly until someone
+ *   calls this from a new path. The four conditions cost four page-table reads
+ *   per 2MB region, and checking them here means the primitive is safe alone.
+ *
+ * WHY THE PT PAGE IS FREED HERE AND NOT BY npt_cleanup
+ *   npt_cleanup finds a split PT by walking the PD and only descends into
+ *   entries with present && !large_page. Once this function writes a 2MB entry,
+ *   that predicate is false -- the walk will never see the page, so if it is not
+ *   freed here it leaks for the whole session.
+ *
+ *   Ownership is single at that moment: npt_reserve_take() sets the pool slot to
+ *   NULL when it hands a page out (npt_core.c:227), and the PDE no longer names
+ *   it. So this cannot be the 0x19/0x22 double free npt_cleanup warns about --
+ *   that one was about freeing pt_reg's entries a second time.
+ *
+ * ORDER, and why: capture the PT's PA, look it up, rewrite the PDE, then
+ * invalidate and free. See the note at the capture site -- reading the PA after
+ * the rewrite yields the 2MB frame and would free the wrong page.
+ */
+int npt_merge_4kb_to_2mb(npt_mgr_t *m, uint64_t g, uint32_t *fail_idx, uint64_t *detail) {
+    npt_entry_t *pd, *pt = NULL;
+    uint32_t p4 = (uint32_t)NPT_PML4_INDEX(g), p2 = (uint32_t)NPT_PDPT_INDEX(g), p1 = (uint32_t)NPT_PD_INDEX(g);
+    uint64_t base, first, cur, refFlags, pt_pa;
+    uint64_t accA = 0, accD = 0;
+    uint32_t i, pt_slot = 0;
+
+    if (fail_idx) *fail_idx = 0;
+    if (detail) *detail = 0;
+    if (!m || !m->pml4_va) return STATUS_INVALID_PARAMETER;
+
+    base = g & ~(uint64_t)(HV_LARGE_PAGE_SIZE - 1);
+    pd = npt_get_pd(m, p4, p2);
+    if (!pd) return STATUS_NOT_FOUND;
+    if (!pd[p1].present) return STATUS_NOT_FOUND;
+
+    /* Already one entry: nothing to do, and that is a success, not an error. */
+    if (pd[p1].large_page) return STATUS_SUCCESS;
+
+    if (!NT_SUCCESS(npt_get_entry(m, base, &first))) return STATUS_NOT_FOUND;
+
+    /*
+     * 9.741's lesson applied here: mask the ADDRESS FIELD as well as A/D.
+     * Comparing the whole entry minus A/D made every leaf after the first look
+     * different, because the frame is base + i*0x1000 by construction. The
+     * reading that caught it was "xor = 0x1000" -- exactly one page of address.
+     */
+    refFlags = first & ~0x000FFFFFFFFFF000ULL & ~((1ULL << 5) | (1ULL << 6));
+
+    for (i = 0; i < NPT_ENTRIES_PER_TABLE; i++) {
+        uint64_t vg = base + ((uint64_t)i << 12);
+        if (!NT_SUCCESS(npt_get_entry(m, vg, &cur))) {
+            if (fail_idx) *fail_idx = i;
+            return STATUS_NOT_FOUND;
+        }
+        if (!((cur >> 0) & 1ULL)) {                 /* not present */
+            if (fail_idx) *fail_idx = i;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if ((cur >> 7) & 1ULL) {                    /* a larger leaf appeared */
+            if (fail_idx) *fail_idx = i;
+            if (detail) *detail = cur;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if ((cur & 0x000FFFFFFFFFF000ULL) != (vg & 0x000FFFFFFFFFF000ULL)) {
+            /* a remap or redirect lives here; a collapse would drop it silently */
+            if (fail_idx) *fail_idx = i;
+            if (detail) *detail = cur & 0x000FFFFFFFFFF000ULL;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if ((cur & ~0x000FFFFFFFFFF000ULL & ~((1ULL << 5) | (1ULL << 6))) != refFlags) {
+            if (fail_idx) *fail_idx = i;
+            if (detail) *detail = (cur & ~0x000FFFFFFFFFF000ULL & ~((1ULL << 5) | (1ULL << 6))) ^ refFlags;
+            return STATUS_INVALID_PARAMETER;
+        }
+        /* A/D accumulate on the way up: "was this region touched" must survive
+         * the collapse, or the 2MB entry would claim the whole region was never
+         * read when some page inside it was. Cleared bits stay cleared. */
+        accA |= ((cur >> 5) & 1ULL);
+        accD |= ((cur >> 6) & 1ULL);
+    }
+    first |= (accA << 5) | (accD << 6);
+
+    /*
+     * 9.742 -- CAPTURE THE PT's PA BEFORE REWRITING THE PDE.
+     *
+     * I found this by reading my own first draft: after
+     *     pd[p1].all = <2MB entry>
+     * the pfn field belongs to the 2MB frame, so pd[p1].pfn<<12 stops naming the
+     * page table and starts naming the 2MB region. Recovering the PT from the
+     * PDE afterwards would produce a plausible wrong address and free it.
+     */
+    pt_pa = (uint64_t)pd[p1].pfn << 12;
+    for (i = 0; i < m->pt_reg_count; i++) {
+        if (m->pt_reg[i].pa == pt_pa && m->pt_reg[i].va) {
+            pt = m->pt_reg[i].va;
+            pt_slot = i;
+            break;
+        }
+    }
+    if (!pt) {
+        /* The PDE names a PT the registry does not know: 9.739's silent-drop case
+         * (registration past the 256-slot limit). Merging would free a page we
+         * cannot account for, so refuse and leave the table exactly as it was. */
+        if (fail_idx) *fail_idx = 0;
+        return STATUS_NOT_FOUND;
+    }
+
+    /* Rewrite the PDE as one 2MB entry: the agreed flags plus PS. */
+    pd[p1].all = (base & 0x000FFFFFFFE00000ULL) | refFlags | NPT_LARGE_PAGE_FLAGS;
+
+    /* Invalidate the slot BEFORE the free, so no lookup can observe the page in
+     * between -- that gap was the 9.381 use-after-free. */
+    m->pt_reg[pt_slot].pa = 0;
+    m->pt_reg[pt_slot].va = NULL;
+
+    MmFreeContiguousMemory(pt);
+    return STATUS_SUCCESS;
+}
+
+/*
  * 9.676: granularity only -- no split, no allocation, safe with GIF=0.
  * Returns 1 when the containing entry is a 2MB page (so npt_map_page would
  * allocate), 0 when a 4KB leaf already exists or no page table is present yet.

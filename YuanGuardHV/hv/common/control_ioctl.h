@@ -1346,6 +1346,31 @@ typedef struct {
  *   [7] reference bitmap: bit0 NPF-armed, bit1 INT3-owned, bit2 hidden, bit3 view-owned
  */
 #define YGHV_PT_OP_CANMERGE 11
+/*
+ * 9.742 -- op 12 MERGE: collapse 512 leaves back into one 2MB entry.
+ *
+ * This is the write half of op 11. It re-checks all four conditions itself
+ * (npt_merge_4kb_to_2mb does not trust that a caller asked first), so a merge
+ * that succeeds here would have passed canmerge a moment earlier.
+ *
+ *   r.va = any GPA inside the 2MB region
+ *
+ * Reply 8 qwords:
+ *   [0] ok (1 = merged or already merged)
+ *   [1] gpa echoed       [2] 2MB base
+ *   [3] already_merged (1 = it was one entry when we arrived; nothing done)
+ *   [4] reason (0 = merged, else why it refused -- same codes as op 11):
+ *         2 = a leaf is not present
+ *         3 = a leaf is not the identity frame
+ *         4 = leaf flags differ once A/D and the address field are cleared
+ *         6 = the page table or its registry slot could not be found
+ *   [5] first failing leaf index
+ *   [6] detail (offending frame, or the flag xor)
+ *   [7] PT pages freed by this call (0 or 1)
+ *
+ * NO TLB FLUSH, same as the split: this reports the TABLES.
+ */
+#define YGHV_PT_OP_MERGE    12
 
 typedef struct {
     ULONG     op;
