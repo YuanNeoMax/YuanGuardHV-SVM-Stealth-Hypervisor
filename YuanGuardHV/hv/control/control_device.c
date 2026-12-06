@@ -5426,6 +5426,28 @@ void yghv_control_device_cleanup(PDRIVER_OBJECT driver) {
     if (InterlockedExchange(&g_link_timer_armed, 0) != 0) {
         KeCancelTimer(&g_link_timer);
     }
+    /*
+     * 9.744 -- DRAIN BEFORE FREEING. The comment above says "cancel first, then
+     * free the item, then delete the device - in that order", and the code did
+     * exactly those three things. What was missing is the step between the first
+     * two, and yghv_core.c:270-272 already spells out why it is needed:
+     *
+     *   "KeCancelTimer is not enough on its own: a DPC may already be queued when
+     *    the timer is cancelled, and it will still run."
+     *
+     * The avic timer path in svm_core_cleanup answers that with KeFlushQueuedDpcs
+     * (yghv_core.c:702). This path did not, so a g_link_dpc that was already
+     * dequeued could still be running -- and it queues yghv_link_work_routine onto
+     * g_link_work, the very item freed on the next line. The routine's own comment
+     * (9.453b, line 240) calls IoFreeWorkItem on a queued-or-running item
+     * "undefined behaviour".
+     *
+     * Draining here also covers the timer-not-armed case: the DPC may have already
+     * cleared g_link_timer_armed itself (line 260) while still being in flight, so
+     * the branch above can legitimately be skipped and a DPC still be pending.
+     * That is why the flush sits OUTSIDE the if.
+     */
+    KeFlushQueuedDpcs();
     if (g_link_work) {
         IoFreeWorkItem(g_link_work);
         g_link_work = NULL;
