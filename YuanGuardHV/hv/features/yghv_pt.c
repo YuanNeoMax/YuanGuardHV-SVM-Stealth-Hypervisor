@@ -28,6 +28,14 @@
 #include "common/yghv_proc.h"
 #include "common/yghv_tlb.h"   /* 9.734: op 8 reports our own invalidations */
 #include "common/mem_bp.h"      /* 9.736: op 9 diffs a guest page against its INT3 shadow */
+#include "common/protect.h"     /* 9.740: op 10 calls yghv_protect_npt_split_4k */
+#include "common/npt.h"         /* 9.740: op 10 reads npt_get_entry / alloc count */
+
+/* 9.740: same local-extern pattern the other TUs use for these two (protect.c:9,
+ * mem_bp.c:14, control_device.c:67). Not promoted to a header on purpose -- that
+ * would widen the surface for no gain. */
+extern npt_mgr_t g_npt;
+extern UINT64   yghv_npt_alloc_count(void);
 #include "common/control_ioctl.h"
 #include "debug.h"
 
@@ -1028,6 +1036,99 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         *info = (8 + (ULONG)got) * sizeof(uint64_t);
         ExFreePoolWithTag(gpage, 'DFSH');
         ExFreePoolWithTag(spage, 'DFSH');
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_SPLIT: {
+        /*
+         * 9.740: split one 2MB NPT entry into 512 4KB leaves, and REPORT what
+         * happened in terms that can be checked afterwards.
+         *
+         * See the op define for why each decision is what it is. The three points
+         * that matter for reading the code:
+         *   - npt_page_is_large cannot distinguish "already 4KB" from "no page"
+         *     (npt_core.c:451-454 returns 0 for both), so presence is decided
+         *     with npt_get_entry FIRST.
+         *   - the PASSIVE gate is duplicated here rather than inferred from a
+         *     failed split: yghv_protect_npt_split_4k returns 0 for both a gate
+         *     refusal and an allocation failure (protect.c:2523-2527), and a
+         *     caller that cannot tell those apart cannot act on either.
+         *   - no flush. This reports the TABLES; whether the guest sees them is a
+         *     separate question the caller owns.
+         */
+        uint64_t gpa = (uint64_t)r.va;
+        uint64_t before = 0, after = 0;
+        uint64_t alloc0, alloc1;
+        int have_before = 0, st_split = 0;
+
+        o[0] = 0;
+        o[1] = gpa;
+        o[2] = 0;
+        o[3] = 0;
+        o[4] = 0;
+        o[5] = 0;
+        o[6] = 0;
+        o[7] = 0;
+
+        /* Presence and granularity FIRST: a missing page is a different answer
+         * from a page that is already 4KB. */
+        /*
+         * 9.740 -- MEASURED BUG IN THE FIRST VERSION OF THIS OP, kept because the
+         * mistake is the one this tree keeps making: I wrote
+         *
+         *     have_before = npt_get_entry(...);
+         *     if (!have_before) { reason = 1; }        // "no present page"
+         *
+         * and npt_get_entry returns an NTSTATUS, where STATUS_SUCCESS is 0. So
+         * "success" was read as "absent" and EVERY call answered "no present
+         * page" -- while npt-view on the same GPA correctly reported present=1
+         * large=1. Two ops disagreeing about one page is what caught it; the
+         * single op looked perfectly reasonable on its own.
+         *
+         * NT_SUCCESS() is the only correct test for an NTSTATUS. '!x' is not.
+         */
+        have_before = npt_get_entry(&g_npt, gpa, &before);
+        if (!NT_SUCCESS(have_before)) {
+            o[2] = 1;                       /* no present page at this GPA */
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        o[3] = ((before >> 7) & 1ULL);      /* PS bit: was it a 2MB entry */
+        if (!o[3]) {
+            o[0] = 1;
+            o[2] = 2;                       /* already 4KB: idempotent, not an error */
+            o[4] = 0;
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        if (KeAreAllApcsDisabled()) {
+            /* Island / DISPATCH context: the split allocates, so refuse and name
+             * it. Not a failure of the split -- a failure to be allowed to try. */
+            o[2] = 3;
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+
+        alloc0 = yghv_npt_alloc_count();
+        st_split = yghv_protect_npt_split_4k(gpa);
+        alloc1 = yghv_npt_alloc_count();
+
+        o[6] = alloc1 - alloc0;             /* 1 expected: one PT page */
+        if (!st_split) {
+            o[2] = 4;                       /* allocation failure inside the split */
+            o[5] = (uint64_t)STATUS_INSUFFICIENT_RESOURCES;
+            *info = 8 * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+
+        /* Read the entry back rather than trusting the return code: this tree has
+         * been bitten repeatedly by "the call returned success" being the only
+         * evidence. */
+        (void)npt_get_entry(&g_npt, gpa, &after);
+        o[0] = 1;
+        o[2] = 0;
+        o[4] = ((after >> 7) & 1ULL);
+        *info = 8 * sizeof(uint64_t);
         return STATUS_SUCCESS;
     }
 

@@ -6806,6 +6806,57 @@ public static class YghvTokOracle {
                 }
                 return
             }
+            if ($Arg1 -eq 'split') {
+                #
+                # 9.740: ask for the 2MB -> 4KB split that already existed.
+                #
+                # Before this, the only way to observe granularity was to arm an
+                # INT3 breakpoint, which also writes 0xCC into the target page and
+                # allocates a shadow frame. Turning a read-only question into a
+                # mutation is the wrong shape.
+                #
+                # usage: pt split <gpa>
+                #
+                # Refusal reasons are distinct on purpose -- "already 4KB" is not
+                # "no page here", and neither is "the context was wrong".
+                #
+                if ($null -eq $Arg2) { throw 'pt split: usage: pt split <hex_gpa>' }
+                $spGpa = ConvertTo-HexVa $Arg2
+                $req = New-PtReq 10 0 $spGpa 0 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 64) { throw "pt split: short reply ($($out.Length) bytes)" }
+                $spOk  = [BitConverter]::ToUInt64($out, 0)
+                $spGpa2= [BitConverter]::ToUInt64($out, 8)
+                $spWhy = [BitConverter]::ToUInt64($out, 16)
+                $spWas = [BitConverter]::ToUInt64($out, 24)
+                $spNow = [BitConverter]::ToUInt64($out, 32)
+                $spSt  = [BitConverter]::ToUInt64($out, 40)
+                $spAl  = [BitConverter]::ToUInt64($out, 48)
+                $whyText = switch ($spWhy) {
+                    0 { 'split performed' }
+                    1 { 'no present page at this GPA' }
+                    2 { 'already 4KB (idempotent no-op, not an error)' }
+                    3 { 'PASSIVE-only: refused in this context (the split allocates)' }
+                    4 { ('split failed, status=0x{0:X8}' -f $spSt) }
+                    default { ('reason ' + $spWhy) }
+                }
+                Write-Host ('pt split: gpa=0x{0:X}' -f $spGpa2)
+                Write-Host ('  result: {0}' -f $whyText)
+                Write-Host ('  was_large={0}  now_large={1}  PT pages allocated={2}' -f $spWas, $spNow, $spAl)
+                if ($spOk -eq 1 -and $spWhy -eq 0) {
+                    if ($spWas -eq 1 -and $spNow -eq 0 -and $spAl -eq 1) {
+                        Write-Host '  VERDICT: the 2MB entry became 4KB leaves and exactly one PT page was'
+                        Write-Host '           allocated -- the three readings agree.'
+                    } else {
+                        Write-Host '  VERDICT: INCONSISTENT -- a split should give was=1 now=0 alloc=1.'
+                        Write-Host '           Read it as a finding, not as success.'
+                    }
+                    Write-Host '  NOTE: no TLB flush was performed. This reports the TABLES; whether the'
+                    Write-Host '        guest already sees 4KB leaves is a separate question.'
+                }
+                return
+            }
+
             if ($Arg1 -eq 'shadowdiff') {
                 #
                 # 9.736: did the INT3 shadow frame copy the page correctly?

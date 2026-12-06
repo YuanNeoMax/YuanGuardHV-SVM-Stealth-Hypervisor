@@ -1260,6 +1260,53 @@ typedef struct {
  *         shadow byte in bits 40-47.
  */
 #define YGHV_PT_OP_SHADOWDIFF 9
+/*
+ * 9.740 -- op 10 SPLIT: expose the 2MB->4KB split that already exists.
+ *
+ * WHY THIS OP EXISTS AT ALL
+ *   npt_split_2mb_to_4kb has been in the tree since 9.593 and runs on every load
+ *   (main.c:5585, main.c:581 via npt_core.c:537, and the hook path at
+ *   protect.c:2253). But nothing could ASK for it: control_device.c never
+ *   mentions split and the pt family had no verb. Splitting was only ever a side
+ *   effect of arming a breakpoint, hiding a page, or installing a hook.
+ *
+ *   Measured consequence of that gap: to observe granularity you had to arm an
+ *   INT3 breakpoint first, which also writes 0xCC into the target's page and
+ *   allocates a shadow frame. Turning a read-only question ("is this page 2MB or
+ *   4KB") into a mutation is the wrong shape.
+ *
+ * WHAT IT DOES NOT DO
+ *   No TLB flush. npt_split_2mb_to_4kb writes the page tables and nothing else;
+ *   this op reports the TABLES. Do not read "now_large=0" as "the guest already
+ *   sees 4KB leaves" -- that needs a flush the caller owns.
+ *
+ *   No allocation of its own. The split allocates one PT page, which is why this
+ *   is PASSIVE-only (KeAreAllApcsDisabled is refused, same gate as
+ *   protect.c:2524) -- a 0x139 from an island-context allocation is exactly what
+ *   9.676/9.677 record.
+ *
+ * THREE REFUSAL REASONS, because npt_page_is_large cannot tell them apart:
+ * it returns 0 for "already 4KB", "no page table at all" and "bad manager"
+ * (npt_core.c:447-455). A caller that treated those as one answer would read
+ * "nothing to split" for a page that does not exist.
+ *
+ *   r.va = the GPA to split (identity NPT, so GPA is what callers have)
+ *
+ * Reply 8 qwords:
+ *   [0] ok (1 = the entry was examined; 0 = refused, see [2])
+ *   [1] gpa echoed
+ *   [2] reason: 0 = split performed
+ *               1 = no present page at this GPA
+ *               2 = already 4KB (idempotent no-op, NOT an error)
+ *               3 = PASSIVE-only gate refused (ISLAND/DISPATCH context)
+ *               4 = split failed (allocation) -- see [5]
+ *   [3] was_large (1 = it was a 2MB entry before)
+ *   [4] now_large (should be 0 after a successful split)
+ *   [5] NTSTATUS from npt_split_2mb_to_4kb when reason==4
+ *   [6] PT pages allocated by this call (alloc-count delta; 0 or 1)
+ *   [7] reserved
+ */
+#define YGHV_PT_OP_SPLIT   10
 
 typedef struct {
     ULONG     op;
