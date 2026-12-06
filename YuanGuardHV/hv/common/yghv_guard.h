@@ -172,6 +172,19 @@ typedef struct {
     uint64_t probes;       /* guest accesses to hidden pages */
     uint64_t hide_fail;
     uint64_t hash_fail;
+    /*
+     * 9.748: the guard-state object registry, appended (never renumbered).
+     *
+     * state_attempts / state_stored / state_refused answer "did every object
+     * the initializer registers actually get described?". They used to be one
+     * number that counted attempts and was read as occupancy, so a list of 22
+     * registered into an array of 8 looked complete.
+     *
+     * Invariant when the array is large enough: attempts == stored, refused == 0.
+     */
+    uint64_t state_attempts;
+    uint64_t state_stored;
+    uint64_t state_refused;
 } yghv_guard_stats_t;
 
 

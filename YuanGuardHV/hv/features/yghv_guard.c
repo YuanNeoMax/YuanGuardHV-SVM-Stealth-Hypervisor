@@ -474,21 +474,59 @@ typedef struct {
     uint64_t bytes;   /* its size, so the span is the OBJECT's, not a guess */
 } yghv_state_obj_t;
 
-static yghv_state_obj_t g_state_objs[8];
+/*
+ * 9.748 -- THE LIST WAS SMALLER THAN THE NUMBER OF THINGS REGISTERED INTO IT.
+ *
+ * The initializer below registers 22 objects; this array held 8. Registration
+ * past the 8th returned silently, so the last 14 -- including g_g_hashfail and
+ * the code/decoy cached addresses -- were never described, while
+ * g_state_obj_count still climbed to 22. The readers clamp with
+ * `i < n && i < sizeof(array)/sizeof(array[0])`, so nothing indexed out of
+ * bounds and nothing crashed: the count simply claimed more entries than the
+ * table held, which is the failure mode this tree keeps paying for.
+ *
+ * What it cost in practice: yghv_guard_state_page() answered "not guard state"
+ * for any page belonging to one of those 14 objects, and its only consumers are
+ * the hide refusals. So a page holding, say, g_g_hashfail could have been chosen
+ * as a hide target.
+ *
+ * Two changes: size the array for the list plus headroom, and stop conflating
+ * "how many were attempted" with "how many are stored".
+ */
+#define YGHV_GUARD_STATE_OBJ_MAX 32
+static yghv_state_obj_t g_state_objs[YGHV_GUARD_STATE_OBJ_MAX];
+/* Entries actually stored. The readers walk this, so it must never exceed the
+ * array. */
 static volatile LONG g_state_obj_count;
+/* Attempts and refusals, so "registered 22, stored 22" is checkable instead of
+ * assumed. A non-zero refused count with a full list means the array is too
+ * small again and the registration needs to grow with it. */
+static volatile LONG64 g_state_obj_attempts;
+static volatile LONG64 g_state_obj_refused;
 static volatile LONG g_state_pa_ready;
 
 /* Register one object: the ONLY way a piece of guard state becomes refused.
  * Called once, from the initializer below, so the list cannot drift from the
- * objects it describes. */
-static void yghv_guard_state_add(void *va, uint64_t bytes) {
+ * objects it describes.
+ *
+ * 9.748: returns 1 when stored, 0 when the list is full. The initializer cannot
+ * act on a 0 today (there is no smaller refusal set to fall back to), but the
+ * count is kept so a future list that outgrows the array says so out loud.
+ */
+static int yghv_guard_state_add(void *va, uint64_t bytes) {
     extern PHYSICAL_ADDRESS MmGetPhysicalAddress(void *BaseAddress);
-    LONG i = InterlockedIncrement(&g_state_obj_count) - 1;
+    LONG i = InterlockedCompareExchange(&g_state_obj_count, 0, 0);
 
-    if (i < 0 || i >= (LONG)(sizeof(g_state_objs) / sizeof(g_state_objs[0])))
-        return;
+    InterlockedIncrement64(&g_state_obj_attempts);
+    if (i < 0 || i >= (LONG)(sizeof(g_state_objs) / sizeof(g_state_objs[0]))) {
+        InterlockedIncrement64(&g_state_obj_refused);
+        return 0;
+    }
     g_state_objs[i].pa = (uint64_t)MmGetPhysicalAddress(va).QuadPart;
     g_state_objs[i].bytes = bytes ? bytes : 1;
+    /* Publish LAST, so a reader that sees the count also sees the entry. */
+    InterlockedIncrement(&g_state_obj_count);
+    return 1;
 }
 
 static void yghv_guard_state_pa_init(void) {
@@ -1147,6 +1185,10 @@ void yghv_guard_stats_get(yghv_guard_stats_t *out) {
     out->probes     = (uint64_t)InterlockedCompareExchange64(&g_g_probes, 0, 0);
     out->hide_fail  = (uint64_t)InterlockedCompareExchange64(&g_g_hidefail, 0, 0);
     out->hash_fail  = (uint64_t)InterlockedCompareExchange64(&g_g_hashfail, 0, 0);
+    /* 9.748: attempts vs stored, so an undersized list cannot pass as complete. */
+    out->state_attempts = (uint64_t)InterlockedCompareExchange64(&g_state_obj_attempts, 0, 0);
+    out->state_stored   = (uint64_t)InterlockedCompareExchange(&g_state_obj_count, 0, 0);
+    out->state_refused  = (uint64_t)InterlockedCompareExchange64(&g_state_obj_refused, 0, 0);
 }
 
 void yghv_guard_stats_reset(void) {

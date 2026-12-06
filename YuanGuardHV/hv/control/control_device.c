@@ -2469,7 +2469,22 @@ static NTSTATUS yghv_ctl_op_guard(yghv_ctl_req_t *r) {
          * A hash that is silently wrong makes every "unchanged" answer a
          * lie, so a reader can check it here instead of assuming it. */
         out[7] = (UINT64)yghv_crypto_selftest_cached();
-        info = 8 * sizeof(UINT64);
+        /*
+         * 9.748: the guard-state registry, appended as three more qwords.
+         *
+         * Gated on out_len: a client that asks for the old 64 bytes gets exactly
+         * that, and the new readings are simply absent rather than zero. See the
+         * note on yghv_guard_stats_t for why attempts/stored/refused are three
+         * numbers and not one.
+         */
+        if (out_len >= 11 * sizeof(UINT64)) {
+            out[8]  = gs.state_attempts;
+            out[9]  = gs.state_stored;
+            out[10] = gs.state_refused;
+            info = 11 * sizeof(UINT64);
+        } else {
+            info = 8 * sizeof(UINT64);
+        }
         status = STATUS_SUCCESS;
     r->info = info;
     return status;

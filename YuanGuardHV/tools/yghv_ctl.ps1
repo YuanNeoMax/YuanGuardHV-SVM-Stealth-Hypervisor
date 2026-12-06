@@ -2780,7 +2780,13 @@ try {
             #   sys-guard uncovered <hex> <len>  pages with no guard entry
             #   sys-guard list
             if ($null -eq $Arg1) {
-                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -OutputLength 64
+                #
+                # 9.748: 88 bytes, not 64. The reply grew three qwords for the
+                # guard-state registry (attempts / stored / refused). Asking for
+                # the larger size is what makes the driver fill them; a reply cut
+                # at 64 still works and simply has no registry readings.
+                #
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x826)) -OutputLength 88
                 Write-Host ("sys-guard: guarded={0} hidden={1} verified={2} changed={3}" -f `
                     [BitConverter]::ToUInt64($out,0), [BitConverter]::ToUInt64($out,8),
                     [BitConverter]::ToUInt64($out,16), [BitConverter]::ToUInt64($out,24))
@@ -2789,6 +2795,45 @@ try {
                     [BitConverter]::ToUInt64($out,48))
                 if ([BitConverter]::ToUInt64($out,24) -gt 0) {
                     Write-Host '  WARNING: a guarded page changed since it was armed'
+                }
+                #
+                # 9.749: did every guard-state object actually get described?
+                #
+                # attempts == stored and refused == 0 is the healthy case. A gap
+                # means the initializer registers more objects than the list holds,
+                # and the ones past the end answer "not guard state" to the hide
+                # refusal -- which is a page that could then be hidden from under
+                # the guard. Before this reading existed the two numbers were one,
+                # so a short list looked complete.
+                #
+                if ($out.Length -ge 88) {
+                    $attempts = [BitConverter]::ToUInt64($out, 64)
+                    $stored   = [BitConverter]::ToUInt64($out, 72)
+                    $refused  = [BitConverter]::ToUInt64($out, 80)
+                    Write-Host ("  state registry: attempts={0} stored={1} refused={2}" -f $attempts, $stored, $refused)
+                    #
+                    # 9.749: 0/0 IS NOT "ALL GOOD".
+                    #
+                    # The registry is built lazily -- the first question about a
+                    # page's guard state triggers it. Reading the counters before
+                    # that returns zeros, and the first version of this branch
+                    # printed "every registered object is described" for that,
+                    # which is the same category as a gate that passes because it
+                    # saw nothing. Say "not initialised yet" instead, and say how
+                    # to trigger it.
+                    #
+                    if ($attempts -eq 0 -and $stored -eq 0) {
+                        Write-Host '  VERDICT: NOT INITIALISED YET -- the registry is built on first use.'
+                        Write-Host '           Run "sys-guard why <hex_pa>" once, then read this again.'
+                    }
+                    elseif ($refused -gt 0 -or $stored -ne $attempts) {
+                        Write-Host ("  VERDICT: {0} object(s) were NOT described -- their pages answer" -f ($attempts - $stored))
+                        Write-Host "           "not guard state", so hide may accept them."
+                    } else {
+                        Write-Host "  VERDICT: every registered object is described."
+                    }
+                } else {
+                    Write-Host "  state registry: driver returned the old 64-byte reply"
                 }
                 return
             }
