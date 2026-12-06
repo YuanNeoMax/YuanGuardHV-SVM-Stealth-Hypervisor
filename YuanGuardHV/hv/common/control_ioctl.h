@@ -1188,6 +1188,41 @@ typedef struct {
 #define YGHV_PT_OP_MAP   2
 #define YGHV_PT_OP_PAGES 3
 #define YGHV_PT_OP_STATS 4
+/*
+ * 9.745 -- op 4 STATS gains the NPT PT registry's own readings.
+ *
+ * WHY IT GOES ON op 4 AND NOT ON A NEW OP
+ *   The registry's state had no way out of the kernel at all: g_npt_pt_miss was
+ *   write-only since 9.381b, and 9.739's silent drop had no counter. A new op
+ *   would mean a new define plus a new case, and op table rules that cannot
+ *   police what nobody calls. op 4 already exists for exactly this question.
+ *
+ * APPENDED, NEVER RENUMBERED
+ *   Same shape as 9.683's VIEW extension (control_device.c:3166-3175): a client
+ *   that asks for the old size still gets the old layout, and the driver decides
+ *   the reply length from out_len. No request struct changes, so
+ *   struct_layout_check and ioctl_parity stay untouched.
+ *
+ * THE DEFECT THIS ALSO FIXES
+ *   The STATS branch was the only one of thirteen that returned without setting
+ *   *info, so it inherited yghv_pt_dispatch's default of
+ *   YGHV_PT_HDR_QWORDS*8 = 32 bytes while yghv_pt_stats wrote 64. Method-buffered
+ *   copies back only IoStatus.Information, so offsets 32/40/48 -- failures,
+ *   cr3_lookups, truncated -- reached user mode as zero. Measured shape of the
+ *   tree's favourite failure: the reading looked like "no errors", and no gate
+ *   could see it, because ioctl_output_bounds.ps1 only scans control_device.c.
+ *
+ * Reply 11 qwords (88 bytes) when the caller has room, 8 qwords otherwise:
+ *   [0..7] as before
+ *   [8]  pt_reg slot count (high-water index; holes below it are free)
+ *   [9]  NPT_PT_REG_CAP
+ *   [10] registrations refused because the registry was full (cumulative)
+ * A non-zero [10] means the driver refused a split rather than half-finishing
+ * one: the refusal is the fix, not a symptom.
+ */
+#define YGHV_PT_STATS_BASE_QWORDS 8
+#define YGHV_PT_STATS_EXT_QWORDS  3
+#define YGHV_PT_STATS_OUT_QWORDS  (YGHV_PT_STATS_BASE_QWORDS + YGHV_PT_STATS_EXT_QWORDS)
 #define YGHV_PT_OP_REV   5
 /*
  * 9.732 -- op 6 BITS: decode EVERY flag of one leaf entry, and hand back the

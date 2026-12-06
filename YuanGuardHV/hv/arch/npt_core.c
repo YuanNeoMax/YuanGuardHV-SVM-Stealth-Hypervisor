@@ -5,6 +5,12 @@
  * a test can read. */
 static volatile LONG64 g_npt_pt_miss;
 
+/* 9.745: registrations refused because the registry had no slot. Non-zero here
+ * means a split was refused rather than silently half-completed; it replaces the
+ * silent drop 9.739 described. Readable from user mode so a test can force the
+ * registry full and assert the refusal instead of inferring it from a leak. */
+static volatile LONG64 g_npt_pt_reg_full;
+
 /* 9.677: how often an island path asked for a split that would have allocated a
  * page table. A refusal is a lost hide/arm (visible as "the operation did not
  * take"); the alternative was 0x139 from inside an exit. Read at unload. */
@@ -232,6 +238,30 @@ static npt_entry_t *npt_reserve_take(void) {
     return p;
 }
 
+/*
+ * 9.745: hand a page back to the pool after a split refusal.
+ *
+ * npt_split_4k_safe takes a page before it knows whether the registry will
+ * accept its registration. Without this, a refusal would burn a pool page every
+ * time -- the same "success-shaped bookkeeping" failure the registry fix is
+ * about, one layer down. Puts it back at the top of the free range, which is
+ * where npt_reserve_topup() resumes filling, so no slot is stranded.
+ *
+ * If the range is somehow full (a concurrent topup won), free the page instead
+ * of overwriting a live slot.
+ */
+static void npt_reserve_give_back(npt_entry_t *p) {
+    LONG n;
+    if (!p) return;
+    n = InterlockedIncrement(&g_npt_res_free) - 1;
+    if (n < 0 || n >= YGHV_NPT_RESERVE_PAGES || g_npt_res_va[n]) {
+        InterlockedDecrement(&g_npt_res_free);
+        MmFreeContiguousMemory(p);
+        return;
+    }
+    g_npt_res_va[n] = p;
+}
+
 static npt_entry_t *npt_get_pdpt(npt_mgr_t *m, uint32_t p4) {
     if (!m || !m->pml4_va || !m->pml4_va[p4].present) return NULL;
     if (p4 < 512 && m->pdpt_va[p4]) return m->pdpt_va[p4];
@@ -295,42 +325,74 @@ static npt_entry_t *npt_get_pt(npt_mgr_t *m, uint32_t p4, uint32_t p2, uint32_t 
  * falls through to MmGetVirtualForPhysical; reusing without invalidating keeps
  * handing out dead VAs.
  */
-static void npt_reg_pt(npt_mgr_t *m, uint64_t pa, npt_entry_t *va) {
+static int npt_reg_pt(npt_mgr_t *m, uint64_t pa, npt_entry_t *va) {
     uint32_t i;
 
     /* Reuse a slot that was invalidated by npt_cleanup (S9.381) before growing.
      *
-     * 9.739 -- THE SECOND SENTENCE HERE WAS STALE AND MISLEADING. It used to say
-     * "after 256 of them every PT lookup takes the MmGetVirtualForPhysical
-     * fallback". That fallback was REMOVED by 9.381b (see npt_get_pt's comment at
-     * 259: "NO MmGetVirtualForPhysical FALLBACK"), so what actually happens past
-     * 256 registrations is:
+     * HISTORY, because the next reader will otherwise re-derive it: 9.739
+     * measured what happened when this function ran out of slots under the 9.381b
+     * world (no MmGetVirtualForPhysical fallback). npt_reg_pt dropped the entry
+     * silently, npt_get_pt then answered NULL for that PT, and npt_cleanup's PD
+     * walk -- which frees a PT only when the registry still names it, npt_core.c
+     * ~796 -- skipped that page. The guest side never noticed, because
+     * npt_split_fill rewrites the PDE before registering; what was lost was the
+     * driver's own bookkeeping: one contiguous 4 KB page per split past the limit,
+     * with no counter anywhere. The default load already consumes ~3 slots
+     * (main.c:5585, main.c:581 via the merge helper, plus the hook path), so the
+     * budget was not theoretical.
      *
-     *   npt_reg_pt drops the entry SILENTLY (the if below just does not fire),
-     *   npt_get_pt then returns NULL for that PT, and npt_cleanup -- which walks
-     *   pt_reg_count -- never frees the page. One contiguous 4KB page leaks at
-     *   unload, per split past the limit, with no counter anywhere.
-     *
-     * The guest side is NOT affected: npt_split_fill rewrites the PDE BEFORE
-     * calling this, so the 512 leaves are reachable from the page tables. What
-     * breaks is the driver's own bookkeeping -- which is exactly the shape this
-     * tree keeps getting bitten by ("the reading says success, the state says
-     * otherwise").
-     *
-     * The default load already consumes ~3 slots (main.c:5585, main.c:581 via
-     * npt_core.c:537, plus the hook path), so the 256 budget is not theoretical. */
+     * 9.745 CLOSED IT: this function now reports the refusal (return 0, counted in
+     * g_npt_pt_reg_full) and every caller undoes its split, so "split succeeded"
+     * and "the registry knows this PT" can no longer disagree. */
     for (i = 0; i < m->pt_reg_count; i++) {
         if (m->pt_reg[i].pa == 0 && m->pt_reg[i].va == NULL) {
             m->pt_reg[i].pa = pa;
             m->pt_reg[i].va = va;
-            return;
+            return 1;
         }
     }
-    if (m->pt_reg_count < 256) {
+    if (m->pt_reg_count < NPT_PT_REG_CAP) {
         m->pt_reg[m->pt_reg_count].pa = pa;
         m->pt_reg[m->pt_reg_count].va = va;
         m->pt_reg_count++;
+        return 1;
     }
+    /*
+     * 9.745: REFUSE INSTEAD OF DROPPING (replaces 9.739's silent path).
+     *
+     * The caller must undo its split. It is allowed to: npt_split_fill rewrote
+     * pd[p1] to point at the new PT only moments ago and still has the original
+     * 2MB entry in hand, so the region can be put back exactly. Leaving the drop
+     * here would hand the caller STATUS_SUCCESS for a region whose PT the
+     * registry cannot name, and npt_cleanup would then skip that page's free --
+     * one contiguous 4 KB page lost per split past the limit, silently.
+     */
+    InterlockedIncrement64(&g_npt_pt_reg_full);
+    return 0;
+}
+
+/*
+ * 9.745: is there room for one more registration right now?
+ *
+ * Called BEFORE a split touches any page table, which is what makes the
+ * refusal safe. Two callers can still race the check (dispatch is not
+ * serialized), so npt_reg_pt keeps its own refusal path; this only stops the
+ * common case from allocating a PT page it would have to throw away.
+ */
+static int npt_reg_has_room(npt_mgr_t *m) {
+    uint32_t i;
+    for (i = 0; i < m->pt_reg_count; i++)
+        if (m->pt_reg[i].pa == 0 && m->pt_reg[i].va == NULL) return 1;
+    return m->pt_reg_count < NPT_PT_REG_CAP;
+}
+
+void npt_pt_reg_stats(npt_mgr_t *m, uint32_t *count_out, uint32_t *cap_out,
+                      uint64_t *dropped_out, uint64_t *miss_out) {
+    if (count_out) *count_out = (m && m->pml4_va) ? m->pt_reg_count : 0;
+    if (cap_out) *cap_out = NPT_PT_REG_CAP;
+    if (dropped_out) *dropped_out = (uint64_t)InterlockedCompareExchange64(&g_npt_pt_reg_full, 0, 0);
+    if (miss_out) *miss_out = (uint64_t)InterlockedCompareExchange64(&g_npt_pt_miss, 0, 0);
 }
 
 int npt_init(npt_mgr_t*m,uint64_t mp){
@@ -408,10 +470,18 @@ int npt_identity_map_range(npt_mgr_t*m,uint64_t s,uint64_t e){
  * from the pool. Keeping the rest identical means a fix to the fill logic cannot
  * reach one caller and miss the other.
  */
-static void npt_split_fill(npt_mgr_t*m,npt_entry_t*pd,uint32_t p1,npt_entry_t*pt){
-    uint64_t base_pa, common;
+static int npt_split_fill(npt_mgr_t*m,npt_entry_t*pd,uint32_t p1,npt_entry_t*pt){
+    uint64_t base_pa, common, saved;
     uint32_t i;
 
+    /*
+     * 9.745: KEEP THE PRE-SPLIT ENTRY. The registration below can refuse, and
+     * undoing the split is only possible while the original 2MB entry still
+     * exists somewhere. This is 9.742's lesson applied one level up: once
+     * pd[p1] names the 4KB page table, pd[p1].pfn no longer means "the 2MB
+     * frame", so the 2MB value has to be captured BEFORE the rewrite.
+     */
+    saved = pd[p1].all;
     base_pa=NPT_PFN_2MB(pd[p1].all)<<21;
     common=pd[p1].all & ((1ULL<<0)|(1ULL<<1)|(1ULL<<2)|(1ULL<<3)|
                           (1ULL<<4)|(1ULL<<5)|(1ULL<<6)|(1ULL<<8)|(1ULL<<63));
@@ -419,7 +489,15 @@ static void npt_split_fill(npt_mgr_t*m,npt_entry_t*pd,uint32_t p1,npt_entry_t*pt
         pt[i].all=(base_pa+((uint64_t)i<<12))|common;
     }
     pd[p1].all=npt_va_to_pa(pt)|NPT_4K_PAGE_FLAGS;
-    npt_reg_pt(m,pd[p1].pfn<<12,pt);
+    if (!npt_reg_pt(m,pd[p1].pfn<<12,pt)) {
+        /* Put the 2MB entry back verbatim. The guest never observed the
+         * intermediate state: this runs in the caller's context with the tables
+         * being edited, and no exit can interleave inside a single C statement
+         * sequence that does not yield. */
+        pd[p1].all = saved;
+        return 0;
+    }
+    return 1;
 }
 
 int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g){
@@ -432,10 +510,24 @@ int npt_split_2mb_to_4kb(npt_mgr_t*m,uint64_t g){
     if(!pd[p1].present)return STATUS_NOT_FOUND;
     if(!pd[p1].large_page)return STATUS_SUCCESS;
 
+    /*
+     * 9.745: ASK THE REGISTRY FIRST. Allocating a PT page the registry will
+     * refuse is exactly the leak 9.739 found, so the capacity check runs before
+     * the allocation, and the post-registration refusal (the racing case) frees
+     * what was allocated instead of stranding it.
+     */
+    if(!npt_reg_has_room(m)) {
+        InterlockedIncrement64(&g_npt_pt_reg_full);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     pt=npt_alloc_table();
     if(!pt)return STATUS_INSUFFICIENT_RESOURCES;
 
-    npt_split_fill(m,pd,p1,pt);
+    if(!npt_split_fill(m,pd,p1,pt)) {
+        MmFreeContiguousMemory(pt);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -616,12 +708,22 @@ int npt_split_4k_safe(npt_mgr_t*m,uint64_t g){
      * an empty pool is an ordinary error return rather than a way to tell
      * contexts apart.
      */
+    /* 9.745: capacity first, so a refusal costs no pool page. */
+    if(!npt_reg_has_room(m)) {
+        InterlockedIncrement64(&g_npt_pt_reg_full);
+        InterlockedIncrement((volatile LONG*)&g_npt_split_refusals);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     pt=npt_reserve_take();
     if(!pt){
         InterlockedIncrement((volatile LONG*)&g_npt_split_refusals);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    npt_split_fill(m,pd,p1,pt);
+    if(!npt_split_fill(m,pd,p1,pt)) {
+        npt_reserve_give_back(pt);
+        InterlockedIncrement((volatile LONG*)&g_npt_split_refusals);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     return STATUS_SUCCESS;
 }
 

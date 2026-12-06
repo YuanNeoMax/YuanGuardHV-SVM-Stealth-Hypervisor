@@ -6717,6 +6717,25 @@ public static class YghvTokOracle {
                 $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
                 Write-Host ("pt: dispatches={0} walks={1} scans={2}" -f  [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8),  [BitConverter]::ToUInt64($out, 16))
                 Write-Host ("pt: bytes={0} failures={1} cr3_lookups={2} truncated={3}" -f  [BitConverter]::ToUInt64($out, 24), [BitConverter]::ToUInt64($out, 32),  [BitConverter]::ToUInt64($out, 40), [BitConverter]::ToUInt64($out, 48))
+                #
+                # 9.745: the NPT PT registry (op 4's appended qwords 8..10).
+                #
+                # slots_used is the HIGH-WATER INDEX, not an occupancy count: slots
+                # below it are invalidated holes that the next registration reuses.
+                # dropped counts the registrations the driver refused because the
+                # table was full -- the replacement for 9.739's silent drop, and the
+                # reading that says a split was refused instead of half-completed.
+                #
+                # Length is checked before the reads, per the reply-extension rule.
+                # NOTE: $out.Length is always the OutputLength that was asked for --
+                # Invoke-YghvIoctl returns its own fixed-size buffer (core.ps1:121) --
+                # so this is a LAYOUT guard, not a version test. An older driver
+                # answers 64 bytes and these three read as zero, which is the honest
+                # answer: that driver has no registry counter to report.
+                #
+                if ($out.Length -ge 88) {
+                    Write-Host ("pt: pt_reg slots_used(high-water)={0} cap={1} dropped(full)={2}" -f [BitConverter]::ToUInt64($out, 64), [BitConverter]::ToUInt64($out, 72), [BitConverter]::ToUInt64($out, 80))
+                }
                 return
             }
 
@@ -6934,12 +6953,21 @@ public static class YghvTokOracle {
                 $spNow = [BitConverter]::ToUInt64($out, 32)
                 $spSt  = [BitConverter]::ToUInt64($out, 40)
                 $spAl  = [BitConverter]::ToUInt64($out, 48)
+                # 9.745: o[7] carries the registry-refusal delta for reason 5.
+                $spDrop = if ($out.Length -ge 64) { [BitConverter]::ToUInt64($out, 56) } else { 0 }
                 $whyText = switch ($spWhy) {
                     0 { 'split performed' }
                     1 { 'no present page at this GPA' }
                     2 { 'already 4KB (idempotent no-op, not an error)' }
                     3 { 'PASSIVE-only: refused in this context (the split allocates)' }
                     4 { ('split failed, status=0x{0:X8}' -f $spSt) }
+                    #
+                    # 9.745: distinct from 4 on purpose. "The registry is full"
+                    # and "the allocator failed" need different fixes, and before
+                    # this they both answered reason 4. This reading is what makes
+                    # 9.739's fix observable from outside the kernel, instead of
+                    # something inferred from a leaked 4 KB page at unload.
+                    5 { ('REFUSED: the NPT PT registry is full (cap reached, {0} registration(s) refused) -- no PT page was allocated and nothing leaked; merge or unload to free slots' -f $spDrop) }
                     default { ('reason ' + $spWhy) }
                 }
                 Write-Host ('pt split: gpa=0x{0:X}' -f $spGpa2)

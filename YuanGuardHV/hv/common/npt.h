@@ -31,6 +31,24 @@ _Static_assert(sizeof(npt_entry_t) == 8, "NPT size");
  * through it. The identity map (0..512GB) only uses p4==0, so pdpt_va/pd_va
  * indexed by the PML4/PDPT index cover every table; split PTs are recorded in
  * pt_reg. npt_cleanup frees them. */
+
+/*
+ * 9.745: THE SLOT COUNT IS A CAP, NOT A TARGET.
+ *
+ * 9.739 established what happened past the limit: npt_reg_pt dropped the entry
+ * without a word, npt_get_pt then answered NULL for that PT (the
+ * MmGetVirtualForPhysical fallback was already gone, 9.381b), and npt_cleanup's
+ * PD walk -- which frees a PT only when the registry still names it -- skipped
+ * the page. The guest side never noticed, because npt_split_fill rewrites the
+ * PDE before registering; what was lost was the driver's own bookkeeping, one
+ * contiguous 4 KB page per refused split, with no counter to say so.
+ *
+ * The fix is not a bigger table: a bigger table only moves the same silent
+ * boundary. Registration now reports failure, and the split REFUSES before it
+ * rewrites anything, so a caller can never be told "split succeeded" about a
+ * region the registry does not know.
+ */
+#define NPT_PT_REG_CAP 256
 typedef struct { uint64_t pa; npt_entry_t *va; } npt_pt_reg_t;
 typedef struct {
     uint64_t pml4_pa;
@@ -39,7 +57,7 @@ typedef struct {
     uint64_t total_mapped_2mb_pages;
     npt_entry_t *pdpt_va[512];   /* PDPT page VA per PML4 index (p4<512) */
     npt_entry_t *pd_va[512];     /* PD page VA per PDPT index (p4==0) */
-    npt_pt_reg_t pt_reg[256];    /* split PT pages (pa -> va) */
+    npt_pt_reg_t pt_reg[NPT_PT_REG_CAP];   /* split PT pages (pa -> va) */
     uint32_t pt_reg_count;
 } npt_mgr_t;
 int npt_init(npt_mgr_t*m,uint64_t x); int npt_identity_map_range(npt_mgr_t*m,uint64_t s,uint64_t e);
@@ -86,6 +104,15 @@ int npt_page_is_large(npt_mgr_t*m,uint64_t g);
  */
 int npt_split_4k_safe(npt_mgr_t*m,uint64_t g);
 int npt_split_refusal_count(void);
+/*
+ * 9.745: read the registry's own state, so "the table is full" is a number a
+ * test can assert instead of an inference from a missing page. count is the
+ * high-water index (slots below it may be invalidated holes), cap is
+ * NPT_PT_REG_CAP, dropped counts registrations refused past the limit, and
+ * miss is npt_get_pt's unresolved-lookup counter (9.381b).
+ */
+void npt_pt_reg_stats(npt_mgr_t *m, uint32_t *count_out, uint32_t *cap_out,
+                      uint64_t *dropped_out, uint64_t *miss_out);
 int npt_reserve_free_count(void);
 void npt_reserve_init(void);
 void npt_reserve_release(void);

@@ -1061,6 +1061,7 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         uint64_t gpa = (uint64_t)r.va;
         uint64_t before = 0, after = 0;
         uint64_t alloc0, alloc1;
+        uint64_t drop0 = 0, drop1 = 0;
         int have_before = 0, st_split = 0;
 
         o[0] = 0;
@@ -1111,14 +1112,54 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
             return STATUS_SUCCESS;
         }
 
+        /*
+         * 9.745: "the registry was full" and "the allocation failed" are two
+         * different faults with two different fixes, and yghv_protect_npt_split_4k
+         * answers 0 for both (protect.c:2523-2527 collapses NTSTATUS to a bit).
+         * Before this, op 10 reported reason 4 for either one, so the operator
+         * could not tell a driver that had run out of registry slots from a
+         * driver that had run out of memory -- the same collapse 9.740 caught
+         * between "already 4KB" and "no page".
+         *
+         * The registry counter is the discriminator, and it is read as a
+         * before/after DELTA: a global that only climbs cannot say when it
+         * climbed. alloc0/alloc1 already answer the same question for pages; the
+         * registry now gets the same treatment.
+         */
         alloc0 = yghv_npt_alloc_count();
+        npt_pt_reg_stats(&g_npt, NULL, NULL, &drop0, NULL);
         st_split = yghv_protect_npt_split_4k(gpa);
         alloc1 = yghv_npt_alloc_count();
+        npt_pt_reg_stats(&g_npt, NULL, NULL, &drop1, NULL);
 
         o[6] = alloc1 - alloc0;             /* 1 expected: one PT page */
         if (!st_split) {
-            o[2] = 4;                       /* allocation failure inside the split */
-            o[5] = (uint64_t)STATUS_INSUFFICIENT_RESOURCES;
+            if (drop1 > drop0) {
+                /* Refused by the registry, before any page was allocated:
+                 * no PT page was consumed and nothing leaked. */
+                o[2] = 5;
+                o[5] = (uint64_t)STATUS_INSUFFICIENT_RESOURCES;
+                o[7] = drop1 - drop0;
+            } else {
+                o[2] = 4;                   /* allocation failure inside the split */
+                o[5] = (uint64_t)STATUS_INSUFFICIENT_RESOURCES;
+            }
+            /*
+             * 9.745: READ THE ENTRY BACK EVEN THOUGH WE REFUSED.
+             *
+             * The claim a refusal makes is "nothing happened". That claim was
+             * left unverified here, and the first on-machine run showed why it
+             * matters: o[4] (now_large) kept its initialised 0, so the client
+             * printed was_large=1 now_large=0 for eight refusals and read it as
+             * "the refusal split the page anyway". The entry had not been
+             * touched. A reader could not tell which was true, because the only
+             * field that answers it was never filled.
+             *
+             * A rollback that is not read back is an assumption, and this tree
+             * has paid for that shape repeatedly.
+             */
+            (void)npt_get_entry(&g_npt, gpa, &after);
+            o[4] = ((after >> 7) & 1ULL);
             *info = 8 * sizeof(uint64_t);
             return STATUS_SUCCESS;
         }
@@ -1318,7 +1359,48 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
     }
 
     case YGHV_PT_OP_STATS: {
-        yghv_pt_stats(o);
+        /*
+         * 9.745: this branch used to return with *info still at the dispatcher's
+         * default of 32 bytes (YGHV_PT_HDR_QWORDS*8), while yghv_pt_stats wrote
+         * 64. Method-buffered copies back IoStatus.Information alone, so the last
+         * three readings -- failures, cr3_lookups, truncated -- never left the
+         * kernel and user mode printed zeros. Every other branch in this switch
+         * sets *info; this was the only one that did not, which is why nothing
+         * looked wrong: a zero reads as "no errors".
+         */
+        uint32_t regCount = 0, regCap = 0;
+        uint64_t dropped = 0;
+        uint64_t stats[YGHV_PT_STATS_OUT_QWORDS];
+
+        /*
+         * WRITE ONLY WHAT THE CALLER PROVED IT CAN RECEIVE.
+         *
+         * yghv_pt_stats fills eight qwords and the dispatcher only guarantees the
+         * four-qword header (yghv_pt.c:693). Filling the caller's buffer directly
+         * was therefore a write past what the caller asked for, on the one branch
+         * that never said how much it had written -- which is why nobody noticed.
+         * Build the reply in a local and copy out only the measured prefixes.
+         */
+        RtlZeroMemory(stats, sizeof(stats));
+        yghv_pt_stats(stats);
+        npt_pt_reg_stats(&g_npt, &regCount, &regCap, &dropped, NULL);
+        stats[YGHV_PT_STATS_BASE_QWORDS + 0] = (uint64_t)regCount;
+        stats[YGHV_PT_STATS_BASE_QWORDS + 1] = (uint64_t)regCap;
+        stats[YGHV_PT_STATS_BASE_QWORDS + 2] = dropped;
+
+        if (out_len >= YGHV_PT_STATS_OUT_QWORDS * sizeof(uint64_t)) {
+            RtlCopyMemory(o, stats, YGHV_PT_STATS_OUT_QWORDS * sizeof(uint64_t));
+            *info = YGHV_PT_STATS_OUT_QWORDS * sizeof(uint64_t);
+        } else if (out_len >= YGHV_PT_STATS_BASE_QWORDS * sizeof(uint64_t)) {
+            /* Old-size caller: the eight readings it always asked for, and NOT
+             * the three appended ones -- they stay zero because this client has
+             * no field for them. */
+            RtlCopyMemory(o, stats, YGHV_PT_STATS_BASE_QWORDS * sizeof(uint64_t));
+            *info = YGHV_PT_STATS_BASE_QWORDS * sizeof(uint64_t);
+        } else {
+            /* Only the header fits. Say the truth instead of writing past it. */
+            *info = YGHV_PT_HDR_QWORDS * sizeof(uint64_t);
+        }
         return STATUS_SUCCESS;
     }
 
