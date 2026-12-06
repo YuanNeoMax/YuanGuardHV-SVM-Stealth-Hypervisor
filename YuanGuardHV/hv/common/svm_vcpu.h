@@ -146,6 +146,16 @@ typedef struct {
     KTIMER avic_timer;
     KDPC avic_timer_dpc;
     BOOLEAN avic_timer_initialized;
+    /*
+     * 9.747: whether KeInitializeTimer was EVER called on avic_timer.
+     *
+     * avic_timer_initialized cannot answer that during teardown: the cleanup
+     * clears it as soon as it cancels, and the post-drain cancel pass runs after
+     * that. KeCancelTimer on a KTIMER that was never initialised dereferences a
+     * NULL timer list head, so the second pass needs this separate bit -- "was
+     * this object ever a timer", not "is it still one".
+     */
+    BOOLEAN avic_timer_created;
     volatile LONG avic_timer_armed;
     volatile ULONG avic_timer_vector;
     volatile ULONG avic_timer_period_ms;

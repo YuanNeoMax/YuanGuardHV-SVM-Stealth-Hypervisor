@@ -282,11 +282,39 @@ static void svm_free_vcpu(svm_vcpu_t *vcpu) {
          * machine. svm_core_cleanup cancels all timers first and drains ONCE after
          * the loop - cancelling everywhere before draining anywhere is also the
          * safer order, because a DPC queued by vcpu N cannot fire while vcpu N is
-         * still being freed. */
+         * still being freed.
+         *
+         * 9.747: THE ORDER HERE WAS BACKWARDS, AND THAT WAS THE HOLE.
+         *
+         * The old sequence was KeCancelTimer FIRST, then clear armed. The DPC
+         * body (vmexit.c:244-248) re-arms itself:
+         *
+         *     if (vcpu->avic_timer_armed)
+         *         KeSetTimer(&vcpu->avic_timer, due, &vcpu->avic_timer_dpc);
+         *
+         * A DPC that had already been dequeued and was RUNNING read armed==1
+         * (the clear had not happened yet), called KeSetTimer, and put a FRESH
+         * queue entry in place after the cancel. KeFlushQueuedDpcs drains what
+         * was queued when it ran - it cannot drain an entry created after it
+         * returned. So the timer survived the teardown, and when it expired it
+         * called the DPC with a vcpu that ExFreePool had already released.
+         *
+         * Clearing armed FIRST makes the DPC's re-arm read 0 and do nothing.
+         * It cannot stop a DPC that already passed the test, which is why the
+         * caller cancels a second time after the drain (see
+         * svm_core_cleanup): armed-first closes the window, the second cancel
+         * catches anything that slipped through it.
+         */
+        InterlockedExchange((volatile LONG *)&vcpu->avic_timer_armed, 0);
         KeCancelTimer(&vcpu->avic_timer);
         vcpu->avic_timer_initialized = FALSE;
-        InterlockedExchange((volatile LONG *)&vcpu->avic_timer_armed, 0);
     }
+    /* 9.747: catch a re-arm that slipped past the drain. Guarded by
+     * avic_timer_created, not by avic_timer_initialized: the latter was just
+     * cleared, and KeCancelTimer on a never-initialised KTIMER is a NULL
+     * dereference. */
+    if (vcpu->avic_timer_created)
+        KeCancelTimer(&vcpu->avic_timer);
 
     /*
      * 9.388b: THE AVIC STATE WAS NEVER RELEASED HERE AT ALL.
@@ -693,13 +721,38 @@ int svm_core_cleanup(void) {
      */
     for (i = 0; i < SVM_MAX_CORES; i++) {
         if (g_vcpus[i] && g_vcpus[i]->avic_timer_initialized) {
+            /* 9.747: clear `armed` BEFORE cancelling, so a DPC that is already
+             * running cannot re-arm the timer behind the cancel. The reasoning
+             * is written out at svm_free_vcpu's copy of this sequence. */
+            InterlockedExchange((volatile LONG *)&g_vcpus[i]->avic_timer_armed, 0);
             KeCancelTimer(&g_vcpus[i]->avic_timer);
             g_vcpus[i]->avic_timer_initialized = FALSE;
-            InterlockedExchange((volatile LONG *)&g_vcpus[i]->avic_timer_armed, 0);
         }
     }
     /* One global drain: a DPC already dequeued on any core has returned by now. */
     KeFlushQueuedDpcs();
+
+    /*
+     * 9.747: CANCEL A SECOND TIME, AFTER THE DRAIN.
+     *
+     * Clearing `armed` first stops a DPC that has not yet reached its re-arm
+     * test. It cannot stop one that already passed that test and is between the
+     * read and the KeSetTimer call - that DPC creates a queue entry AFTER the
+     * first cancel, and KeFlushQueuedDpcs (which has already returned, or which
+     * ran before the entry existed) never sees it. The timer would then expire
+     * against a freed vcpu: measured shape of the 09:37 bugcheck, where the
+     * deferred routine ran at DISPATCH from a chunk of FsRtl pool that had been
+     * allocated for something else entirely.
+     *
+     * A second cancel after the drain closes that window: by now every DPC has
+     * returned, so nothing can re-arm after this call. Cancelling a timer that is
+     * not pending is a no-op, and the KTIMER is still valid here because
+     * svm_free_vcpu has not run yet.
+     */
+    for (i = 0; i < SVM_MAX_CORES; i++) {
+        if (g_vcpus[i] && g_vcpus[i]->avic_timer_created)
+            KeCancelTimer(&g_vcpus[i]->avic_timer);
+    }
 
     for (i = 0; i < SVM_MAX_CORES; i++) {
         if (g_vcpus[i]) {

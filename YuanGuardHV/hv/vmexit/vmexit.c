@@ -254,6 +254,14 @@ int svm_avic_timer_init(svm_vcpu_t *vcpu) {
     if (!vcpu->avic_timer_initialized) {
         KeInitializeTimer(&vcpu->avic_timer);
         KeInitializeDpc(&vcpu->avic_timer_dpc, yghv_avic_timer_dpc, vcpu);
+        /*
+         * 9.747: remember that this KTIMER is now a real timer for the rest of
+         * the vcpu's life. The teardown needs to cancel it a second time after
+         * the DPC drain, and avic_timer_initialized is already FALSE by then --
+         * cancelling a never-initialised KTIMER would dereference a NULL list
+         * head. This bit is "was it ever initialised", and it is never cleared.
+         */
+        vcpu->avic_timer_created = TRUE;
         vcpu->avic_timer_initialized = TRUE;
     }
     return 0;
