@@ -769,7 +769,18 @@ static NTSTATUS yghv_ctl_op_get_pages(yghv_ctl_req_t *r) {
     ULONG code = r->code;   /* pairs like mem read/write decide on it */
     (void)buf; (void)in_len; (void)out_len; (void)irp;
     yghv_protect_pages_info_t *out = (yghv_protect_pages_info_t *)buf;
-    if (in_len < sizeof(*out) || out_len < sizeof(*out)) {
+    /*
+     * 9.748: THE BUFFER CHECK USES THE OLD, SHORTER SIZE ON PURPOSE.
+     *
+     * The reply grew four ULONGs at the tail. If this compared against
+     * sizeof(*out) as it used to, every client built before 9.748 would start
+     * getting STATUS_BUFFER_TOO_SMALL -- a working query turned into a refusal
+     * for a reason the caller cannot act on. The old prefix is still valid, so
+     * the minimum is the prefix, and the appended fields are filled only when
+     * out_len proves the room exists.
+     */
+    if (in_len < YGHV_PROTECT_PAGES_INFO_V1_BYTES ||
+        out_len < YGHV_PROTECT_PAGES_INFO_V1_BYTES) {
         status = STATUS_BUFFER_TOO_SMALL;
     r->info = info;
     return status;
@@ -777,7 +788,19 @@ static NTSTATUS yghv_ctl_op_get_pages(yghv_ctl_req_t *r) {
     if (out->count > YGHV_PROTECT_MAX_PAGES)
         out->count = YGHV_PROTECT_MAX_PAGES;
     yghv_protect_get_pages_info(out);
-    info = sizeof(*out);
+    if (out_len >= sizeof(*out)) {
+        uint32_t listed = 0, cap = 0;
+        uint64_t refused = 0;
+        yghv_protect_armed_mirror_stats(&listed, &cap, &refused);
+        out->armed_mirror_listed = listed;
+        out->armed_mirror_cap = cap;
+        out->armed_mirror_refused_lo = (ULONG)(refused & 0xFFFFFFFFull);
+        out->armed_mirror_refused_hi = (ULONG)(refused >> 32);
+        info = sizeof(*out);
+    } else {
+        /* Old-size caller: the prefix is what it asked for. */
+        info = YGHV_PROTECT_PAGES_INFO_V1_BYTES;
+    }
     r->info = info;
     return status;
 }

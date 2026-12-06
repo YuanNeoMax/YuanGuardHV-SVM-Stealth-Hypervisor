@@ -508,10 +508,29 @@ try {
         }
         'list-pages' {
             $r = Read-YghvPages
-            Write-Host ("list-pages: returned={0}" -f $r.returned)
+            #
+            # 9.748: total vs returned. These used to be the same number, so a
+            # reply cut at 64 rows looked exactly like a table holding 64 pages.
+            # Printing both makes truncation visible instead of indistinguishable.
+            #
+            Write-Host ("list-pages: total={0} returned={1}" -f $r.total, $r.returned)
+            if ($null -ne $r.total -and $r.total -gt $r.returned) {
+                Write-Host ("  NOTE: {0} page(s) exist but do not fit this reply (buffer holds {1})" -f
+                    ($r.total - $r.returned), $r.returned)
+            }
             foreach ($p in $r.pages) {
                 Write-Host ("  gpa={0} va={1} flags={2} armed={3}" -f
                     $p.gpa, $p.targetVa, $p.flags, $p.armed)
+            }
+            if ($null -ne $r.mirror) {
+                Write-Host ("  armed mirror: listed={0} cap={1} refused={2}" -f
+                    $r.mirror.listed, $r.mirror.cap, $r.mirror.refused)
+                if ($r.mirror.refused -gt 0) {
+                    Write-Host ("  VERDICT: {0} arm(s) were REFUSED because the mirror was full --" -f $r.mirror.refused)
+                    Write-Host "           those pages are NOT protected, and the write path will allow stores into them."
+                }
+            } else {
+                Write-Host '  armed mirror: driver returned the old reply size (no mirror readings)'
             }
         }
         'list-hooks' {

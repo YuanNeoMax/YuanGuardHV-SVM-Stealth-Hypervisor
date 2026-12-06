@@ -124,25 +124,74 @@ FAST_MUTEX g_protect_lock;   /* 9.711: extern -- the sync guard runs under it to
  * not allowed, so it leaves its entry behind. A page disarmed that way stays listed
  * and keeps being refused for PTE writes until the session ends. That costs a
  * diagnostic command and never a wrong allow -- the right direction to err in.
+ *
+ * 9.748 -- THE TABLE WAS TOO SMALL TO KEEP THAT PROMISE.
+ *
+ * The capacity was YGHV_PROTECT_MAX_PAGES (64), but the table it mirrors holds
+ * YGHV_PROTECT_MAX_TARGETS * YGHV_PROTECT_MAX_PAGES entries (4 x 64 = 256). Past
+ * the 64th armed page the old code hit `if (n >= MAX) return;` and dropped the
+ * entry SILENTLY, with no counter. Dropping an entry is the ONE direction this
+ * structure must never fail in: mem_engine.c asks this mirror before writing an
+ * armed frame, and a missing entry answers "not armed", so the write proceeds --
+ * which is precisely the shape that cost five bugchecks (0x3B x4, 0x50 x1) before
+ * 9.719 built this array. A full mirror stopped protecting quietly.
+ *
+ * Three changes, and the first two have to come together:
+ *   - the array now covers every slot the protection table can hold (256);
+ *   - an add that cannot be satisfied REFUSES, and the caller undoes the arm, so
+ *     "armed" and "in the mirror" can never disagree again;
+ *   - the refusal is counted and readable from user mode, because a capacity
+ *     limit that only shows up as a missing page is the failure mode this tree
+ *     keeps paying for.
  */
-#define YGHV_ARMED_MIRROR_MAX YGHV_PROTECT_MAX_PAGES
+#define YGHV_ARMED_MIRROR_MAX \
+    (YGHV_PROTECT_MAX_TARGETS * YGHV_PROTECT_MAX_PAGES)
 static volatile uint64_t g_armed_pa[YGHV_ARMED_MIRROR_MAX];
 static volatile LONG     g_armed_pa_n;
+/* 9.748: arms refused because the mirror had no room. Non-zero means the guest
+ * lost a protection it asked for; it is reported so that loss is never silent. */
+static volatile LONG64   g_armed_mirror_full;
 
-static void yghv_armed_mirror_add(uint64_t pa) {
+/* Returns 1 when the page is now listed (or was already), 0 when there was no
+ * room -- the caller must then undo the arm. */
+static int yghv_armed_mirror_add(uint64_t pa) {
     uint64_t page = pa & ~(uint64_t)0xFFFULL;
     LONG n, i;
     if (!page)
-        return;
+        return 1;              /* nothing to list; not a capacity failure */
     n = g_armed_pa_n;
+    /*
+     * 9.748 -- FIND A HOLE FIRST, ALWAYS, NOT ONLY WHEN FULL.
+     *
+     * The first version of this fix reused holes only after the high-water mark
+     * reached the cap. Measured consequence on the very first on-machine run:
+     * arm 64 pages, stop (which zeroes those slots but leaves the count alone),
+     * arm 64 again -- the new entries went to slots 64..127 and the count read
+     * 128 while only 64 slots held a page. The reading claimed twice the truth.
+     *
+     * That is the same defect this whole change exists to remove, moved into the
+     * thing that was supposed to remove it, so: scan for a free slot every time.
+     * A disarm that leaves a hole is the normal case, not an edge case, and the
+     * count must track what is actually stored rather than how many adds have
+     * ever succeeded.
+     */
     for (i = 0; i < n; i++) {
         if (g_armed_pa[i] == page)
-            return;
+            return 1;          /* already listed: idempotent */
     }
-    if (n >= YGHV_ARMED_MIRROR_MAX)
-        return;
+    for (i = 0; i < n; i++) {
+        if (g_armed_pa[i] == 0) {
+            g_armed_pa[i] = page;
+            return 1;          /* hole reused: the count already covers it */
+        }
+    }
+    if (n >= YGHV_ARMED_MIRROR_MAX) {
+        InterlockedIncrement64(&g_armed_mirror_full);
+        return 0;
+    }
     g_armed_pa[n] = page;
     InterlockedIncrement(&g_armed_pa_n);
+    return 1;
 }
 
 static void yghv_armed_mirror_del(uint64_t pa) {
@@ -155,6 +204,31 @@ static void yghv_armed_mirror_del(uint64_t pa) {
             return;
         }
     }
+}
+
+void yghv_protect_armed_mirror_stats(uint32_t *listed, uint32_t *cap,
+                                     uint64_t *refused) {
+    LONG n = g_armed_pa_n;
+    LONG i, live = 0;
+    if (n < 0) n = 0;
+    if (n > YGHV_ARMED_MIRROR_MAX) n = YGHV_ARMED_MIRROR_MAX;
+    /*
+     * 9.748: REPORT WHAT IS STORED, NOT HOW FAR THE INDEX EVER GOT.
+     *
+     * g_armed_pa_n is a high-water index: a clean disarm zeroes slots without
+     * lowering it, so returning it as "listed" claims more pages than the write
+     * path can actually find. Counting the non-zero entries is O(256) on an
+     * IOCTL path, which is nothing, and it makes the number mean the same thing
+     * as yghv_protect_pa_is_armed's answer.
+     */
+    for (i = 0; i < n; i++) {
+        if (g_armed_pa[i] != 0)
+            live++;
+    }
+    if (listed) *listed = (uint32_t)live;
+    if (cap) *cap = (uint32_t)YGHV_ARMED_MIRROR_MAX;
+    if (refused)
+        *refused = (uint64_t)InterlockedCompareExchange64(&g_armed_mirror_full, 0, 0);
 }
 
 /* The one question the PTE write path is allowed to ask. No lock, no g_protect. */
@@ -873,8 +947,24 @@ static int yghv_protect_arm_page_locked(yghv_protect_page_t *p) {
                                NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
         if (st)
             return st;
+        /*
+         * 9.748: LIST IT BEFORE CALLING IT ARMED.
+         *
+         * The order used to be armed=1, then mirror_add, and mirror_add could
+         * fail silently. If the entry was not listed, mem_engine still believed
+         * the page was unprotected and wrote straight through the very page the
+         * guest had asked to protect. Now a refusal undoes the whole arm, so the
+         * two states cannot disagree.
+         */
+        if (!yghv_armed_mirror_add(p->gpa)) {
+            /* No NPT rollback needed here: sync mode requires the page to stay
+             * present+WRITABLE for its whole armed life (see the note above), so
+             * nothing was taken away by trying to arm it. Only p->armed is left
+             * clear -- the page simply is not protected. */
+            LOG_ERROR("protect arm: mirror full, arm refused gpa=0x%llx", p->gpa);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         p->armed = 1;
-        yghv_armed_mirror_add(p->gpa);   /* 9.719 */
         /* 9.299 FIX: _locked form — the caller already holds g_protect_lock. */
         (void)yghv_protect_sync_arm_locked(p->gpa);
         return 0;
@@ -885,8 +975,21 @@ static int yghv_protect_arm_page_locked(yghv_protect_page_t *p) {
         return st;
     st = npt_set_page_perm(&g_npt, p->gpa, NPT_PERM_PRESENT);
     if (!st) {
+        /* 9.748: same rule as the sync branch above -- if the mirror cannot list
+         * it, the page is not armed. Put the writable permission back before
+         * returning, or the guest would be left with a page it cannot write and
+         * no record explaining why. */
+        if (!yghv_armed_mirror_add(p->gpa)) {
+            (void)npt_set_page_perm(&g_npt, p->gpa,
+                                    NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+            for (i = 0; i < SVM_MAX_CORES; i++) {
+                if (g_vcpus[i])
+                    g_vcpus[i]->npt_flush_pending = 1;
+            }
+            LOG_ERROR("protect arm: mirror full, arm refused gpa=0x%llx", p->gpa);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         p->armed = 1;
-        yghv_armed_mirror_add(p->gpa);   /* 9.719 */
         /* 9.280: mirror into the alt NPT when fake mode is on — the alt
          * maps armed pages to their scratch buffers so a foreign kernel
          * write during a fake window lands in scratch. */
@@ -1453,10 +1556,13 @@ void yghv_protect_get_target(ULONG *active, ULONG *pid, ULONG_PTR *cr3,
 }
 
 void yghv_protect_get_pages_info(yghv_protect_pages_info_t *info) {
-    ULONG t, i, n = 0;
+    ULONG t, i, n = 0, total = 0;
     ULONG cap = info->count;
+    if (cap > YGHV_PROTECT_MAX_PAGES)
+        cap = YGHV_PROTECT_MAX_PAGES;
     ExAcquireFastMutex(&g_protect_lock);
     for (t = 0; t < g_protect.target_count; t++) {
+        total += g_protect.targets[t].page_count;
         for (i = 0; i < g_protect.targets[t].page_count && n < cap; i++) {
             info->pages[n].gpa = g_protect.targets[t].pages[i].gpa;
             info->pages[n].target_va = g_protect.targets[t].pages[i].target_va;
@@ -1467,9 +1573,21 @@ void yghv_protect_get_pages_info(yghv_protect_pages_info_t *info) {
             n++;
         }
     }
-    /* returned = number of entries actually written (≤ cap); the previous
-       uncapped cross-target total could exceed the 64-entry buffer and cause
-       a userland over-read. */
+    /*
+     * 9.748: count NOW ANSWERS A DIFFERENT QUESTION, ON PURPOSE.
+     *
+     * On entry it is the caller buffer size (it always was). On return it is the
+     * TRUE number of registered pages across every target -- which is what a
+     * caller actually wants from "count" -- while `returned` stays "how many rows
+     * I wrote". Those two were both capped at 64, so a reply with 64 rows could
+     * mean "64 exist" or "256 exist and 192 were dropped", with no way to tell.
+     * That is the same shape as everything else this round is fixing.
+     *
+     * The old comment worried that an uncapped total could cause a userland
+     * over-read. It cannot: total is only a NUMBER that is reported, never an
+     * index into pages[]. The write loop above is bounded by cap.
+     */
+    info->count = total;
     info->returned = n;
     ExReleaseFastMutex(&g_protect_lock);
 }

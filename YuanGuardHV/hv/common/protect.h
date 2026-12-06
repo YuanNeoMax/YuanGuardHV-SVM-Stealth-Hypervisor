@@ -81,10 +81,43 @@ typedef struct {
 } yghv_protect_page_info_t;
 
 typedef struct {
-    ULONG count;
-    ULONG returned;
+    ULONG count;      /* on entry: how many rows the caller's buffer can take.
+                       * on return: the TRUE number of registered pages, which can
+                       * exceed what fitted -- see 9.748 below. */
+    ULONG returned;   /* rows actually written by this call */
     yghv_protect_page_info_t pages[YGHV_PROTECT_MAX_PAGES];
+    /*
+     * 9.748 -- THE ARMED MIRROR, APPENDED (never renumbered).
+     *
+     * The table can hold YGHV_PROTECT_MAX_TARGETS * YGHV_PROTECT_MAX_PAGES rows
+     * (256) while this reply carries YGHV_PROTECT_MAX_PAGES (64). Before this,
+     * count and returned both capped at 64 and nothing said the list had been
+     * cut -- a caller reading 64 rows had no way to know whether 64 existed.
+     *
+     * These three fields answer the questions the reply could not:
+     *   armed_mirror_listed  = entries the write path can actually see
+     *   armed_mirror_cap     = how many that list can hold
+     *   armed_mirror_refused = arms REFUSED because it was full (cumulative)
+     *
+     * A non-zero refused means a protection request did not take effect. That is
+     * the reading 9.748 exists to make impossible to miss.
+     *
+     * A client that sends the old, shorter form still works:
+     * the driver only fills these when out_len proves the room exists.
+     */
+    ULONG armed_mirror_listed;
+    ULONG armed_mirror_cap;
+    ULONG armed_mirror_refused_lo;
+    ULONG armed_mirror_refused_hi;
 } yghv_protect_pages_info_t;
+
+/*
+ * 9.748: the prefix every reply must carry -- everything up to and including the
+ * pages[] array. Named so the driver and any checker can refer to "the old
+ * size" without re-deriving the arithmetic, and so the two cannot drift.
+ */
+#define YGHV_PROTECT_PAGES_INFO_V1_BYTES \
+    (sizeof(ULONG) * 2 + sizeof(yghv_protect_page_info_t) * YGHV_PROTECT_MAX_PAGES)
 
 typedef struct {
     uint64_t func_va;
@@ -239,6 +272,21 @@ int yghv_protect_validate_hook_target(uint64_t func_va);
 int yghv_protect_state_page(uint64_t gpa);
 /* 9.719: answered from a standalone mirror, safe to call from the write path. */
 int yghv_protect_pa_is_armed(uint64_t pa);
+/*
+ * 9.748: the armed mirror's own state, so "the guest lost a protection because
+ * the list was full" is a number instead of an inference.
+ *
+ * listed   = entries currently in the mirror (high-water index; holes below it
+ *            are slots a clean disarm zeroed and a later arm may reuse)
+ * cap      = how many the mirror can hold (targets x pages = 256)
+ * refused  = arms rejected because there was no room, cumulative
+ *
+ * refused > 0 means an arm the guest asked for did NOT take effect. Before this
+ * reading existed that loss was invisible: the arm reported success, the mirror
+ * quietly lacked the page, and the write path then allowed a store into it.
+ */
+void yghv_protect_armed_mirror_stats(uint32_t *listed, uint32_t *cap,
+                                     uint64_t *refused);
 
 extern yghv_protect_state_t g_protect;
 /* 9.711: the sync guard lives in features/yghv_sync.c and takes this lock. */

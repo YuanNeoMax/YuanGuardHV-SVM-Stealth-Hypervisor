@@ -216,10 +216,21 @@ function Read-YghvTarget {
 }
 
 function Read-YghvPages {
-    $buf = New-Object byte[] 1544
+    #
+    # 9.748: 1560, not 1544. The reply grew four ULONGs at the tail:
+    #   +1544 armed_mirror_listed   +1548 armed_mirror_cap
+    #   +1552 refused_lo            +1556 refused_hi
+    #
+    # Asking for the full size is what makes the driver fill them; a client that
+    # kept 1544 still works and simply gets the old prefix back (the driver gates
+    # on out_len). The old constant is kept below as $v1 so the split is visible.
+    $v1 = 1544
+    $len = 1560
+    $buf = New-Object byte[] $len
     [BitConverter]::GetBytes([uint32]64).CopyTo($buf, 0)
     $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x807)) `
-        -InBytes $buf -OutputLength 1544
+        -InBytes $buf -OutputLength $len
+    $total = [BitConverter]::ToUInt32($out, 0)
     $returned = [BitConverter]::ToUInt32($out, 4)
     $pages = @()
     for ($i = 0; $i -lt [Math]::Min($returned, 64); $i++) {
@@ -231,7 +242,21 @@ function Read-YghvPages {
             armed     = $out[$base + 17]
         }
     }
-    return @{ returned = $returned; pages = $pages }
+    #
+    # 9.748: `count` now answers "how many pages are registered in total" while
+    # `returned` answers "how many rows this reply carried". Before, both were
+    # capped at 64 and a truncated list was indistinguishable from a short one.
+    #
+    $mirror = $null
+    if ($out.Length -ge $len) {
+        $mirror = [pscustomobject]@{
+            listed  = [BitConverter]::ToUInt32($out, $v1)
+            cap     = [BitConverter]::ToUInt32($out, $v1 + 4)
+            refused = ([uint64][BitConverter]::ToUInt32($out, $v1 + 8)) -bor
+                      ([uint64][BitConverter]::ToUInt32($out, $v1 + 12) -shl 32)
+        }
+    }
+    return @{ total = $total; returned = $returned; pages = $pages; mirror = $mirror }
 }
 
 function Read-YghvHooks {
