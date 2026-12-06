@@ -25,7 +25,24 @@ typedef struct _KLDR_DATA_TABLE_ENTRY {
     USHORT LoadCount;
 } KLDR_DATA_TABLE_ENTRY, *PKLDR_DATA_TABLE_ENTRY;
 
-static void yghv_unlink_module(PDRIVER_OBJECT DriverObject) {
+/*
+ * 9.750: RETURNS WHY IT FAILED, INSTEAD OF LOGGING IT AND VANISHING.
+ *
+ * Three separate failures used to end in a bare `return;`, and the caller
+ * (yghv_loader_stealth) answered STATUS_SUCCESS unconditionally:
+ *
+ *   - the module-list export name would not decode
+ *   - MmGetSystemRoutineAddress did not find PsLoadedModuleList
+ *   - we were not found in the list at all
+ *
+ * Three different causes, one indistinguishable outcome, and the caller could
+ * not act on any of them. The module unlink is optional stealth -- failing it
+ * must not stop the driver -- but "optional" is not "unreported": a build with
+ * YGHV_LOADER_STEALTH=1 that silently failed to unlink looks exactly like one
+ * where the feature works, which is why 9.454 had to be found by reading the
+ * map rather than by a reading.
+ */
+static NTSTATUS yghv_unlink_module(PDRIVER_OBJECT DriverObject) {
     PLIST_ENTRY head = NULL;
     UNICODE_STRING funcName;
     PKLDR_DATA_TABLE_ENTRY entry;
@@ -45,14 +62,14 @@ static void yghv_unlink_module(PDRIVER_OBJECT DriverObject) {
         if (!yghv_str_get_w(YGHV_SID_PSLOADEDMODULELIST, (unsigned short *)wide,
                             YGHV_STR_MAX_CHARS)) {
             LOG_ERROR("yghv_unlink: module-list name does not decode");
-            return;
+            return STATUS_UNSUCCESSFUL;
         }
         RtlInitUnicodeString(&funcName, wide);
     }
     head = (PLIST_ENTRY)MmGetSystemRoutineAddress(&funcName);
     if (!head) {
         LOG_INFO("yghv_unlink: module-list export not found");
-        return;
+        return STATUS_PROCEDURE_NOT_FOUND;
     }
 
     for (le = head->Flink; le != head; le = le->Flink) {
@@ -106,10 +123,11 @@ static void yghv_unlink_module(PDRIVER_OBJECT DriverObject) {
             RtlZeroMemory(&entry->FullDllName, sizeof(entry->FullDllName));
 
             LOG_INFO("yghv_unlink: removed from all three module lists");
-            return;
+            return STATUS_SUCCESS;
         }
     }
     LOG_INFO("yghv_unlink: self not found in module list");
+    return STATUS_NOT_FOUND;
 }
 
 NTSTATUS yghv_loader_stealth(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
@@ -120,6 +138,7 @@ NTSTATUS yghv_loader_stealth(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regist
        stealth (unlinks InLoadOrderLinks; name buffers are zeroed but the
        underlying strings remain, and other module lists are untouched) —
        keep gated; enabling it requires a kd `!driver` verification (P3). */
-    yghv_unlink_module(DriverObject);
-    return STATUS_SUCCESS;
+    /* 9.750: report what actually happened. The caller decides whether a failed
+     * unlink is worth acting on; it cannot decide that from a constant. */
+    return yghv_unlink_module(DriverObject);
 }

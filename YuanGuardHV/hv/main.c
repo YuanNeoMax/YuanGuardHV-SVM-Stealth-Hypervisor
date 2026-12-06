@@ -5524,7 +5524,21 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          * the entry point. After it, the window is gone.
          */
 #if YGHV_LOADER_STEALTH
-        yghv_loader_stealth(d, r);
+        /*
+         * 9.750: RECORD THE RESULT. Do not act on it.
+         *
+         * The unlink is optional stealth: a failure must not stop the driver, so
+         * this does not branch on the status. But before this the status did not
+         * even reach the trace, so a build that failed to unlink was
+         * indistinguishable from one that succeeded -- the same "the feature
+         * exists and did nothing" shape 9.454 found by reading the map because no
+         * reading could find it.
+         *
+         * 0 = removed, 0xC0000003 = export not found, 0xC0000034 = self not in
+         * the list, 0xC0000001 = name would not decode.
+         */
+        yghv_trace_u64("loader stealth rc",
+                       (uint64_t)(NTSTATUS)yghv_loader_stealth(d, r));
 #endif
 
         sv = YghvHvEntry(d, r);
