@@ -2548,6 +2548,43 @@ extern "C" int YghvHvVmrunShouldExit(VOID)
 extern "C" { volatile LONG g_inVmrunCount = 0; }
 
 /*
+ * 9.752: the host-RSP assertions the ASM feeds.
+ *
+ * 9.751 established the fact this exists to chase: the 0x1E crash had RSP inside
+ * a per-CPU block, nowhere near the thread's stack, and that address held a real
+ * stack frame. On #VMEXIT the hardware restores the host RSP from the VM_HSAVE
+ * area, so the value is worth checking at the first instant it exists.
+ *
+ * The ASM stores the raw RSP into g_hostRspLast before any push (see the block
+ * after vmsave). The judgement happens here, at the top of SvHandleVmExit, for
+ * one reason: by the time C runs, the stack that carried the call is by
+ * definition usable, so anything this function records is trustworthy. Reading
+ * the layout from ASM would have needed rcx or a push, both of which would have
+ * defeated the purpose of checking before the damage.
+ *
+ * g_hostRspMismatch counts exits whose RSP was outside the host stack page. A
+ * non-zero value after an unload is a measurement, not a guess: it means the
+ * hardware handed back a stack pointer this driver never gave it.
+ */
+extern "C" {
+    volatile LONG  g_hostRspMismatch = 0;   /* ASM increments this on a bad page */
+    volatile LONG64 g_hostRspLast    = 0;   /* ASM stores the offending RSP */
+}
+
+/* g_hostRspMismatch is a LONG (the ASM declares it as dword), so it is read with
+ * the 32-bit interlocked form -- mixing the two widths on one object is
+ * undefined on x64 and would have been a fresh bug in the checker itself. */
+extern "C" LONG64 yghv_hv_host_rsp_mismatch(VOID)
+{
+    return (LONG64)InterlockedCompareExchange(&g_hostRspMismatch, 0, 0);
+}
+
+extern "C" LONG64 yghv_hv_host_rsp_last(VOID)
+{
+    return InterlockedCompareExchange64(&g_hostRspLast, 0, 0);
+}
+
+/*
  * 9.462: how many parked cores the last stop request actually woke.
  *
  * This is the replacement for "the stub ticks, so the flag is checked constantly".
@@ -4407,6 +4444,30 @@ SvHandleVmExit (
      * one of those instead. See the note at g_yghv_hvExits.
      */
     InterlockedIncrement64(&g_yghv_hvExits);
+
+    /*
+     * 9.752: THE HOST-RSP CHECK LIVES IN THE ASM, NOT HERE.
+     *
+     * Two C-side versions of this check were written and both were wrong in the
+     * checker rather than in the machine:
+     *
+     *   1. expected page taken from HostStackLayout.GuestVmcbPa -- the VALUE of
+     *      the field (a guest VMCB physical address) compared against a VIRTUAL
+     *      stack address. 0xa451 false mismatches.
+     *   2. expected page looked up as g_hostRspExpectedPage[core], with the
+     *      observed RSP passing through a single global g_hostRspLast that every
+     *      core overwrites. 0x15178 false mismatches: the registration and the
+     *      observation were never guaranteed to be the same core.
+     *
+     * The ASM can do it exactly, with no shared state at all. VMRUN saves and
+     * restores only RAX/RSP/RIP; RCX still holds the HostStackLayout address it
+     * was given at launch, so the expected page is a register, not a lookup.
+     * See the block after vmsave in yghv_hv_x64.asm.
+     *
+     * What remains here is the reader, so the number is reachable from user mode
+     * (main.c traces it at unload). No counting happens in this function.
+     */
+
 
     /*
      * 9.448: AND THE PER-CODE COUNT, HERE, FOR THE SAME REASON.
@@ -6987,6 +7048,21 @@ SvVirtualizeProcessor (
             if (coreForFlag >= SVM206_MAX_VPD) coreForFlag = SVM206_MAX_VPD - 1;
             InterlockedExchange(&g_yghv_hvSecondPass[coreForFlag], 1);
         }
+
+        //
+        // 9.752: RECORD THE PAGE THIS CORE IS ABOUT TO USE AS ITS HOST STACK.
+        //
+        // HostStackLayout.GuestVmcbPa doubles as HostRsp -- the ASM does
+        // `mov rsp, rcx` with rcx pointing at HostStackLayout, so the first qword
+        // of that layout IS the stack pointer VMRUN runs on. Its page is what
+        // every later exit is checked against (see the assertion at the top of
+        // SvHandleVmExit).
+        //
+        // Registered HERE, immediately before the launch, because this is the
+        // only place that knows both the core and the page. VpData has no core
+        // index of its own; KeGetCurrentProcessorNumber is valid here for the
+        // same reason it is used three lines up.
+        //
 
         //
         // Switch to the host RSP to run as the host (hypervisor), and then

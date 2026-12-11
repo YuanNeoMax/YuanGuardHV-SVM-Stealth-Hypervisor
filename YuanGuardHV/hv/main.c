@@ -4842,6 +4842,28 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
                        (UINT64)yghv_hv_vmmcalls_count());
         yghv_trace_u64("hv invmrun at unload",
                        (UINT64)yghv_hv_invmrun_count());
+        /*
+         * 9.752: AND WHETHER THE HOST RSP EVER CAME BACK WRONG.
+         *
+         * These two are the live form of the 9.751 finding. That round could only
+         * say "after the fact, RSP was inside a per-CPU block"; these say "on N
+         * of the exits this session, the RSP VMRUN handed back was not on the
+         * host stack page we gave it". Reported at unload for the same reason as
+         * the counters above: they are only meaningful once the loop has stopped.
+         *
+         * rsp_mismatch must be 0 on a healthy run. A non-zero value is not a
+         * tuning issue -- it means the hardware restored a stack pointer this
+         * core never handed out, and the last one is printed so the address
+         * itself is available without another dump.
+         */
+        {
+            extern LONG64 yghv_hv_host_rsp_mismatch(void);
+            extern LONG64 yghv_hv_host_rsp_last(void);
+            yghv_trace_u64("hv host rsp mismatch",
+                           (UINT64)yghv_hv_host_rsp_mismatch());
+            yghv_trace_u64("hv host rsp last",
+                           (UINT64)yghv_hv_host_rsp_last());
+        }
     }
 #endif
 #if YGHV_HOOK_RENDEZVOUS_TEST

@@ -21,6 +21,29 @@ extern SvHandleVmExit : proc
 ; again (9.419) because the inline check they served was proven useless (9.417).
 extern g_inVmrunCount : dword
 ;
+; 9.752: ASSERTION COUNTERS FOR THE HOST RSP.
+;
+; 0x1E's crash: RSP was inside CPU 2's per-CPU block, nowhere near the thread's
+; stack, and that address held a real stack frame (9.751). On #VMEXIT the CPU
+; restores the host RSP from the VM_HSAVE area, so a damaged host state is one
+; way to arrive there.
+;
+; These three counters are written with the same discipline as g_inVmrunCount:
+; lock inc / lock xchg on plain globals, no call, no API, no stack. That is what
+; makes them legal here (GIF=0, one instruction after vmsave).
+;
+; g_hostRspMismatch : post-vmrun RSP page != the HostStackLayout page we launched on
+; g_hostRspLast     : the offending RSP, written ONLY on failure so the first bad
+;                     address is recoverable without a dump
+;
+; (A third counter for "returned to a non-kernel CS" was declared and then removed:
+; after #VMEXIT this code is by construction running on the kernel CS, so the check
+; would have been constant-true and the counter a permanent zero that reads
+; like health.)
+;
+extern g_hostRspMismatch : dword
+extern g_hostRspLast     : qword
+;
 ; 9.555: incremented immediately before the thread is terminated below, so
 ; the unload waiter in main.c has a condition that can actually be met.
 ; It is a LONG (dword).
@@ -237,6 +260,65 @@ SvLV10: ;
         ; permanent 1 would make the wait below time out every single unload.
         ;
         lock dec dword ptr [g_inVmrunCount]
+
+        ;
+        ; 9.752: COMPARE THE RETURNED HOST RSP AGAINST THE STACK WE LAUNCHED ON.
+        ;
+        ; vmrun restores the host context from the VM_HSAVE area on #VMEXIT, so
+        ; RSP here is whatever the hardware put there. If that area is damaged -
+        ; or the save/restore pair was mismatched - this is the first moment it
+        ; can be seen, and it is seen BEFORE a single push. That is the whole
+        ; point of putting it here: every instruction below writes to the stack,
+        ; and writing to a bad stack is what turns a bad value into a crash whose
+        ; backtrace cannot be used (9.751 spent a round on exactly that).
+        ;
+        ; WHY THE COMPARISON CAN HAPPEN HERE AFTER ALL.
+        ;
+        ; An earlier version of this block only STORED the RSP, on the belief
+        ; that RCX (which held the HostStackLayout address at launch) could not
+        ; THREE VERSIONS OF THIS CHECK WERE WRONG BEFORE THIS ONE. ALL THREE WERE
+        ; WRONG IN THE CHECKER, NOT IN THE MACHINE:
+        ;
+        ;   1. C compared the RSP against HostStackLayout.GuestVmcbPa, the VALUE
+        ;      of that field (a guest VMCB physical address) -- a virtual stack
+        ;      address against a physical page number. 0xa451 false mismatches.
+        ;   2. C looked the expected page up by core number, with the observed RSP
+        ;      passing through ONE global that every core overwrites. 0x15178.
+        ;   3. This block compared against RCX, on the belief that VMRUN preserves
+        ;      RCX. It does (only RAX/RSP/RIP are saved and restored), but RCX is
+        ;      not preserved across `call SvHandleVmExit` -- the C code clobbers
+        ;      it, so from the second iteration on it was comparing against
+        ;      whatever the handler left there. Measured: mismatch == exits,
+        ;      exactly 0x29037 of each. A real defect cannot fire on 100% of
+        ;      exits; that equality was the tell.
+        ;
+        ; WHAT IS ACTUALLY INVARIANT.
+        ;
+        ; HostStackLayout does not move: it is a member of VIRTUAL_PROCESSOR_DATA
+        ; at offset 0xFD0, and the structure is DECLSPEC_ALIGN(PAGE_SIZE), so on
+        ; every core and every launch the host RSP sits at page offset 0xFD0.
+        ; That makes the test stateless -- no global, no array, no register, no
+        ; core index:
+        ;
+        ;     (rsp & 0xFFF) must be 0xFD0.
+        ;
+        ; A bad host RSP is wrong in one of two ways: a different page offset, or
+        ; a different page entirely. This catches the first directly. It cannot
+        ; catch a wild pointer that happens to land on offset 0xFD0, which is a
+        ; stated limit of a 12-bit test, not something to pretend away.
+        ;
+        ; Registers: RAX is reloaded by the next instruction (mov rax,[rsp]) and
+        ; RDX is reassigned at mov rdx,rsp below, so clobbering both is free.
+        ; RBX is callee-saved and is NOT touched. One predictable branch on the
+        ; healthy path, not taken.
+        ;
+        mov     rax, rsp
+        and     rax, 0FFFh                      ; page offset of the returned RSP
+        cmp     rax, 0FD0h                      ; where HostStackLayout lives
+        je      short SvRspOk
+        lock inc dword ptr [g_hostRspMismatch]
+        mov     qword ptr [g_hostRspLast], rsp  ; only on failure: keep the full RSP
+SvRspOk:
 
         ;
         ; Optionally, allocate the trap frame so that Windbg can display stack
