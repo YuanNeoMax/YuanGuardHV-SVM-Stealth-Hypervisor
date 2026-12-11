@@ -2658,9 +2658,25 @@ extern "C" int yghv_hv_vmrun_stop_pending(VOID)
     return (int)InterlockedCompareExchange(&g_VmrunStopRequested, 0, 0);
 }
 
-/* Cleared once a core has taken the exit, so a later load starts clean. */
-extern "C" void yghv_hv_to_stop_clear(VOID);
-
+/*
+ * 9.762: THE TWO _clear FUNCTIONS BELOW HAVE NO CALLERS, AND THAT IS CORRECT.
+ *
+ * Audited because 9.760 found a real defect the same way -- a function with a
+ * definition and zero callers (yghv_hv_unregister_vpd). These two look identical
+ * from the outside and are not:
+ *
+ *   g_VmrunStopRequested is a module-scope global initialised to 0 (line 2483).
+ *   The image's data section is re-initialised on every load, so a later load
+ *   ALWAYS starts with the flag clear. Clearing it at unload would be a no-op
+ *   that only makes a reader believe something depended on it.
+ *
+ *   Within one load the flag staying 1 after a stop request is the intent: every
+ *   core that has not left yet must still see "stop" when it takes its next exit.
+ *
+ * The `yghv_hv_to_stop_clear` declaration that used to sit here had no definition
+ * anywhere in the tree. Nothing called it, so it linked; the first caller would
+ * have failed the link. Removed rather than left to look like a working API.
+ */
 extern "C" void yghv_hv_vmrun_stop_clear(VOID)
 {
     InterlockedExchange(&g_VmrunStopRequested, 0);
