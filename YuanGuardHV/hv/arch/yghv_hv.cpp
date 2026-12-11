@@ -1432,6 +1432,32 @@ extern "C" VOID yghv_hv_unregister_vpd(PVOID vpData)
 }
 
 /*
+ * 9.761: CLEAR THE WHOLE REGISTRY, WITHOUT ASKING ANY CORE.
+ *
+ * Why this exists, and why 9.760's fix did not work:
+ *
+ *   9.760 added yghv_hv_unregister_vpd() calls inside SvDevirtualizeProcessor.
+ *   Measured after that build: 'hv live vpd at end of unload = 0xc' -- twelve
+ *   entries still there, so the calls never ran. That function returns early
+ *   when registers[2] != 'SSVM', and it does so on this machine: the CPUID the
+ *   walk issues is answered by whatever is running on that core at that moment,
+ *   not necessarily by our stub. So the unregister sat AFTER a return that is
+ *   taken in practice.
+ *
+ * The registry must not depend on a core answering anything. It is a table in
+ * our own image, indexed by nothing but an integer, and DriverUnload can simply
+ * empty it before the image goes away. That is what this does.
+ *
+ * Called from DriverUnload AFTER all cores have been dealt with and BEFORE
+ * trace_close, so the count it leaves behind can be read from the log.
+ */
+extern "C" VOID yghv_hv_unregister_all_vpd(VOID)
+{
+    for (UINT32 i = 0; i < SVM206_MAX_VPD; i++)
+        InterlockedExchangePointer((PVOID volatile *)&g_yghv_hvLiveVpd[i], NULL);
+}
+
+/*
  * 9.638: READ ONE LIVE VPD'S TWO CANDIDATE CR3 SOURCES.
  *
  * The pick site has to hand yghv_view_pick_ncr3() the CR3 of the process that is
@@ -7146,6 +7172,23 @@ Exit:
         // Frees per processor data if allocated and this function is
         // unsuccessful.
         //
+        /* 9.760: UNREGISTER BEFORE FREEING.
+         *
+         * Measured: yghv_hv_unregister_vpd() had a definition and NO CALLERS, while
+         * g_yghv_hvLiveVpd[] is read from five places that run later (the CR3
+         * accessors, the VPD census, and the forced-devirtualization walk). So the
+         * registry kept a bare pointer to this block after it was freed, and any of
+         * those readers would dereference freed pool.
+         *
+         * Why that matches the crashes: all three memory_corruption bugchecks
+         * (0x1A, 0xA, 0x3B) happened MINUTES AFTER an unload, not during it. A
+         * dangling entry produces exactly that -- damage done at free time, crash
+         * when something later walks the registry and finds a recycled block.
+         *
+         * Unregistering an entry that was never registered is a no-op (the loop
+         * only clears a matching slot), so this is safe on the early-failure path
+         * too. */
+        yghv_hv_unregister_vpd(vpData);
         SvFreePageAlingedPhysicalMemory(vpData);
     }
     /*
@@ -7700,6 +7743,10 @@ SvDevirtualizeProcessor (
     //
     sharedVpDataPtr = static_cast<PSHARED_VIRTUAL_PROCESSOR_DATA*>(Context);
     *sharedVpDataPtr = vpData->HostStackLayout.SharedVpData;
+    /* 9.760: the same dangling-entry fix as the failure path -- see the note there.
+     * This is the NORMAL unload path, i.e. the one every sc stop takes, so this is
+     * the site that mattered for the three post-unload memory_corruption crashes. */
+    yghv_hv_unregister_vpd(vpData);
     SvFreePageAlingedPhysicalMemory(vpData);
 
 Exit:

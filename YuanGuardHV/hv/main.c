@@ -5105,6 +5105,46 @@ after_vmrun_guard:;
      * only measure elapsed time.
      */
 
+    /*
+     * 9.761: EMPTY THE VPD REGISTRY UNCONDITIONALLY, THEN REPORT IT.
+     *
+     * 9.760 tried to do this inside SvDevirtualizeProcessor and measured
+     * 'live vpd at end of unload = 0xc': twelve entries survived, because that
+     * function returns early when the core does not answer our CPUID signature.
+     * The unregister sat after that return.
+     *
+     * The registry is our own table. Emptying it must not depend on any core
+     * cooperating, so it is done here, after the cores have been dealt with and
+     * before the image goes away.
+     */
+    {
+        extern void yghv_hv_unregister_all_vpd(void);
+        extern int  yghv_hv_vpd_count(void);
+        yghv_hv_unregister_all_vpd();
+        yghv_trace_u64("hv live vpd after clear",
+                       (UINT64)yghv_hv_vpd_count());
+    }
+
+    /*
+     * 9.760: THE REGISTRY MUST BE EMPTY BY NOW. SAY SO OUT LOUD.
+     *
+     * yghv_hv_unregister_vpd() had no callers before this round, so the live-VPD
+     * array kept bare pointers to freed blocks and five readers walked them.
+     * The fix adds the calls; this reading proves whether they worked.
+     *
+     * A non-zero value here is not a tuning issue: it is a dangling pointer that
+     * outlives DriverUnload, and the next registry walk would dereference freed
+     * pool -- which is the shape of all three memory_corruption bugchecks
+     * (0x1A, 0xA, 0x3B), each of which happened minutes AFTER an unload.
+     *
+     * Read before trace_close: the file handle must still be open.
+     */
+    {
+        extern int yghv_hv_vpd_count(void);
+        yghv_trace_u64("hv live vpd at end of unload",
+                       (UINT64)yghv_hv_vpd_count());
+    }
+
     yghv_trace_close();
     LOG_INFO("DriverUnload");    yghv_trace_close();
     LOG_INFO("DriverUnload");
