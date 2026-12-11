@@ -3209,6 +3209,79 @@ SvFreePageAlingedPhysicalMemory (
     ExFreePoolWithTag(raw, 'MVSS');
 }
 
+/*
+ * 9.764: THE EARLY RETURN IN SvDevirtualizeProcessor LEAKS EVERY VPD, AND ONLY
+ *        A CORE THAT ANSWERS OUR CPUID CAN EVER FREE ONE.
+ *
+ * What the code does today, and what it therefore cannot do:
+ *
+ *   SvVirtualizeProcessor allocates one VPD per core (KERNEL_STACK_SIZE plus
+ *   three pages, i.e. 0x9000 bytes for KERNEL_STACK_SIZE = 0x6000 on x64 -- the
+ *   static_assert in this file pins that sum) and SvPrepareForVirtualization
+ *   registers it in g_yghv_hvLiveVpd[]. The ONLY free on the teardown side is
+ *   the one in SvDevirtualizeProcessor, and it sits after
+ *
+ *       __cpuidex(registers, CPUID_UNLOAD_SIMPLE_SVM, ...);
+ *       if (registers[2] != 'SSVM') goto Exit;
+ *
+ *   That CPUID is executed by the UNLOAD THREAD, which is not in guest mode, so
+ *   the leaf is answered by hardware unless that core happens to be inside our
+ *   stub guest at the instant of the call. Measured on this machine:
+ *   'live vpd at end of unload = 0xc' -- twelve entries, i.e. NO core took the
+ *   'SSVM' path, so no core freed its VPD. Every start/stop cycle therefore
+ *   leaks 12 * 0x9000 = 0x6C000 bytes of nonpaged pool.
+ *
+ * Why the free cannot simply move in front of that early return: at that moment
+ * nothing has established that the core is out of its VMRUN loop. 9.392 / 9.442
+ * recorded what freeing a VMCB under a live core costs -- 0xD1 on the two NPT
+ * pages -- so "free it anyway" would trade a leak for a bugcheck.
+ *
+ * The precondition this function needs already exists as a READING, not as a
+ * guess: DriverUnload spins on yghv_hv_invmrun_count() until it reaches 0 before
+ * it frees the NPT tables and the VMCB (main.c, the 9.426 block). The caller
+ * runs this AFTER that wait and only when the count was 0, so no core is inside
+ * vmrun and none may touch its VPD again.
+ *
+ * The VMCB physical addresses are cleared in the same pass, unconditionally:
+ * g_yghv_hvCoreVmcbPa[] is read by yghv_hv_force_devirtualize(), which writes
+ * THROUGH that physical address. Leaving a slot pointing at a frame we just gave
+ * back is the 9.571 trap exactly -- a write into whatever owns that frame now.
+ * It must be unconditional because a core that DID take the 'SSVM' path had its
+ * VPD freed inside SvDevirtualizeProcessor, so its slot is already dangling.
+ *
+ * Returns the number of blocks actually freed. *VmcbSlotsCleared receives how
+ * many non-zero physical-address slots were emptied, so the caller can print a
+ * reading that distinguishes "nothing was leaked" from "nothing was attempted".
+ */
+extern "C" int yghv_hv_free_residual_vpd(_Out_opt_ UINT64 *VmcbSlotsCleared)
+{
+    int freed = 0;
+    UINT64 slots = 0;
+    UINT32 i;
+
+    for (i = 0; i < SVM206_MAX_VPD; i++)
+    {
+        PVIRTUAL_PROCESSOR_DATA v =
+            static_cast<PVIRTUAL_PROCESSOR_DATA>(InterlockedExchangePointer(
+                (PVOID volatile *)&g_yghv_hvLiveVpd[i], NULL));
+        if (v != nullptr)
+        {
+            SvFreePageAlingedPhysicalMemory(v);
+            freed += 1;
+        }
+    }
+
+    for (i = 0; i < SVM206_MAX_VPD; i++)
+    {
+        if (InterlockedExchange64(&g_yghv_hvCoreVmcbPa[i], 0) != 0)
+            slots += 1;
+    }
+
+    if (VmcbSlotsCleared != nullptr)
+        *VmcbSlotsCleared = slots;
+    return freed;
+}
+
 /*!
     @brief      Allocates page aligned, zero filled contiguous physical memory.
 

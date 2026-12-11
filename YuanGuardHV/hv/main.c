@@ -5117,6 +5117,71 @@ after_vmrun_guard:;
      * cooperating, so it is done here, after the cores have been dealt with and
      * before the image goes away.
      */
+    /*
+     * 9.764: FREE THE RESIDUAL VPD BLOCKS -- THE EARLY RETURN LEAKED THEM.
+     *
+     * SvDevirtualizeProcessor only frees a VPD after the core answers
+     * CPUID_UNLOAD_SIMPLE_SVM with 'SSVM'. That CPUID runs on the unload thread,
+     * which is not in guest mode, so on this machine NO core ever takes the path:
+     * measured 'live vpd at end of unload = 0xc', i.e. all twelve blocks leaked,
+     * every cycle, 12 * 0x9000 = 0x6C000 bytes of nonpaged pool each time (a VPD
+     * is KERNEL_STACK_SIZE + three pages; the static_assert in the VPD TU pins it).
+     *
+     * The free cannot move in front of that early return (nothing there proves the
+     * core left its VMRUN loop), so it happens HERE instead -- after the 9.426
+     * wait has already established yghv_hv_invmrun_count() == 0, which is the same
+     * precondition the NPT/VMCB release below relies on. Re-read it rather than
+     * trust an earlier sample: this is the last chance to notice a core that
+     * re-entered, and freeing a live VPD is what 9.392/9.442 recorded as 0xD1.
+     *
+     * The reason code is printed on its own slot so the readout cannot be mistaken
+     * for a healthy one:
+     *   0 = every registered block was freed, registry now empty
+     *   1 = a core was still inside vmrun; deliberately leaked (correct, not a bug)
+     *   2 = nothing was registered (freed == 0, before == 0)
+     *   3 = freed != before; a registration happened during teardown -- investigate
+     */
+    {
+        extern int  yghv_hv_vpd_count(void);
+        extern int  yghv_hv_invmrun_count(void);
+        extern int  yghv_hv_free_residual_vpd(UINT64 *VmcbSlotsCleared);
+
+        extern int yghv_hv_vmrun_stopped_count(void);
+
+        int    vpdBefore = yghv_hv_vpd_count();
+        int    insideNow = yghv_hv_invmrun_count();
+        int    stoppedNow = yghv_hv_vmrun_stopped_count();
+        int    freed = 0;
+        UINT64 slots = 0;
+        int    reason;
+
+        if (insideNow != 0)
+        {
+            reason = 1;                 /* still inside vmrun: never free */
+        }
+        else if (vpdBefore > 0 && stoppedNow < vpdBefore)
+        {
+            reason = 4;                 /* core never reported "left guest for good" */
+        }
+        else
+        {
+            freed = yghv_hv_free_residual_vpd(&slots);
+            if (vpdBefore == 0)
+                reason = 2;
+            else if (freed != vpdBefore)
+                reason = 3;
+            else
+                reason = 0;
+        }
+
+        yghv_trace_u64("hv vpd residual before", (UINT64)vpdBefore);
+        yghv_trace_u64("hv vpd residual invmrun", (UINT64)insideNow);
+        yghv_trace_u64("hv vpd residual stopped", (UINT64)stoppedNow);
+        yghv_trace_u64("hv vpd residual freed", (UINT64)freed);
+        yghv_trace_u64("hv vmcb slots cleared", slots);
+        yghv_trace_u64("hv vpd residual reason", (UINT64)reason);
+    }
+
     {
         extern void yghv_hv_unregister_all_vpd(void);
         extern int  yghv_hv_vpd_count(void);
