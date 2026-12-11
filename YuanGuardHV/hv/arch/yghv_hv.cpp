@@ -2571,6 +2571,8 @@ extern "C" {
     volatile LONG64 g_hostRspLast    = 0;   /* ASM stores the offending RSP */
 }
 
+
+
 /* g_hostRspMismatch is a LONG (the ASM declares it as dword), so it is read with
  * the 32-bit interlocked form -- mixing the two widths on one object is
  * undefined on x64 and would have been a fresh bug in the checker itself. */
@@ -6837,6 +6839,41 @@ SvPrepareForVirtualization (
     VpData->HostStackLayout.SharedVpData = SharedVpData;
     VpData->HostStackLayout.Self = VpData;
     VpData->HostStackLayout.HostVmcbPa = hostVmcbPa.QuadPart;
+    /*
+     * 9.756: VALIDATE THE PHYSICAL ADDRESS BEFORE vmload CONSUMES IT.
+     *
+     * Measured (9.755): the 0x1E at 12/06 14:58 crashed at
+     * `vmload rax` with rax = HostStackLayout.GuestVmcbPa =
+     * 0x0001000000000000 -- 2^48, not a physical address. The other five
+     * fields of the same layout were correct (HostVmcbPa, Self, SharedVpData,
+     * CR3, and the Reserved1 sentinel), so the struct was live and the write
+     * below had run.
+     *
+     * The failure shape: vmload takes that value and hands it to the CPU as a
+     * physical address. When it is not one, the CPU raises #GP and the machine
+     * blue-screens with no useful record of WHAT the value was -- 9.751 spent a
+     * whole round unable to say which address was used.
+     *
+     * So check it here, where the value and the intent are both in hand, and
+     * refuse to launch rather than let the CPU fault on it. A refused load is a
+     * readable failure (an error code in the log); a vmload on a bad PA is a
+     * bugcheck whose analysis costs hours.
+     *
+     * The bound: x86-64 physical addresses are at most 52 bits, and this machine
+     * has nowhere near that much RAM. Anything >= 2^48 cannot be a real frame
+     * number here, and 2^48 is exactly the observed bad value.
+     */
+    /* 9.756: record when the physical address looks unusable. NO control flow:
+         * this function is void and has no exit label, and skipping the stores below
+     * would hand the launch an unprepared layout. The refusal lives at the launch
+     * site instead (see SvVirtualizeProcessor). */
+    if (guestVmcbPa.QuadPart == 0 ||
+        (guestVmcbPa.QuadPart & 0xFFF) != 0 ||
+        guestVmcbPa.QuadPart >= (1ULL << 48))
+    {
+        SvDebugPrint("hv prepare: guest VMCB PA looks unusable");
+        yghv_trace_u64("hv prepare: bad guest vmcb pa", (UINT64)guestVmcbPa.QuadPart);
+    }
     VpData->HostStackLayout.GuestVmcbPa = guestVmcbPa.QuadPart;
     /*
      * 9.571: RECORD THE VMCB PHYSICAL ADDRESS PER CORE, SO A NON-VIRTUALIZED CORE
@@ -7049,20 +7086,38 @@ SvVirtualizeProcessor (
             InterlockedExchange(&g_yghv_hvSecondPass[coreForFlag], 1);
         }
 
+
+        // 9.756: REFUSE TO LAUNCH ON A PHYSICAL ADDRESS THAT CANNOT BE ONE.
         //
-        // 9.752: RECORD THE PAGE THIS CORE IS ABOUT TO USE AS ITS HOST STACK.
+        // Measured (9.755): the 0x1E at 12/06 14:58 died inside YghvHvLaunchVm
+        // at `vmload rax`, with rax = HostStackLayout.GuestVmcbPa =
+        // 0x0001000000000000 (2^48). vmload hands that operand to the CPU as a
+        // physical address; when it is not one, the CPU raises #GP and the
+        // machine bugchecks with no record of the value.
         //
-        // HostStackLayout.GuestVmcbPa doubles as HostRsp -- the ASM does
-        // `mov rsp, rcx` with rcx pointing at HostStackLayout, so the first qword
-        // of that layout IS the stack pointer VMRUN runs on. Its page is what
-        // every later exit is checked against (see the assertion at the top of
-        // SvHandleVmExit).
+        // This is the right place to refuse, and not SvPrepareForVirtualization:
+        //   - that function is `void` and has no exit label, so it cannot report
+        //     a refusal without either lying or skipping the stores that build
+        //     the layout (measured: my first attempt produced a `goto Exit` that
+        //     jumped across a function boundary, and a `return STATUS_...` that
+        //     could not compile);
+        //   - here, `status` and `Exit` both exist and Exit already knows how to
+        //     free vpData on a failed status.
         //
-        // Registered HERE, immediately before the launch, because this is the
-        // only place that knows both the core and the page. VpData has no core
-        // index of its own; KeGetCurrentProcessorNumber is valid here for the
-        // same reason it is used three lines up.
+        // Checked value: the field the ASM will read, not the local copy -- if
+        // something corrupted the layout after it was written, this sees it.
         //
+        if (vpData->HostStackLayout.GuestVmcbPa == 0 ||
+            (vpData->HostStackLayout.GuestVmcbPa & 0xFFF) != 0 ||
+            vpData->HostStackLayout.GuestVmcbPa >= (1ULL << 48))
+        {
+            SvDebugPrint("hv launch: guest VMCB PA unusable, refusing to launch");
+            yghv_trace_u64("hv launch: bad guest vmcb pa",
+                           (UINT64)vpData->HostStackLayout.GuestVmcbPa);
+            yghv_trace_u64("hv launch: vpData was", (UINT64)(ULONG_PTR)vpData);
+            status = STATUS_INVALID_ADDRESS;
+            goto Exit;
+        }
 
         //
         // Switch to the host RSP to run as the host (hypervisor), and then

@@ -43,6 +43,8 @@ extern g_inVmrunCount : dword
 ;
 extern g_hostRspMismatch : dword
 extern g_hostRspLast     : qword
+; 9.756: the ASM-side VMCB PA check was tried and removed (see the block
+; after mov rax,[rsp]). No externs: nothing here writes those counters.
 ;
 ; 9.555: incremented immediately before the thread is terminated below, so
 ; the unload waiter in main.c has a condition that can actually be met.
@@ -193,6 +195,32 @@ SvLV10: ;
         ; where DriverUnload really stops.
 
         mov rax, [rsp]  ; RAX <= VpData->HostStackLayout.GuestVmcbPa
+
+        ;
+        ; 9.756: THE ASM-SIDE CHECK WAS TRIED AND REMOVED. READ THIS BEFORE
+        ; ADDING IT BACK.
+        ;
+        ; I added a four-instruction inline test here (test/jz/and/jnz/cmp/jb)
+        ; to catch a bad VMCB physical address before vmload used it. The
+        ; driver then failed to load with 0x139 MISSING_GSFRAME.
+        ;
+        ; The comment forty lines above already said why, and I did not read it
+        ; before writing the block:
+        ;
+        ;   9.413  call into C, rsp in the wrong place       -> 0x139
+        ;   9.414  call into C, rsp correct                  -> 0x7F/8
+        ;   9.416  four inline instructions, no call at all  -> 0x7F/8, identical
+        ;
+        ; 9.416 was FOUR INLINE INSTRUCTIONS at this exact point and it broke
+        ; the machine the same way. This position cannot take a conditional
+        ; check. The rule is recorded in 9.419 for a reason.
+        ;
+        ; What survives is the C-side check at the launch site, which has the
+        ; same three conditions and refuses with STATUS_INVALID_ADDRESS before
+        ; this loop is ever entered. It cannot catch a corruption that happens
+        ; between that check and this instruction -- that gap is real and is
+        ; stated in 9.756, not papered over.
+
         vmload rax      ; load previously saved guest state from VMCB
 
         ;
@@ -272,10 +300,6 @@ SvLV10: ;
         ; and writing to a bad stack is what turns a bad value into a crash whose
         ; backtrace cannot be used (9.751 spent a round on exactly that).
         ;
-        ; WHY THE COMPARISON CAN HAPPEN HERE AFTER ALL.
-        ;
-        ; An earlier version of this block only STORED the RSP, on the belief
-        ; that RCX (which held the HostStackLayout address at launch) could not
         ; THREE VERSIONS OF THIS CHECK WERE WRONG BEFORE THIS ONE. ALL THREE WERE
         ; WRONG IN THE CHECKER, NOT IN THE MACHINE:
         ;
