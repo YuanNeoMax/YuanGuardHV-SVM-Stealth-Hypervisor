@@ -666,6 +666,41 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
         if (why) *why = YGHV_HIDE_IRQL;
         return 0;
     }
+    /*
+     * 9.778: THE SHARING WALK IS NOT CALLED HERE. MEASURED, TWICE, AND IT DOES
+     * NOT HOLD UP.
+     *
+     * The intent: refuse a frame that a second address space also maps, closing
+     * the shared-DATA half of 9.777. The query exists (yghv_xpage_frame_shared_for)
+     * and it answers correctly when it can answer at all -- a frame mapped by two
+     * live pids comes back SHARED and is refused with reason 14, verified.
+     *
+     * What it cannot do is answer reliably for the common case. With ~150 address
+     * spaces on this machine, yghv_pt_reverse spends its 32768-table budget before
+     * finishing, and then it must say UNKNOWN. Measured, with the walk called from
+     * here:
+     *
+     *   private frame of a LIVE process -> "share walk -> unknown" -> refused
+     *   same frame, hand-run "pt rev"    -> 1 hit, correct pid     -> would be fine
+     *
+     * So the SAME frame gets a different answer depending on who asks and when,
+     * because the budget is marginal: the walk sometimes finishes and sometimes
+     * not. Wiring it in means a private page is refused whenever the sweep runs
+     * short -- which on this machine is most of the time.
+     *
+     * That is not a tuning problem I can close by moving the call or raising the
+     * budget: the budget exists because a full sweep of every address space is
+     * genuinely expensive, and hide is a per-page request. Answering "is this
+     * frame exclusive" cheaply needs a different question -- the frame's own PFN
+     * entry or prototype PTE share count -- not a whole-machine reverse walk.
+     *
+     * So: 9.777's image-range guard stays (cheap, exact, covers the pages that
+     * actually self-harm), and the shared-data guard stays unwired with its reason
+     * recorded here and in 9.778. A guard that refuses the normal case is worse
+     * than a documented gap, because it makes the feature useless while looking
+     * like it is protecting something.
+     */
+
     ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
     ok = yghv_hide_page_locked(gpa, va, pid, decoy_spa_hint, why);
     ExReleaseResourceLite(&g_hide_lock);

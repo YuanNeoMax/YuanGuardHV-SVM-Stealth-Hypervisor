@@ -118,6 +118,14 @@ uint64_t yghv_xpage_owner_gone(void);
 /* 9.778: pages refused because a second address space maps the same frame. */
 uint64_t yghv_xpage_shared(void);
 
+/* 9.778: is this frame mapped by any address space other than the caller's?
+ * Call at PASSIVE, OUTSIDE any lock the caller holds (see yghv_hide.c). */
+#define YGHV_XP_SHARE_EXCLUSIVE  0   /* only this process maps it, walk finished */
+#define YGHV_XP_SHARE_SHARED     1   /* another address space maps it            */
+#define YGHV_XP_SHARE_UNKNOWN   (-1) /* the walk did not finish -- NOT exclusive */
+
+int yghv_xpage_frame_shared_for(uint64_t gpa, uint32_t pid);
+
 /* 9.777: the loaded image range for a pid. 1 on success, 0 when it cannot be
  * established. Used to refuse image-backed pages, which are shared by every
  * process that loads the same file. */

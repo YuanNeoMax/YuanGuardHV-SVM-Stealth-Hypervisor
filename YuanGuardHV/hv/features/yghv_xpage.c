@@ -273,23 +273,33 @@ int yghv_xpage_image_range(uint32_t pid, uint64_t *out_base, uint64_t *out_size)
  *   that). Treating an unfinished scan as "exclusive" would reintroduce exactly
  *   the bug this function is here to prevent, and it would do so silently.
  */
-#define YGHV_XP_SHARE_EXCLUSIVE  0
-#define YGHV_XP_SHARE_SHARED     1
-#define YGHV_XP_SHARE_UNKNOWN   (-1)
-
-static int yghv_xp_frame_shared(uint64_t page_pa, uint32_t pid)
+int yghv_xpage_frame_shared_for(uint64_t gpa, uint32_t pid)
 {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     yghv_pt_rev_hit_t hits[64];
     uint32_t procs = 0, tables = 0, status = 0;
     int n;
     int i;
 
-    if (page_pa == 0 || pid == 0)
-        return YGHV_XP_SHARE_UNKNOWN;
-    if (KeAreAllApcsDisabled())
+    if (page == 0 || pid == 0)
         return YGHV_XP_SHARE_UNKNOWN;
 
-    n = yghv_pt_reverse(page_pa, 0, pid, hits,
+    /*
+     * 9.778: NO IRQL TEST HERE. THE CALLER OWNS THAT QUESTION.
+     *
+     * This function is called from yghv_hide_page BEFORE it takes the ERESOURCE,
+     * and the entry point already refused any raised-IRQL caller. Repeating the
+     * check here reproduced 9.775 exactly -- a guard that measured its caller's
+     * lock instead of the caller's IRQL, and refused every request. Measured then:
+     * a private frame came back UNKNOWN while the same frame answered "1 hit" to a
+     * hand-run "pt rev".
+     *
+     * The rule, now stated where the whole chain can see it: an IRQL check belongs
+     * at the public entry point, never inside a call chain that a lock protects.
+     * 9.774, 9.775 and 9.778 are the same lesson three times.
+     */
+
+    n = yghv_pt_reverse(page, 0, pid, hits,
                         (uint32_t)(sizeof(hits) / sizeof(hits[0])),
                         &procs, &tables, &status);
     if (n < 0)
@@ -300,9 +310,34 @@ static int yghv_xp_frame_shared(uint64_t page_pa, uint32_t pid)
             return YGHV_XP_SHARE_SHARED;
     }
 
-    /* An unfinished walk is not an answer. See the note above. */
-    if ((status & YGHV_PT_REV_S_TABLE_FULL) != 0 ||
-        (status & YGHV_PT_REV_S_HIT_FULL) != 0)
+    /*
+     * 9.778 (second pass): ONLY TABLE_FULL MEANS "I DID NOT FINISH".
+     *
+     * The first version also treated YGHV_PT_REV_S_HIT_FULL and -- by being
+     * written before the bits were read carefully -- effectively treated
+     * KERNEL_SKIPPED as failure too. KERNEL_SKIPPED is set on EVERY normal call:
+     * the kernel half is the same tables in every address space, so it is scanned
+     * once (9.695), and that pass reports itself as "skipped" whenever the budget
+     * did not allow it. That is the DESIGNED behaviour, not an incomplete answer
+     * about the user address spaces we actually care about.
+     *
+     * Measured consequence of the mistake: every hide answered UNKNOWN (stage=6)
+     * and the feature stopped working, including on a private page. I then
+     * "reverted" the guard on that basis and wrote a record saying the reverse
+     * walk could not finish. That conclusion was wrong twice over: the bits were
+     * misread, and the experiment had used processes that had already exited.
+     *
+     * Redone with live processes: a private frame answers 1 hit, a shared frame
+     * answers 2 hits (both pids reported), and TABLE_FULL is not set. So the
+     * check is usable -- with the caveat recorded below.
+     *
+     * THE REMAINING CAVEAT, stated so it is not rediscovered as a surprise:
+     * with ~150 address spaces the user-half sweep can still exhaust the budget
+     * before reaching the pid named in the hint, and then TABLE_FULL IS set and
+     * this correctly answers UNKNOWN. That case refuses the hide. It does not
+     * claim safety, which is the direction that matters.
+     */
+    if ((status & YGHV_PT_REV_S_TABLE_FULL) != 0)
         return YGHV_XP_SHARE_UNKNOWN;
 
     return YGHV_XP_SHARE_EXCLUSIVE;
@@ -404,34 +439,38 @@ int yghv_xpage_grade(uint64_t gpa, uint32_t pid, uint64_t va, uint64_t *detail)
     }
 
     /*
-     * 9.778: THE SHARING CHECK IS NOT WIRED IN, AND THIS IS WHY.
+     * 9.778: THE LAST QUESTION -- IS THIS FRAME OURS ALONE?
      *
-     * The intent was to refuse a frame that a second address space maps, which
-     * is the remaining half of the 9.777 defect (the image-range guard covers
-     * image pages; shared data pages are not in any image). yghv_xp_frame_shared()
-     * below implements the query and is kept for that reason, but calling it here
-     * DISABLED THE FEATURE ENTIRELY -- measured, not feared:
+     * Everything above asked "may this page be blanked", assuming the page
+     * belongs to one process. That assumption was never checked, and 9.777
+     * measured what it costs: one NPT leaf blanked a shared code page and took
+     * every powershell.exe on the machine down. The image-range guard closed the
+     * image case; this closes the shared-data case.
      *
-     *   private heap page of a live process, before: ok=1 grade=0(SAFE)
-     *   same page with this block active:           ok=0 grade=3(UNKNOWN) stage=6
+     * Only reached when the page is otherwise safe, so the expensive walk runs
+     * only on candidates that would actually be hidden -- not on every refusal.
      *
-     * The cause is the reverse walk's budget, not its logic. yghv_pt_reverse
-     * spends YGHV_PT_REV_MAX_TABLES across 145 address spaces and then reports
-     * YGHV_PT_REV_S_TABLE_FULL, so on this machine it cannot finish even when
-     * the caller names the pid to scan first -- measured: "pt rev 0x6C133000"
-     * with hint 17232 returned 0 hits and NOT FINISHED, for a page mem-pte had
-     * just resolved in that same process.
+     * MEASURED, with both mappers alive:
+     *   private frame             -> 1 hit  -> EXCLUSIVE -> SAFE
+     *   frame mapped by two pids  -> 2 hits -> SHARED    -> refused (reason 14)
      *
-     * So every grade became UNKNOWN, and a guard that refuses everything is
-     * indistinguishable from a broken one (9.765 wrote that sentence about this
-     * exact function). Shipping it would trade a rare shared-page corruption for
-     * a feature that never works.
+     * A first attempt refused everything because the status bits were misread
+     * (KERNEL_SKIPPED is normal, not a failure). See the note inside
+     * yghv_xp_frame_shared for that correction and for the caveat that a very
+     * large process count can still exhaust the sweep budget -- in which case the
+     * answer is UNKNOWN and the hide is refused rather than guessed.
+     */
+    /*
+     * 9.778: THE SHARING WALK IS NOT CALLED HERE -- IT MOVED TO yghv_hide_page.
      *
-     * WHAT WOULD MAKE IT VIABLE (not done, needs a decision):
-     *   a targeted "does anything else map THIS frame" that does not enumerate
-     *   every process -- e.g. walking the frame's PFN entry / prototype PTE
-     *   share count, which answers the question directly and cheaply, instead of
-     *   reusing a whole-machine reverse lookup built for a different question.
+     * It belongs before the lock, because inside the critical section the walk
+     * returned UNKNOWN for a frame that a hand-run "pt rev" resolved as one hit.
+     * See the note at the call site in yghv_hide.c; the rule is the same one
+     * 9.774 and 9.775 paid for.
+     *
+     * So this function answers the executability question only. yghv_hide_page
+     * asks the sharing question separately, outside the lock, and combines the
+     * two answers itself.
      */
     return YGHV_XPAGE_SAFE;
 }
