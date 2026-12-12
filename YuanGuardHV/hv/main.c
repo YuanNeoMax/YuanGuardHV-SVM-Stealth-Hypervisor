@@ -317,7 +317,7 @@ static volatile LONG g_v99_allcore_abort = 0;
 static volatile LONG g_v99_allcore_online = 0;
 
 /* 9.227 step203: SimpleSvm-equivalent all-core OS-as-guest config (see
- * docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md and yghv_os_guest_simplevm_thread).
+ * docs/archive/YGHV_SIMPLEVM_LEVERAGE_20260918.md and yghv_os_guest_simplevm_thread).
  * Gate: YGHV_BAREMETAL_STEP=203.  Thread handles live in g_s203_threads so
  * DriverUnload can join every core's trampoline thread before teardown. */
 static HANDLE g_s203_threads[SVM_MAX_CORES];
@@ -1443,7 +1443,7 @@ static VOID yghv_s203_observer_thread(PVOID ctx) {
  * HelloAmdHv UEFI 态）只拦 CPUID/VMRUN(/EFER 写)，中断经 virtual wire 由
  * guest 原生服务，CR3/TSS/ASID 一概不动。该构型从未在本机裸机测试过，
  * step203 补上这一格（C1；C0 对照 = 直接实机运行原版 SimpleSvm，
- * 见 docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md）。
+ * 见 docs/archive/YGHV_SIMPLEVM_LEVERAGE_20260918.md）。
  *
  * 相对 step99 线程的纯减法清单：
  * - 拦截集 = CPUID(general1) + VMRUN|VMMCALL(general2，VMMCALL 属 fail-safe，

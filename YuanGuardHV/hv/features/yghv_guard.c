@@ -697,7 +697,7 @@ static int yghv_guard_target_page(uint64_t gpa) {
      * reverting the correct change would only have restored the mask.
      *
      * This is the third VA/PA confusion in this codebase (the 0x1A crash, its
-     * reverse, and now this). Section 21 of docs/KERNEL_API_CHECKLIST.md states
+     * reverse, and now this). Section 21 of docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md states
      * the rule; the fix below translates once per table and names which side is
      * which, so no comparison mixes the two.
      */

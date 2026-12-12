@@ -92,7 +92,7 @@ static int yghv_selfmap_retarget(uint64_t target_pa) {
 
 int yghv_selfmap_init(void) {
     /*
-     * DISABLED — see docs/YUANMOD_HANDOFF_CURRENT.md 9.307.
+     * DISABLED — see docs/archive/v0.4.3/YUANMOD_HANDOFF_CURRENT.md 9.307.
      *
      * The original implementation crashed the machine three times with
      * 0x1A / 0x1240 (PFN database corrupt). Three independent API errors:

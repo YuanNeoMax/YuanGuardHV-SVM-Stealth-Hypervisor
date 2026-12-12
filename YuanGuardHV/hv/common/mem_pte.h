@@ -5,7 +5,7 @@
  * through MmGetVirtualForPhysical. That API is correct HERE and only here:
  * page tables are SYSTEM pages, which the system already direct-maps, so
  * the lookup succeeds. (9.299 FIX-2: the same call on a *user* page returns
- * a bogus pointer and faulted the machine — see docs/KERNEL_API_CHECKLIST.md
+ * a bogus pointer and faulted the machine — see docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md
  * section 3. Never use it for user memory; that is what mem_pa.c is for.)
  *
  * The walk itself is pure arithmetic + reads: no locks, no allocation, no

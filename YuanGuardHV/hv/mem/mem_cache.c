@@ -23,7 +23,7 @@ typedef struct {
  * 0x36000 with the whole time module. `mem-cache verify` reads this table from
  * an IOCTL, and the rollback path in mem_time.c addresses the same physical
  * pages, so "which of the two is this page about" is a question a reader should
- * never have to answer from the .map (docs/KERNEL_API_CHECKLIST.md §28.1).
+ * never have to answer from the .map (docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md §28.1).
  */
 typedef union {
     yghv_cache_slot_t entries[YGHV_CACHE_MAX_PAGES];

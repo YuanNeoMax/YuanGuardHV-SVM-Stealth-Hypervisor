@@ -4,7 +4,7 @@
  * READ uses MmCopyMemory(PHYSICAL). Verified in this project (206c25 sync
  * guard). Needs no mapping, reports failure by status, safe at
  * DISPATCH_LEVEL — the same call mem_pte.c uses for table pages, for the
- * reason in docs/KERNEL_API_CHECKLIST.md section 3 (MmGetVirtualForPhysical
+ * reason in docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md section 3 (MmGetVirtualForPhysical
  * is not reliable for arbitrary physical pages).
  *
  * WRITE has no MmCopyMemory equivalent. The first attempt used MmMapIoSpace,

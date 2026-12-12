@@ -27,7 +27,7 @@
  * None of those is on the VMEXIT path today, so it is not the 15th crash's
  * mechanism yet — it is that mechanism's PRE-CONDITION, one added island call
  * away from becoming it. Separating them now costs two assertions and removes
- * the possibility rather than documenting it (docs/KERNEL_API_CHECKLIST.md §28.1).
+ * the possibility rather than documenting it (docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md §28.1).
  */
 typedef union {
     yghv_time_page_t entries[YGHV_TIME_MAX_PAGES];

@@ -2,7 +2,7 @@
  * mem_pte.c — Phase 1: page-table walk (Engine B foundation).
  * See common/mem_pte.h for the contract and the reasoning.
  *
- * Design rules taken from docs/KERNEL_API_CHECKLIST.md:
+ * Design rules taken from docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md:
  *   - No locks here. The walk is pure arithmetic + reads so it is callable
  *     from the island (DISPATCH_LEVEL, GIF=0) and from IOCTL context alike.
  *   - No __try/__except. This build uses /EHs-c-, which generates NO handler

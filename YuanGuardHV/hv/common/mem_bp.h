@@ -27,7 +27,7 @@
  * interface. A page can carry a NPF breakpoint while a specific instruction
  * on it carries an INT3 breakpoint — they compose.
  *
- * What NPF alone cannot do (measured, see docs/TIER4_WATCH_DESIGN.md):
+ * What NPF alone cannot do (measured, see docs/archive/TIER4_WATCH_DESIGN.md):
  * execution monitoring. The NPT has only NX, and NX is per-page, so
  * "execute faults but the page is still runnable" does not exist. That is
  * exactly why INT3 and DR modes are here.

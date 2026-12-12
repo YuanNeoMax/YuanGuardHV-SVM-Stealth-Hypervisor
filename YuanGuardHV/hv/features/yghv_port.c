@@ -2,7 +2,7 @@
  * for YuanGuardHV step205 (option A). Compiled ONLY when YGHV_BAREMETAL_STEP==205;
  * otherwise an empty translation unit (default build and step203/204 unaffected).
  *
- * Rationale (docs/YGHV_SIMPLEVM_LEVERAGE_20260918.md §7): every YGHV variant that
+ * Rationale (docs/archive/YGHV_SIMPLEVM_LEVERAGE_20260918.md §7): every YGHV variant that
  * keeps our own yghv_tramp_os_enter model corrupts guest kernel structures,
  * while upstream SimpleSvm runs 600s+ on THIS machine. So we port SimpleSvm's exact
  * mechanism: the per-CPU virtualize routine IS the host loop (VpData-embedded host

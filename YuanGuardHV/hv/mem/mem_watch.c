@@ -28,7 +28,7 @@
  * driver too, so an object smaller than its page takes its neighbours with it.
  * DECLSPEC_ALIGN(4096) only aligns the START — the 384-byte watch table still
  * left 3712 bytes for the linker to fill. Making each object EXACTLY its pages
- * leaves nothing to fill (docs/KERNEL_API_CHECKLIST.md §28.1).
+ * leaves nothing to fill (docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md §28.1).
  */
 typedef union {
     yghv_watch_page_t entries[YGHV_WATCH_MAX_PAGES];
