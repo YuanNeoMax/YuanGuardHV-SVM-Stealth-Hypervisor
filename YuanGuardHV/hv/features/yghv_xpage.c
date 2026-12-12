@@ -19,6 +19,10 @@
 #include "common/protect.h"
 #include "common/yghv_nt.h"
 #include "common/yghv_pe.h"
+/* 9.778: yghv_pt_reverse -- the reverse walk that answers "who else maps this
+ * frame". Reused rather than reimplemented: it already carries the budget and
+ * the incomplete-answer status that make the three-valued answer possible. */
+#include "common/yghv_pt.h"
 #include "debug.h"
 
 #define YGHV_XPAGE_PRESENT 1ULL
@@ -31,6 +35,8 @@ static uint64_t g_xp_unknown;
 /* 9.776: the owner exited. Counted apart from "could not tell" so the two are
  * distinguishable from a single reading instead of from the story around it. */
 static uint64_t g_xp_owner_gone;
+/* 9.778: refused because another address space maps the same frame. */
+static uint64_t g_xp_shared;
 /*
  * 9.765: WHICH STEP decided. "UNKNOWN" has three causes and they need three
  * different fixes; a single number cannot tell them apart, and guessing at this
@@ -240,6 +246,68 @@ int yghv_xpage_image_range(uint32_t pid, uint64_t *out_base, uint64_t *out_size)
     return 1;
 }
 
+/*
+ * 9.778: is this physical frame mapped by any address space OTHER than pid's?
+ *
+ * WHY THIS EXISTS
+ *   The image-range guard (9.777) catches image pages because they are inside
+ *   [SectionBase, +SizeOfImage). Shared DATA pages are not in any image and were
+ *   therefore still blankable: a section object, a shared memory mapping, a page
+ *   the memory manager handed to two processes. Blanking one of those blanks it
+ *   for every mapper, which is the same defect 9.777 measured, one class over.
+ *
+ * HOW
+ *   Reuse the reverse walk that already exists (yghv_pt_reverse, 9.692). It
+ *   reports one row per (address space, VA) that translates the frame, so "is
+ *   there a second mapper" is answered by looking for any row whose pid differs
+ *   from ours.
+ *
+ * THE THREE-VALUED ANSWER, AND WHY IT MATTERS
+ *    0  no other mapper was found, AND the walk finished -> safe on this axis
+ *    1  another address space maps it -> refuse
+ *   -1  the walk ran out of budget -> DO NOT claim safe
+ *
+ *   -1 is the important one. yghv_pt_reverse documents that a lookup which hits
+ *   YGHV_PT_REV_S_TABLE_FULL has NOT answered "nobody maps it", and on this
+ *   machine a full sweep spends its budget in the kernel half (9.694 measured
+ *   that). Treating an unfinished scan as "exclusive" would reintroduce exactly
+ *   the bug this function is here to prevent, and it would do so silently.
+ */
+#define YGHV_XP_SHARE_EXCLUSIVE  0
+#define YGHV_XP_SHARE_SHARED     1
+#define YGHV_XP_SHARE_UNKNOWN   (-1)
+
+static int yghv_xp_frame_shared(uint64_t page_pa, uint32_t pid)
+{
+    yghv_pt_rev_hit_t hits[64];
+    uint32_t procs = 0, tables = 0, status = 0;
+    int n;
+    int i;
+
+    if (page_pa == 0 || pid == 0)
+        return YGHV_XP_SHARE_UNKNOWN;
+    if (KeAreAllApcsDisabled())
+        return YGHV_XP_SHARE_UNKNOWN;
+
+    n = yghv_pt_reverse(page_pa, 0, pid, hits,
+                        (uint32_t)(sizeof(hits) / sizeof(hits[0])),
+                        &procs, &tables, &status);
+    if (n < 0)
+        return YGHV_XP_SHARE_UNKNOWN;
+
+    for (i = 0; i < n; i++) {
+        if (hits[i].pid != 0 && hits[i].pid != (uint64_t)pid)
+            return YGHV_XP_SHARE_SHARED;
+    }
+
+    /* An unfinished walk is not an answer. See the note above. */
+    if ((status & YGHV_PT_REV_S_TABLE_FULL) != 0 ||
+        (status & YGHV_PT_REV_S_HIT_FULL) != 0)
+        return YGHV_XP_SHARE_UNKNOWN;
+
+    return YGHV_XP_SHARE_EXCLUSIVE;
+}
+
 int yghv_xpage_grade(uint64_t gpa, uint32_t pid, uint64_t va, uint64_t *detail)
 {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
@@ -335,6 +403,36 @@ int yghv_xpage_grade(uint64_t gpa, uint32_t pid, uint64_t va, uint64_t *detail)
         return YGHV_XPAGE_UNKNOWN;
     }
 
+    /*
+     * 9.778: THE SHARING CHECK IS NOT WIRED IN, AND THIS IS WHY.
+     *
+     * The intent was to refuse a frame that a second address space maps, which
+     * is the remaining half of the 9.777 defect (the image-range guard covers
+     * image pages; shared data pages are not in any image). yghv_xp_frame_shared()
+     * below implements the query and is kept for that reason, but calling it here
+     * DISABLED THE FEATURE ENTIRELY -- measured, not feared:
+     *
+     *   private heap page of a live process, before: ok=1 grade=0(SAFE)
+     *   same page with this block active:           ok=0 grade=3(UNKNOWN) stage=6
+     *
+     * The cause is the reverse walk's budget, not its logic. yghv_pt_reverse
+     * spends YGHV_PT_REV_MAX_TABLES across 145 address spaces and then reports
+     * YGHV_PT_REV_S_TABLE_FULL, so on this machine it cannot finish even when
+     * the caller names the pid to scan first -- measured: "pt rev 0x6C133000"
+     * with hint 17232 returned 0 hits and NOT FINISHED, for a page mem-pte had
+     * just resolved in that same process.
+     *
+     * So every grade became UNKNOWN, and a guard that refuses everything is
+     * indistinguishable from a broken one (9.765 wrote that sentence about this
+     * exact function). Shipping it would trade a rare shared-page corruption for
+     * a feature that never works.
+     *
+     * WHAT WOULD MAKE IT VIABLE (not done, needs a decision):
+     *   a targeted "does anything else map THIS frame" that does not enumerate
+     *   every process -- e.g. walking the frame's PFN entry / prototype PTE
+     *   share count, which answers the question directly and cheaply, instead of
+     *   reusing a whole-machine reverse lookup built for a different question.
+     */
     return YGHV_XPAGE_SAFE;
 }
 
@@ -360,4 +458,9 @@ void yghv_xpage_stats(uint64_t *graded, uint64_t *neighbour, uint64_t *exec,
  * existing call sites (and the header they read) do not change shape. */
 uint64_t yghv_xpage_owner_gone(void) {
     return g_xp_owner_gone;
+}
+
+/* 9.778: how many pages were refused because another address space maps them. */
+uint64_t yghv_xpage_shared(void) {
+    return g_xp_shared;
 }

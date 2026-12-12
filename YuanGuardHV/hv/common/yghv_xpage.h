@@ -79,7 +79,16 @@ typedef enum _YGHV_XPAGE_RISK {
      * failure worth retrying. Folding them together hides the distinction exactly
      * where it changes what should happen next.
      */
-    YGHV_XPAGE_OWNER_GONE = 4
+    YGHV_XPAGE_OWNER_GONE = 4,
+    /*
+     * 5: another address space maps this same physical frame.
+     *
+     * Not the same as EXECUTABLE: the page may be perfectly ordinary data and
+     * still be the wrong page to blank, because the blanking is per-frame while
+     * the request was per-process. 9.777 measured the image-page half of this;
+     * a shared data page (section object, shared mapping) is the other half.
+     */
+    YGHV_XPAGE_SHARED     = 5
 } yghv_xpage_risk_t;
 
 /* The maximum length of an x86-64 instruction: the straddle bound. */
@@ -105,6 +114,9 @@ int yghv_xpage_grade_brief(uint64_t gpa);
  * Separate from the UNKNOWN counter: "owner gone" is a finished situation, not a
  * failure to observe. */
 uint64_t yghv_xpage_owner_gone(void);
+
+/* 9.778: pages refused because a second address space maps the same frame. */
+uint64_t yghv_xpage_shared(void);
 
 /* 9.777: the loaded image range for a pid. 1 on success, 0 when it cannot be
  * established. Used to refuse image-backed pages, which are shared by every

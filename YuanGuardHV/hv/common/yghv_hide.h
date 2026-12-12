@@ -83,7 +83,14 @@ typedef enum _YGHV_HIDE_REASON {
      * -- it blanks the code for all of them (9.777: measured, it took every
      * powershell.exe on the machine down with "Exec format error").
      */
-    YGHV_HIDE_IMAGE_PAGE    = 13
+    YGHV_HIDE_IMAGE_PAGE    = 13,
+    /*
+     * 14: another address space maps the same physical frame. Distinct from 13
+     * (image page): that one is knowable from the image range, this one needs a
+     * reverse walk and covers shared data -- section objects, shared mappings,
+     * any frame the memory manager handed to two processes (9.778).
+     */
+    YGHV_HIDE_SHARED_PAGE   = 14
 } yghv_hide_reason_t;
 
 /* One hidden page, as recorded at hide time. */

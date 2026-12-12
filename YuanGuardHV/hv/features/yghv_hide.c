@@ -336,6 +336,12 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
              * Folding them together is how a caller ends up retrying a finished
              * situation, or reading a normal shutdown as a safety refusal.
              */
+            if (risk == YGHV_XPAGE_SHARED) {
+                if (why) *why = YGHV_HIDE_SHARED_PAGE;
+                InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+                yghv_trace_u64("hide refused, shared frame pid", pid);
+                return 0;
+            }
             if (risk == YGHV_XPAGE_OWNER_GONE) {
                 if (why) *why = YGHV_HIDE_OWNER_GONE;
                 InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
