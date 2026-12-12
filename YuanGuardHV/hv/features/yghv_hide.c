@@ -323,6 +323,25 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
         InterlockedExchange64((volatile LONG64 *)&g_hide_last_risk, (LONG64)risk);
 
         if (risk != YGHV_XPAGE_SAFE) {
+            /*
+             * 9.776: "THE OWNER IS GONE" GETS ITS OWN REASON CODE.
+             *
+             * Both cases refuse, and refusing is correct either way, but they are
+             * not the same event and the caller cannot act on them the same way.
+             * EXEC_RISK means "this page might be executed; do not blank it".
+             * OWNER_GONE means "there is nothing left to hide" -- the process that
+             * owned the frame has exited, and 9.767's exit callback has already
+             * given its pages back.
+             *
+             * Folding them together is how a caller ends up retrying a finished
+             * situation, or reading a normal shutdown as a safety refusal.
+             */
+            if (risk == YGHV_XPAGE_OWNER_GONE) {
+                if (why) *why = YGHV_HIDE_OWNER_GONE;
+                InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+                yghv_trace_u64("hide refused, owner gone pid", pid);
+                return 0;
+            }
             if (why) *why = YGHV_HIDE_EXEC_RISK;
             /* Keep the grade and the two entries for the caller: "refused" without
              * the reason is the shape this project has paid for repeatedly. */
@@ -330,6 +349,44 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
             yghv_trace_u64("hide refused, exec risk", (UINT64)risk);
             yghv_trace_u64("hide refused, this entry", xdetail[0]);
             yghv_trace_u64("hide refused, prev entry", xdetail[1]);
+            return 0;
+        }
+    }
+
+    /*
+     * 9.777: AN IMAGE-BACKED PAGE IS NEVER OURS TO BLANK, EVEN WHEN THE GRADER
+     * SAYS SAFE.
+     *
+     * Measured cost of not having this check: the module BASE of powershell.exe
+     * was graded SAFE (it is inside the image but in no section, and that used to
+     * mean "not executable"), was blanked, and every powershell.exe on the machine
+     * then failed with "Exec format error". The frame was an image page, shared by
+     * every process that loads that file, so one NPT leaf blanked the code page
+     * for all of them. Stopping the driver restored PowerShell immediately, which
+     * is what made the cause certain.
+     *
+     * WHY THE RANGE TEST AND NOT A VAD WALK
+     *   The precise question is "is this frame mapped by more than one address
+     *   space", and answering it needs the VAD/section tree, which this tree has
+     *   no offsets for. What it does have is the image range: EPROCESS.SectionBase
+     *   plus the parsed SizeOfImage. A VA inside that range belongs to an image,
+     *   and image pages are shared by construction -- the loader maps one copy per
+     *   file and every process points at the same frames.
+     *
+     *   So the test is conservative in the right direction: it refuses everything
+     *   image-backed (correct) and does not refuse private anonymous pages (which
+     *   is where hide is actually useful). Shared *data* sections remain a gap --
+     *   stated here rather than papered over, because a range test cannot see them.
+     */
+    if (pid != 0 && va != 0) {
+        uint64_t img_base = 0;
+        uint64_t img_size = 0;
+        if (yghv_xpage_image_range((uint32_t)pid, &img_base, &img_size) &&
+            img_size != 0 && va >= img_base && va < img_base + img_size) {
+            if (why) *why = YGHV_HIDE_IMAGE_PAGE;
+            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+            yghv_trace_u64("hide refused, image page va", va);
+            yghv_trace_u64("hide refused, image base", img_base);
             return 0;
         }
     }

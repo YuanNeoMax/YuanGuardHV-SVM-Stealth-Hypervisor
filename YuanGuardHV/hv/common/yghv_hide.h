@@ -68,7 +68,22 @@ typedef enum _YGHV_HIDE_REASON {
      * of touching it. Not the same as a bad argument: the request was fine, the
      * module was not ready for it (9.774).
      */
-    YGHV_HIDE_NOT_READY     = 11
+    YGHV_HIDE_NOT_READY     = 11,
+    /*
+     * 12: the process that owned this page has exited, so there is nothing left
+     * to hide. Distinct from 10 (EXEC_RISK): that one says "do not blank this
+     * page", this one says "there is no page to blank any more". The distinction
+     * matters because 10 is a safety refusal the caller should respect and 12 is
+     * a finished situation the caller should stop retrying (9.776).
+     */
+    YGHV_HIDE_OWNER_GONE    = 12,
+    /*
+     * 13: the page belongs to a loaded image. Image pages are shared by every
+     * process that maps the same file, so blanking one is not a per-process act
+     * -- it blanks the code for all of them (9.777: measured, it took every
+     * powershell.exe on the machine down with "Exec format error").
+     */
+    YGHV_HIDE_IMAGE_PAGE    = 13
 } yghv_hide_reason_t;
 
 /* One hidden page, as recorded at hide time. */

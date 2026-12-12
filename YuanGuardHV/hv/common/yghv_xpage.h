@@ -61,7 +61,25 @@ typedef enum _YGHV_XPAGE_RISK {
                                  * executable: a straddling instruction could be
                                  * issued from its last 15 bytes INTO this page */
     YGHV_XPAGE_EXECUTABLE = 2,  /* this page itself is executable/unknown */
-    YGHV_XPAGE_UNKNOWN    = 3   /* no verdict was possible -- refuse, do not guess */
+    YGHV_XPAGE_UNKNOWN    = 3,  /* no verdict was possible -- refuse, do not guess */
+    /*
+     * 9.776: THE OWNER IS GONE, AND THAT IS NOT THE SAME ANSWER AS "I COULD NOT
+     * TELL".
+     *
+     * Both used to arrive as UNKNOWN, because PsLookupProcessByProcessId failing
+     * and the PE image being unparseable both returned -1. Measured while running
+     * hide/unhide cycles: once the target process exited, every hide answered
+     * grade=3 -- indistinguishable from the case where the process is alive and
+     * merely hard to read.
+     *
+     * The two need different actions from the caller. "Owner gone" is a finished
+     * situation: the page no longer needs hiding, and re-hiding it would attach a
+     * zero frame to a frame the memory manager has already reassigned (the 9.767
+     * mechanism, which corrupts the next owner). "Could not tell" is a temporary
+     * failure worth retrying. Folding them together hides the distinction exactly
+     * where it changes what should happen next.
+     */
+    YGHV_XPAGE_OWNER_GONE = 4
 } yghv_xpage_risk_t;
 
 /* The maximum length of an x86-64 instruction: the straddle bound. */
@@ -83,6 +101,16 @@ int yghv_xpage_grade(uint64_t gpa, uint32_t pid, uint64_t va, uint64_t *detail);
 int yghv_xpage_grade_brief(uint64_t gpa);
 
 /* Counters: graded / refused for a neighbour / refused as executable / unknown. */
+/* 9.776: how many pages were refused because their owner process had exited.
+ * Separate from the UNKNOWN counter: "owner gone" is a finished situation, not a
+ * failure to observe. */
+uint64_t yghv_xpage_owner_gone(void);
+
+/* 9.777: the loaded image range for a pid. 1 on success, 0 when it cannot be
+ * established. Used to refuse image-backed pages, which are shared by every
+ * process that loads the same file. */
+int yghv_xpage_image_range(uint32_t pid, uint64_t *out_base, uint64_t *out_size);
+
 void yghv_xpage_stats(uint64_t *graded, uint64_t *neighbour, uint64_t *exec,
                       uint64_t *unknown);
 
