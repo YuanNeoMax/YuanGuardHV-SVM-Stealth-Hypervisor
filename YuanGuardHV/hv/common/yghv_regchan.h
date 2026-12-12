@@ -113,7 +113,21 @@ typedef enum _YGHV_REGCHAN_REASON {
 } yghv_regchan_reason_t;
 
 /* Register the callback and create the key. PASSIVE. Returns 1 on success. */
-int yghv_regchan_start(void);
+/*
+ * 9.772: TAKES THE DRIVER OBJECT, BECAUSE CmRegisterCallbackEx REQUIRES IT.
+ *
+ * The first version passed NULL for the DriverObject argument. That call returns
+ * STATUS_INVALID_PARAMETER, so the callback was never registered -- and the
+ * failure was invisible because the message went to LOG_ERROR, which in a
+ * release build reaches DbgPrint and nothing else.
+ *
+ * Measured consequence: a well-formed PING written to the key left
+ * requests/handled/replies/reenters/rejects all zero.
+ */
+int yghv_regchan_start(PDRIVER_OBJECT driver);
+
+/* The NTSTATUS the registration call returned (0 = registered). */
+uint64_t yghv_regchan_last_status(void);
 
 /* Unregister and delete nothing (the key stays; its values are the reply channel). */
 void yghv_regchan_stop(void);

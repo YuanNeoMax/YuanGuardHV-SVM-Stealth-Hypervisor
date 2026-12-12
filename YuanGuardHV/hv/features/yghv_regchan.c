@@ -32,6 +32,7 @@
 
 static LARGE_INTEGER g_rc_cookie;    /* registration cookie (CmRegisterCallbackEx) */
 static int     g_rc_started;
+static uint64_t g_rc_last_status;
 static uint64_t g_rc_requests;
 static uint64_t g_rc_handled;
 static uint64_t g_rc_replies;
@@ -302,7 +303,7 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
     return STATUS_SUCCESS;
 }
 
-int yghv_regchan_start(void) {
+int yghv_regchan_start(PDRIVER_OBJECT driver) {
     UNICODE_STRING key_name;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
@@ -331,8 +332,9 @@ int yghv_regchan_start(void) {
     {
         UNICODE_STRING altitude;
         RtlInitUnicodeString(&altitude, L"429628");
-        st = CmRegisterCallbackEx(yghv_rc_callback, &altitude,
-                                  NULL, NULL, &g_rc_cookie, NULL);
+                st = CmRegisterCallbackEx(yghv_rc_callback, &altitude, driver,
+                                  NULL, &g_rc_cookie, NULL);
+        g_rc_last_status = (uint64_t)(ULONG)st;
     }
     if (!NT_SUCCESS(st))
         return 0;
@@ -358,4 +360,8 @@ void yghv_regchan_stats(uint64_t *requests, uint64_t *handled,
     if (replies)  *replies = g_rc_replies;
     if (reenters) *reenters = g_rc_reenters;
     if (rejects)  *rejects = g_rc_rejects;
+}
+
+uint64_t yghv_regchan_last_status(void) {
+    return g_rc_last_status;
 }

@@ -5422,7 +5422,21 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      * look the same.
      */
     {
-        int rcOk = yghv_regchan_start();
+        /*
+         * 9.772: THE RESULT GOES TO THE TRACE FILE, NOT ONLY TO DbgPrint.
+         *
+         * LOG_ERROR in a release build reaches DbgPrint and stops there, so the
+         * first version wrote "channel NOT registered" into a place nothing
+         * reads. A registration that silently fails is worse than an absent one:
+         * the client writes a perfect request and gets nothing back, with no
+         * counter anywhere to say why.
+         */
+        /* 9.772: a plain string, so "did this block run at all" is answerable
+         * without depending on anything inside the channel. */
+        yghv_trace("regchan block entered");
+        int rcOk = yghv_regchan_start(d);
+        yghv_trace_u64("regchan start status", yghv_regchan_last_status());
+        yghv_trace_u64("regchan started", (uint64_t)(rcOk ? 1 : 0));
         if (rcOk)
             LOG_INFO("regchan: command channel registered");
         else
