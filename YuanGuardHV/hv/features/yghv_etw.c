@@ -78,61 +78,92 @@
  * the claim honest -- a wrong WNODE_HEADER fails structurally, not loudly.
  */
 typedef struct _YGHV_ETW_WNODE {
-    uint32_t BufferSize;        /* 0x00  total size of the properties buffer */
+    uint32_t BufferSize;        /* 0x00 */
     uint32_t ProviderId;        /* 0x04 */
-    uint64_t HistoricalContext; /* 0x08  (or Version+Linkage) */
-    uint64_t KernelHandle;      /* 0x10  (or CountLost, or a GUID pointer) */
-    uint64_t TimeStamp;         /* 0x18 */
-    uint32_t Guid;              /* 0x20  OFFSET of the GUID inside this buffer */
-    uint32_t ClientContext;     /* 0x24 */
-    uint32_t Flags;             /* 0x28 */
-    uint32_t Pad;               /* 0x2C  keeps the whole thing 8-aligned */
+    union {
+        uint64_t HistoricalContext;
+        struct { uint32_t Version; uint32_t Linkage; };
+    };                          /* 0x08 */
+    union {
+        uint64_t KernelHandle;
+        struct { uint32_t CountLost; };
+        uint64_t GuidHandle;    /* same slot, three readings */
+    };                          /* 0x10 */
+    int64_t  TimeStamp;         /* 0x18 */
+    GUID     Guid;              /* 0x20  THE GUID ITSELF, 16 bytes */
+    uint32_t ClientContext;     /* 0x30 */
+    uint32_t Flags;             /* 0x34 */
 } YGHV_ETW_WNODE;
 
-YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_WNODE) == 0x30, wnode_is_48_bytes);
-
-typedef struct _YGHV_ETW_PROPS {
-    YGHV_ETW_WNODE Wnode;       /* 0x00 */
-    uint32_t BufferSize;        /* 0x30 */
-    uint32_t MinimumBuffers;    /* 0x34 */
-    uint32_t MaximumBuffers;    /* 0x38 */
-    uint32_t MaximumFileSize;   /* 0x3C */
-    uint32_t LogFileMode;       /* 0x40 */
-    uint32_t FlushTimer;        /* 0x44 */
-    uint32_t EnableFlags;       /* 0x48  <- the field this whole module edits */
-    int32_t  AgeLimit;          /* 0x4C */
-    uint32_t NumberOfBuffers;   /* 0x50 */
-    uint32_t FreeBuffers;       /* 0x54 */
-    uint32_t EventsLost;        /* 0x58 */
-    uint32_t BuffersWritten;    /* 0x5C */
-    uint32_t LogBuffersLost;    /* 0x60 */
-    uint32_t RealTimeBuffersLost;/*0x64 */
-    uint64_t LoggerThreadId;    /* 0x68 */
-    uint32_t LogFileNameOffset; /* 0x70 */
-    uint32_t LoggerNameOffset;  /* 0x74 */
-} YGHV_ETW_PROPS;
-
-YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_PROPS) == 0x78, props_is_120_bytes);
+YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_WNODE) == 0x38, wnode_is_56_bytes);
 
 /*
- * The CKCL flavour: three extra qwords and a provider name after the documented
- * structure. The GUID the WNODE points at lives after that, at a fixed offset
- * this module computes rather than guesses.
+ * EVENT_TRACE_PROPERTIES, with the CKCL extension appended by the caller.
+ *
+ * THE BUG THIS REPLACES, because it cost five builds:
+ *
+ *   The first version declared Wnode.Guid as a uint32 "offset" plus a 4-byte pad
+ *   to keep the struct 8-aligned. WNODE_HEADER.Guid is a GUID -- SIXTEEN BYTES --
+ *   so every field after it sat twelve bytes too early: ClientContext, Flags,
+ *   BufferSize, MinimumBuffers, MaximumBuffers, LogFileMode, and above all
+ *   ENABLEFLAGS, the one field this module exists to change.
+ *
+ *   The kernel therefore decoded our request with EnableFlags read from the
+ *   middle of something else, and answered STATUS_INVALID_PARAMETER
+ *   (0xC000000D). Every structural review I did was of the fields I had placed
+ *   correctly; the defect was the ones I had shifted.
+ *
+ * Measured offsets below are asserted, so this cannot drift again silently.
+ */
+typedef struct _YGHV_ETW_PROPS {
+    YGHV_ETW_WNODE Wnode;       /* 0x00 */
+    uint32_t BufferSize;        /* 0x38 */
+    uint32_t MinimumBuffers;    /* 0x3C */
+    uint32_t MaximumBuffers;    /* 0x40 */
+    uint32_t MaximumFileSize;   /* 0x44 */
+    uint32_t LogFileMode;       /* 0x48 */
+    uint32_t FlushTimer;        /* 0x4C */
+    uint32_t EnableFlags;       /* 0x50  <- the field this whole module edits */
+    int32_t  AgeLimit;          /* 0x54 */
+    uint32_t NumberOfBuffers;   /* 0x58 */
+    uint32_t FreeBuffers;       /* 0x5C */
+    uint32_t EventsLost;        /* 0x60 */
+    uint32_t BuffersWritten;    /* 0x64 */
+    uint32_t LogBuffersLost;    /* 0x68 */
+    uint32_t RealTimeBuffersLost; /* 0x6C */
+    uint64_t LoggerThreadId;    /* 0x70 (HANDLE, 8 on x64) */
+    uint32_t LogFileNameOffset; /* 0x78 */
+    uint32_t LoggerNameOffset;  /* 0x7C */
+} YGHV_ETW_PROPS;               /* 0x80 */
+
+YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_PROPS) == 0x80, props_is_128_bytes);
+
+/*
+ * The CKCL extension. ETW's own query accepts the plain EVENT_TRACE_PROPERTIES
+ * (0x80) and reads the logger identity from Wnode.Guid; the reference
+ * implementation that works on this machine passes exactly that and nothing
+ * more. The v2 extension some documents describe (three qwords of padding, a
+ * UNICODE_STRING, then the name) is kept here only as named offsets for callers
+ * that really do pass it -- this module does not.
+ *
+ * 9.768: THE OFFSET-BASED GUID IS GONE. It was the reason for five failed
+ * builds: Wnode.Guid is a GUID, not an offset to one, so writing an offset
+ * there told the kernel a session GUID that never existed.
  */
 typedef struct _YGHV_ETW_CKCL_PROPS {
-    YGHV_ETW_PROPS Base;        /* 0x00 .. 0x77 */
-    uint64_t Unknown[3];        /* 0x78 */
-    UNICODE_STRING ProviderName;/* 0x90 */
-    uint8_t  Guid[16];          /* 0xA0 */
-    uint8_t  Name[128];         /* 0xB0  the logger name, UTF-16 */
+    YGHV_ETW_PROPS Base;        /* 0x00 .. 0x7F */
+    uint64_t Unknown[3];        /* 0x80 */
+    UNICODE_STRING ProviderName;/* 0x98 */
+    uint8_t  Guid[16];          /* 0xA8 */
+    uint8_t  Name[128];         /* 0xB8  the logger name, UTF-16 */
 } YGHV_ETW_CKCL_PROPS;
 
 #define YGHV_ETW_GUID_OFFSET  ((uint32_t)FIELD_OFFSET(YGHV_ETW_CKCL_PROPS, Guid))
 #define YGHV_ETW_NAME_OFFSET  ((uint32_t)FIELD_OFFSET(YGHV_ETW_CKCL_PROPS, Name))
 #define YGHV_ETW_NAME_CHARS   30   /* "Circular Kernel Context Logger" is 30 */
 
-YGHV_STATIC_ASSERT_ETW(YGHV_ETW_GUID_OFFSET == 0xA0, guid_offset_is_a0);
-YGHV_STATIC_ASSERT_ETW(YGHV_ETW_NAME_OFFSET == 0xB0, name_offset_is_b0);
+YGHV_STATIC_ASSERT_ETW(YGHV_ETW_GUID_OFFSET == 0xA8, guid_offset_is_a8);
+YGHV_STATIC_ASSERT_ETW(YGHV_ETW_NAME_OFFSET == 0xB8, name_offset_is_b8);
 
 /* One page for every trace-control buffer: what the driver allocates, what the
  * header must declare, and what the call must be told. All three agree or the
@@ -189,8 +220,28 @@ static const uint8_t g_etw_ckcl_guid[16] = {
  * them was the defect -- the ARITY was. A wrong arity is invisible to the
  * compiler because the call goes through a function pointer.
  */
+/*
+ * THE SIGNATURE. Six arguments, and 9.765's "fix" to five was itself the bug.
+ *
+ *   NTSTATUS NtTraceControl(ULONG  RequestCode,
+ *                           PVOID  InputBuffer,
+ *                           ULONG  InputBufferLen,
+ *                           PVOID  OutputBuffer,
+ *                           ULONG  OutputBufferLen,
+ *                           PULONG ReturnLength);
+ *
+ * The reference driver that works on Windows 10 19045 calls it exactly like
+ * this -- (type, p, PAGE_SIZE, p, PAGE_SIZE, &len) -- with the SAME buffer as
+ * input and output. 9.765 read a user-mode NtTraceControl prototype (five
+ * arguments, no output length) and "corrected" the call to match, which changed
+ * the meaning of arguments five and six and produced the same 0xC000000D that
+ * the wrong structure produced. Two different defects, one symptom: that is why
+ * the counter-evidence never converged.
+ *
+ * The struct layout was ALSO wrong (see YGHV_ETW_PROPS). Both are fixed now.
+ */
 typedef NTSTATUS (*YGHV_ETW_CONTROL_FN)(uint32_t, void *, uint32_t, void *,
-                                        uint32_t *);
+                                        uint32_t, uint32_t *);
 
 static YGHV_ETW_CONTROL_FN g_etw_control;
 static uint64_t g_etw_entry_va;
@@ -242,11 +293,13 @@ int yghv_etw_init(void) {
 /*
  * Fill one request/response buffer.
  *
- * THE GUID IS AN OFFSET, NOT A VALUE. Wnode.Guid says "the 16 bytes at this
- * offset in this buffer are the session's GUID"; the GUID itself is copied into
- * the buffer at that offset. Setting Wnode.Guid to the GUID's first eight bytes
- * -- which the first version did -- leaves the kernel reading an offset of
- * 0x54DEA73A and refusing the call.
+ * 9.768: THE COMMENT THAT USED TO SIT HERE SAID THE OPPOSITE OF THE CODE.
+ *
+ * It claimed Wnode.Guid is an offset into the buffer, and this function was
+ * written to match -- while the kernel (and the reference implementation that
+ * works on this machine) treat it as the GUID itself. A comment that contradicts
+ * the code is worse than no comment: it is the reason the next reader keeps the
+ * bug. Removed rather than reworded.
  */
 static void yghv_etw_fill_props(YGHV_ETW_CKCL_PROPS *p) {
     RtlZeroMemory(p, sizeof(*p));
@@ -260,15 +313,18 @@ static void yghv_etw_fill_props(YGHV_ETW_CKCL_PROPS *p) {
      */
     p->Base.Wnode.BufferSize = YGHV_ETW_BUF_SIZE;
     p->Base.Wnode.Flags = YGHV_ETW_WNODE_FLAG_TRACED_GUID;
-    p->Base.Wnode.Guid = YGHV_ETW_GUID_OFFSET;     /* the offset, not the value */
+    /* 9.768: the GUID ITSELF. See the note above YGHV_ETW_PROPS. */
+    RtlCopyMemory(&p->Base.Wnode.Guid, g_etw_ckcl_guid, sizeof(p->Base.Wnode.Guid));
     p->Base.Wnode.ClientContext = 3;               /* QPC */
-    RtlCopyMemory(p->Guid, g_etw_ckcl_guid, sizeof(g_etw_ckcl_guid));
 
     p->Base.BufferSize = sizeof(uint32_t);
     p->Base.MinimumBuffers = 2;
     p->Base.MaximumBuffers = 2;
     p->Base.LogFileMode = YGHV_ETW_LOGFILE_BUFFERING;
-    p->Base.LoggerNameOffset = YGHV_ETW_NAME_OFFSET;
+    /* 9.768: LoggerNameOffset deliberately NOT set -- the reference
+     * implementation leaves it zero and identifying by Wnode.Guid is enough.
+     * Pointing it at a name inside the buffer was my own invention and only
+     * added a second thing that had to be exactly right. */
 
     /*
      * The session's own name, and a POINTER to it.
@@ -307,7 +363,7 @@ int yghv_etw_query(uint64_t *flags_out) {
 
     yghv_etw_fill_props(p);
 
-    st = g_etw_control(YGHV_ETW_CMD_QUERY, p, YGHV_ETW_BUF_SIZE, p, &returned);
+    st = g_etw_control(YGHV_ETW_CMD_QUERY, p, YGHV_ETW_BUF_SIZE, p, YGHV_ETW_BUF_SIZE, &returned);
     InterlockedIncrement64((volatile LONG64 *)&g_etw_queries);
     InterlockedExchange64((volatile LONG64 *)&g_etw_last_status, (LONG64)(ULONG)st);
 
@@ -350,7 +406,7 @@ static int yghv_etw_update(uint32_t enable_flags) {
     yghv_etw_fill_props(p);
     p->Base.EnableFlags = enable_flags;
 
-    st = g_etw_control(YGHV_ETW_CMD_UPDATE, p, YGHV_ETW_BUF_SIZE, p, &returned);
+    st = g_etw_control(YGHV_ETW_CMD_UPDATE, p, YGHV_ETW_BUF_SIZE, p, YGHV_ETW_BUF_SIZE, &returned);
     InterlockedIncrement64((volatile LONG64 *)&g_etw_updates);
     InterlockedExchange64((volatile LONG64 *)&g_etw_last_status, (LONG64)(ULONG)st);
     ExFreePoolWithTag(p, 'wteY');
