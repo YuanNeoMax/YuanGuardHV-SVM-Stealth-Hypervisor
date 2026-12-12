@@ -225,6 +225,9 @@ int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry);
 int yghv_protect_npt_get_entry_ex(uint64_t gpa, int use_alt, uint64_t *entry);
 /* 9.330: remap with caller-supplied NPT flags (cache attributes). */
 int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt, uint64_t flags);
+/* 9.766: drop every cached translation after a mapping change. The request goes
+ * into each VMCB's TlbControl and takes effect at that core's next VMRUN. */
+void yghv_protect_tlb_flush_all(void);
 /* 9.336 (Tier 7.1): remove one page from the guest identity map. */
 int yghv_protect_npt_unmap_page(uint64_t gpa);
 /*

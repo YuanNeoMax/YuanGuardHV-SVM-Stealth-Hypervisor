@@ -734,6 +734,28 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         o[10] = t.pte;    o[11] = t.pt_pa;
         o[12] = (uint64_t)t.levels;
         o[13] = (uint64_t)t.leaf;
+        /*
+         * 9.766: SAY HOW MANY BYTES WERE WRITTEN, OR THE CLIENT GETS HALF A REPLY.
+         *
+         * Method-buffered IOCTLs copy exactly *info bytes back to user mode. The
+         * dispatcher sets *info to YGHV_PT_HDR_QWORDS*8 = 32 and this arm fills
+         * FOURTEEN qwords; everything past the fourth never left the kernel.
+         *
+         * Measured consequence: 'pt <pid> tree <va>' printed pa, PML4E, PDPTE,
+         * PDE and PTE (all within the first 32 bytes) and then
+         * 'levels read=0 leaf=none (absent)' on a VA that was plainly mapped --
+         * the client was reading buffer residue, and I spent a round believing
+         * the page-table walk had failed when it had not.
+         *
+         * This is the SAME defect 9.608 recorded for the snapshot and query ops
+         * (a fill length that did not match the reported length). The reply has
+         * 14 qwords; say so, bounded by what the caller offered.
+         */
+        {
+            ULONG bytes = 14 * sizeof(uint64_t);
+            if (bytes > out_len) bytes = out_len;
+            *info = bytes;
+        }
         return STATUS_SUCCESS;
     }
 

@@ -6894,7 +6894,8 @@ public static class YghvTokOracle {
             elseif ($grade -eq 2) { $gname = 'THIS PAGE executes' }
             elseif ($grade -eq 3) { $gname = 'UNKNOWN (no verdict possible)' }
             $stage = [BitConverter]::ToUInt64($out, 40)
-            Write-Host ("hidepage {0}: gpa=0x{1:X} ok={2} reason={3} live={4} grade={5}({6}) stage={7}" -f $sub, $gpa, $ok, $why, $live, $grade, $gname, $stage)
+            $zero = [BitConverter]::ToUInt64($out, 24)
+            Write-Host ("hidepage {0}: gpa=0x{1:X} ok={2} reason={3} live={4} grade={5}({6}) stage={7} zero_page=0x{8:X}" -f $sub, $gpa, $ok, $why, $live, $grade, $gname, $stage, $zero)
             if ($why -ne 0) {
                 Write-Host '     reason codes: 1=irql 2=bad arg 3=record table full 4=not found 5=split failed 6=main table failed 7=alt table failed 8=verify failed 9=zero page 10=EXEC RISK (a core could fetch this page, or straddle into it from the page below) 11=bad ref'
             }

@@ -2610,6 +2610,9 @@ int yghv_protect_npt_remap(uint64_t gpa, uint64_t spa, int use_alt,
     if (NT_SUCCESS(st) && prev_spa)
         *prev_spa = 0;                  /* caller reads the "before" itself */
 
+    /* 9.766: same rule as the flags variant -- writing the entry is half the job. */
+    if (NT_SUCCESS(st))
+        yghv_protect_tlb_flush_all();
     return NT_SUCCESS(st) ? 1 : 0;
 }
 
@@ -2816,6 +2819,42 @@ int yghv_protect_npt_get_entry_ex(uint64_t gpa, int use_alt, uint64_t *entry) {
  * want an identity/real remap keep using the simple form, which supplies the
  * full default attribute set exactly as before.
  */
+/*
+ * 9.766: A MAPPING CHANGE THAT NOBODY FLUSHES IS NOT A MAPPING CHANGE.
+ *
+ * Measured on the machine, and it invalidated a whole round of work: after
+ * hidepage reported ok=1 with both NPT leaves read back and verified, a write
+ * through the hidden VA still landed in the ORIGINAL frame --
+ *
+ *     original frame BEFORE hide: AA
+ *     hidepage hide: ok=1 reason=0 ... zero_page=0xC770A000
+ *     write 0x5A through the hidden VA
+ *     original frame AFTER  write: 5A     <- not the zero page
+ *
+ * The tables were correct the whole time. The guest was simply still using the
+ * translation it had cached, because nothing told the CPU to drop it.
+ *
+ * FLUSH_ALL, not FLUSH_BY_ASID: the mapping changed for a GPA, and a GPA can be
+ * reached through any number of guest virtual addresses across any number of
+ * vCPUs. We do not know which translations are stale, so we drop all of them.
+ * This runs on a configuration path (PASSIVE, a handful of pages at a time), not
+ * in a VMEXIT, so the cost is not on the hot path.
+ *
+ * The request is written into each VMCB's TlbControl and takes effect at that
+ * core's next VMRUN -- this function cannot execute INVLPGA for another core,
+ * and must not pretend it did.
+ */
+void yghv_protect_tlb_flush_all(void) {
+    ULONG i;
+
+    for (i = 0; i < SVM_MAX_CORES; i++) {
+        svm_vcpu_t *v = g_vcpus[i];
+        if (v == NULL || v->vmcb == NULL)
+            continue;
+        v->vmcb->control.tlb_control = SVM_TLB_CONTROL_FLUSH_ALL;
+    }
+}
+
 int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt,
                                  uint64_t flags) {
     npt_mgr_t *m = use_alt ? &g_npt_alt : &g_npt;
@@ -2848,7 +2887,16 @@ int yghv_protect_npt_remap_flags(uint64_t gpa, uint64_t spa, int use_alt,
             keep |= old & ((1ULL << 6) | (1ULL << 5));   /* dirty | accessed */
 
         base = keep & ~((uint64_t)NPT_PERM_PRESENT | (uint64_t)NPT_PERM_WRITABLE);
-        return NT_SUCCESS(npt_map_page(m, gpa, spa, flags | base)) ? 1 : 0;
+
+        if (!NT_SUCCESS(npt_map_page(m, gpa, spa, flags | base)))
+            return 0;
+
+        /* 9.766: the entry is written; now make the CPU notice. Every caller is a
+         * configuration path (see the note above this function), so the full flush
+         * belongs here rather than in each of them -- that is how one caller ends
+         * up forgetting, which is exactly what happened to hidepage. */
+        yghv_protect_tlb_flush_all();
+        return 1;
     }
 }
 /*

@@ -45,6 +45,27 @@
 
 #define YGHV_HIDE_TAG 'ediH'
 
+/*
+ * 9.766: THE REPLACEMENT PAGE MUST BE READ-ONLY.
+ *
+ * Measured consequence of getting this wrong, and it is the worst kind: the
+ * zero page was mapped with the normal attribute set (which includes WRITABLE),
+ * so a guest that kept writing to a page we had hidden wrote into the SHARED
+ * zero frame. Reading that frame back afterwards gave
+ *
+ *     pa-io read 0xC7CCC000 -> 00 73 73 79 00 61 61 73
+ *
+ * -- not zeroes. Every hidden page then reads back whatever was last written
+ * through any of them, and if the hidden page was one the kernel uses, the
+ * kernel dereferences that garbage: 0x0A IRQL_NOT_LESS_OR_EQUAL, Arg2 = 2
+ * (a read at DISPATCH), which is what bugchecked this machine on 12-12 10:25.
+ *
+ * With WRITABLE removed, a write to a hidden page raises #NPF, the NPF path has
+ * no handler for it, and the guest gets a #PF -- the page really is unreadable
+ * AND unwritable except as zeroes. That is what "hidden" has to mean.
+ */
+#define YGHV_HIDE_RO_FLAGS (NPT_4K_PAGE_FLAGS & ~NPT_PERM_WRITABLE)
+
 static yghv_hide_rec_t g_hide_rec[YGHV_HIDE_MAX_PAGES];
 static volatile LONG   g_hide_count;
 static uint64_t        g_hide_zero_spa;
@@ -148,6 +169,23 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
         return 0;
     }
 
+    /*
+     * 9.766: SYSTEM PROCESSES ARE REFUSED BY NAME.
+     *
+     * A hidden page returns zeroes. If one of those pages belongs to the kernel
+     * -- and pid 4's address space is entirely kernel -- then every kernel read
+     * of it returns zero, and the first pointer read from it is dereferenced as
+     * NULL. That is not a probe we get to make on the operator's machine.
+     *
+     * This guard was LOST when hide_page grew its va/pid parameters in 9.765:
+     * the pid arrived and nothing checked it. Restored here, and it is checked
+     * before anything is allocated, split or recorded.
+     */
+    if (pid == 0 || pid == 4) {
+        if (why) *why = YGHV_HIDE_BAD_ARG;
+        return 0;
+    }
+
     /* Already hidden: idempotent success, and say so by returning the zero page
      * in the record rather than re-programming (a second remap of the same page
      * would overwrite orig_spa with the zero frame and lose the real one). */
@@ -236,14 +274,14 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
     rec->orig_entry = orig_entry;
 
     /* ---- 3. main table ---- */
-    if (!yghv_protect_npt_remap(page, zero_spa, 0, NULL)) {
+    if (!yghv_protect_npt_remap_flags(page, zero_spa, 0, YGHV_HIDE_RO_FLAGS)) {
         if (why) *why = YGHV_HIDE_MAIN_FAIL;
         InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
         return 0;
     }
 
     /* ---- 4. alt table; on failure put the main table back ---- */
-    if (!yghv_protect_npt_remap(page, zero_spa, 1, NULL)) {
+    if (!yghv_protect_npt_remap_flags(page, zero_spa, 1, YGHV_HIDE_RO_FLAGS)) {
         (void)yghv_protect_npt_remap(page, orig_spa, 0, NULL);
         if (why) *why = YGHV_HIDE_ALT_FAIL;
         InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
@@ -288,13 +326,32 @@ int yghv_unhide_page(uint64_t gpa, uint64_t *why) {
         return 0;
     }
 
-    if (!yghv_protect_npt_remap(page, rec->orig_spa, 0, NULL)) {
-        if (why) *why = YGHV_HIDE_MAIN_FAIL;
-        return 0;
-    }
-    if (!yghv_protect_npt_remap(page, rec->orig_spa, 1, NULL)) {
-        if (why) *why = YGHV_HIDE_ALT_FAIL;
-        return 0;
+    /*
+     * 9.766: PUT BACK THE ORIGINAL ATTRIBUTES, NOT THE DEFAULT ONES.
+     *
+     * yghv_protect_npt_remap() always programs NPT_4K_PAGE_FLAGS, which is
+     * WRITABLE. Using it here would take a page that was read-only before the
+     * hide and hand it back writable -- a silent change of protection state that
+     * nobody asked for, on a page somebody chose to hide precisely because it
+     * mattered.
+     *
+     * The raw entry was recorded at hide time for exactly this reason. Its low
+     * 12 bits are the attribute set; take them from there and let the map
+     * function write them back.
+     */
+    {
+        uint64_t orig_flags = rec->orig_entry & 0xFFFULL;
+        if (orig_flags == 0)
+            orig_flags = NPT_4K_PAGE_FLAGS;
+
+        if (!yghv_protect_npt_remap_flags(page, rec->orig_spa, 0, orig_flags)) {
+            if (why) *why = YGHV_HIDE_MAIN_FAIL;
+            return 0;
+        }
+        if (!yghv_protect_npt_remap_flags(page, rec->orig_spa, 1, orig_flags)) {
+            if (why) *why = YGHV_HIDE_ALT_FAIL;
+            return 0;
+        }
     }
 
     {
