@@ -500,9 +500,30 @@ static void yghv_ioctl_log(const char *dir, ULONG code) {
         FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(st))
         return;
-    while (n < sizeof(buf) - 3 && dir[n])
+    /*
+     * 9.783: THE LOOP BODY IS BRACED, AND THAT IS A BUG FIX.
+     *
+     * This was written without braces:
+     *
+     *     while (n < sizeof(buf) - 3 && dir[n])
+     *         buf[n] = dir[n];
+     *         n++;
+     *
+     * so the body was the assignment only and `n++` ran once, AFTER the loop.
+     * `n` therefore never advanced, `dir[n]` never changed, and the condition
+     * stayed true forever. Entry requires only that dir[0] is non-NUL, and the
+     * sole caller passes "out" -- so EVERY failed IOCTL (an unknown code, a
+     * too-small buffer, any handler error) enters an infinite loop at
+     * PASSIVE_LEVEL inside the dispatch routine: the thread never returns, the
+     * IRP is never completed, and `sc stop` hangs waiting for it. No bugcheck,
+     * which is why it would read as a wedged machine rather than a driver fault.
+     *
+     * Measured by reading the file with cat -A: the three lines carried no '{'.
+     */
+    while (n < sizeof(buf) - 3 && dir[n]) {
         buf[n] = dir[n];
         n++;
+    }
     buf[n++] = ' ';
     buf[n++] = 'i'; buf[n++] = 'o'; buf[n++] = 'c'; buf[n++] = 't';
     buf[n++] = 'l'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';
@@ -2069,6 +2090,24 @@ static NTSTATUS yghv_ctl_op_pa(yghv_ctl_req_t *r) {
             if (len == 0 || len > 256)
                 len = 256;
             want = len;
+            /*
+             * 9.783: REFUSE INSTEAD OF SUBTRACTING. `out_len` is a ULONG and
+             * nothing above rejects a value below 8, so `out_len - 8`
+             * UNDERFLOWED to ~0xFFFFFFF8 and the cast kept it: `want` became a
+             * ~4 GiB length handed to yghv_pa_read with dst at out+1 inside a
+             * 32-byte system buffer. Measured trigger: cbOutBuffer 0..7 on
+             * IOCTL_YGHV_PA with in_len>=32 and in[0]==0.
+             *
+             * The header is 8 bytes, so a request that cannot hold it has no
+             * valid answer to give: say so rather than compute a wrapped length.
+             */
+            if (out_len <= 8) {
+                out[0] = 0;
+                info = 8;
+                status = STATUS_BUFFER_TOO_SMALL;
+                r->info = info;
+                return status;
+            }
             if ((SIZE_T)(8 + want) > out_len)
                 want = (uint32_t)(out_len - 8);
             if (yghv_pa_read(pa + off, (void *)(out + 1), want)) {
@@ -2732,8 +2771,29 @@ static NTSTATUS yghv_ctl_op_frame(yghv_ctl_req_t *r) {
         case 2: {
             /* read(slot, off) — the payload goes into out[1..], with the
              * byte count in out[0]. Works after the owner is gone. */
-            uint32_t want = (uint32_t)((out_len - 8) / 1);
+            /*
+             * 9.783: `out_len - 8` UNDERFLOWED HERE TOO.
+             *
+             * out_len is a ULONG and this branch is reached on in_len>=32
+             * alone, so cbOutBuffer 0..7 produced want = 0xFFFFFFF8, and the
+             * only clamp was the UPPER bound below -- which cannot catch it.
+             * yghv_frame_read then wrote up to 4 KiB at offset 8 of a 32-byte
+             * system buffer, and the successful `info` made the I/O manager
+             * copy further still.
+             *
+             * A reply needs at least the 8-byte header plus one byte of
+             * payload to be worth attempting; below that, say so explicitly.
+             */
+            uint32_t want;
             uint32_t got;
+            if (out_len <= 8) {
+                out[0] = 0;
+                info = 8;
+                status = STATUS_BUFFER_TOO_SMALL;
+                r->info = info;
+                return status;
+            }
+            want = (uint32_t)(out_len - 8);
             if (want > 4096)
                 want = 4096;
             got = yghv_frame_read((int)a, (void *)(out + 1), want,
@@ -2824,36 +2884,52 @@ static NTSTATUS yghv_ctl_op_bp(yghv_ctl_req_t *r) {
          *   [16] cores programmed,  [17] cores that could not resolve VPD,
          *   [18] walks that failed outright
          */
-        {
-            UINT64 drs[6];
-            extern VOID yghv_hv_dr7_apply_stats(UINT64 *out);
-            yghv_hv_dr7_apply_stats(drs);
-            out[16] = drs[0];   /* cores programmed      */
-            out[17] = drs[1];   /* cores that said no    */
-            out[18] = drs[2];   /* walk failed outright  */
-            out[19] = drs[3];   /* processors the walk saw */
-            out[20] = drs[4];   /* walk aborted at index */
-            out[21] = drs[5];   /* which index           */
-        }
         /*
-         * 9.680: the #BP exit's translation, which is the difference between
-         * "the breakpoint fired" and "the breakpoint fired somewhere we
-         * could not name".
+         * 9.783: THE WRITES BELOW ARE CLIPPED TO THE CALLER'S BUFFER.
          *
-         *   [22] exits whose live walk returned 0
-         *   [23] the arm-time gpa
+         * This block and the translate block after it write out[16..24], i.e.
+         * offsets 128..199, while the enclosing test only requires
+         * out_len >= 16*sizeof(UINT64) = 128 bytes. A 128-byte request therefore
+         * wrote 72 bytes past the system buffer, at PASSIVE, from an ordinary
+         * stats query -- and the `info` clamp at the end only limited how much
+         * was copied BACK to user mode, not how much was stored.
          *
-         * A walk failure that is later serviced from the arm-time gpa is
-         * not an error - it is the fallback this version added; the pair
-         * only becomes a problem when [22] grows and the hits still do not.
+         * The clip keeps the reply shape for a caller that asks for all 25
+         * qwords (the shipped client asks for 200 bytes) and simply omits the
+         * fields a smaller buffer cannot hold, instead of writing past it.
          */
         {
+            /* 9.680: the #BP exit's translation separates "the breakpoint
+             * fired" from "the breakpoint fired somewhere we could not name".
+             * [22] exits whose live walk returned 0, [23] the arm-time gpa,
+             * [24] exits serviced from it. A walk failure served from the
+             * arm-time gpa is the fallback this version added, not an error;
+             * the pair only becomes a problem when [22] grows and the hits
+             * still do not. */
+            uint32_t qwords = (uint32_t)(out_len / sizeof(UINT64));
+            UINT64 drs[6];
             UINT64 miss = 0, used = 0, lastGpa = 0;
-            extern int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used, uint64_t *last_gpa);
+            extern VOID yghv_hv_dr7_apply_stats(UINT64 *out);
+            extern int yghv_bp_translate_stats(uint64_t *miss, uint64_t *used,
+                                                uint64_t *last_gpa);
+
+            yghv_hv_dr7_apply_stats(drs);
             (void)yghv_bp_translate_stats(&miss, &used, &lastGpa);
-            out[22] = miss;
-            out[23] = lastGpa;
-            out[24] = used;
+
+            /* Each group is written only if the caller's buffer can hold it. */
+            if (qwords > 21) {
+                out[16] = drs[0];   /* cores programmed         */
+                out[17] = drs[1];   /* cores that said no       */
+                out[18] = drs[2];   /* walk failed outright     */
+                out[19] = drs[3];   /* processors the walk saw  */
+                out[20] = drs[4];   /* walk aborted at index    */
+                out[21] = drs[5];   /* which index              */
+            }
+            if (qwords > 24) {
+                out[22] = miss;
+                out[23] = lastGpa;
+                out[24] = used;
+            }
         }
         /* Clamp: the caller's buffer decides how much of this reply reaches
          * user mode. A fixed "25 qwords" with a 160-byte request made the
@@ -3218,7 +3294,26 @@ static NTSTATUS yghv_ctl_op_view(yghv_ctl_req_t *r) {
     r->info = info;
     return status;
     }
-    if (in_len >= sizeof(yghv_ioctl_view_t)) {
+    /*
+     * 9.783: THIS BLOCK NEEDS AN OUTPUT-LENGTH TEST, AND DID NOT HAVE ONE.
+     *
+     * Entry here is gated on the INPUT length only. The handlers below write
+     * through `out` with no further check: op 12 calls
+     * yghv_hv_storm_stats(out) which stores out[0..7] (64 bytes), op 14
+     * stores out[0..7], op 15 hands `out` to yghv_channel_selftest, op 16 to
+     * yghv_integrity_op -- each of them writing at least eight qwords.
+     *
+     * With METHOD_BUFFERED the system buffer is max(in_len, out_len), so a
+     * request of in_len=32, cbOutBuffer=0 hands them a 32-byte buffer and they
+     * store 32 bytes past its end. That is kernel pool corruption reachable
+     * from an ordinary IOCTL with a legal (if pointless) zero-length reply.
+     *
+     * Eight qwords is the largest fixed write any arm performs, so it is the
+     * honest floor for the whole block: refuse below it rather than let each
+     * arm write into whatever follows the buffer.
+     */
+    if (in_len >= sizeof(yghv_ioctl_view_t) &&
+        out_len >= 8 * sizeof(UINT64)) {
         yghv_ioctl_view_t *req = (yghv_ioctl_view_t *)buf;
         UINT64 *out = (UINT64 *)buf;
         ULONG op = req->op;
@@ -4584,7 +4679,25 @@ static NTSTATUS yghv_ctl_op_island(yghv_ctl_req_t *r) {
         int ok;
         if (n == 0)
             n = 8;
-        ok = yghv_island_read(pa, tmp, n);
+        /*
+         * 9.783: THE PAYLOAD IS CAPPED BY THE CALLER'S BUFFER, NOT BY tmp.
+         *
+         * The enclosing test requires out_len >= 32, but the copy below lands
+         * at buf+16 and can carry up to sizeof(tmp) = 32 bytes, i.e. it reaches
+         * offset 47 -- 16 bytes past a 32-byte buffer. With METHOD_BUFFERED the
+         * system buffer is max(in_len, out_len) = 32 for an in_len=16 request
+         * whose in[1] asks for 32 bytes.
+         *
+         * Clamping to out_len - 16 keeps the wire format (ok at 0, count at 8,
+         * payload at 16) and simply returns fewer bytes when the buffer is
+         * small. `info` is computed from the same n, so user mode is told the
+         * truth about how much arrived.
+         */
+        if (out_len > 16 && n > (SIZE_T)(out_len - 16))
+            n = (SIZE_T)(out_len - 16);
+        else if (out_len <= 16)
+            n = 0;
+        ok = (n != 0) && yghv_island_read(pa, tmp, n);
         out[0] = (UINT64)(ok ? 1 : 0);
         out[1] = (UINT64)n;
         if (ok)
@@ -4815,6 +4928,22 @@ static NTSTATUS yghv_ctl_op_auth(yghv_ctl_req_t *r) {
         uint8_t tag[YGHV_AUTH_TAG];
         uint32_t alen;
         (void)tag;
+        /*
+         * 9.783: THE REPLY IS 8 + 32 BYTES, AND NOTHING CHECKED FOR AS MUCH.
+         *
+         * op 4 signs a command and copies the tag into out[1..4] (YGHV_AUTH_TAG
+         * = 32, so offsets 8..39). This branch was reached on in_len>=32 alone;
+         * with METHOD_BUFFERED the system buffer is max(in_len, out_len), so
+         * in_len=32 with cbOutBuffer=0 gave it 32 bytes and the copy wrote 8
+         * bytes past the end -- the classic off-by-header pool overflow.
+         */
+        if (out_len < 8 + YGHV_AUTH_TAG) {
+            out[0] = 0;
+            info = 8;
+            status = STATUS_BUFFER_TOO_SMALL;
+            r->info = info;
+            return status;
+        }
         if (alen_raw > 0xFFFF) {
             out[0] = 0;
             info = 8;

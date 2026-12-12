@@ -1000,8 +1000,28 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
         UINT8 *gpage = NULL, *spage = NULL;
         uint32_t i;
 
+        /*
+         * 9.783: THE ROW CAP IS THE CALLER'S BUFFER, NOT A CONSTANT.
+         *
+         * The dispatcher only guarantees out_len >= YGHV_PT_HDR_QWORDS*8 = 32
+         * bytes (yghv_pt_dispatch, the same gate every op passes). This op then
+         * wrote its rows at o[8 + got] -- offset 64 onwards -- with `cap`
+         * derived from r.max alone, capped at 32 rows. So a request with
+         * cbOutBuffer anywhere in 32..319 and r.max >= 2 produced up to 288
+         * bytes of non-paged-pool overwrite, from a read-only-looking query.
+         *
+         * Same correction 9.745 applied to op 4 STATS, which this op did not
+         * get: rows are bounded by what out_len can actually hold, and the
+         * eight header qwords are subtracted first.
+         */
         if (want > 32) want = 32;
-        cap = (uint32_t)want;
+        if (out_len <= 8 * sizeof(uint64_t)) {
+            o[0] = 0;
+            *info = YGHV_PT_HDR_QWORDS * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+        cap = (uint32_t)((out_len / sizeof(uint64_t)) - 8);
+        if (cap > (uint32_t)want) cap = (uint32_t)want;
 
         if (!yghv_bp_int3_armed((uint64_t)r.va) ||
             !yghv_bp_int3_gpa((uint64_t)r.va, &gpa) ||
