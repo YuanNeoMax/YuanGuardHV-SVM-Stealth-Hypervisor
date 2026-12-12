@@ -5241,8 +5241,14 @@ after_vmrun_guard:;
                                     uint64_t *failures, uint64_t *live);
         uint64_t hIns = 0, hRes = 0, hFail = 0, hLive = 0;
 
+        extern void yghv_hide_teardown(void);
+
         yghv_hide_release_all();
         yghv_hide_stats(&hIns, &hRes, &hFail, &hLive);
+        /* 9.775: the ERESOURCE must go away with the image. After release_all,
+         * which is its last consumer, and before the trace lines below so a
+         * failure here is still visible. */
+        yghv_hide_teardown();
 
         yghv_trace_u64("hide installs", hIns);
         yghv_trace_u64("hide restores", hRes);
@@ -5433,6 +5439,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          */
         /* 9.772: a plain string, so "did this block run at all" is answerable
          * without depending on anything inside the channel. */
+        yghv_hide_init();   /* 9.774: before anything can reach the channel */
         yghv_trace("regchan block entered");
         int rcOk = yghv_regchan_start(d);
         yghv_trace_u64("regchan start status", yghv_regchan_last_status());

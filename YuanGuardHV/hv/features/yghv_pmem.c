@@ -16,6 +16,9 @@
 #include <ntifs.h>
 #include "common/yghv_pmem.h"
 #include "common/yghv_nt.h"
+/* 9.774: the one guarded-dereference layer. yghv_p_read64 below is a wrapper on
+ * it, not a second implementation of the same idea. */
+#include "common/yghv_safe.h"
 #include "debug.h"
 /* ------------------------------------------------------------------ */
 /* ------------------------------------------------------------------ */
@@ -30,30 +33,40 @@
  *     page cannot tell a candidate that is wrong from a page that is unmapped.
  *   - a pointer has to be canonical before it is even tried, because a fault
  *     inside a handler that itself faults is a bugcheck.
+ *
+ * 9.774: NOINLINE IS NOT A PERFORMANCE OPINION, IT IS THE GUARD.
+ *
+ * Measured on 2026-12-12 15:53: a 0x50 PAGE_FAULT_IN_NONPAGED_AREA inside
+ * yghv_probe_thread_list, faulting instruction `mov rcx,[rcx]` at
+ * yghv_pa+0x25F4B. That function contains exactly ONE call instruction; every
+ * read it performs is a bare dereference, because this helper had been inlined
+ * into it and an inlined __try block's scope is the optimizer's decision. The
+ * guard was in the source and absent from the binary.
+ *
+ * The same rule is already written down in common/yghv_safe.h ("NOINLINE on
+ * every function here ... this tree has already paid for that twice"). This
+ * file paid for it a third time because the rule lived in that header only.
+ * The .map is the test: if these stop appearing in it, the build must not ship.
  */
+__declspec(noinline)
 int yghv_p_read64(UINT64 va, UINT64 *out)
 {
     if (!out) return 0;
-    if (va < 0xFFFF800000000000ULL) return 0;
     if ((va & 7) != 0) return 0;
-    __try {
-        *out = *(const volatile uint64_t *)va;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-    return 1;
+    /* Canonicality, page liveness and the __try all live in the one place that
+     * owns them (9.774). This wrapper exists only to keep the 24 existing call
+     * sites unchanged and to refuse misaligned addresses, which yghv_safe_read64
+     * accepts. */
+    return yghv_safe_read64((const void *)va, out);
 }
 
+__declspec(noinline)
 int yghv_p_write64(UINT64 va, UINT64 value)
 {
-    if (va < 0xFFFF800000000000ULL) return 0;
     if ((va & 7) != 0) return 0;
-    __try {
-        *(volatile uint64_t *)va = value;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-    return 1;
+    /* Same delegation as the reader above, and for the same reason: a write
+     * through a pointer whose validity is unknown goes through yghv_safe. */
+    return yghv_safe_write((void *)va, &value, sizeof(value));
 }
 
 /* ------------------------------------------------------------------ */

@@ -62,7 +62,13 @@ typedef enum _YGHV_HIDE_REASON {
      * below it. Blanking it would replace an instruction with zeroes, and this
      * tree has no ALLOW loop to serve such a fetch (9.450b). See yghv_xpage.h.
      */
-    YGHV_HIDE_EXEC_RISK     = 10
+    YGHV_HIDE_EXEC_RISK     = 10,
+    /*
+     * 11: the module lock was never initialised, so the call was refused instead
+     * of touching it. Not the same as a bad argument: the request was fine, the
+     * module was not ready for it (9.774).
+     */
+    YGHV_HIDE_NOT_READY     = 11
 } yghv_hide_reason_t;
 
 /* One hidden page, as recorded at hide time. */
@@ -126,6 +132,16 @@ void yghv_hide_stats(uint64_t *installs, uint64_t *restores,
 /* The last executability grade (0 safe / 1 neighbour / 2 executable / 3 unknown),
  * or 0xFFFFFFFF when no page has been graded yet. */
 uint64_t yghv_hide_last_risk(void);
+
+/* 9.774: initialise the module lock. Called from DriverEntry before the device
+ * or the registry channel can be reached; until it runs the entry points refuse
+ * rather than use an uninitialised mutex. */
+void yghv_hide_init(void);
+
+/* 9.775: release the module lock itself. Called from DriverUnload after
+ * yghv_hide_release_all(); an ERESOURCE lives on a system list and must be
+ * deleted before the image goes away. */
+void yghv_hide_teardown(void);
 
 /* 9.767: give back every page hidden on behalf of this process. Called from the
  * process-exit notify path; returns how many pages were restored. */

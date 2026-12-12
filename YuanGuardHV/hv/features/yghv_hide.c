@@ -70,6 +70,58 @@ static yghv_hide_rec_t g_hide_rec[YGHV_HIDE_MAX_PAGES];
 static volatile LONG   g_hide_count;
 static uint64_t        g_hide_zero_spa;
 static PVOID           g_hide_zero_va;
+
+/*
+ * 9.774: ONE LOCK FOR ALL OF THE MODULE STATE.
+ *
+ * Measured gap: g_hide_rec[] had no lock at all. Two concurrent hide calls
+ * could (a) hand out the same free slot, (b) each allocate a zero page and have
+ * the second overwrite the first -- leaking a contiguous frame per race -- and
+ * (c) leave a record visible to the process-exit walker with gpa written and
+ * had_page not yet set, so the walker would restore the wrong page.
+ *
+ * The first attempt used ExAcquireFastMutex, not a spinlock, on the reasoning
+ * that "every entry point already refuses to run above PASSIVE, and the critical
+ * section does NPT remaps and pool allocation, which must not happen at raised
+ * IRQL". That reasoning was right about the REQUIREMENT and wrong about the
+ * PRIMITIVE: a FastMutex *creates* the raised IRQL it was supposed to avoid.
+ * 9.775 replaced it with an ERESOURCE. See the note below.
+ */
+/*
+ * 9.775: ERESOURCE, NOT FAST_MUTEX -- AND THE REASON IS THE WHOLE POINT.
+ *
+ * 9.774 used ExAcquireFastMutex, which raises IRQL to APC_LEVEL for the whole
+ * critical section. The body it protects calls a chain of functions that each
+ * begin with `if (KeAreAllApcsDisabled()) return 0;` -- and under the mutex that
+ * predicate is TRUE, because the mutex is what made it true. Measured
+ * consequences, all from the same lock:
+ *
+ *   yghv_xp_va_executable      -> -1  => grade UNKNOWN => hide refused (risk=3)
+ *   yghv_protect_npt_split_4k  -> 0   => reason=5
+ *   yghv_protect_npt_remap_flags -> 0 => reason=6/7
+ *   yghv_mem_read (PTE engine) -> STATUS_INVALID_DEVICE_STATE => falls back to
+ *     the API engine, i.e. MmCopyVirtualMemory, at APC_LEVEL -- which is the
+ *     path 9.735 recorded as "can walk straight into an unmapped kernel address
+ *     with no handler". That is the freeze: 17:11:22 and 18:20:44 both ended in
+ *     an unexpected shutdown with NO bugcheck (6008 without 1001), which is what
+ *     a wedged machine looks like rather than a crashed one.
+ *
+ * So the lock must serialize WITHOUT raising IRQL. An ERESOURCE does exactly
+ * that: ExAcquireResourceExclusiveLite waits, and a wait cannot happen at raised
+ * IRQL, so it leaves us at PASSIVE where every guarded callee is happy.
+ *
+ * Why not "move the PASSIVE work outside the lock": that splits hide into a
+ * grade-then-publish sequence and opens a window where two threads grade the
+ * same page and both proceed. Serialization is the correct property here; the
+ * mistake was the primitive, not the extent.
+ *
+ * The entry points still refuse when KeAreAllApcsDisabled() is true, BEFORE
+ * acquiring: an ERESOURCE may only be acquired at PASSIVE_LEVEL, so that check
+ * is what makes the acquire legal rather than merely polite.
+ */
+static ERESOURCE       g_hide_lock;
+static int             g_hide_lock_ready;
+
 static uint64_t        g_hide_installs;
 static uint64_t        g_hide_restores;
 static uint64_t        g_hide_failures;
@@ -101,8 +153,23 @@ static int yghv_hide_zero_page_get(void) {
     if (g_hide_zero_spa != 0)
         return 1;
 
-    if (KeAreAllApcsDisabled())
-        return 0;
+    /*
+     * 9.774: NO IRQL TEST HERE.
+     *
+     * This function is only reached from yghv_hide_page_locked(), i.e. while
+     * the module lock is held. The test was removed because under 9.774's
+     * FastMutex it measured our own lock: holding one raises IRQL to APC_LEVEL,
+     * which makes KeAreAllApcsDisabled() TRUE, so every allocation was refused
+     * with reason=1. Measured on the first run after adding the lock:
+     *
+     *     hidepage hide: ... ok=0 reason=1 live=0
+     *
+     * 9.775 moved the lock to an ERESOURCE, so the predicate would no longer be
+     * true here -- but the test STAYS OUT, because the rule it encodes belongs at
+     * the entry point: the caller IRQL is checked once, before the acquire, and
+     * a second check deeper in the call chain can only report something other
+     * than what the caller was promised.
+     */
 
     /* Same <4GB ceiling the rest of this driver allocates under. */
     hi.QuadPart = 0xFFFFFFFFULL;
@@ -132,6 +199,19 @@ static int yghv_hide_zero_page_get(void) {
     return 1;
 }
 
+/*
+ * 9.774: called from DriverEntry before anything can reach the device or the
+ * registry channel. Until it runs, the entry points refuse rather than use an
+ * uninitialised mutex.
+ */
+void yghv_hide_init(void) {
+    if (g_hide_lock_ready)
+        return;
+    /* 9.775: ERESOURCE keeps us at PASSIVE. See the note above g_hide_lock. */
+    ExInitializeResourceLite(&g_hide_lock);
+    g_hide_lock_ready = 1;
+}
+
 static yghv_hide_rec_t *yghv_hide_find(uint64_t page) {
     int i;
     for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
@@ -150,7 +230,7 @@ static yghv_hide_rec_t *yghv_hide_free_slot(void) {
     return NULL;
 }
 
-int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_hint,
+static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_hint,
                    uint64_t *why) {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     uint64_t orig_spa = 0;
@@ -160,10 +240,6 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
 
     if (why) *why = YGHV_HIDE_OK;
 
-    if (KeAreAllApcsDisabled()) {
-        if (why) *why = YGHV_HIDE_IRQL;
-        return 0;
-    }
     if (page == 0) {
         if (why) *why = YGHV_HIDE_BAD_ARG;
         return 0;
@@ -310,16 +386,12 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
     return 1;
 }
 
-int yghv_unhide_page(uint64_t gpa, uint64_t *why) {
+static int yghv_unhide_page_locked(uint64_t gpa, uint64_t *why) {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     yghv_hide_rec_t *rec;
 
     if (why) *why = YGHV_HIDE_OK;
 
-    if (KeAreAllApcsDisabled()) {
-        if (why) *why = YGHV_HIDE_IRQL;
-        return 0;
-    }
 
     rec = yghv_hide_find(page);
     if (rec == NULL) {
@@ -403,15 +475,22 @@ int yghv_hide_release_for_pid(uint64_t pid) {
         return 0;
     if (KeAreAllApcsDisabled())
         return 0;
+    if (!g_hide_lock_ready)
+        return 0;
 
+    /* 9.774: the walker reads the records while other threads may be writing
+     * them, so it takes the same lock as the writers.
+     * 9.775: ERESOURCE, so the unhide body inside still runs at PASSIVE. */
+    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
     for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
         if (!g_hide_rec[i].had_page)
             continue;
         if (g_hide_rec[i].pid != pid)
             continue;
-        if (yghv_unhide_page(g_hide_rec[i].gpa, &why))
+        if (yghv_unhide_page_locked(g_hide_rec[i].gpa, &why))
             restored += 1;
     }
+    ExReleaseResourceLite(&g_hide_lock);
 
     return restored;
 }
@@ -423,13 +502,19 @@ void yghv_hide_release_all(void) {
 
     if (KeAreAllApcsDisabled())
         return;
+    if (!g_hide_lock_ready)
+        return;
 
+    /* 9.774: hold the lock across the whole sweep so no record can be added or
+     * removed between the had_page test and the unhide that follows it. */
+    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
     for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
         if (!g_hide_rec[i].had_page)
             continue;
-        if (!yghv_unhide_page(g_hide_rec[i].gpa, &why))
+        if (!yghv_unhide_page_locked(g_hide_rec[i].gpa, &why))
             still_hidden += 1;
     }
+    ExReleaseResourceLite(&g_hide_lock);
 
     /*
      * 9.765: THE ZERO PAGE IS ONLY GIVEN BACK WHEN NOTHING POINTS AT IT ANY MORE.
@@ -463,6 +548,26 @@ void yghv_hide_release_all(void) {
     }
 }
 
+/*
+ * 9.775: AN ERESOURCE HAS A LIFETIME THAT A FASTMUTEX DOES NOT.
+ *
+ * ExInitializeFastMutex allocates nothing, so 9.774's version needed no teardown
+ * and the unload path was correct by accident. ExInitializeResourceLite puts the
+ * resource on a system-wide list; leaving it there after the image is gone gives
+ * the kernel a pointer into released memory -- the same class of defect as the
+ * dangling NPT leaf this file already guards against, one layer up.
+ *
+ * Called from DriverUnload AFTER yghv_hide_release_all(), which is the last
+ * consumer. The ready flag is cleared so any straggling entry point refuses with
+ * YGHV_HIDE_NOT_READY instead of touching a deleted resource.
+ */
+void yghv_hide_teardown(void) {
+    if (!g_hide_lock_ready)
+        return;
+    g_hide_lock_ready = 0;
+    ExDeleteResourceLite(&g_hide_lock);
+}
+
 uint64_t yghv_hide_last_risk(void) {
     return g_hide_last_risk;
 }
@@ -473,4 +578,52 @@ void yghv_hide_stats(uint64_t *installs, uint64_t *restores,
     if (restores) *restores = g_hide_restores;
     if (failures) *failures = g_hide_failures;
     if (live)     *live = (uint64_t)InterlockedCompareExchange(&g_hide_count, 0, 0);
+}
+
+/*
+ * 9.774: THE PUBLIC ENTRY POINTS TAKE THE LOCK; THE BODY ASSUMES IT.
+ *
+ * Split rather than nested: neither FastMutex nor an exclusive ERESOURCE is
+ * recursive, so a release path that holds the lock and calls the public unhide
+ * would deadlock against itself. Every internal caller uses the _locked form,
+ * every external caller uses these.
+ */
+int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_hint,
+                   uint64_t *why) {
+    int ok;
+
+    if (!g_hide_lock_ready) {
+        if (why) *why = YGHV_HIDE_NOT_READY;
+        return 0;
+    }
+    /* 9.775: this check is what makes the acquire LEGAL, not merely polite: an
+     * ERESOURCE may only be acquired at PASSIVE_LEVEL. It also keeps the
+     * "wrong IRQL" answer a reason code instead of a hang. */
+    if (KeAreAllApcsDisabled()) {
+        if (why) *why = YGHV_HIDE_IRQL;
+        return 0;
+    }
+    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
+    ok = yghv_hide_page_locked(gpa, va, pid, decoy_spa_hint, why);
+    ExReleaseResourceLite(&g_hide_lock);
+    return ok;
+}
+
+int yghv_unhide_page(uint64_t gpa, uint64_t *why) {
+    int ok;
+
+    if (!g_hide_lock_ready) {
+        if (why) *why = YGHV_HIDE_NOT_READY;
+        return 0;
+    }
+    /* 9.775: see the note in yghv_hide_page -- the ERESOURCE acquire requires
+     * PASSIVE, so this refusal is a precondition, not a courtesy. */
+    if (KeAreAllApcsDisabled()) {
+        if (why) *why = YGHV_HIDE_IRQL;
+        return 0;
+    }
+    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
+    ok = yghv_unhide_page_locked(gpa, why);
+    ExReleaseResourceLite(&g_hide_lock);
+    return ok;
 }
