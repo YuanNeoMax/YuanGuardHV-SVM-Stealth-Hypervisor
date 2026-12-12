@@ -6972,6 +6972,10 @@ public static class YghvTokOracle {
             #   pt <pid> map <hex_start> <hex_end>
             #   pt <pid> pages <hex_start> <hex_end> [max]
             #   pt rev <hex_pa> [max] [full] [pid]  who maps this frame (9.692)
+            #   pt xgrade <pid> <hex_va> [hex_gpa]  grade a page WITHOUT
+            #       hiding it, and say whether the VA is inside any loaded
+            #       module (9.779) -- the two answers side by side, because
+            #       the disagreement between them is the defect
             #
             # The CR3 decode is not cosmetic: a raw CR3 on a PCID machine
             # carries the PCID in its low 12 bits, so comparing two processes'
@@ -7107,6 +7111,86 @@ public static class YghvTokOracle {
                 }
                 if ($tflags -eq 0) {
                     Write-Host '  note: kernel half scanned once (shared tables); add full to rescan it per process; name a pid to scan it first'
+                }
+                return
+            }
+            if ("$Arg1".ToLower() -eq 'xgrade') {
+                #
+                # 9.779: grade a page WITHOUT hiding it.
+                #
+                #   pt xgrade <pid> <hex_va> [hex_gpa]
+                #
+                # Two answers, side by side, and the point is when they
+                # disagree:
+                #
+                #   image=INSIDE (the VA is in some loaded module's
+                #   [DllBase,+SizeOfImage)) while grade=SAFE means the hide
+                #   path would blank an image page -- the 9.777 failure, one
+                #   class over. Before this op the only way to observe that
+                #   was to blank a shared code page and watch the machine
+                #   break, which is not a measurement worth repeating.
+                #
+                # gpa is optional: omit it and the driver translates the VA
+                # through the target's own CR3, and reports that PA back.
+                #
+                if ($null -eq $Arg2 -or $null -eq $Arg3) {
+                    throw 'pt xgrade: usage: pt xgrade <pid> <hex_va> [hex_gpa]'
+                }
+                $xpid = [uint32]::Parse($Arg2)
+                $xva  = ConvertTo-HexVa $Arg3
+                $xgpa = 0
+                if ($null -ne $Arg4 -and "$Arg4" -ne '') { $xgpa = ConvertTo-HexVa $Arg4 }
+
+                $req = New-PtReq 13 $xpid $xva $xgpa 0
+                $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83A)) -InBytes $req -OutputLength 4096
+                if ($out.Length -lt 32) { throw "pt xgrade: short reply ($($out.Length) bytes)" }
+
+                $xstatus = [BitConverter]::ToUInt64($out, 0)
+                if ($xstatus -eq 0 -or $out.Length -lt 80) {
+                    Write-Host 'pt xgrade: the driver refused before grading (status=0) -- a driver older than 9.779 answers this way'
+                    return
+                }
+
+                $xgrade = [BitConverter]::ToUInt64($out, 8)
+                $xstage = [BitConverter]::ToUInt64($out, 16)
+                $ximg   = [BitConverter]::ToInt64($out, 24)
+                $xbase  = [BitConverter]::ToUInt64($out, 32)
+                $xsize  = [BitConverter]::ToUInt64($out, 40)
+                $xnameB = New-Object byte[] 16
+                [Array]::Copy($out, 48, $xnameB, 0, 16)
+                $xname = ([Text.Encoding]::ASCII.GetString($xnameB)).TrimEnd([char]0)
+                $xgpaR  = [BitConverter]::ToUInt64($out, 64)
+                $xpaR   = [BitConverter]::ToUInt64($out, 72)
+
+                $xgn = switch ($xgrade) {
+                    0 { 'SAFE' }
+                    1 { 'NEIGHBOUR executes' }
+                    2 { 'THIS PAGE executes' }
+                    3 { 'UNKNOWN (no verdict possible)' }
+                    4 { 'OWNER GONE (the target process exited)' }
+                    5 { 'SHARED (another address space maps this frame)' }
+                    default { "grade $xgrade" }
+                }
+                $ximgText = switch ($ximg) {
+                    1 { 'INSIDE a loaded module' }
+                    0 { 'outside every loaded module' }
+                    default { 'could not tell (no process / no PEB / unreadable list)' }
+                }
+
+                Write-Host ("pt xgrade: pid={0} va=0x{1:X} gpa=0x{2:X} pa=0x{3:X}" -f $xpid, $xva, $xgpaR, $xpaR)
+                Write-Host ("     grade={0}({1}) stage={2}" -f $xgrade, $xgn, $xstage)
+                Write-Host ("     image={0}({1})" -f $ximg, $ximgText)
+                if ($ximg -eq 1) {
+                    Write-Host ("     module={0} base=0x{1:X} size=0x{2:X}" -f $xname, $xbase, $xsize)
+                }
+                if ($ximg -eq 1 -and $xgrade -eq 0) {
+                    Write-Host '     VERDICT: DEFECT -- image-backed page, and the grader calls it SAFE. Hiding this would blank a frame every process loading that file shares.'
+                } elseif ($ximg -eq 1 -and $xgrade -ne 0) {
+                    Write-Host '     VERDICT: refused anyway (some other signal fired) -- the module test is not what stopped it.'
+                } elseif ($ximg -eq 0 -and $xgrade -eq 0) {
+                    Write-Host '     VERDICT: private page, SAFE -- the normal case hide is for.'
+                } else {
+                    Write-Host '     VERDICT: read both numbers together; see the op comment for what each means.'
                 }
                 return
             }

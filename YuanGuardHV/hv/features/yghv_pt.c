@@ -32,6 +32,7 @@
 #include "common/npt.h"         /* 9.740: op 10 reads npt_get_entry / alloc count */
 #include "common/yghv_guard.h"  /* 9.741: op 11 asks whether a page is hidden */
 #include "common/mem_view.h"    /* 9.741: op 11 asks whether a view owns the frame */
+#include "common/yghv_xpage.h"  /* 9.779: op 13 grades a page and asks whether a VA is inside any loaded module */
 
 /* 9.740: same local-extern pattern the other TUs use for these two (protect.c:9,
  * mem_bp.c:14, control_device.c:67). Not promoted to a header on purpose -- that
@@ -1377,6 +1378,87 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
             o[4] = (uint64_t)(failIdx ? 3 : 6);
         }
         *info = 8 * sizeof(uint64_t);
+        return STATUS_SUCCESS;
+    }
+
+    case YGHV_PT_OP_XGRADE: {
+        /*
+         * 9.779: GRADE A PAGE WITHOUT HIDING IT.
+         *
+         * The 9.777 image guard had no way to be observed except by hiding a
+         * page, and a wrong verdict there blanks a page -- so the only
+         * measurement available was the one that could break the machine.
+         * This branch asks both questions the hide path asks and writes
+         * nothing: no split, no remap, no record, no NPT change.
+         *
+         * Two answers come back side by side on purpose (o[1] grade, o[3]
+         * image). When o[3] says INSIDE and o[1] says SAFE, the page is
+         * image-backed and the current grader would blank it. That is the
+         * defect 9.779 exists to measure, and it prints as two numbers.
+         */
+        yghv_pt_cr3_t c;
+        yghv_pt_tree_t t;
+        uint64_t va = (uint64_t)r.va;
+        uint64_t gpa = 0, tpa = 0;
+        uint64_t ibase = 0, isize = 0;
+        uint64_t det[2];
+        char name[24];
+        int grade, img;
+        uint64_t stage;
+
+        RtlZeroMemory(name, sizeof(name));
+        det[0] = 0;
+        det[1] = 0;
+
+        /* o[0] stays 0 (refused) until the query actually ran. */
+        if (r.pid == 0 || va == 0)
+            return STATUS_SUCCESS;
+
+        /*
+         * The frame to grade: supplied by the caller, or translated here
+         * through the target's own CR3. The translation is reported even
+         * when it fails, because a zero here on a page the caller believes
+         * is mapped is itself the reading.
+         */
+        if (r.end != 0) {
+            gpa = (uint64_t)r.end & ~(uint64_t)0xFFFULL;
+        } else if (yghv_pt_cr3_of(r.pid, &c) &&
+                   yghv_pt_tree(c.dtb, va, &t) && t.pa != 0) {
+            tpa = t.pa;
+            gpa = tpa & ~(uint64_t)0xFFFULL;
+        }
+
+        img = yghv_xpage_image_owner(r.pid, va, &ibase, &isize,
+                                     name, (uint32_t)sizeof(name));
+        grade = yghv_xpage_grade(gpa, r.pid, va, det);
+        stage = yghv_xpage_last_stage();
+
+        /* Length is checked before anything is written past the header, per
+         * the rule op 4 learned the hard way (9.745). */
+        if (out_len < YGHV_PT_XGRADE_OUT_QWORDS * sizeof(uint64_t)) {
+            o[0] = 0;
+            *info = YGHV_PT_HDR_QWORDS * sizeof(uint64_t);
+            return STATUS_SUCCESS;
+        }
+
+        o[0] = 1;
+        o[1] = (uint64_t)grade;
+        o[2] = stage;
+        o[3] = (uint64_t)(int64_t)img;
+        o[4] = ibase;
+        o[5] = isize;
+        o[6] = 0;
+        o[7] = 0;
+        {
+            uint32_t k;
+            uint8_t *p = (uint8_t *)&o[6];
+
+            for (k = 0; k < sizeof(name) && name[k] && k < 16; k++)
+                p[k] = (uint8_t)name[k];
+        }
+        o[8] = gpa;
+        o[9] = tpa;
+        *info = YGHV_PT_XGRADE_OUT_QWORDS * sizeof(uint64_t);
         return STATUS_SUCCESS;
     }
 

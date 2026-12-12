@@ -247,6 +247,57 @@ int yghv_xpage_image_range(uint32_t pid, uint64_t *out_base, uint64_t *out_size)
 }
 
 /*
+ * 9.779: IS THIS VA INSIDE ANY LOADED MODULE OF THE TARGET?
+ *
+ * The grader's executable test looks at ONE image -- the process's main module
+ * -- so a VA inside kernel32/ntdll takes the "outside the image" branch and is
+ * graded SAFE. Those are image pages: shared by every process that loads the
+ * file. 9.777 measured the cost of blanking one such page (every powershell.exe
+ * on the machine, "Exec format error", fixed by stopping the driver), so the
+ * question this answers is worth asking before any hide is wired to it.
+ *
+ * READ-ONLY ON PURPOSE, AND WHY THAT IS THIS ROUND'S WHOLE POINT
+ *   The measurement has to be possible WITHOUT blanking the page. A verdict
+ *   this cheap is worth having as its own query: a guard that can only be
+ *   tested by taking the risk it exists to avoid is a guard nobody measures.
+ *
+ * RETURNS
+ *    1  inside a loaded module: out_base and out_size describe it, out_name
+ *    0  the module walk finished and nothing covers this VA (private VA)
+ *   -1  could not tell (no process, no PEB, unreadable list) -- NOT private
+ *
+ * The -1 is not a formality: yghv_xpage.h's whole history is the cost of
+ * folding "could not tell" into "safe" (9.776) and into "not executable"
+ * (9.777). A caller that treats -1 as 0 reintroduces both.
+ */
+int yghv_xpage_image_owner(uint32_t pid, uint64_t va,
+                           uint64_t *out_base, uint64_t *out_size,
+                           char *out_name, uint32_t name_cap)
+{
+    PEPROCESS proc = NULL;
+    NTSTATUS st;
+    int rc;
+
+    if (out_base) *out_base = 0;
+    if (out_size) *out_size = 0;
+    if (out_name && name_cap) out_name[0] = 0;
+
+    if (pid == 0 || pid == 4 || va == 0)
+        return -1;
+    if (KeAreAllApcsDisabled())
+        return -1;
+
+    st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &proc);
+    if (!NT_SUCCESS(st))
+        return -1;
+
+    rc = yghv_pe_module_containing(proc, va, out_base, out_size,
+                                   out_name, name_cap);
+    ObDereferenceObject(proc);
+    return rc;
+}
+
+/*
  * 9.778: is this physical frame mapped by any address space OTHER than pid's?
  *
  * WHY THIS EXISTS

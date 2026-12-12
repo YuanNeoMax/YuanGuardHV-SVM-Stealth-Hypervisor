@@ -1407,6 +1407,53 @@ typedef struct {
  */
 #define YGHV_PT_OP_MERGE    12
 
+/*
+ * 9.779 -- op 13 XGRADE: grade one guest page WITHOUT hiding anything.
+ *
+ * WHY A NEW OP, AND WHY IT IS READ-ONLY
+ *   The 9.777 image guard could only be exercised through the hide command, and
+ *   a hide that decides WRONG blanks a page. That is the one measurement in this
+ *   tree that can damage the machine it is measuring -- 9.777 paid exactly that
+ *   price. This op asks the same questions the hide path asks (executability
+ *   grade, and 'is this VA inside any loaded module') and writes nothing: no
+ *   split, no remap, no record, no NPT change.
+ *
+ *   It is also what makes the DLL half measurable: kernel32's .text is BELOW
+ *   the main image's base, so the 9.777 range test cannot see it, and until
+ *   this op existed there was no way to observe that without blanking a shared
+ *   code page to find out.
+ *
+ * REQUEST
+ *   op  = 13
+ *   pid = target process
+ *   va  = the VA whose verdict we want
+ *   end = the GPA to grade, or 0 to translate va through the target's CR3
+ *   max = reserved (0)
+ *
+ * REPLY (10 qwords; *info = 80)
+ *   [0] status     1 = the query ran, 0 = it refused before grading
+ *   [1] grade      0 SAFE / 1 NEIGHBOUR / 2 EXECUTABLE / 3 UNKNOWN /
+ *                  4 OWNER GONE / 5 SHARED   (yghv_xpage_risk_t)
+ *   [2] stage      yghv_xpage_last_stage() for that grade
+ *   [3] image      1 inside a loaded module / 0 outside / -1 could not tell
+ *   [4] image_base DllBase of the covering module
+ *   [5] image_size its SizeOfImage
+ *   [6] module name, first 8 ASCII bytes
+ *   [7] module name, next 8 ASCII bytes (16 total, NUL padded)
+ *   [8] gpa actually graded -- appended so a zero translation is visible
+ *   [9] pa translated for va (0 when the translation failed)
+ *
+ * NOTE [3] vs [1]: they answer different questions and the reply carries both
+ * on purpose. [1] is what the hide path would decide today; [3] is what the
+ * same page looks like to a module-range test. When [3] is 1 and [1] is 0, the
+ * page is image-backed and the current grader calls it safe -- that is the
+ * defect this op exists to measure, and it prints it as two numbers instead of
+ * as an argument.
+ */
+#define YGHV_PT_OP_XGRADE   13
+
+#define YGHV_PT_XGRADE_OUT_QWORDS 10
+
 typedef struct {
     ULONG     op;
     ULONG     pid;

@@ -784,6 +784,10 @@ uint32_t yghv_pe_tls_callbacks(PEPROCESS proc, uint64_t base,
 #define PEB_LDR_OFFSET        0x18u
 #define LDR_INLOAD_OFFSET     0x10u
 #define LDT_DLLBASE_OFFSET    0x30u
+/* 9.779: SizeOfImage, 4 bytes. The range test needs the size, and reading it
+ * from the LDR entry is what keeps this module list walk free of a second
+ * header parse per candidate. */
+#define LDT_SIZEOFIMAGE_OFF   0x40u
 #define LDT_BASEDLLNAME_OFF   0x58u
 
 static int pe_name_matches(const char *loaded, const char *want)
@@ -893,6 +897,145 @@ uint64_t yghv_pe_find_module(PEPROCESS proc, const char *name, int *err)
 
     if (err) *err = YGHV_PE_E_LOADER;
     return 0;
+}
+
+/* ---- 9.779: which loaded module CONTAINS a VA ---- */
+
+/*
+ * 9.779: "IS THIS VA INSIDE ANY LOADED MODULE", NOT "INSIDE THE MAIN IMAGE".
+ *
+ * WHY THIS EXISTS
+ *   yghv_xp_va_executable (9.765, corrected in 9.777) consults exactly one
+ *   image: EPROCESS.SectionBase plus yghv_pe_parse. A VA below that base takes
+ *   the "outside the image" branch and comes back 0 = not executable, which the
+ *   grader turns into SAFE.
+ *
+ *   That answer is right for a private page and wrong for every DLL. A VA
+ *   inside kernel32!BaseThreadInitThunk is below the main image's base, so it is
+ *   "outside the image", so it is SAFE, so it may be blanked -- and it is an
+ *   IMAGE PAGE, one copy of which is mapped by every process that loads
+ *   kernel32. 9.777 measured what that costs at the scale of one file's code
+ *   page: every powershell.exe on the machine failed with "Exec format error"
+ *   and stopping the driver fixed it. The same mistake aimed at kernel32 has a
+ *   wider blast radius, which is why this is worth fixing before the sharing
+ *   walk is revisited.
+ *
+ * WHAT THIS ANSWERS, AND WHAT IT DOES NOT
+ *   This is a RANGE test over the loaded module list: does [va] fall inside
+ *   [DllBase, DllBase + SizeOfImage) for any module this process has loaded.
+ *   It says "image-backed", which is enough to refuse: image pages are shared
+ *   by construction, because the loader maps one copy per file and every process
+ *   points at the same frames.
+ *
+ *   It does NOT answer "is this frame mapped by more than one address space".
+ *   A private page copied by fork-like duplication, and a shared data section,
+ *   are both invisible here -- 9.778 recorded that gap and this does not close
+ *   it. What this closes is the cheap, exact half.
+ *
+ * WHY THE MODULE LIST AND NOT A NEW STRUCTURE WALK
+ *   The list is already walked in this file (PEB+0x18 Ldr, +0x10 InLoadOrder,
+ *   LDT+0x30 DllBase, LDT+0x40 SizeOfImage) and those offsets are the ABI's,
+ *   not the build's -- they are deliberately absent from g_yghv_off. So this
+ *   adds NO build-dependent offset, which is precisely the condition 9.778 set
+ *   for a sharing guard that could actually be wired in.
+ *
+ * RETURNS -- THREE VALUES, and the third is the one that gets collapsed by
+ * accident everywhere else in this tree (9.776 was that bug in a reason code):
+ *
+ *    1  covered by a loaded module; the three out parameters describe it
+ *    0  the walk FINISHED and no module covers this VA -- a private VA
+ *   -1  the walk did NOT finish (no PEB, unreadable entry, list longer than
+ *       PE_MAX_MODULES). The caller must NOT read this as "private": an
+ *       unfinished scan is not an answer.
+ */
+int yghv_pe_module_containing(PEPROCESS proc, uint64_t va,
+                              uint64_t *out_base, uint64_t *out_size,
+                              char *out_name, uint32_t name_cap)
+{
+    PVOID *peb_slot;
+    uint64_t peb, ldr, head, cur;
+    uint32_t i;
+    int rc;
+
+    if (out_base) *out_base = 0;
+    if (out_size) *out_size = 0;
+    if (out_name && name_cap) out_name[0] = 0;
+
+    if (!proc || va == 0)
+        return -1;
+
+    peb_slot = yghv_proc_peb_slot(proc);
+    if (!peb_slot || !*peb_slot) return -1;
+    peb = (uint64_t)(ULONG_PTR)*peb_slot;
+
+    rc = pe_read(proc, peb + PEB_LDR_OFFSET, &ldr, 8);
+    if (rc != YGHV_PE_OK || ldr == 0) return -1;
+
+    head = ldr + LDR_INLOAD_OFFSET;
+    rc = pe_read(proc, head, &cur, 8);
+    if (rc != YGHV_PE_OK) return -1;
+
+    for (i = 0; i < PE_MAX_MODULES; i++) {
+        uint64_t dll_base = 0;
+        uint32_t size_of_image = 0;
+        uint8_t uni[16];
+        uint16_t name_len = 0;
+        uint64_t name_va = 0;
+
+        if (cur == head || cur == 0)
+            return 0;               /* walk finished: nothing covers it */
+
+        rc = pe_read(proc, cur + LDT_DLLBASE_OFFSET, &dll_base, 8);
+        if (rc != YGHV_PE_OK) return -1;
+        rc = pe_read(proc, cur + LDT_SIZEOFIMAGE_OFF, &size_of_image, 4);
+        if (rc != YGHV_PE_OK) return -1;
+
+        /* A zero SizeOfImage cannot bound a range. Skipping it is the only
+         * honest option: treating it as "covers nothing" would silently turn
+         * an unreadable entry into a private-page verdict. */
+        if (dll_base != 0 && size_of_image != 0 &&
+            va >= dll_base &&
+            va < dll_base + (uint64_t)size_of_image) {
+
+            if (out_base) *out_base = dll_base;
+            if (out_size) *out_size = (uint64_t)size_of_image;
+
+            if (out_name && name_cap > 1) {
+                rc = pe_read(proc, cur + LDT_BASEDLLNAME_OFF, uni, sizeof(uni));
+                if (rc == YGHV_PE_OK) {
+                    uint32_t k;
+
+                    name_len = rd16(uni);       /* Length, in bytes */
+                    name_va  = rd64(uni + 8);   /* Buffer */
+                    if (name_va && name_len >= 2 && name_len <= 60) {
+                        uint8_t wide[64];
+
+                        rc = pe_read(proc, name_va, wide, name_len);
+                        if (rc == YGHV_PE_OK) {
+                            for (k = 0; k < (uint32_t)(name_len / 2) &&
+                                        k < name_cap - 1u; k++)
+                                out_name[k] = (char)wide[k * 2];
+                            out_name[k] = 0;
+                        }
+                    }
+                }
+                /* A name we could not read does not invalidate the range
+                 * answer: the caller already knows the VA is image-backed,
+                 * and the name is for the report, not for the decision. */
+                if (out_name[0] == 0 && name_cap > 8) {
+                    out_name[0] = '?'; out_name[1] = 0;
+                }
+            }
+            return 1;
+        }
+
+        rc = pe_read(proc, cur, &cur, 8);   /* next Flink */
+        if (rc != YGHV_PE_OK) return -1;
+    }
+
+    /* Ceiling hit without returning to the head: an unterminated or hostile
+     * list. Not an answer. */
+    return -1;
 }
 
 /* ---- exports ---- */

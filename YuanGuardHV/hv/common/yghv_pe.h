@@ -182,6 +182,24 @@ uint32_t yghv_pe_tls_callbacks(PEPROCESS proc, uint64_t base,
  */
 uint64_t yghv_pe_find_module(PEPROCESS proc, const char *name, int *err);
 
+/*
+ * 9.779: does this VA fall inside ANY loaded module of this process?
+ *
+ *  1  yes; out_base and out_size are filled with the module range and
+ *     out_name (optional) receives its base name as ASCII
+ *  0  the walk finished and no module covers the VA -- a private VA
+ * -1  the walk did NOT finish; the caller must not read this as "private"
+ *
+ * Range test over [DllBase, DllBase+SizeOfImage), i.e. "image-backed". It does
+ * NOT answer "is the frame mapped by more than one address space" -- shared
+ * data sections stay outside what this can see (9.778).
+ *
+ * Uses only ABI-fixed PEB/LDR offsets, so it adds no build-dependent offset.
+ */
+int yghv_pe_module_containing(PEPROCESS proc, uint64_t va,
+                              uint64_t *out_base, uint64_t *out_size,
+                              char *out_name, uint32_t name_cap);
+
 /* Resolve one export of an already-loaded module. 0 + *err on failure. */
 uint64_t yghv_pe_resolve_export(PEPROCESS proc, uint64_t module_base,
                                 const char *name, int *err);

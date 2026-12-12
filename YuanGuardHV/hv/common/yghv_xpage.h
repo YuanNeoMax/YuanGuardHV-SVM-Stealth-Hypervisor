@@ -126,6 +126,20 @@ uint64_t yghv_xpage_shared(void);
 
 int yghv_xpage_frame_shared_for(uint64_t gpa, uint32_t pid);
 
+/* 9.779: does this VA fall inside ANY loaded module of this process?
+ *   1  yes; base/size/name describe the module
+ *   0  module walk finished and nothing covers the VA -- a private VA
+ *  -1  could not tell (no process / no PEB / unreadable list) -- NOT private
+ *
+ * Read-only: exists so the "is this an image page" question can be measured
+ * without blanking the page. See the note in yghv_xpage.c. */
+#define YGHV_XP_IMG_OUTSIDE   0
+#define YGHV_XP_IMG_INSIDE    1
+#define YGHV_XP_IMG_UNKNOWN  (-1)
+int yghv_xpage_image_owner(uint32_t pid, uint64_t va,
+                           uint64_t *out_base, uint64_t *out_size,
+                           char *out_name, uint32_t name_cap);
+
 /* 9.777: the loaded image range for a pid. 1 on success, 0 when it cannot be
  * established. Used to refuse image-backed pages, which are shared by every
  * process that loads the same file. */
