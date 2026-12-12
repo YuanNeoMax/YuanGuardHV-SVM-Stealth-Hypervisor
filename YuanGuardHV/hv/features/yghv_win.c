@@ -141,6 +141,24 @@ int yghv_win_set(uint64_t hwnd, uint32_t affinity)
     int ok;
 
     if (!yghv_win_ready() && yghv_win_init() < 2) return YGHV_WIN_E_NO_MODULE;
+    /*
+     * 9.783: `have >= 2` DOES NOT MEAN "THE POINTER I NEED IS SET".
+     *
+     * yghv_win_init() counts three separate things into `have`: the two
+     * exports it resolves, and `if (g_win_base.base) have++;` for the module
+     * itself. Two of those three can be true while a function pointer stays
+     * NULL -- e.g. win32kfull resolves and the base image resolves, but
+     * NtUserSetWindowDisplayAffinity could not be found (the forwarder was
+     * rejected, or this build of win32kfull does not export it). The init guard
+     * then passes and the call below dereferences NULL.
+     *
+     * yghv_win_ready() is the honest test -- it requires BOTH pointers -- but it
+     * is only consulted while !ready(), so a half-resolved init slips past it.
+     * Check the pointer this function actually calls.
+     */
+    /* BOTH, not just the one named first: the read-back further down calls
+     * g_win_get, so a half-resolved init would dereference NULL there too. */
+    if (!g_win_set || !g_win_get) return YGHV_WIN_E_NO_MODULE;
     if (hwnd == 0 || hwnd > 0xFFFFFFFFULL) return YGHV_WIN_E_BAD_ARG;
     if (!yghv_win_have_gui()) return YGHV_WIN_E_NO_GUI;
 
@@ -176,6 +194,9 @@ int yghv_win_get(uint64_t hwnd, uint32_t *out_affinity)
     if (out_affinity) *out_affinity = 0;
     if (!out_affinity) return YGHV_WIN_E_BAD_ARG;
     if (!yghv_win_ready() && yghv_win_init() < 2) return YGHV_WIN_E_NO_MODULE;
+    /* 9.783: same half-resolved hole as yghv_win_set -- `have >= 2` counts the
+     * base module as a piece, so it does not imply this pointer is set. */
+    if (!g_win_get) return YGHV_WIN_E_NO_MODULE;
     if (hwnd == 0 || hwnd > 0xFFFFFFFFULL) return YGHV_WIN_E_BAD_ARG;
     if (!yghv_win_have_gui()) return YGHV_WIN_E_NO_GUI;
 

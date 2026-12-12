@@ -62,7 +62,28 @@ static NTSTATUS svm_core_start_residents_range(ULONG online, ULONG first,
             NonPagedPool, sizeof(*ctx), YGHV_TAG);
         if (!ctx) {
             LOG_ERROR("alloc resident ctx core %u failed", i);
+            /*
+             * 9.783: TELL THE LIVE THREADS TO STOP, THEN JOIN THEM.
+             *
+             * svm_core_stop_all_residents() only moves each vcpu's
+             * resident_state to STOPPING; the threads already started by this
+             * loop are inside svm_core_enter_resident_current, i.e. inside
+             * VMRUN, and they observe that state on their NEXT exit. Nothing
+             * in the old two-line path waited for them, and nothing closed
+             * their handles or freed their ctx blocks -- so the caller
+             * propagated the error out of DriverEntry, DriverEntry returned,
+             * and the image was unmapped while those threads were still
+             * executing it (0xCE DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_
+             * OPERATIONS, or a parked thread on dead code pages).
+             *
+             * svm_core_wait_all_stopped() is the join that already exists and
+             * already does all three things this path needed: it waits on the
+             * thread object, closes the handle and frees the ctx. Passing
+             * SVM_MAX_CORES is deliberate -- slots before `first` and the one
+             * that failed are NULL and skipped by its own guard.
+             */
             svm_core_stop_all_residents();
+            svm_core_wait_all_stopped(SVM_MAX_CORES);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         RtlZeroMemory(ctx, sizeof(*ctx));
@@ -76,7 +97,11 @@ static NTSTATUS svm_core_start_residents_range(ULONG online, ULONG first,
              * still emitted into .rdata and gives string searches the name. */
             LOG_ERROR("core %u system thread failed 0x%x", i, status);
             ExFreePool(ctx);
+            /* 9.783: same omission as the alloc failure above -- the threads
+             * that DID start are still in VMRUN and must be joined before this
+             * error leaves DriverEntry. See the long note there. */
             svm_core_stop_all_residents();
+            svm_core_wait_all_stopped(SVM_MAX_CORES);
             return status;
         }
 

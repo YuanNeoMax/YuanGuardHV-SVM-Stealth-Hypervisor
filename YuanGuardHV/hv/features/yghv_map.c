@@ -1511,7 +1511,36 @@ int yghv_map_dispatch(uint32_t op, uint32_t pid, uint64_t va, uint64_t arg0,
 
     (void)arg1;
 
-    if (!out || out_qwords < (YGHV_MAP_Q_OUT_USED + 1)) return YGHV_MAP_E_ACCESS;
+    /*
+     * 9.783: THE GUARD WAS ONE QWORD SHORT, AND THE HEADER SAID SO.
+     *
+     * It required `out_qwords >= YGHV_MAP_Q_OUT_USED + 1` = 13, but every arm
+     * of the switch below writes out[YGHV_MAP_Q_STATUS] at the end -- index
+     * 13, i.e. it needs 14. common/yghv_map.h:213 states the contract as
+     * "below YGHV_MAP_Q_STATUS + 1 the call is refused", so the check and the
+     * documented contract disagreed by exactly the one qword the status write
+     * uses.
+     *
+     * Trigger: IOCTL 0x839 with in_len=40 and cbOutBuffer=104 (13 qwords). The
+     * system buffer is max(40,104)=104 bytes and the status store lands at
+     * offset 104..111 -- 8 bytes of nonpaged pool, from any op 8..11, reported
+     * as STATUS_SUCCESS because `info` stays inside the buffer.
+     *
+     * Ask for the number the contract names, not one less.
+     */
+    if (!out || out_qwords < (YGHV_MAP_Q_STATUS + 1)) return YGHV_MAP_E_ACCESS;
+    /*
+     * 9.783: AND THE TLS ARM WRITES ABOVE THAT FLOOR.
+     *
+     * Op 10 stores its callbacks at out[YGHV_MAP_Q_TLS_FIRST] onwards, up to
+     * YGHV_MAP_MAX_TLS (32) of them -- offsets 128..383. A caller that passes
+     * the 14-qword floor above (112 bytes) would therefore still be overrun by
+     * up to 280 bytes. The op is known before the zero-fill, so the capacity it
+     * needs is checked here rather than left to the arm.
+     */
+    if (op == YGHV_MAP_OP_TLS &&
+        out_qwords < (YGHV_MAP_Q_TLS_FIRST + YGHV_MAP_MAX_TLS))
+        return YGHV_MAP_E_ACCESS;
 
     /*
      * 9.632b: THE PATH MUST BE COPIED OUT BEFORE THE REPLY IS CLEARED.

@@ -154,9 +154,42 @@ static int yghv_apc_collect(PEPROCESS proc, YGHV_APC_CAND *out, int cap,
             PVOID w32 = NULL;
 
             st->threads_seen++;
-            c->thread = t;
-            c->tid = (ULONG)(ULONG_PTR)PsGetThreadId(t);
-            c->frozen = (PsGetThreadFreezeCount(t) != 0);
+            /*
+             * 9.783: HOLD A REFERENCE, OR THE POINTER DIES UNDER US.
+             *
+             * The check above (PsGetThreadProcess(t) == proc) is a fact about
+             * THIS INSTANT. The thread object was not referenced, so nothing
+             * stopped it from terminating between here and the write: a thread
+             * that exits drops the last reference on its ETHREAD and the pool
+             * goes back to the allocator.
+             *
+             * yghv_apc_run() then reads cand[chosen].thread's TrapFrame and
+             * stores into it (f->Rip = rip). That is a kernel write into freed
+             * pool, and even when it does not fault the read-back the reply
+             * carries came from memory that no longer describes a thread.
+             *
+             * ObReferenceObject keeps the object alive until the matching
+             * ObDereferenceObject in yghv_apc_run's epilogue. Referencing also
+             * makes the PsGetThreadId read below safe, which is why it moved
+             * after this call.
+             */
+            /* ObReferenceObject() returns the referenced POINTER, not a status --
+             * ObReferenceObjectByPointer is the form that reports success, and it
+             * fails the way this wants when the object is already being deleted. */
+            if (NT_SUCCESS(ObReferenceObjectByPointer(t, 0, *PsThreadType,
+                                                    KernelMode))) {
+                c->thread = t;
+                c->tid = (ULONG)(ULONG_PTR)PsGetThreadId(t);
+                c->frozen = (PsGetThreadFreezeCount(t) != 0);
+            } else {
+                /* Already dying: it cannot be a candidate, and it must not be
+                 * counted as one. Skip without touching the list walk. */
+                st->threads_seen--;
+                next = cur->Flink;
+                if (!MmIsAddressValid(next)) break;
+                cur = next;
+                continue;
+            }
 
             /*
              * One export call, and it is safe to make here: it reads one field
@@ -186,6 +219,11 @@ int yghv_apc_run(uint64_t pid, uint64_t rip, yghv_apc_state_t *state)
     PEPROCESS proc = NULL;
     NTSTATUS st;
     YGHV_APC_CAND cand[YGHV_APC_MAX_THREADS];
+
+    /* 9.783: zeroed because the release loop at `deref:` walks the whole array
+     * up to n and must be able to tell 'referenced' from 'never touched'. A
+     * stack array is not zeroed for us. */
+    RtlZeroMemory(cand, sizeof(cand));
     int n = 0, i;
     int reason = YGHV_APC_OK;
     int chosen = -1;
@@ -273,7 +311,23 @@ int yghv_apc_run(uint64_t pid, uint64_t rip, yghv_apc_state_t *state)
     /* ---- validate BEFORE writing ---- */
     {
         int why = 0;
-        PKTRAP_FRAME f = yghv_apc_frame(cand[chosen].thread, &why);
+        PKTRAP_FRAME f;
+
+        /*
+         * 9.783: RE-CHECK THAT THE THREAD IS STILL OURS, NOW THAT WE HOLD IT.
+         *
+         * The reference taken in yghv_apc_collect keeps the ETHREAD alive, but
+         * alive is not the same as 'still a thread of this process': the object
+         * can be mid-teardown, with its process link already cleared. Asking the
+         * same question again, after the reference, is what makes the earlier
+         * answer hold for the write below.
+         */
+        if (PsGetThreadProcess(cand[chosen].thread) != proc) {
+            InterlockedIncrement64((volatile LONG64 *)&g_apc_frame_fail);
+            reason = YGHV_APC_FRAME_FAIL;
+            goto deref;
+        }
+        f = yghv_apc_frame(cand[chosen].thread, &why);
 
         if (f == NULL) {
             InterlockedIncrement64((volatile LONG64 *)&g_apc_frame_fail);
@@ -321,6 +375,19 @@ int yghv_apc_run(uint64_t pid, uint64_t rip, yghv_apc_state_t *state)
     reason = YGHV_APC_OK;
 
 deref:
+    /*
+     * 9.783: RELEASE EVERY THREAD REFERENCE TAKEN BY yghv_apc_collect.
+     *
+     * The collect loop references each accepted candidate, not just the chosen
+     * one -- a candidate that lost the choice still holds a reference, and the
+     * loop does not know which one will win. Releasing only cand[chosen] would
+     * leak a reference on every other candidate, which is worse than the bug
+     * this change fixes: a permanently unkillable thread.
+     */
+    for (i = 0; i < n; i++) {
+        if (cand[i].thread != NULL)
+            ObDereferenceObject(cand[i].thread);
+    }
     ObDereferenceObject(proc);
 
 out:

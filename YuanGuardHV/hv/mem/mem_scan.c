@@ -135,10 +135,68 @@ static int yghv_scan_page_cb(uint64_t va, const yghv_pte_info_t *info, void *coo
         return 0;
     }
 
-    /* Only 4K pages are scanned byte-by-byte here. A large page is handled
-     * by scanning it in 4K chunks so the buffer stays one page. */
-    size = (info->page_size > YGHV_SCAN_PAGE_BUF) ? YGHV_SCAN_PAGE_BUF
-                                                  : (uint32_t)info->page_size;
+    /*
+     * 9.783: A LARGE PAGE IS ACTUALLY CHUNKED NOW. IT WAS NOT BEFORE.
+     *
+     * The comment here already claimed 'handled by scanning it in 4K chunks',
+     * but the code below did something else: it CLAMPED the size to one buffer
+     * and scanned that once. yghv_pte_enum calls this back exactly once per
+     * mapped page -- for a 2MB entry it passes page_size = 2MB with a single va
+     * -- so the other 511 chunks were never looked at.
+     *
+     * The failure mode is the bad one: a miss that is indistinguishable from
+     * 'the pattern is not there'. pages_read still climbs, pages_skipped does
+     * not move, bytes_scanned under-counts quietly, and a caller searching an
+     * image region (which Windows maps with large pages, as it does for the
+     * heap) is told 'not found' for a pattern sitting 4KB in.
+     *
+     * Each chunk rewinds by pat_len-1 bytes so a match straddling a chunk
+     * boundary is still seen; the positions covered by the previous chunk are
+     * skipped, so nothing is reported twice. The buffer stays one page.
+     */
+    if (info->page_size > YGHV_SCAN_PAGE_BUF) {
+        uint64_t total = info->page_size;
+        uint64_t chunk = 0;
+        uint32_t overlap = (c->pat_len > 0) ? c->pat_len - 1 : 0;
+
+        while (chunk < total) {
+            uint64_t base = (chunk > overlap) ? (chunk - overlap) : 0;
+            uint64_t remain = total - base;
+            uint32_t len = (remain > YGHV_SCAN_PAGE_BUF)
+                               ? YGHV_SCAN_PAGE_BUF
+                               : (uint32_t)remain;
+            uint32_t from = (chunk > 0 && chunk <= overlap)
+                                ? (uint32_t)chunk : (chunk ? overlap : 0);
+
+            if (!yghv_pa_read(info->page_base + base, c->page, len)) {
+                c->pages_skipped++;
+                return 0;
+            }
+            c->pages_read++;
+            c->bytes_scanned += len;
+
+            for (pos = from; pos + c->pat_len <= (uint64_t)len; pos++) {
+                uint64_t hit_va = va + base + pos;
+                if (c->align && (hit_va % c->align))
+                    continue;
+                if (yghv_scan_match(c->page + pos, c)) {
+                    c->out[c->out_count++] = hit_va;
+                    if (c->out_count >= c->out_max)
+                        return 1;
+                }
+            }
+
+            /* Budget is per READ, and a large page now costs several. */
+            if (c->pages_budget && c->pages_read >= c->pages_budget)
+                return 1;
+
+            chunk += YGHV_SCAN_PAGE_BUF;
+        }
+        return 0;
+    }
+
+    /* One 4K page: the original single-read path, unchanged. */
+    size = (uint32_t)info->page_size;
     if (!yghv_pa_read(info->page_base, c->page, size)) {
         c->pages_skipped++;
         return 0;

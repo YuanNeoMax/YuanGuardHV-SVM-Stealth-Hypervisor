@@ -7279,6 +7279,31 @@ Exit:
          * too. */
         yghv_hv_unregister_vpd(vpData);
         SvFreePageAlingedPhysicalMemory(vpData);
+        /*
+         * 9.783: THE CORE's VMCB SLOT MUST DIE WITH THE VPD.
+         *
+         * g_yghv_hvCoreVmcbPa[coreIdx] is written at the TOP of this function,
+         * before the 9.756 launch guard decides whether the PA is usable. When
+         * that guard refuses (a PA >= 2^48, the exact case 9.755 measured) the
+         * VPD is freed here but the slot kept pointing at the rejected value.
+         *
+         * The consumer is yghv_hv_force_devirtualize(): it skips only a ZERO
+         * slot and then does yghv_pa_write_u64((UINT64)vmcbPa + off, ...). So a
+         * rejected 2^48 became a physical write to PFN 2^36 -- the guard that
+         * exists to turn a bugcheck into one log line relocated the same fault
+         * into the unload path, and it lands on whatever frame the CPU accepts.
+         *
+         * Clearing here is the root fix; the consumer also re-checks the value
+         * now, because a slot can be inherited from a different failure path.
+         */
+        {
+            ULONG c = KeGetCurrentProcessorNumber();
+            if (c < SVM206_MAX_VPD)
+            {
+                if (InterlockedExchange64(&g_yghv_hvCoreVmcbPa[c], 0) != 0)
+                    InterlockedDecrement(&g_yghv_hvCoreVmcbSet);
+            }
+        }
     }
     /*
      * 9.544: the unconditional increment is GONE. 9.543 put it here and it counted
@@ -8548,6 +8573,67 @@ Exit:
             // de-virtualize any of those processors, and free shared data.
             //
             NT_ASSERT(sharedVpData != nullptr);
+            /*
+             * 9.783: ASK THE CORES TO LEAVE, AND WAIT, BEFORE FREEING ANYTHING.
+             *
+             * This branch used to call SvDevirtualizeAllProcessors() and
+             * return. That is not enough, and the gap is the whole failure:
+             * SvCreateThreads above started N threads that are already inside
+             * YghvHvCoreThread, i.e. inside VMRUN, running THIS IMAGE's stub.
+             * SvDevirtualizeAllProcessors sets each VMCB's exit reason, but a
+             * core parked in the guest does not look at its VMCB until it
+             * takes an exit -- and nothing here kicks it or waits for it.
+             *
+             * The caller then frees sharedVpData (this function's caller runs
+             * npt_cleanup(&g_npt)) and DriverEntry returns failure, so the
+             * image is unmapped while those cores still execute it and still
+             * translate through the NPT that was just torn down. That is the
+             * 0xD1-at-YghvHvLaunchVm+0x1e sequence already recorded for a live
+             * core over dead code pages.
+             *
+             * DriverUnload solves this the same way and for the same reason:
+             * request first (the flag is cheap and harmless), then kick the
+             * parked cores, then wait on the counter that means 'this core has
+             * left the guest for good' -- yghv_hv_vmrun_stopped_count(), which
+             * 9.443 established is incremented once per core AFTER SvLV20 unwound
+             * it, not per heartbeat.
+             *
+             * The wait is bounded and the bound asks a question with an answer:
+             * wait for the cores THIS function created, not for every logical
+             * CPU (9.556's lesson -- the unsatisfiable bound that made every
+             * unload cost 2-4 s). If a core never checks in, the loop ends and
+             * the failure is reported rather than hidden; freeing shared data
+             * under a live core would be the worse outcome either way.
+             */
+            {
+                extern int yghv_hv_vmrun_stopped_count(VOID);
+                extern void yghv_hv_vmrun_stop_request(VOID);
+                extern LONG yghv_hv_kick_parked_cores(VOID);
+
+                ULONG waitFor = numOfProcessorsCompleted;
+                ULONG waited = 0;
+
+                yghv_hv_vmrun_stop_request();
+
+                while ((ULONG)yghv_hv_vmrun_stopped_count() < waitFor &&
+                       waited < 20000)
+                {
+                    volatile ULONG spin;
+
+                    /* 9.462: kick on every pass -- a core parked in hlt does
+                     * not wake itself, and Windows does not know it is there. */
+                    (void)yghv_hv_kick_parked_cores();
+                    for (spin = 0; spin < 2000; spin++)
+                    {
+                        YieldProcessor();
+                    }
+                    waited++;
+                }
+                yghv_trace_u64("pfail: cores asked to leave", (UINT64)waitFor);
+                yghv_trace_u64("pfail: cores reported stopped",
+                               (UINT64)yghv_hv_vmrun_stopped_count());
+                yghv_trace_u64("pfail: wait passes used", (UINT64)waited);
+            }
             SvDevirtualizeAllProcessors();
         }
         else
@@ -8809,7 +8895,22 @@ extern "C" ULONG yghv_hv_force_devirtualize(VOID)
         UINT64 efer;
         UINT64 off;
 
-        if (vmcbPa == 0)
+        /*
+         * 9.783: VALIDATE THE ADDRESS BEFORE TRUSTING IT AS PHYSICAL.
+         *
+         * A non-zero slot was treated as a live VMCB frame. It is a recording
+         * of what SvPrepareForVirtualization was ASKED to use, written before
+         * that function's own launch guard ran -- so it can hold a value the
+         * guard rejected. A 2^48 PA reaches yghv_pa_write_u64() as PFN 2^36,
+         * and this walk then writes 8 bytes into an arbitrary frame.
+         *
+         * Same three tests the launch guard applies at the recording site:
+         * non-zero, page-aligned, below the architectural physical limit. A
+         * value that fails them is not a frame this driver ever owned.
+         */
+        if (vmcbPa == 0 ||
+            ((UINT64)vmcbPa & 0xFFF) != 0 ||
+            (UINT64)vmcbPa >= (1ULL << 48))
             continue;
 
         /*

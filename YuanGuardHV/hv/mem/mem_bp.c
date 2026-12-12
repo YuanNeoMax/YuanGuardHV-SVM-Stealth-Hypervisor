@@ -1303,6 +1303,31 @@ static void yghv_bp_release_shadow(int slot) {
         if (page)
             (void)npt_map_page(&g_npt, page, page, NPT_4K_PAGE_FLAGS);
     }
+    /*
+     * 9.783: THE LEAF IS BACK TO IDENTITY, BUT THE CPU DOES NOT KNOW YET.
+     *
+     * npt_map_page() only stores the new entry (arch/npt_core.c: it writes
+     * pt[p0].all and returns). It does not flush, and this is the one caller
+     * that cannot tolerate that: the very next statement frees the shadow
+     * frame that the STALE translation still points at.
+     *
+     * Sequence with the flush missing: a guest store hits the INT3 page, the
+     * shadow leaf is walked and cached in the NPT TLB; remove/clear then puts
+     * the identity entry back, frees the frame, and any core still holding the
+     * cached translation keeps writing into memory the allocator has already
+     * handed to somebody else. That is a released-frame write, not a slow
+     * leak -- and it is invisible at the NPT level, because the tables read
+     * back correct (the same shape 9.297/9.298 measured for permission flips
+     * and 9.331 recorded as 'the guest was using the translation it cached').
+     *
+     * Same helper yghv_protect_npt_remap() already uses for exactly this
+     * reason: it writes SVM_TLB_CONTROL_FLUSH_ALL into each live VMCB's
+     * TlbControl, so the drop happens at that core's next VMRUN (a core cannot
+     * be asked to execute INVLPGA on another core's behalf).
+     *
+     * Cost is on a configuration path: add-rollback, remove, clear, unload.
+     */
+    yghv_protect_tlb_flush_all();
     (void)yghv_view_disown_frame(g_shadow_pa[slot]);
     MmFreeContiguousMemory(g_bp_shadow_va[slot]);
     g_bp_shadow_va[slot] = NULL;
