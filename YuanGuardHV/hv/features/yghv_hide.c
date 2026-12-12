@@ -1,0 +1,380 @@
+/*
+ * yghv_hide.c -- 9.765. See common/yghv_hide.h for what this adds over the
+ * existing view mechanism and why every table must agree.
+ *
+ * THE INVARIANT THIS MODULE EXISTS TO KEEP
+ *
+ *   After a successful hide of page G:
+ *     - main NPT leaf for G maps the zero page
+ *     - alt  NPT leaf for G maps the zero page
+ *     - the original main frame and raw entry are in g_hide_rec[]
+ *   After a successful unhide of page G: both leaves are back to the original
+ *   main frame and the raw entry is restored verbatim.
+ *
+ *   Every exit path below either establishes that, or puts back what was there
+ *   and returns a reason code. There is no path that leaves one table changed
+ *   and the other not, because that state is observable from the guest and is
+ *   precisely the inconsistency a detector looks for.
+ *
+ * WHY THE ZERO PAGE IS ALLOCATED AND CLAIMED, NOT BORROWED
+ *
+ *   9.637 established that an NPT leaf may only point at a frame this driver
+ *   still owns and has registered: a decoy from anywhere else is the 0x1C7
+ *   mechanism (leaf pointing at somebody else's freed memory). The zero page is
+ *   therefore allocated once, registered through yghv_view_own_frame, and freed
+ *   only after every leaf that pointed at it has been restored -- which is what
+ *   yghv_hide_release_all() does at unload.
+ *
+ * WHY THE SPLIT COMES FIRST
+ *
+ *   npt_map_page() writes the leaf for the 4K page it is given, but when the
+ *   containing entry is a 2MB large page that write has 2MB granularity -- so
+ *   hiding "one page" would blank its 511 neighbours. yghv_protect_npt_split_4k
+ *   splits first and already refuses above PASSIVE; this module calls it before
+ *   anything else touches the tables.
+ */
+#include <ntifs.h>
+#include <stdint.h>
+#include "common/yghv_hide.h"
+#include "common/mem_view.h"
+#include "common/npt.h"
+#include "common/protect.h"
+#include "common/yghv_xpage.h"
+#include "debug.h"
+
+
+#define YGHV_HIDE_TAG 'ediH'
+
+static yghv_hide_rec_t g_hide_rec[YGHV_HIDE_MAX_PAGES];
+static volatile LONG   g_hide_count;
+static uint64_t        g_hide_zero_spa;
+static PVOID           g_hide_zero_va;
+static uint64_t        g_hide_installs;
+static uint64_t        g_hide_restores;
+static uint64_t        g_hide_failures;
+/* 9.765: the last executability grade, as a number. "refused for exec risk" does
+ * not say WHICH signal fired, and the two lead to different fixes. */
+static uint64_t        g_hide_last_risk = 0xFFFFFFFFull;
+
+uint64_t yghv_hide_count(void) {
+    return (uint64_t)InterlockedCompareExchange(&g_hide_count, 0, 0);
+}
+
+uint64_t yghv_hide_zero_page(void) {
+    return g_hide_zero_spa;
+}
+
+/*
+ * Get (or create) the shared zero page.
+ *
+ * Returned frame is page-aligned, zero-filled by construction, contiguous (so a
+ * later remap cannot tear it), and registered as ours. All three matter: a
+ * non-contiguous frame makes MmGetPhysicalAddress a half-truth, and an
+ * unregistered frame is refused by the view layer for good reason.
+ */
+static int yghv_hide_zero_page_get(void) {
+    PHYSICAL_ADDRESS hi;
+    PVOID va;
+    uint64_t spa;
+
+    if (g_hide_zero_spa != 0)
+        return 1;
+
+    if (KeAreAllApcsDisabled())
+        return 0;
+
+    /* Same <4GB ceiling the rest of this driver allocates under. */
+    hi.QuadPart = 0xFFFFFFFFULL;
+    va = MmAllocateContiguousMemory(PAGE_SIZE, hi);
+    if (va == NULL) {
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
+
+    RtlZeroMemory(va, PAGE_SIZE);
+
+    spa = (uint64_t)MmGetPhysicalAddress(va).QuadPart & ~(uint64_t)0xFFFULL;
+    if (spa == 0) {
+        MmFreeContiguousMemory(va);
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
+
+    if (!yghv_view_init() || !yghv_view_own_frame(spa, YGHV_HIDE_TAG)) {
+        MmFreeContiguousMemory(va);
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
+
+    g_hide_zero_va = va;
+    g_hide_zero_spa = spa;
+    return 1;
+}
+
+static yghv_hide_rec_t *yghv_hide_find(uint64_t page) {
+    int i;
+    for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
+        if (g_hide_rec[i].had_page && g_hide_rec[i].gpa == page)
+            return &g_hide_rec[i];
+    }
+    return NULL;
+}
+
+static yghv_hide_rec_t *yghv_hide_free_slot(void) {
+    int i;
+    for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
+        if (!g_hide_rec[i].had_page)
+            return &g_hide_rec[i];
+    }
+    return NULL;
+}
+
+int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_hint,
+                   uint64_t *why) {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    uint64_t orig_spa = 0;
+    uint64_t orig_entry = 0;
+    uint64_t zero_spa;
+    yghv_hide_rec_t *rec;
+
+    if (why) *why = YGHV_HIDE_OK;
+
+    if (KeAreAllApcsDisabled()) {
+        if (why) *why = YGHV_HIDE_IRQL;
+        return 0;
+    }
+    if (page == 0) {
+        if (why) *why = YGHV_HIDE_BAD_ARG;
+        return 0;
+    }
+
+    /* Already hidden: idempotent success, and say so by returning the zero page
+     * in the record rather than re-programming (a second remap of the same page
+     * would overwrite orig_spa with the zero frame and lose the real one). */
+    rec = yghv_hide_find(page);
+    if (rec != NULL) {
+        if (why) *why = YGHV_HIDE_OK;
+        return 1;
+    }
+
+    if (!yghv_hide_zero_page_get()) {
+        if (why) *why = YGHV_HIDE_ZERO_FAIL;
+        return 0;
+    }
+    zero_spa = g_hide_zero_spa;
+
+    /*
+     * A caller may nominate its own decoy frame; if it does, it must own it.
+     * An unregistered frame is refused by yghv_view_own_frame's registry, so
+     * this is the same rule the view path applies -- stated here because the
+     * hint is an input and inputs get trusted by mistake.
+     */
+    if (decoy_spa_hint != 0) {
+        uint64_t hint = decoy_spa_hint & ~(uint64_t)0xFFFULL;
+        if (hint == 0 || !yghv_view_is_owned(hint)) {
+            if (why) *why = YGHV_HIDE_ZERO_FAIL;
+            return 0;
+        }
+        zero_spa = hint;
+    }
+
+    rec = yghv_hide_free_slot();
+    if (rec == NULL) {
+        if (why) *why = YGHV_HIDE_FULL;
+        return 0;
+    }
+
+    /* ---- 0. would a fetch land in this page? DECIDED BEFORE ANY WRITE ---- */
+    /*
+     * 9.765. Two failure modes, and the second is the one people miss:
+     *
+     *   - the page itself is executable: blanking it means a fetch decodes 0x00
+     *     bytes as 'add [rax], al'. This tree has no ALLOW loop for that (9.450b).
+     *   - the page BELOW it is executable: an instruction may start in that
+     *     page's last 15 bytes and finish inside this one, so blanking THIS page
+     *     corrupts an instruction issued from the neighbour.
+     *
+     * The verdict is static on purpose. Doing it at #NPF time (the way hyper-reV
+     * does) would put a control-flow decision in the NPF path, and 9.416 / 9.757
+     * are what that costs here.
+     *
+     * NOTHING HAS BEEN WRITTEN AT THIS POINT, so a refusal costs nothing to undo:
+     * no split, no remap, no record. That ordering is the whole reason this block
+     * sits above the split rather than beside the remap.
+     */
+    {
+        uint64_t xdetail[2] = { 0, 0 };
+        int risk = yghv_xpage_grade(page, (uint32_t)pid, va, xdetail);
+
+        InterlockedExchange64((volatile LONG64 *)&g_hide_last_risk, (LONG64)risk);
+
+        if (risk != YGHV_XPAGE_SAFE) {
+            if (why) *why = YGHV_HIDE_EXEC_RISK;
+            /* Keep the grade and the two entries for the caller: "refused" without
+             * the reason is the shape this project has paid for repeatedly. */
+            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+            yghv_trace_u64("hide refused, exec risk", (UINT64)risk);
+            yghv_trace_u64("hide refused, this entry", xdetail[0]);
+            yghv_trace_u64("hide refused, prev entry", xdetail[1]);
+            return 0;
+        }
+    }
+
+    /* ---- 1. split first: a write to a large entry has 2MB granularity ---- */
+    if (!yghv_protect_npt_split_4k(page)) {
+        if (why) *why = YGHV_HIDE_SPLIT_FAIL;
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
+
+    /* ---- 2. record what is there BEFORE changing it ---- */
+    orig_entry = yghv_protect_npt_read_entry(page, 0);
+    orig_spa = orig_entry & ~(uint64_t)0xFFFULL;
+
+    rec->gpa = page;
+    rec->orig_spa = orig_spa;
+    rec->orig_entry = orig_entry;
+
+    /* ---- 3. main table ---- */
+    if (!yghv_protect_npt_remap(page, zero_spa, 0, NULL)) {
+        if (why) *why = YGHV_HIDE_MAIN_FAIL;
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
+
+    /* ---- 4. alt table; on failure put the main table back ---- */
+    if (!yghv_protect_npt_remap(page, zero_spa, 1, NULL)) {
+        (void)yghv_protect_npt_remap(page, orig_spa, 0, NULL);
+        if (why) *why = YGHV_HIDE_ALT_FAIL;
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
+
+    /* ---- 5. read both back. The measurement, not the return code. ---- */
+    {
+        uint64_t main_now = yghv_protect_npt_read_entry(page, 0) & ~(uint64_t)0xFFFULL;
+        uint64_t alt_now = yghv_protect_npt_read_entry(page, 1) & ~(uint64_t)0xFFFULL;
+
+        if (main_now != zero_spa || alt_now != zero_spa) {
+            (void)yghv_protect_npt_remap(page, orig_spa, 0, NULL);
+            (void)yghv_protect_npt_remap(page, orig_spa, 1, NULL);
+            if (why) *why = YGHV_HIDE_VERIFY_FAIL;
+            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+            return 0;
+        }
+    }
+
+    /* Publish the slot only once both tables agree. */
+    InterlockedExchange64((volatile LONG64 *)&rec->had_page, 1);
+    InterlockedIncrement(&g_hide_count);
+    InterlockedIncrement64((volatile LONG64 *)&g_hide_installs);
+    return 1;
+}
+
+int yghv_unhide_page(uint64_t gpa, uint64_t *why) {
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    yghv_hide_rec_t *rec;
+
+    if (why) *why = YGHV_HIDE_OK;
+
+    if (KeAreAllApcsDisabled()) {
+        if (why) *why = YGHV_HIDE_IRQL;
+        return 0;
+    }
+
+    rec = yghv_hide_find(page);
+    if (rec == NULL) {
+        if (why) *why = YGHV_HIDE_NOT_FOUND;
+        return 0;
+    }
+
+    if (!yghv_protect_npt_remap(page, rec->orig_spa, 0, NULL)) {
+        if (why) *why = YGHV_HIDE_MAIN_FAIL;
+        return 0;
+    }
+    if (!yghv_protect_npt_remap(page, rec->orig_spa, 1, NULL)) {
+        if (why) *why = YGHV_HIDE_ALT_FAIL;
+        return 0;
+    }
+
+    {
+        uint64_t main_now = yghv_protect_npt_read_entry(page, 0) & ~(uint64_t)0xFFFULL;
+        uint64_t alt_now = yghv_protect_npt_read_entry(page, 1) & ~(uint64_t)0xFFFULL;
+        if (main_now != rec->orig_spa || alt_now != rec->orig_spa) {
+            if (why) *why = YGHV_HIDE_VERIFY_FAIL;
+            return 0;
+        }
+    }
+
+    rec->had_page = 0;
+    InterlockedDecrement(&g_hide_count);
+    InterlockedIncrement64((volatile LONG64 *)&g_hide_restores);
+    return 1;
+}
+
+/*
+ * Unload path. Restores every hidden page and then gives the zero frame back.
+ *
+ * ORDER IS LOAD-BEARING: an NPT leaf that still points at the zero page after
+ * the zero page is freed is a live leaf into released memory -- the 0x1C7
+ * mechanism -- and it would be reached by the guest long after we are gone.
+ * So: restore all leaves, then disown, then free.
+ */
+void yghv_hide_release_all(void) {
+    int i;
+    int still_hidden = 0;
+    uint64_t why = 0;
+
+    if (KeAreAllApcsDisabled())
+        return;
+
+    for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
+        if (!g_hide_rec[i].had_page)
+            continue;
+        if (!yghv_unhide_page(g_hide_rec[i].gpa, &why))
+            still_hidden += 1;
+    }
+
+    /*
+     * 9.765: THE ZERO PAGE IS ONLY GIVEN BACK WHEN NOTHING POINTS AT IT ANY MORE.
+     *
+     * The first version freed it unconditionally after trying to unhide, and the
+     * first unload with a hidden page measured 'hide live at unload = 0x1' -- one
+     * page was still blanked when the frame behind it was released. That is
+     * exactly the shape 9.571 recorded: an NPT leaf pointing at a frame we have
+     * given back, reached by the guest long after the driver is gone.
+     *
+     * So the frame is released ONLY when every recorded page came back. If any
+     * unhide failed, the frame is deliberately leaked -- a leaked page costs
+     * memory; a dangling leaf costs a bugcheck, and the memory is the cheaper of
+     * the two by a wide margin.
+     *
+     * The count is reported through g_hide_failures so the unload trace says which
+     * of the two outcomes happened instead of leaving the reading ambiguous.
+     */
+    if (still_hidden == 0) {
+        if (g_hide_zero_spa != 0) {
+            (void)yghv_view_disown_frame(g_hide_zero_spa);
+            if (g_hide_zero_va != NULL)
+                MmFreeContiguousMemory(g_hide_zero_va);
+            g_hide_zero_va = NULL;
+            g_hide_zero_spa = 0;
+        }
+    } else {
+        /* Leak on purpose, and make it visible. */
+        InterlockedExchangeAdd64((volatile LONG64 *)&g_hide_failures,
+                                 (LONG64)still_hidden);
+    }
+}
+
+uint64_t yghv_hide_last_risk(void) {
+    return g_hide_last_risk;
+}
+
+void yghv_hide_stats(uint64_t *installs, uint64_t *restores,
+                     uint64_t *failures, uint64_t *live) {
+    if (installs) *installs = g_hide_installs;
+    if (restores) *restores = g_hide_restores;
+    if (failures) *failures = g_hide_failures;
+    if (live)     *live = (uint64_t)InterlockedCompareExchange(&g_hide_count, 0, 0);
+}

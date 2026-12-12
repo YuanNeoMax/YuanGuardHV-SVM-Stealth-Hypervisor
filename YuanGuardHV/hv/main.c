@@ -14,6 +14,8 @@
 #include "common/yghv_selftest.h"   /* 9.697: self-tests moved to selftest.c */
 #include "common/yghv_inject.h"
 #include "common/yghv_win.h"   /* 9.594: window capture suppression */ /* 9.592: injection primitives */
+#include "common/yghv_regchan.h"  /* 9.765: a command channel with no device object */
+#include "common/yghv_hide.h"     /* 9.765: page hiding must be undone at unload */
 
 #define YGHV_R1_SKIP_NPT_TEST 0
 #define YGHV_R1_NPT_UNIT_TEST 1
@@ -5182,6 +5184,60 @@ after_vmrun_guard:;
         yghv_trace_u64("hv vpd residual reason", (UINT64)reason);
     }
 
+    /*
+     * 9.765: THE REGISTRY CHANNEL GOES FIRST, AND THE HIDDEN PAGES GO BACK.
+     *
+     * Order, and why it is this way:
+     *
+     *   1. Stop the registry channel BEFORE anything else is torn down. It is a
+     *      callback the kernel can invoke at any moment while it is registered,
+     *      and every one of its arms calls into features that are about to stop
+     *      existing. CmUnRegisterCallback waits for in-flight callbacks, so doing
+     *      it first is what makes the rest of this function safe to run.
+     *
+     *   2. Give every hidden page back, and only then release the zero frame.
+     *      An NPT leaf still pointing at the zero page after that frame is freed
+     *      is a live leaf into released memory -- the 0x1C7 mechanism -- reached
+     *      by the guest long after this driver is gone.
+     *
+     * Both are read out into the trace, because "the teardown ran" is a claim and
+     * three numbers are evidence: pages restored, pages still hidden, and whether
+     * the channel shut down cleanly.
+     */
+    {
+        extern void yghv_regchan_stop(void);
+        extern void yghv_regchan_stats(uint64_t *requests, uint64_t *handled,
+                                       uint64_t *replies, uint64_t *reenters,
+                                       uint64_t *rejects);
+        uint64_t rcReq = 0, rcHandled = 0, rcReplies = 0, rcReenter = 0, rcReject = 0;
+
+        yghv_regchan_stats(&rcReq, &rcHandled, &rcReplies, &rcReenter, &rcReject);
+        yghv_regchan_stop();
+
+        yghv_trace_u64("regchan requests", rcReq);
+        yghv_trace_u64("regchan handled", rcHandled);
+        yghv_trace_u64("regchan replies", rcReplies);
+        yghv_trace_u64("regchan reenters", rcReenter);
+        yghv_trace_u64("regchan rejects", rcReject);
+    }
+
+    {
+        extern void yghv_hide_release_all(void);
+        extern void yghv_hide_stats(uint64_t *installs, uint64_t *restores,
+                                    uint64_t *failures, uint64_t *live);
+        uint64_t hIns = 0, hRes = 0, hFail = 0, hLive = 0;
+
+        yghv_hide_release_all();
+        yghv_hide_stats(&hIns, &hRes, &hFail, &hLive);
+
+        yghv_trace_u64("hide installs", hIns);
+        yghv_trace_u64("hide restores", hRes);
+        yghv_trace_u64("hide failures", hFail);
+        /* MUST be 0: a non-zero value here means a page is still blanked, i.e.
+         * an NPT leaf still points at a frame we are about to give back. */
+        yghv_trace_u64("hide live at unload", hLive);
+    }
+
     {
         extern void yghv_hv_unregister_all_vpd(void);
         extern int  yghv_hv_vpd_count(void);
@@ -5330,6 +5386,33 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     {
         int winOk = yghv_win_init();
         LOG_INFO("win: %d piece(s) resolved (win32kfull exports)", winOk);
+    }
+
+    /*
+     * 9.765: THE SECOND COMMAND CHANNEL -- no device object, no symbolic link.
+     *
+     * Registered here, after the offset derivations and before the control
+     * device is created, because:
+     *   - every arm of the callback reaches a feature that needs the derived
+     *     offsets (the APC path needs the thread-list pair), so registering
+     *     earlier would make a well-formed request answer "not available"
+     *     depending on timing;
+     *   - registering it before the device exists means the channel is usable
+     *     even if device creation fails, which is the whole point of having a
+     *     second way in.
+     *
+     * FAILURE IS NOT FATAL. A machine whose registry this driver cannot write
+     * (or a build where the callback registration is refused) keeps the device
+     * path and loses only the quieter one. The log says which happened, because
+     * "the channel is missing" and "the channel was never asked for" must not
+     * look the same.
+     */
+    {
+        int rcOk = yghv_regchan_start();
+        if (rcOk)
+            LOG_INFO("regchan: command channel registered");
+        else
+            LOG_ERROR("regchan: command channel NOT registered");
     }
 
     yghv_protect_set_registry_path(r);

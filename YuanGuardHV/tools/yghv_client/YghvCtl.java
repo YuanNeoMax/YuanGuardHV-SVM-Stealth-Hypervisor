@@ -130,6 +130,12 @@ public class YghvCtl {
   private static final int FN_INJECT = 0x839;
   private static final int FN_PT = 0x83A;
     private static final int FN_WIN = 0x83B;
+  // 9.765: three capabilities that each need a different authority from the
+  // process family -- one edits a tracing session, one reprograms BOTH NPT
+  // tables, one aims execution at a thread that will actually take an APC.
+  private static final int FN_ETW = 0x83C;
+  private static final int FN_HIDEPAGE = 0x83D;
+  private static final int FN_APC = 0x83E;
 
     private static native long openHandle();
     private static native void closeHandle(long handle);

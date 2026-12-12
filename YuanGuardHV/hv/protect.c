@@ -2612,6 +2612,27 @@ int yghv_protect_npt_remap(uint64_t gpa, uint64_t spa, int use_alt,
 
     return NT_SUCCESS(st) ? 1 : 0;
 }
+
+/*
+ * 9.765: READ ONE LEAF BACK OUT OF EITHER TABLE.
+ *
+ * yghv_protect_npt_remap() writes a leaf and reports only success/failure. That
+ * is not enough for a caller whose whole safety argument depends on what the
+ * entry ACTUALLY says afterwards: the page-hide module programs both tables and
+ * then compares the two readings, and a "yes it worked" with no reading would
+ * be the same class of claim this project has caught four times (9.761's fix
+ * that never ran, 9.749's 22-object table that held 8).
+ *
+ * Return 0 when the table is not ready -- an uninitialised table must not be
+ * mistaken for a page that maps to physical address zero.
+ */
+uint64_t yghv_protect_npt_read_entry(uint64_t gpa, int use_alt) {
+    npt_mgr_t *m = use_alt ? &g_npt_alt : &g_npt;
+
+    if (m->pml4_pa == 0)
+        return 0;
+    return npt_read_entry(m, gpa);
+}
 /*
  * Tier 4.6 (2026-10-17): change one page's NPT permission in the MAIN table.
  *

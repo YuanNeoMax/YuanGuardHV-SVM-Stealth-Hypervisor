@@ -243,6 +243,16 @@ void yghv_protect_alt_cleanup(void);
 
 int  yghv_protect_npt_remap(uint64_t gpa, uint64_t spa, int use_alt,
                             uint64_t *prev_spa);
+/*
+ * 9.765: read one leaf back out of either NPT table.
+ *
+ * The alt table is a static inside protect.c, so a feature that needs to VERIFY
+ * what it just programmed cannot reach it without either duplicating the table
+ * (two tables that disagree is the failure mode) or exporting the static (which
+ * invites writes from anywhere). This reads; it does not write. Writes keep
+ * going through yghv_protect_npt_remap so all the invariants stay in one file.
+ */
+uint64_t yghv_protect_npt_read_entry(uint64_t gpa, int use_alt);
 void yghv_protect_sync_init(void);
 void yghv_protect_sync_stop(void);
 uint64_t yghv_protect_control_walk_gpa(void);

@@ -118,6 +118,10 @@ yghv_ctl.ps1 hide-thread <tid> [unhide]
 yghv_ctl.ps1 inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]]
 yghv_ctl.ps1 pt [<pid> [cr3|tree <va>|map <start> <end>|pages <start> <end> [max]]]
 yghv_ctl.ps1 win [<pid> set <hwnd> [affinity]|get <hwnd>]
+yghv_ctl.ps1 etw [off|on|stats]
+yghv_ctl.ps1 hidepage [hide <hex_gpa> [hex_decoy_spa]|unhide <hex_gpa>|stats|count]
+yghv_ctl.ps1 threadrun <pid> <hex_rip>
+yghv_ctl.ps1 threadrun stats
 ```
 
 `protect` sets the target, enumerates committed pages of the real Java process,

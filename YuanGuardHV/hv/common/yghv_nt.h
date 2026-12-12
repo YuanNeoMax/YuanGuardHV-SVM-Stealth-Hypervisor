@@ -97,7 +97,19 @@ typedef struct _YGHV_OFFSETS {
      */
     uint16_t thread_list_entry;
     uint16_t token;
-    /* 16 more bytes than version 1 had; reserved keeps the tail aligned. */
+    /*
+     * 9.765: NOTE ON ETHREAD.Win32Thread -- NOT STORED HERE, ON PURPOSE.
+     *
+     * The APC path needs to know whether a thread owns a Win32 message loop,
+     * and the field is exactly that. But it is already available the cheap and
+     * correct way: PsGetThreadWin32Thread is EXPORTED, so yghv_apc.c declares
+     * it and calls it (the same declaration yghv_win.c carries).
+     *
+     * Deriving an offset for a field that has a public accessor would create a
+     * second way to ask the same question, and two answers that can disagree is
+     * the failure this table exists to prevent -- 9.311 is the standing example
+     * of what a hand-maintained offset costs.
+     */
 
     /* --- validation --- */
     uint32_t derived_mask;      /* YGHV_OFF_* bits that were actually derived */

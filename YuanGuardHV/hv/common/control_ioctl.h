@@ -1444,4 +1444,70 @@ typedef struct _YGHV_IOCTL_WIN_REQ {
     ULONG_PTR arg0;
     ULONG_PTR arg1;
 } yghv_ioctl_win_req_t;
+
+/*
+ * 9.765: three new capabilities, each on its own function number.
+ *
+ * WHY NEW NUMBERS AND NOT NEW OPS ON AN EXISTING FAMILY
+ *   PROC's MAX constant is a gate-checked frontier (9.733: adding an op without
+ *   moving it made every call answer INVALID_PARAMETER without entering the
+ *   switch). These three share nothing with the process family -- one edits a
+ *   tracing session, one reprograms both NPT tables, one aims execution at a
+ *   thread -- so putting them under PROC would mean widening that frontier for
+ *   three unrelated things.
+ */
+#define IOCTL_YGHV_ETW \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x83C, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define IOCTL_YGHV_HIDEPAGE \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x83D, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+#define IOCTL_YGHV_APC \
+    YGHV_CTL_CODE(YGHV_IOCTL_DEVICE_TYPE, 0x83E, YGHV_METHOD_BUFFERED, YGHV_FILE_ANY_ACCESS)
+
+/* --- ETW --- */
+#define YGHV_ETW_OP_QUERY   0   /* read the session's flags                 */
+#define YGHV_ETW_OP_CLEAR   1   /* baseline + clear the system-call flag    */
+#define YGHV_ETW_OP_RESTORE 2   /* put the saved baseline back              */
+#define YGHV_ETW_OP_STATS   3   /* counters only                            */
+
+/* --- HIDEPAGE --- */
+#define YGHV_HIDE_OP_HIDE   0   /* a = gpa, b = optional decoy spa hint     */
+#define YGHV_HIDE_OP_UNHIDE 1   /* a = gpa                                  */
+#define YGHV_HIDE_OP_STATS  2   /* counters only                            */
+#define YGHV_HIDE_OP_COUNT  3   /* how many pages are hidden right now      */
+
+/* --- APC --- */
+#define YGHV_APC_OP_RUN     0   /* a = pid, b = user RIP                    */
+#define YGHV_APC_OP_STATS   1   /* counters only                            */
+
+typedef struct _YGHV_IOCTL_3REQ {
+    ULONG     op;
+    ULONG     _pad;
+    ULONG_PTR a;
+    ULONG_PTR b;
+} yghv_ioctl_3req_t;   /* 24 bytes; out is a qword array */
+
+/*
+ * 9.765: the HIDEPAGE request needs four inputs, and the reason is not cosmetic.
+ *
+ * The verdict "may a core execute this page" cannot be answered from the NPT
+ * entry in this tree (every entry is non-NX by construction -- see yghv_xpage.h),
+ * so the caller must name WHICH page it means in VA terms, and in whose address
+ * space. A GPA alone cannot be translated back to a VA.
+ *
+ *   gpa   = guest physical page   (what gets blanked)
+ *   va    = the matching VA       (how the image is consulted; 0 = not supplied)
+ *   decoy = optional replacement frame (0 = the module own zero page)
+ *   pid   = owning process        (0 = not supplied)
+ *
+ * With va or pid absent the grader answers UNKNOWN and the hide is refused: an
+ * answer that was never measured is exactly what this project keeps paying for.
+ */
+typedef struct _YGHV_IOCTL_HIDEREQ {
+    ULONG     op;
+    ULONG     _pad;
+    ULONG_PTR gpa;
+    ULONG_PTR va;
+    ULONG_PTR decoy;
+    ULONG_PTR pid;
+} yghv_ioctl_hidereq_t;   /* 40 bytes */
 #endif

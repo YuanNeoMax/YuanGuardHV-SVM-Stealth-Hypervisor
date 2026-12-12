@@ -476,6 +476,9 @@ NTSTATUS yghv_offsets_init(void)
         g_yghv_off.derived_mask |= YGHV_OFF_TPROC;
     if (yghv_off_by_id(YGHV_SID_PSGETTHREADTEB, &teb))
         g_yghv_off.derived_mask |= YGHV_OFF_TEB;
+    /* 9.765: ETHREAD.Win32Thread is NOT derived here. It has a public
+     * accessor (PsGetThreadWin32Thread), and yghv_apc.c calls it directly --
+     * one question, one way to ask it. See the note in yghv_nt.h. */
 
     /*
      * 9.591: parent pid and exit status. Both exports are single-instruction

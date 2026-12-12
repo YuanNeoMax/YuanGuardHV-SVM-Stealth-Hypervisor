@@ -1,0 +1,93 @@
+/*
+ * yghv_xpage.h -- 9.765: would blanking this page break an instruction that
+ * straddles its boundary, or stop a fetch that lands in it?
+ *
+ * THE PROBLEM
+ *
+ *   A page remapped to a zero frame reads as 0x00 bytes. For DATA that is a
+ *   clean answer. For a page a core can EXECUTE it is not: two 0x00 bytes decode
+ *   as an instruction (add [rax],al), so the core runs something plausible and
+ *   wrong. This tree has no ALLOW loop to serve such a fetch (9.450b).
+ *
+ *   Second, quieter case: an instruction may BEGIN in the last 15 bytes of the
+ *   page BELOW and END inside this one. Blanking this page then corrupts an
+ *   instruction issued from the neighbour.
+ *
+ * THE JUDGEMENT THAT HAD TO BE THROWN AWAY
+ *
+ *   The first version read the NPT entry's NX bit (bit 63) and refused when it
+ *   was clear. Measured on the machine: EVERY page refused -- a heap page, an
+ *   image page, all of them. The reason is structural, not incidental:
+ *
+ *       NPT_4K_PAGE_FLAGS = PRESENT|WRITABLE|USER|ACCESSED     (no NX)
+ *       npt_core.c: when the flag set has no NX, it CLEARS bit 63
+ *
+ *   So in this tree every NPT entry is executable by construction, and a
+ *   predicate built on that bit answers "executable" for every page. A check
+ *   that refuses everything is not conservative, it is broken: it reports a
+ *   verdict it did not measure.
+ *
+ * THE JUDGEMENT THAT REPLACES IT
+ *
+ *   Ask the IMAGE what it is. A guest VA inside a PE section whose
+ *   Characteristics carry IMAGE_SCN_MEM_EXECUTE is executable by definition, and
+ *   yghv_pe_parse() already answers that question for a given process.
+ *
+ *   Two signals, and the answer is their UNION -- either one saying "a fetch
+ *   could land here" is enough to refuse:
+ *
+ *     (a) the NPT entry is not NX          -> could be executable
+ *     (b) the VA is inside an executable PE section -> is executable
+ *
+ *   Union, not intersection. A wrong 'safe' costs a bugcheck; a wrong 'unsafe'
+ *   costs a refused request with a reason code.
+ *
+ * WHAT IT STILL CANNOT SEE (stated, not papered over)
+ *
+ *   JIT'd and otherwise dynamically-executable pages are not in any PE section
+ *   and are not marked by anything this driver can read statically. A caller who
+ *   knows better can pass YGHV_XPAGE_FORCE, and the record says so.
+ */
+#ifndef YGHV_XPAGE_H
+#define YGHV_XPAGE_H
+
+#include <ntddk.h>
+#include <stdint.h>
+
+/* Risk grades. Higher is worse; 0 is safe. */
+typedef enum _YGHV_XPAGE_RISK {
+    YGHV_XPAGE_SAFE       = 0,
+    YGHV_XPAGE_NEIGHBOUR  = 1,  /* this page is safe, but the page below is
+                                 * executable: a straddling instruction could be
+                                 * issued from its last 15 bytes INTO this page */
+    YGHV_XPAGE_EXECUTABLE = 2,  /* this page itself is executable/unknown */
+    YGHV_XPAGE_UNKNOWN    = 3   /* no verdict was possible -- refuse, do not guess */
+} yghv_xpage_risk_t;
+
+/* The maximum length of an x86-64 instruction: the straddle bound. */
+#define YGHV_XPAGE_MAX_INSN 15
+
+/*
+ * Grade one guest page.
+ *
+ * pid/va may be 0: without them only the NPT signal is available, which is
+ * exactly the signal that is useless in this tree, so a page graded without a
+ * process comes back UNKNOWN and is refused.
+ *
+ * *detail receives up to two raw readings (the page's entry, the neighbour's) so a
+ * refusal can say more than its name.
+ */
+int yghv_xpage_grade(uint64_t gpa, uint32_t pid, uint64_t va, uint64_t *detail);
+
+/* Grade a page and its neighbour with no process context. */
+int yghv_xpage_grade_brief(uint64_t gpa);
+
+/* Counters: graded / refused for a neighbour / refused as executable / unknown. */
+void yghv_xpage_stats(uint64_t *graded, uint64_t *neighbour, uint64_t *exec,
+                      uint64_t *unknown);
+
+/* Which step produced the last verdict: 0 none, 1 zero page, 2 NPT leaf unreadable,
+ * 3 image not consultable. */
+uint64_t yghv_xpage_last_stage(void);
+
+#endif /* YGHV_XPAGE_H */

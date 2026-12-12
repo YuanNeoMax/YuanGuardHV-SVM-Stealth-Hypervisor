@@ -429,6 +429,18 @@ try {
 # exists, and the failure looks exactly like 'the driver is not loaded'.
 # Override with:  $env:YGHV_DEVICE_PATH = '\\.\YuanGuardHV_ab12cd34'
 $devicePath = if ($env:YGHV_DEVICE_PATH) { $env:YGHV_DEVICE_PATH } else { '\\.\YuanGuardHV' }
+
+# 9.765: ONE hex parser, defined once, visible to every command.
+#
+# It used to exist only INSIDE the pt arm (see the 9.717 note there). A second
+# arm that needed it -- hidepage -- therefore threw CommandNotFoundException on
+# every call, which reads as "the command is missing" rather than "the helper is
+# out of scope". Hoisted rather than copied: two parsers that disagree about
+# whether '0x' is required is exactly the class of defect this tree keeps finding.
+function ConvertTo-HexVa([string]$s) {
+    return [Convert]::ToUInt64(($s -replace '^0[xX]', ''), 16)
+}
+
 $handle = [YghvCtlNative]::CreateFile(
     $devicePath,
     [YghvCtlNative]::GENERIC_READ -bor [YghvCtlNative]::GENERIC_WRITE,
@@ -6740,6 +6752,212 @@ public static class YghvTokOracle {
                 return
             }
             throw 'inject: usage: inject [alloc <pid> <size> [prot]|write <pid> <va> <hex>|free <pid> <va>|thread <pid> <start> [arg] [suspended]|apc <pid> <tid> <routine> [arg]|section <pid> <path>|manual <pid> <path> [base] [tls] [entry]|reloc <pid> <base> [preferred]|import <pid> <base>|tls <pid> <base> [run]|entry <pid> <base> [entry_va]]'
+        }
+        'etw' {
+            #
+            # 9.765: the kernel's own system-call tracing, as a switch.
+            #
+            # WHY THIS COMMAND EXISTS AT ALL: PLAN 37 and 38 were 'patch
+            # EtwEventWrite' and 'patch NtTraceEvent', i.e. two code patches, and
+            # this tree pays for code patches in bugchecks. The stream can be
+            # stopped at its SOURCE instead -- the CKCL logger session records
+            # system calls only while one flag is set -- and that is a field write.
+            #
+            #   etw              read the session's current flags
+            #   etw off          clear the system-call flag (baseline kept)
+            #   etw on           put the saved baseline back
+            #   etw stats        how many updates/queries/restores this session
+            #
+            # The reading that matters is not 'ok': it is flags_before and
+            # flags_after. A driver that 'cleared' a flag the session never had
+            # would report success and change nothing, so both numbers print.
+            #
+            $req = New-Object byte[] 24
+            $mode = "$Arg1".ToLower()
+            $op = 0
+            if ($mode -eq 'off' -or $mode -eq 'clear') { $op = 1 }
+            elseif ($mode -eq 'on' -or $mode -eq 'restore') { $op = 2 }
+            elseif ($mode -eq 'stats') { $op = 3 }
+            elseif ($mode -ne '' -and $null -ne $Arg1) { throw 'etw: usage: etw [off|on|stats]' }
+
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83C)) -InBytes $req -OutputLength 64
+
+            if ($op -eq 0) {
+                $flags = [BitConverter]::ToUInt64($out, 0)
+                $why = [BitConverter]::ToUInt64($out, 8)
+                $sc = 'off'
+                if (($flags -band 0x10) -ne 0) { $sc = 'ON' }
+                $stt = [BitConverter]::ToUInt64($out, 16)
+                Write-Host ("etw: session flags=0x{0:X} systemcall={1} reason={2} status=0x{3:X8}" -f $flags, $sc, $why, $stt)
+                return
+            }
+            if ($op -eq 3) {
+                Write-Host ("etw stats: updates={0} queries={1} restores={2} last_reason={3}" -f [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24))
+                return
+            }
+
+            $before = [BitConverter]::ToUInt64($out, 0)
+            $after  = [BitConverter]::ToUInt64($out, 8)
+            $changed = [BitConverter]::ToUInt64($out, 16)
+            $reason = [BitConverter]::ToUInt64($out, 24)
+            Write-Host ("etw: before=0x{0:X} after=0x{1:X} changed=0x{2:X} reason={3}" -f $before, $after, $changed, $reason)
+            $was = 'off'
+            if (($before -band 0x10) -ne 0) { $was = 'ON' }
+            $now = 'off'
+            if (($after -band 0x10) -ne 0) { $now = 'ON' }
+            Write-Host ("     systemcall was {0}, now {1}" -f $was, $now)
+            if ($reason -ne 0) {
+                Write-Host '     reason codes: 1=irql 2=no entry 3=no session 4=query failed 5=update refused 6=verify failed 7=no baseline 8=bad arg'
+            }
+            return
+        }
+        'hidepage' {
+            #
+            # 9.765: make a physical page read as zeroes to EVERY view.
+            #
+            # Not the same thing as the existing view mechanism (9.666 proved:
+            # same page, DECOY under one CR3 and REAL under another). A view
+            # changes who sees what. This removes the data from every view: the
+            # main NPT leaf AND the alt leaf both point at a private zero page,
+            # and the original frame is recorded so it can be put back exactly.
+            #
+            #   hidepage hide <hex_gpa> [hex_decoy_spa]
+            #   hidepage unhide <hex_gpa>
+            #   hidepage stats
+            #   hidepage count
+            #
+            # WHY SAFE: the page is split to 4K first (a write to a 2MB entry has
+            # 2MB granularity), the replacement frame must be one we own and have
+            # registered, and both tables are read back after programming. The
+            # readback is the verdict, not the return code.
+            #
+            $req = New-Object byte[] 40
+            $sub = "$Arg1".ToLower()
+            $op = 0
+            [uint64]$gpa = 0
+            [uint64]$va = 0
+            [uint64]$hint = 0
+            [uint64]$hpid = 0
+
+            if ($sub -eq 'stats') { $op = 2 }
+            elseif ($sub -eq 'count') { $op = 3 }
+            elseif ($sub -eq 'unhide') {
+                if ($null -eq $Arg2) { throw 'hidepage: usage: hidepage unhide <hex_gpa>' }
+                $op = 1
+                $gpa = ConvertTo-HexVa $Arg2
+            }
+            elseif ($sub -eq 'hide') {
+                #
+                # hidepage hide <hex_gpa> <hex_va> <pid> [hex_decoy_spa]
+                #
+                # va and pid are REQUIRED, and not as ceremony: the executability
+                # verdict cannot come from the NPT entry in this tree (every entry
+                # is non-NX by construction), so the page has to be named in the
+                # address space that owns it. Without them the driver answers
+                # UNKNOWN and refuses.
+                #
+                if ($null -eq $Arg2 -or $null -eq $Arg3 -or $null -eq $Arg4) {
+                    throw 'hidepage: usage: hidepage hide <hex_gpa> <hex_va> <pid> [hex_decoy_spa]'
+                }
+                $op = 0
+                $gpa = ConvertTo-HexVa $Arg2
+                $va = ConvertTo-HexVa $Arg3
+                $hpid = [uint64]::Parse($Arg4)
+                if ($null -ne $Arg5 -and "$Arg5" -ne '') { $hint = ConvertTo-HexVa $Arg5 }
+            }
+            else { throw 'hidepage: usage: hidepage [hide <hex_gpa> [decoy]|unhide <hex_gpa>|stats|count]' }
+
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes($gpa).CopyTo($req, 8)
+            [BitConverter]::GetBytes($va).CopyTo($req, 16)
+            [BitConverter]::GetBytes($hint).CopyTo($req, 24)
+            [BitConverter]::GetBytes($hpid).CopyTo($req, 32)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83D)) -InBytes $req -OutputLength 64
+
+            if ($op -eq 2) {
+                Write-Host ("hidepage stats: installs={0} restores={1} failures={2} live={3}" -f [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24))
+                return
+            }
+            if ($op -eq 3) {
+                Write-Host ("hidepage: live={0}" -f [BitConverter]::ToUInt64($out, 0))
+                return
+            }
+
+            $ok = [BitConverter]::ToUInt64($out, 0)
+            $why = [BitConverter]::ToUInt64($out, 8)
+            $live = [BitConverter]::ToUInt64($out, 16)
+            $grade = [BitConverter]::ToUInt64($out, 32)
+            $gname = 'none'
+            if ($grade -eq 0) { $gname = 'SAFE' }
+            elseif ($grade -eq 1) { $gname = 'NEIGHBOUR executes' }
+            elseif ($grade -eq 2) { $gname = 'THIS PAGE executes' }
+            elseif ($grade -eq 3) { $gname = 'UNKNOWN (no verdict possible)' }
+            $stage = [BitConverter]::ToUInt64($out, 40)
+            Write-Host ("hidepage {0}: gpa=0x{1:X} ok={2} reason={3} live={4} grade={5}({6}) stage={7}" -f $sub, $gpa, $ok, $why, $live, $grade, $gname, $stage)
+            if ($why -ne 0) {
+                Write-Host '     reason codes: 1=irql 2=bad arg 3=record table full 4=not found 5=split failed 6=main table failed 7=alt table failed 8=verify failed 9=zero page 10=EXEC RISK (a core could fetch this page, or straddle into it from the page below) 11=bad ref'
+            }
+            return
+        }
+        'threadrun' {
+            #
+            # 9.765: run at a chosen RIP by picking a thread that WILL take an APC.
+            #
+            # The tree could already queue an APC; 9.685 measured that queueing it
+            # to all nineteen threads of an idle process succeeded and nothing ever
+            # ran, because a thread parked in a wait does not reach the delivery
+            # point. The missing piece was thread SELECTION, and the observable
+            # property for it is ETHREAD.Win32Thread: non-NULL means the thread
+            # owns a message loop, and a message loop blocks in an alertable wait
+            # between messages by construction.
+            #
+            #   threadrun <pid> <hex_rip>    aim that process at a user RIP
+            #   threadrun stats              counters
+            #
+            # The reply says HOW the choice was made: threads_seen, gui_threads and
+            # frozen_skipped are the evidence, and rip_after is read back out of
+            # the frame while the target is still frozen.
+            #
+            $req = New-Object byte[] 24
+            $sub = "$Arg1".ToLower()
+            $op = 0
+            if ($sub -eq 'stats') { $op = 1 }
+            elseif ($null -eq $Arg1) { throw 'threadrun: usage: threadrun <pid> <hex_rip> | threadrun stats' }
+
+            [uint64]$pid64 = 0
+            [uint64]$rip = 0
+            if ($op -eq 0) {
+                if ($null -eq $Arg2) { throw 'threadrun: usage: threadrun <pid> <hex_rip>' }
+                $pid64 = [uint64]::Parse($Arg1)
+                $rip = ConvertTo-HexVa $Arg2
+            }
+
+            [BitConverter]::GetBytes([uint32]$op).CopyTo($req, 0)
+            [BitConverter]::GetBytes($pid64).CopyTo($req, 8)
+            [BitConverter]::GetBytes($rip).CopyTo($req, 16)
+            $out = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83E)) -InBytes $req -OutputLength 64
+
+            if ($op -eq 1) {
+                Write-Host ("threadrun stats: attempts={0} ok={1} no_gui_thread={2} frame_fail={3}" -f [BitConverter]::ToUInt64($out, 0), [BitConverter]::ToUInt64($out, 8), [BitConverter]::ToUInt64($out, 16), [BitConverter]::ToUInt64($out, 24))
+                return
+            }
+
+            $reason = [BitConverter]::ToUInt64($out, 0)
+            $tid = [BitConverter]::ToUInt64($out, 8)
+            $ripAfter = [BitConverter]::ToUInt64($out, 16)
+            $seen = [BitConverter]::ToUInt64($out, 24)
+            $gui = [BitConverter]::ToUInt64($out, 32)
+            $frozen = [BitConverter]::ToUInt64($out, 40)
+            Write-Host ("threadrun: pid={0} rip=0x{1:X} reason={2} tid={3} rip_after=0x{4:X}" -f $pid64, $rip, $reason, $tid, $ripAfter)
+            Write-Host ("     threads_seen={0} gui_threads={1} frozen_skipped={2}" -f $seen, $gui, $frozen)
+            if ($reason -ne 0) {
+                Write-Host '     reason codes: 1=irql 2=bad arg 3=no w32 offset 4=no gui thread 5=all busy 6=frame failed 7=write failed 8=guard 9=process gone 10=suspend failed'
+            }
+            if ($reason -eq 0 -and $ripAfter -ne $rip) {
+                Write-Host '     WARNING: the readback does not match the request -- treat this as a failure.'
+            }
+            return
         }
         'pt' {
             # 9.593: page-table analysis. Where 'proc' answers "who is this
