@@ -209,6 +209,17 @@ static int yghv_xp_entry(uint64_t page, uint64_t *out)
  * is not a per-process act. See the note at the call site in yghv_hide.c for the
  * measurement that forced this.
  */
+/*
+ * 9.779: NO CALLERS. Kept deliberately, and here is the accounting.
+ *
+ * The hide path used this until 9.779 and now asks yghv_xpage_image_owner (every
+ * loaded module) instead. This one answers about the MAIN image only, which is
+ * the range that could never refuse a DLL page -- the pages 9.777 broke. Deleting
+ * it would be tidier; keeping it costs one uncalled function and preserves the
+ * exact reading 9.779's record cites when it explains why the old guard never
+ * fired (same base/size pair, same construction). A future reader comparing the
+ * two answers on one VA needs both to exist.
+ */
 int yghv_xpage_image_range(uint32_t pid, uint64_t *out_base, uint64_t *out_size)
 {
     PEPROCESS proc = NULL;

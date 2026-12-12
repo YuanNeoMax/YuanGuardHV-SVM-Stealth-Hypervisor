@@ -82,6 +82,17 @@ typedef enum _YGHV_HIDE_REASON {
      * process that maps the same file, so blanking one is not a per-process act
      * -- it blanks the code for all of them (9.777: measured, it took every
      * powershell.exe on the machine down with "Exec format error").
+     *
+     * 9.779: THIS CODE IS NOW REACHABLE, AND IT ASKS A BIGGER QUESTION.
+     *
+     * Until 9.779 no run had ever produced it (HANDOFF carried zero readings):
+     * the check sat inside the locked body and tested the MAIN image range,
+     * which the grader had already excluded by the time it ran. It now runs
+     * before the lock, against EVERY loaded module -- so a VA inside kernel32
+     * or ntdll is refused too, not just one inside the process's own image.
+     *
+     * Measured after the move: kernel32 .text -> ok=0 reason=13; a private heap
+     * page -> ok=1 reason=0, byte 0x00 while hidden and 0x5A after unhide.
      */
     YGHV_HIDE_IMAGE_PAGE    = 13,
     /*

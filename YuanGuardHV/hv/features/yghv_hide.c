@@ -384,18 +384,20 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
      *   is where hide is actually useful). Shared *data* sections remain a gap --
      *   stated here rather than papered over, because a range test cannot see them.
      */
-    if (pid != 0 && va != 0) {
-        uint64_t img_base = 0;
-        uint64_t img_size = 0;
-        if (yghv_xpage_image_range((uint32_t)pid, &img_base, &img_size) &&
-            img_size != 0 && va >= img_base && va < img_base + img_size) {
-            if (why) *why = YGHV_HIDE_IMAGE_PAGE;
-            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
-            yghv_trace_u64("hide refused, image page va", va);
-            yghv_trace_u64("hide refused, image base", img_base);
-            return 0;
-        }
-    }
+    /*
+     * 9.779: THE IMAGE TEST IS NO LONGER HERE.
+     *
+     * It moved to yghv_hide_page, before the lock, and it now asks every loaded
+     * module instead of the main image only. See the note at its new site for the
+     * measurement that forced both changes: in the locked body the range test was
+     * false by construction (grade only says SAFE for VAs outside that range), and
+     * the main image's range cannot see a DLL's pages at all -- which are the
+     * pages that took the machine down in 9.777.
+     *
+     * This position is kept as a comment rather than deleted silently: a reader
+     * looking for the guard will look here first, find nothing, and needs to know
+     * where it went and why it could not stay.
+     */
 
     /* ---- 1. split first: a write to a large entry has 2MB granularity ---- */
     if (!yghv_protect_npt_split_4k(page)) {
@@ -701,8 +703,60 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
      * like it is protecting something.
      */
 
-    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
-    ok = yghv_hide_page_locked(gpa, va, pid, decoy_spa_hint, why);
+    /*
+     * 9.779: AN IMAGE-BACKED VA IS NOT OURS TO BLANK -- ASKED BEFORE THE LOCK,
+     * OF THE MODULE LIST RATHER THAN THE MAIN IMAGE, AND ONLY ONCE.
+     *
+     * 9.777 put this test INSIDE the locked body and against the MAIN image
+     * range. Measured, that combination could never fire: yghv_xpage_grade only
+     * returns SAFE when the VA is OUTSIDE [SectionBase, +SizeOfImage), so by the
+     * time the old test ran, its range test was false by construction. HANDOFF
+     * carries zero 'reason=13' readings and the 9.777 replay recorded reason=10,
+     * i.e. the UNKNOWN fold, not this guard.
+     *
+     * The range was also the wrong range. A VA inside kernel32/ntdll is BELOW the
+     * main image's base, so it answered 'outside the image' -> not executable ->
+     * SAFE. Those are image pages: one copy per file, mapped by every process that
+     * loads it. Measured read-only on image 45ca59e1: kernel32's .text first page
+     * came back grade=0(SAFE) image=1(INSIDE KERNEL32.DLL). 9.777 blanked one
+     * powershell.exe code page and every powershell.exe on the machine failed with
+     * 'Exec format error'; the same mistake aimed at kernel32 is wider.
+     *
+     * So the question moved here: before the lock (the walk reads the target's PEB
+     * and needs PASSIVE, like the entry point's own IRQL check), and against every
+     * loaded module instead of one image.
+     *
+     * WHY -1 IS NOT A REFUSAL
+     *   image_owner returns 1 inside / 0 outside / -1 could not tell. -1 means the
+     *   PEB or the list could not be read, which is exactly the case
+     *   yghv_xpage_grade already answers: it asks the same process and returns
+     *   OWNER_GONE or UNKNOWN, and both refuse. Turning -1 into a refusal here
+     *   would duplicate that answer AND would refuse every hide on a process whose
+     *   PEB we merely failed to parse -- 9.778's 'a guard that refuses the normal
+     *   case'. The one thing -1 must never do is become 0 and mean 'private'; it
+     *   does not, because the grade path still has to say yes.
+     */
+    if (pid != 0 && va != 0) {
+        uint64_t img_base = 0;
+        uint64_t img_size = 0;
+        char img_name[24];
+        int own;
+
+        own = yghv_xpage_image_owner((uint32_t)pid, va, &img_base, &img_size,
+                                     img_name, (uint32_t)sizeof(img_name));
+        if (own == YGHV_XP_IMG_INSIDE) {
+            if (why) *why = YGHV_HIDE_IMAGE_PAGE;
+            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+            yghv_trace_u64("hide refused, image-backed va", va);
+            yghv_trace_u64("hide refused, image base", img_base);
+            yghv_trace_u64("hide refused, image size", img_size);
+            return 0;
+        }
+        yghv_trace_u64("hide image owner answer (1 in / 0 out / -1 unknown)",
+                       (UINT64)(int64_t)own);
+    }
+
+    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);    ok = yghv_hide_page_locked(gpa, va, pid, decoy_spa_hint, why);
     ExReleaseResourceLite(&g_hide_lock);
     return ok;
 }

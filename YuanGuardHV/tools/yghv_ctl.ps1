@@ -6899,7 +6899,7 @@ public static class YghvTokOracle {
             $zero = [BitConverter]::ToUInt64($out, 24)
             Write-Host ("hidepage {0}: gpa=0x{1:X} ok={2} reason={3} live={4} grade={5}({6}) stage={7} zero_page=0x{8:X}" -f $sub, $gpa, $ok, $why, $live, $grade, $gname, $stage, $zero)
             if ($why -ne 0) {
-                Write-Host '     reason codes: 1=irql 2=bad arg 3=record table full 4=not found 5=split failed 6=main table failed 7=alt table failed 8=verify failed 9=zero page 10=EXEC RISK (a core could fetch this page, or straddle into it from the page below) 11=module not ready (lock not initialised) 12=OWNER GONE (the process that owned this page has exited; nothing left to hide) 13=IMAGE PAGE (belongs to a loaded image; image pages are shared by every process that maps the same file) 14=SHARED PAGE (another address space maps the same physical frame -- section object or shared mapping)'
+                Write-Host '     reason codes: 1=irql 2=bad arg 3=record table full 4=not found 5=split failed 6=main table failed 7=alt table failed 8=verify failed 9=zero page 10=EXEC RISK (a core could fetch this page, or straddle into it from the page below) 11=module not ready (lock not initialised) 12=OWNER GONE (the process that owned this page has exited; nothing left to hide) 13=IMAGE PAGE (the VA is inside a loaded module -- the main image or any DLL; image pages are shared by every process that maps the same file) 14=SHARED PAGE (another address space maps the same physical frame -- section object or shared mapping)'
             }
             return
         }
