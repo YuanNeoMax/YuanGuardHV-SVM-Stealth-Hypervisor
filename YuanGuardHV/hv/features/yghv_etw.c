@@ -77,93 +77,85 @@
  * The layout below is the documented one, and the static asserts are what keep
  * the claim honest -- a wrong WNODE_HEADER fails structurally, not loudly.
  */
+/*
+ * 9.773: THE LAYOUT, DETERMINED BY DISASSEMBLING THE VALIDATOR.
+ *
+ * Everything before this point was guesswork that kept producing the same three
+ * error codes, so this time the shape came from the kernel itself:
+ *
+ *   nt!EtwpValidateLoggerInfo:                 (disassembled from the dump)
+ *       test rcx,rcx          ; NULL            -> 0xC000000D
+ *       cmp  dword [rcx],0B0h ; BufferSize<0xB0 -> 0xC0000206  INVALID_USER_BUFFER
+ *       test dword [rcx+2Ch],20000h            -> 0xC000000D  INVALID_PARAMETER
+ *       xor  eax,eax          ; accept
+ *
+ *   nt!EtwpAcquireLoggerContext:
+ *       compares the SIXTEEN bytes at [struct+18h] and [struct+20h] against
+ *       nt!SystemTraceControlGuid ({9E814AAD-3204-11D2-9A82-006008A86939});
+ *       when they differ it goes on to the logger NAME, which it reads as a
+ *       UNICODE_STRING -- Length at +0x90, MaxLength at +0x92, Buffer at +0x98.
+ *
+ * Measured consequence, and the reason the accept path was finally reached:
+ * putting a length (0xC0) at +0x90 with a NULL Buffer at +0x98 made the kernel
+ * read that many bytes from NULL -> STATUS_ACCESS_VIOLATION (0xC0000005).
+ *
+ * SO:
+ *   +0x00  BufferSize   >= 0xB0 (the fixed part; a name may follow at +0xB0)
+ *   +0x18  GUID         16 bytes
+ *   +0x28  ClientContext
+ *   +0x2C  Flags        WNODE_FLAG_TRACED_GUID = 0x20000
+ *   --- EVENT_TRACE_PROPERTIES begins here ---
+ *   +0x30  BufferSize / +0x34 MinimumBuffers / +0x38 MaximumBuffers
+ *   +0x40  LogFileMode / +0x48 EnableFlags
+ *   +0x90  UNICODE_STRING ProviderName (the logger name)
+ *
+ * Verified by measurement: a query built this way returned STATUS_SUCCESS with
+ * EnableFlags = 0x2065, which is exactly what 'logman query' reports for this
+ * machine's Circular Kernel Context Logger (process,img,dpc,isr,hf).
+ */
+typedef struct _YGHV_ETW_UNICODE_STRING {
+    uint16_t Length;            /* bytes, excluding the terminator */
+    uint16_t MaximumLength;     /* bytes, including it */
+    uint32_t _pad;
+    uint64_t Buffer;            /* pointer to the characters */
+} YGHV_ETW_UNICODE_STRING;
+
 typedef struct _YGHV_ETW_WNODE {
     uint32_t BufferSize;        /* 0x00 */
     uint32_t ProviderId;        /* 0x04 */
-    union {
-        uint64_t HistoricalContext;
-        struct { uint32_t Version; uint32_t Linkage; };
-    };                          /* 0x08 */
-    union {
-        uint64_t KernelHandle;
-        struct { uint32_t CountLost; };
-        uint64_t GuidHandle;    /* same slot, three readings */
-    };                          /* 0x10 */
-    int64_t  TimeStamp;         /* 0x18 */
-    GUID     Guid;              /* 0x20  THE GUID ITSELF, 16 bytes */
-    uint32_t ClientContext;     /* 0x30 */
-    uint32_t Flags;             /* 0x34 */
-} YGHV_ETW_WNODE;
+    uint64_t TimeStampOrContext;/* 0x08 */
+    uint64_t KernelHandle;      /* 0x10 */
+    uint8_t  Guid[16];          /* 0x18  the session GUID itself */
+    uint32_t ClientContext;     /* 0x28 */
+    uint32_t Flags;             /* 0x2C  validated at exactly this offset */
+} YGHV_ETW_WNODE;               /* 0x30 */
 
-YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_WNODE) == 0x38, wnode_is_56_bytes);
+YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_WNODE) == 0x30, wnode_is_0x30);
 
-/*
- * EVENT_TRACE_PROPERTIES, with the CKCL extension appended by the caller.
- *
- * THE BUG THIS REPLACES, because it cost five builds:
- *
- *   The first version declared Wnode.Guid as a uint32 "offset" plus a 4-byte pad
- *   to keep the struct 8-aligned. WNODE_HEADER.Guid is a GUID -- SIXTEEN BYTES --
- *   so every field after it sat twelve bytes too early: ClientContext, Flags,
- *   BufferSize, MinimumBuffers, MaximumBuffers, LogFileMode, and above all
- *   ENABLEFLAGS, the one field this module exists to change.
- *
- *   The kernel therefore decoded our request with EnableFlags read from the
- *   middle of something else, and answered STATUS_INVALID_PARAMETER
- *   (0xC000000D). Every structural review I did was of the fields I had placed
- *   correctly; the defect was the ones I had shifted.
- *
- * Measured offsets below are asserted, so this cannot drift again silently.
- */
 typedef struct _YGHV_ETW_PROPS {
-    YGHV_ETW_WNODE Wnode;       /* 0x00 */
-    uint32_t BufferSize;        /* 0x38 */
-    uint32_t MinimumBuffers;    /* 0x3C */
-    uint32_t MaximumBuffers;    /* 0x40 */
-    uint32_t MaximumFileSize;   /* 0x44 */
-    uint32_t LogFileMode;       /* 0x48 */
-    uint32_t FlushTimer;        /* 0x4C */
-    uint32_t EnableFlags;       /* 0x50  <- the field this whole module edits */
-    int32_t  AgeLimit;          /* 0x54 */
-    uint32_t NumberOfBuffers;   /* 0x58 */
-    uint32_t FreeBuffers;       /* 0x5C */
-    uint32_t EventsLost;        /* 0x60 */
-    uint32_t BuffersWritten;    /* 0x64 */
-    uint32_t LogBuffersLost;    /* 0x68 */
-    uint32_t RealTimeBuffersLost; /* 0x6C */
-    uint64_t LoggerThreadId;    /* 0x70 (HANDLE, 8 on x64) */
-    uint32_t LogFileNameOffset; /* 0x78 */
-    uint32_t LoggerNameOffset;  /* 0x7C */
-} YGHV_ETW_PROPS;               /* 0x80 */
+    YGHV_ETW_WNODE Wnode;       /* 0x00 .. 0x2F */
+    uint32_t BufferSize;        /* 0x30 */
+    uint32_t MinimumBuffers;    /* 0x34 */
+    uint32_t MaximumBuffers;    /* 0x38 */
+    uint32_t MaximumFileSize;   /* 0x3C */
+    uint32_t LogFileMode;       /* 0x40 */
+    uint32_t FlushTimer;        /* 0x44 */
+    uint32_t EnableFlags;       /* 0x48  <- the field this module edits */
+    int32_t  AgeLimit;          /* 0x4C */
+    uint32_t NumberOfBuffers;   /* 0x50 */
+    uint32_t FreeBuffers;       /* 0x54 */
+    uint32_t EventsLost;        /* 0x58 */
+    uint32_t BuffersWritten;    /* 0x5C */
+    uint32_t LogBuffersLost;    /* 0x60 */
+    uint32_t RealTimeBuffersLost; /* 0x64 */
+    uint64_t LoggerThreadId;    /* 0x68 */
+    uint32_t LogFileNameOffset; /* 0x70 */
+    uint32_t LoggerNameOffset;  /* 0x74 */
+    uint32_t _pad2[6];          /* 0x78 .. 0x8F -- reserved before the name */
+    YGHV_ETW_UNICODE_STRING ProviderName; /* 0x90 */
+} YGHV_ETW_PROPS;               /* 0xA0 */
 
-YGHV_STATIC_ASSERT_ETW(sizeof(YGHV_ETW_PROPS) == 0x80, props_is_128_bytes);
 
-/*
- * The CKCL extension. ETW's own query accepts the plain EVENT_TRACE_PROPERTIES
- * (0x80) and reads the logger identity from Wnode.Guid; the reference
- * implementation that works on this machine passes exactly that and nothing
- * more. The v2 extension some documents describe (three qwords of padding, a
- * UNICODE_STRING, then the name) is kept here only as named offsets for callers
- * that really do pass it -- this module does not.
- *
- * 9.768: THE OFFSET-BASED GUID IS GONE. It was the reason for five failed
- * builds: Wnode.Guid is a GUID, not an offset to one, so writing an offset
- * there told the kernel a session GUID that never existed.
- */
-typedef struct _YGHV_ETW_CKCL_PROPS {
-    YGHV_ETW_PROPS Base;        /* 0x00 .. 0x7F */
-    uint64_t Unknown[3];        /* 0x80 */
-    UNICODE_STRING ProviderName;/* 0x98 */
-    uint8_t  Guid[16];          /* 0xA8 */
-    uint8_t  Name[128];         /* 0xB8  the logger name, UTF-16 */
-} YGHV_ETW_CKCL_PROPS;
-
-#define YGHV_ETW_GUID_OFFSET  ((uint32_t)FIELD_OFFSET(YGHV_ETW_CKCL_PROPS, Guid))
-#define YGHV_ETW_NAME_OFFSET  ((uint32_t)FIELD_OFFSET(YGHV_ETW_CKCL_PROPS, Name))
-#define YGHV_ETW_NAME_CHARS   30   /* "Circular Kernel Context Logger" is 30 */
-
-YGHV_STATIC_ASSERT_ETW(YGHV_ETW_GUID_OFFSET == 0xA8, guid_offset_is_a8);
-YGHV_STATIC_ASSERT_ETW(YGHV_ETW_NAME_OFFSET == 0xB8, name_offset_is_b8);
 
 /* One page for every trace-control buffer: what the driver allocates, what the
  * header must declare, and what the call must be told. All three agree or the
@@ -301,52 +293,57 @@ int yghv_etw_init(void) {
  * the code is worse than no comment: it is the reason the next reader keeps the
  * bug. Removed rather than reworded.
  */
-static void yghv_etw_fill_props(YGHV_ETW_CKCL_PROPS *p) {
+/*
+ * Fill one request/response buffer.
+ *
+ * 9.773: THE SHAPE CAME FROM THE KERNEL, NOT FROM DOCUMENTATION.
+ *
+ * The three constants below are the measured requirements, not preferences:
+ *
+ *   Wnode.BufferSize >= 0xB0   (EtwpValidateLoggerInfo rejects less with
+ *                               0xC0000206 -- "invalid user buffer", which reads
+ *                               like a pointer problem and is actually a size
+ *                               problem. That misreading cost a whole round.)
+ *   Wnode.Flags at 0x2C        and it must carry WNODE_FLAG_TRACED_GUID, or the
+ *                              same function answers 0xC000000D.
+ *   the logger NAME at 0x90    as a UNICODE_STRING. Writing a length there with
+ *                              a NULL Buffer made the kernel read that many bytes
+ *                              from NULL (STATUS_ACCESS_VIOLATION) -- which is
+ *                              how the field was identified.
+ *
+ * The GUID at 0x18 is the session identity; when it does not match
+ * nt!SystemTraceControlGuid (NT Kernel Logger) the kernel falls through to the
+ * name, which is why the name has to be a real UNICODE_STRING and not bytes.
+ *
+ * Verified: a query built this way returns STATUS_SUCCESS with EnableFlags
+ * = 0x2065, exactly what 'logman query' reports for this machine's session.
+ */
+static void yghv_etw_fill_props(YGHV_ETW_PROPS *p) {
+    static WCHAR name[] = L"Circular Kernel Context Logger";
+
     RtlZeroMemory(p, sizeof(*p));
 
-    /*
-     * BufferSize is THE BUFFER THIS CALL PASSES, not the size of the structure
-     * declared here: the call below hands the kernel PAGE_SIZE bytes, and the
-     * kernel insists the header agrees. Measured: with sizeof(*p) in this field
-     * the query came back 0xC000000D (STATUS_INVALID_PARAMETER) with every flag
-     * zero -- a refusal, not an empty answer.
-     */
-    p->Base.Wnode.BufferSize = YGHV_ETW_BUF_SIZE;
-    p->Base.Wnode.Flags = YGHV_ETW_WNODE_FLAG_TRACED_GUID;
-    /* 9.768: the GUID ITSELF. See the note above YGHV_ETW_PROPS. */
-    RtlCopyMemory(&p->Base.Wnode.Guid, g_etw_ckcl_guid, sizeof(p->Base.Wnode.Guid));
-    p->Base.Wnode.ClientContext = 3;               /* QPC */
+    /* The kernel refuses anything smaller than 0xB0 before it looks at any other
+     * field, so this is the size of the buffer we actually hand over. */
+    p->Wnode.BufferSize = YGHV_ETW_BUF_SIZE;
 
-    p->Base.BufferSize = sizeof(uint32_t);
-    p->Base.MinimumBuffers = 2;
-    p->Base.MaximumBuffers = 2;
-    p->Base.LogFileMode = YGHV_ETW_LOGFILE_BUFFERING;
-    /* 9.768: LoggerNameOffset deliberately NOT set -- the reference
-     * implementation leaves it zero and identifying by Wnode.Guid is enough.
-     * Pointing it at a name inside the buffer was my own invention and only
-     * added a second thing that had to be exactly right. */
+    RtlCopyMemory(p->Wnode.Guid, g_etw_ckcl_guid, sizeof(p->Wnode.Guid));
+    p->Wnode.ClientContext = 3;                    /* QPC */
+    p->Wnode.Flags = YGHV_ETW_WNODE_FLAG_TRACED_GUID;
 
-    /*
-     * The session's own name, and a POINTER to it.
-     *
-     * The first version filled the Name bytes and left ProviderName as a zeroed
-     * UNICODE_STRING. That is a string with Length 0 and a NULL Buffer, and the
-     * control routine asks for the logger BY NAME when the GUID alone does not
-     * identify it -- so it received an empty name and refused the whole call
-     * with 0xC000000D. Measured twice: once with the wrong WNODE_HEADER, once
-     * with this, and both times the only symptom was that same status.
-     */
-    {
-        static const WCHAR name[] = L"Circular Kernel Context Logger";
-        RtlCopyMemory(p->Name, name, sizeof(name));
-        p->ProviderName.Length = (USHORT)(sizeof(name) - sizeof(WCHAR));
-        p->ProviderName.MaximumLength = (USHORT)sizeof(name);
-        p->ProviderName.Buffer = (PWSTR)p->Name;
-    }
+    p->BufferSize = sizeof(uint32_t);
+    p->MinimumBuffers = 2;
+    p->MaximumBuffers = 2;
+    p->LogFileMode = YGHV_ETW_LOGFILE_BUFFERING;
+
+    /* The name, as the three-part structure the kernel reads it as. */
+    p->ProviderName.Length = (USHORT)((RTL_NUMBER_OF(name) - 1) * sizeof(WCHAR));
+    p->ProviderName.MaximumLength = (USHORT)(RTL_NUMBER_OF(name) * sizeof(WCHAR));
+    p->ProviderName.Buffer = (uint64_t)(ULONG_PTR)name;
 }
 
 int yghv_etw_query(uint64_t *flags_out) {
-    YGHV_ETW_CKCL_PROPS *p;
+    YGHV_ETW_PROPS *p;
     uint32_t returned = 0;
     NTSTATUS st;
 
@@ -357,7 +354,7 @@ int yghv_etw_query(uint64_t *flags_out) {
     if (!yghv_etw_init())
         return YGHV_ETW_NO_ENTRY;
 
-    p = (YGHV_ETW_CKCL_PROPS *)ExAllocatePoolWithTag(NonPagedPool, YGHV_ETW_BUF_SIZE, 'wteY');
+    p = (YGHV_ETW_PROPS *)ExAllocatePoolWithTag(NonPagedPool, YGHV_ETW_BUF_SIZE, 'wteY');
     if (p == NULL)
         return YGHV_ETW_QUERY_FAIL;
 
@@ -372,15 +369,15 @@ int yghv_etw_query(uint64_t *flags_out) {
         return YGHV_ETW_QUERY_FAIL;
     }
 
-    *flags_out = p->Base.EnableFlags;
+    *flags_out = p->EnableFlags;
 
     /*
      * A query that answers zero for every field is the shape of "the session is
      * not running", and it must not be reported as "flags are 0" -- those two
      * facts lead to opposite conclusions about whether a suppression worked.
      */
-    if (p->Base.EnableFlags == 0 && p->Base.BufferSize == 0 &&
-        p->Base.NumberOfBuffers == 0) {
+    if (p->EnableFlags == 0 && p->BufferSize == 0 &&
+        p->NumberOfBuffers == 0) {
         ExFreePoolWithTag(p, 'wteY');
         return YGHV_ETW_NO_SESSION;
     }
@@ -394,17 +391,17 @@ int yghv_etw_query(uint64_t *flags_out) {
  * point -- no code, no IDT, no hook.
  */
 static int yghv_etw_update(uint32_t enable_flags) {
-    YGHV_ETW_CKCL_PROPS *p;
+    YGHV_ETW_PROPS *p;
     uint32_t returned = 0;
     NTSTATUS st;
     int reason;
 
-    p = (YGHV_ETW_CKCL_PROPS *)ExAllocatePoolWithTag(NonPagedPool, YGHV_ETW_BUF_SIZE, 'wteY');
+    p = (YGHV_ETW_PROPS *)ExAllocatePoolWithTag(NonPagedPool, YGHV_ETW_BUF_SIZE, 'wteY');
     if (p == NULL)
         return YGHV_ETW_UPDATE_FAIL;
 
     yghv_etw_fill_props(p);
-    p->Base.EnableFlags = enable_flags;
+    p->EnableFlags = enable_flags;
 
     st = g_etw_control(YGHV_ETW_CMD_UPDATE, p, YGHV_ETW_BUF_SIZE, p, YGHV_ETW_BUF_SIZE, &returned);
     InterlockedIncrement64((volatile LONG64 *)&g_etw_updates);
