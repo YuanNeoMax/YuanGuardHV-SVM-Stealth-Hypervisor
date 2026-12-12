@@ -756,7 +756,47 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
                        (UINT64)(int64_t)own);
     }
 
-    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);    ok = yghv_hide_page_locked(gpa, va, pid, decoy_spa_hint, why);
+    /*
+     * 9.780: THE SHARED-DATA HALF, AND WHY IT IS NOW CHEAP ENOUGH TO ASK.
+     *
+     * 9.778 measured the whole-machine reverse walk from this exact position and
+     * refused to wire it: a private frame came back UNKNOWN while a hand-run
+     * 'pt rev' answered one hit, because 32768 tables cannot cover 150+ address
+     * spaces on a per-page call. Re-measured this round WITH a pid hint: 0 hits,
+     * 135 address spaces entered, TABLE_FULL. The hint reorders the scan; it does
+     * not buy budget. So that route is closed for a structural reason, not for
+     * lack of effort.
+     *
+     * What replaced it is one leaf read in the target's own page table: a
+     * section-backed page carries bit 62. Measured (9.780), eight samples incl.
+     * a CROSS-PROCESS pair on the same frame -- private 0, image 0, file MMF 1,
+     * anonymous section 1, and both pids of one shared frame 1.
+     *
+     * Image pages read 0 on that bit, so this does not duplicate the 9.779 guard:
+     * the module range catches images, this catches sections. A page can be
+     * caught by either; both refuse with their own reason code, and 14 says
+     * 'another address space may map this', which is the fact, not the mechanism.
+     *
+     * KNOWN GAP: a private page shared by COPY (not via a section) is invisible
+     * to both tests. That needs PFN reference counts, which is new offsets -- the
+     * decision 9.778 deferred and this round did not take.
+     */
+    if (pid != 0 && va != 0) {
+        int backed = yghv_xpage_va_section_backed((uint32_t)pid, va);
+
+        if (backed == 1) {
+            if (why) *why = YGHV_HIDE_SHARED_PAGE;
+            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+            yghv_trace_u64("hide refused, section-backed va", va);
+            yghv_trace_u64("hide refused, section-backed gpa", gpa);
+            return 0;
+        }
+        yghv_trace_u64("hide section-backed answer (1 yes / 0 no / -1 unknown)",
+                       (UINT64)(int64_t)backed);
+    }
+
+    ExAcquireResourceExclusiveLite(&g_hide_lock, TRUE);
+    ok = yghv_hide_page_locked(gpa, va, pid, decoy_spa_hint, why);
     ExReleaseResourceLite(&g_hide_lock);
     return ok;
 }

@@ -23,6 +23,7 @@
  * frame". Reused rather than reimplemented: it already carries the budget and
  * the incomplete-answer status that make the three-valued answer possible. */
 #include "common/yghv_pt.h"
+#include "common/mem_pte.h"   /* 9.780: read the target's own leaf entry for bit 62 */
 #include "debug.h"
 
 #define YGHV_XPAGE_PRESENT 1ULL
@@ -255,6 +256,77 @@ int yghv_xpage_image_range(uint32_t pid, uint64_t *out_base, uint64_t *out_size)
     *out_size = (uint64_t)img.size_of_image;
     ObDereferenceObject(proc);
     return 1;
+}
+
+/*
+ * 9.780: IS THIS VA BACKED BY A SECTION (i.e. a frame other address spaces can
+ * also map)? Answered from ONE node of the target's page table, not from a walk
+ * over every address space -- which is what 9.778 found unusable here.
+ *
+ * WHY THIS EXISTS
+ *   9.778 rejected the whole-machine reverse walk: 32768 tables, 150+ address
+ *   spaces, TABLE_FULL, and the answer has to be UNKNOWN. Measured again this
+ *   round WITH a pid hint: 0 hits across 135 address spaces and still
+ *   TABLE_FULL -- the hint only reorders, it does not reduce the budget. So the
+ *   guard could not be wired for a reason that is not tuning.
+ *
+ * WHAT IT ASKS INSTEAD
+ *   A section-backed page carries bit 62 in its leaf PTE. Measured on this
+ *   machine, eight samples (9.780):
+ *
+ *     private heap (AllocHGlobal)   0x800000037C9B7867   bit62=0
+ *     pinned managed array          0x8000000287632867   bit62=0
+ *     kernel32 .text                0x00000001870EA025   bit62=0
+ *     ntdll .text                   0x06000004065C4005   bit62=0
+ *     file MMF, two views           0xC0000001EA6BD867   bit62=1  (bit-identical)
+ *     anonymous named section       0xC000000088F0E867   bit62=1
+ *     CROSS-PROCESS (two pids, one 0x291129000 frame):
+ *       parent 0x283F4590000 -> b62=1     child 0x2A4BBCA0000 -> b62=1
+ *
+ *   The last line is the one that matters: two different processes, the same
+ *   frame, both marked. That is exactly the situation 9.777 measured the cost of
+ *   and 9.778 could not detect cheaply.
+ *
+ * WHAT IT IS NOT
+ *   - Not a claim about an architectural field name. It is a measured marker:
+ *     every section-backed page had it, every private and every image page did
+ *     not. Image pages are covered separately by the module guard (9.779), and
+ *     they read bit62=0, so the two tests are disjoint by construction.
+ *   - Not a replacement for PFN reference counts. A private page that two
+ *     address spaces share through a COPY (not a section) is still invisible.
+ *     That gap stays open and is stated in the header.
+ *
+ * RETURNS
+ *    1  section-backed (a frame other address spaces may map) -> refuse
+ *    0  private: a direct frame number in this process's own PTE
+ *   -1  cannot tell: pid/va unusable, or the leaf is absent/unreadable
+ *
+ *   -1 is NOT a licence to proceed silently: the caller's grade path still has
+ *   to say yes, and an unmapped VA fails there anyway. It is also never
+ *   collapsed into 0, because 0 means 'private' and that is a claim.
+ */
+int yghv_xpage_va_section_backed(uint32_t pid, uint64_t va)
+{
+    yghv_pt_cr3_t c;
+    yghv_pte_info_t info;
+    uint64_t pa;
+
+    if (pid == 0 || pid == 4 || va == 0)
+        return -1;
+
+    /* The target's CR3, decoded: a raw CR3 carries a PCID in its low bits and
+     * passing it straight to a walk works only by accident (yghv_pt.h:9.593). */
+    if (!yghv_pt_cr3_of(pid, &c))
+        return -1;
+
+    RtlZeroMemory(&info, sizeof(info));
+    pa = yghv_pte_walk(c.dtb, va, &info);
+    if (pa == 0 || (info.entry & YGHV_PTE_PRESENT) == 0)
+        return -1;
+
+    /* Large pages carry the bit at the same position; the walk reports the leaf
+     * it actually used, so this does not need a size branch. */
+    return (int)((info.entry >> 62) & 1ULL);
 }
 
 /*

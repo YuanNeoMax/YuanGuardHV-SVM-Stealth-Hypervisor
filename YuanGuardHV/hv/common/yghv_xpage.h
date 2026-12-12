@@ -126,6 +126,22 @@ uint64_t yghv_xpage_shared(void);
 
 int yghv_xpage_frame_shared_for(uint64_t gpa, uint32_t pid);
 
+/* 9.780: is this VA backed by a SECTION -- a frame another address space may
+ * also map?
+ *   1  yes: the leaf PTE carries bit 62 (measured marker, 9.780)
+ *   0  no: a direct frame number in this process's own PTE (private)
+  -1  cannot tell (pid/va unusable, leaf absent or unreadable) -- NOT private
+ *
+ * One leaf read in the target's own tables, not a machine-wide walk: the walk
+ * was measured at 32768 tables over 135 address spaces and TABLE_FULL even with
+ * a pid hint (9.780). Image pages also matter here but read 0 on this bit and are
+ * covered by the module guard (9.779), so the two tests are disjoint.
+ *
+ * KNOWN GAP, stated not papered over: a private page shared by COPY (not through
+ * a section) is invisible to this test. Closing that needs PFN reference counts.
+ */
+int yghv_xpage_va_section_backed(uint32_t pid, uint64_t va);
+
 /* 9.779: does this VA fall inside ANY loaded module of this process?
  *   1  yes; base/size/name describe the module
  *   0  module walk finished and nothing covers the VA -- a private VA
