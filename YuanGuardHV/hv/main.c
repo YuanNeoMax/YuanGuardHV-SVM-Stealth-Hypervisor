@@ -4257,8 +4257,22 @@ static void yghv_init_auth_cookie(void) {
 static void yghv_hv_process_notify(HANDLE parent_id, HANDLE process_id,
                                      BOOLEAN create) {
     (void)parent_id;
-    if (!create)
-        yghv_protect_on_process_exit((uint32_t)(ULONG_PTR)process_id);
+    if (!create) {
+        uint32_t pid = (uint32_t)(ULONG_PTR)process_id;
+        yghv_protect_on_process_exit(pid);
+        /*
+         * 9.767: the same reasoning that put the disarming above applies to a
+         * hidden page, and more sharply. yghv_protect_on_process_exit()'s own
+         * note says it plainly: without it "a dead target's armed pages leak
+         * write-protected NPT state onto freed physical pages -- the next owner's
+         * writes hit stale NPT entries". A hidden page is that same hazard with
+         * the sign flipped: the next owner reads zeroes where its data is.
+         *
+         * Same callback, same context (PASSIVE), same moment -- the only moment
+         * at which we still know which pages belonged to the dying process.
+         */
+        (void)yghv_hide_release_for_pid((uint64_t)pid);
+    }
 }
 
 /* Write one diagnostic line to \SystemRoot\yghv_watchdog.log (append).  Uses its

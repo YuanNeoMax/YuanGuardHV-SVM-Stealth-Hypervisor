@@ -71,6 +71,20 @@ typedef struct _YGHV_HIDE_REC {
     uint64_t had_page;   /* 1 = this slot is in use */
     uint64_t orig_spa;   /* what the main table pointed at before */
     uint64_t orig_entry; /* the raw entry before, for the record */
+    /*
+     * 9.767: WHOSE page it is, and why that is not bookkeeping.
+     *
+     * Hiding a live page is only safe while the frame still belongs to that
+     * process. The moment the owner exits, the memory manager is free to hand
+     * the physical page to somebody else -- and our NPT leaf would still point
+     * at the zero page, so the new owner reads and writes zeroes where its data
+     * should be. That is memory corruption caused by us, at a distance, with no
+     * frame of ours on the stack.
+     *
+     * The pid is recorded so the process-exit callback can undo exactly these
+     * pages. Without it, the only way to find them would be to guess.
+     */
+    uint64_t pid;
 } yghv_hide_rec_t;
 
 /*
@@ -112,5 +126,9 @@ void yghv_hide_stats(uint64_t *installs, uint64_t *restores,
 /* The last executability grade (0 safe / 1 neighbour / 2 executable / 3 unknown),
  * or 0xFFFFFFFF when no page has been graded yet. */
 uint64_t yghv_hide_last_risk(void);
+
+/* 9.767: give back every page hidden on behalf of this process. Called from the
+ * process-exit notify path; returns how many pages were restored. */
+int yghv_hide_release_for_pid(uint64_t pid);
 
 #endif /* YGHV_HIDE_H */

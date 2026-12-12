@@ -270,6 +270,7 @@ int yghv_hide_page(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_h
     orig_spa = orig_entry & ~(uint64_t)0xFFFULL;
 
     rec->gpa = page;
+    rec->pid = pid;   /* 9.767: who to give it back to when they exit */
     rec->orig_spa = orig_spa;
     rec->orig_entry = orig_entry;
 
@@ -377,6 +378,44 @@ int yghv_unhide_page(uint64_t gpa, uint64_t *why) {
  * mechanism -- and it would be reached by the guest long after we are gone.
  * So: restore all leaves, then disown, then free.
  */
+/*
+ * 9.767: THE OWNER DIED; TAKE THE PAGE BACK BEFORE SOMEBODY ELSE GETS IT.
+ *
+ * This is the gap 9.766 wrote down as known: hide is only meaningful while the
+ * frame still belongs to the process it was hidden from. Once that process is
+ * gone the memory manager may reassign the physical page, and a stale "reads as
+ * zero" leaf then corrupts the new owner -- silently, from a place with none of
+ * our frames on the stack.
+ *
+ * Called from the process-exit notify path, which is PASSIVE_LEVEL, so the NPT
+ * remap (and its TLB flush) is allowed here.
+ *
+ * Order matters: restore the mapping FIRST, free the record SECOND. If a restore
+ * fails we leave the record in place, so release_all can try again at unload and
+ * the page is never quietly forgotten while still blanked.
+ */
+int yghv_hide_release_for_pid(uint64_t pid) {
+    int i;
+    int restored = 0;
+    uint64_t why = 0;
+
+    if (pid == 0)
+        return 0;
+    if (KeAreAllApcsDisabled())
+        return 0;
+
+    for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
+        if (!g_hide_rec[i].had_page)
+            continue;
+        if (g_hide_rec[i].pid != pid)
+            continue;
+        if (yghv_unhide_page(g_hide_rec[i].gpa, &why))
+            restored += 1;
+    }
+
+    return restored;
+}
+
 void yghv_hide_release_all(void) {
     int i;
     int still_hidden = 0;
