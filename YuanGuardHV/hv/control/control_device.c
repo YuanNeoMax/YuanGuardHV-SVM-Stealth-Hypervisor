@@ -217,6 +217,9 @@ extern LONG64 yghv_link_hide_changes(void)
 static KTIMER g_link_timer;
 static KDPC   g_link_dpc;
 static PIO_WORKITEM g_link_work = NULL;
+/* 9.783f: 1 while the item is queued or running. The guard below is documented
+ * to be on "queued", not on "allocated", and nothing tracked that before. */
+static volatile LONG g_link_queued = 0;
 static volatile LONG  g_link_timer_armed = 0;
 
 extern void yghv_link_restore_on_unload(void);
@@ -250,6 +253,9 @@ static VOID yghv_link_work_routine(PDEVICE_OBJECT DeviceObject, PVOID Context)
      * strictly safer lifetime than "free under a race", and the memory at stake is
      * one small nonpaged block per driver lifetime.
      */
+    /* 9.783f: this item is no longer queued or running, so the next window may
+     * queue it again, and unload may free it. */
+    InterlockedExchange(&g_link_queued, 0);
     yghv_link_restore_on_unload();
 }
 
@@ -288,6 +294,19 @@ static VOID yghv_link_timer_dpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2
             return;
         }
     }
+    /*
+     * 9.783f: CLAIM THE QUEUE SLOT, DO NOT ASSUME IT IS FREE.
+     *
+     * The comment above already required this: the guard must be on "queued",
+     * not on "allocated", because IoQueueWorkItem on an item that is already
+     * queued is undefined behaviour (the routine says so at 9.453b). Two
+     * `link-hide on` calls inside one YGHV_LINK_HIDE_MS window re-arm the timer,
+     * so the DPC can fire twice and both would queue the same item.
+     *
+     * The exchange makes the second caller a no-op: the first window is still
+     * going to run the restore, so skipping the second queue loses nothing. */
+    if (InterlockedCompareExchange(&g_link_queued, 1, 0) != 0)
+        return;
     IoQueueWorkItem(g_link_work, yghv_link_work_routine, DelayedWorkQueue, NULL);
 }
 
@@ -5821,7 +5840,34 @@ void yghv_control_device_cleanup(PDRIVER_OBJECT driver) {
      * That is why the flush sits OUTSIDE the if.
      */
     KeFlushQueuedDpcs();
-    if (g_link_work) {
+    /*
+     * 9.783f: A QUEUED WORK ITEM IS NOT A FLUSHED ONE.
+     *
+     * KeFlushQueuedDpcs waits for DPC callbacks, not for the work item they
+     * queued. If that item is still pending or running, IoFreeWorkItem on it is
+     * the same undefined behaviour the routine warns about. Wait (bounded) for
+     * g_link_queued to clear; if it never does, do NOT free -- one small
+     * nonpaged block leaked on an unload that already went wrong is the smaller
+     * fault than freeing memory a worker may still be running on.
+     */
+    {
+        ULONG spins = 0;
+        while (InterlockedCompareExchange(&g_link_queued, 0, 0) != 0 &&
+               spins < 20000)
+        {
+            volatile ULONG spin;
+            for (spin = 0; spin < 1000; spin++)
+                YieldProcessor();
+            spins++;
+        }
+    }
+    if (InterlockedCompareExchange(&g_link_queued, 0, 0) != 0) {
+        /* 9.783f: DO NOT `return` HERE. The remove lock and the device object are
+         * released further down, and skipping them is the 0x3B this function
+         * exists to prevent (a queued cleanup running against an unmapped
+         * image). Skip only the free. */
+        LOG_ERROR("link restore: work item still queued at unload - not freeing");
+    } else if (g_link_work) {
         IoFreeWorkItem(g_link_work);
         g_link_work = NULL;
     }
