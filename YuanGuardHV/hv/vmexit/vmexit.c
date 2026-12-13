@@ -787,7 +787,28 @@ int svm_dispatch_exit(svm_vcpu_t *vcpu) {
             static ULONG resident_unknown_logged = 0;
             if (resident_unknown_logged++ < 8)
                 LOG_ERROR("resident unknown exit: 0x%llx", exitcode);
-            return 0;
+            /*
+             * 9.783f: STOP THE LOOP. RETURNING 0 WAS AN UNBOUNDED LIVELOCK.
+             *
+             * Returning 0 means "handled, run the guest again" -- but nothing
+             * here advanced RIP, because an exit code this switch does not name
+             * is exactly the case where the instruction length is unknown. The
+             * core therefore took the SAME exit, at the SAME RIP, forever:
+             *
+             *   - resident_exits climbed, so nothing looked stuck;
+             *   - the log line is capped at 8, so the log looked normal;
+             *   - the machine lost that core with no bugcheck to show for it.
+             *
+             * The non-resident arm below already returns 1 for this case. Doing
+             * the same here is the only option that needs no guess: advancing
+             * RIP without decoding the instruction would skip an arbitrary
+             * number of bytes into whatever follows, and a wrong guess corrupts
+             * guest state silently -- strictly worse than stopping.
+             *
+             * SVM_EXIT_VMRUN (0x80) is armed as an intercept in
+             * yghv_core.c:405 and has no case here, so this was reachable.
+             */
+            return 1;
         }
         LOG_ERROR("Unhandled exit: 0x%llx, info1=0x%llx, RIP=0x%llx",
             exitcode, vcpu->vmcb->control.exitinfo1, vcpu->vmcb->state.rip);
@@ -939,9 +960,22 @@ static int svm_handle_cr(svm_vcpu_t *vcpu) {
         }
 
         if (n >= 3) {
-            /* skip REX prefix (0x40-0x4F); REX.B extends rm to r8-r15 */
+            /*
+             * 9.783f: REX.B IS BIT 0 (0x01), NOT BIT 1.
+             *
+             * The comment above already said "REX.B extends rm to r8-r15"; the
+             * test used 0x02, which is REX.X (it extends SIB.index, irrelevant
+             * to `0F 22 /r`). The APIC decoder in this same file gets it right
+             * (& 0x01), so the file disagreed with itself.
+             *
+             * Consequence: a guest executing `mov cr3, r8..r15` had its source
+             * register decoded as RAX..RDI, and vmcb->state.cr3 was loaded with
+             * the WRONG register -- often 0 or a user VA. The guest then resumed
+             * on a wrong address space: bugcheck or triple fault (exit 0x7F, no
+             * attribution).
+             */
             while (i < n && (ib[i] & 0xF0) == 0x40) {
-                if (ib[i] & 0x02)
+                if (ib[i] & 0x01)
                     rex_b = 1;
                 i++;
             }

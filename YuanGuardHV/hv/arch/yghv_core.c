@@ -228,9 +228,27 @@ fail_iopm:
 fail_msrpm:
     if (vcpu->guest_tss) MmFreeContiguousMemory(vcpu->guest_tss);
 fail_guest_tss:
-    MmFreeContiguousMemory(vcpu->host_stack);
-fail_guest_stack:
+    /*
+     * 9.783f: THE TWO LABELS FREED EACH OTHER'S PAGE.
+     *
+     * It read:
+     *   fail_guest_tss:   MmFreeContiguousMemory(vcpu->host_stack);
+     *   fail_guest_stack: if (vcpu->guest_stack) ... guest_stack ...
+     *
+     * The cascade is ordered newest-allocation-first, so `fail_guest_stack`
+     * is entered when guest_stack FAILED -- and it freed guest_stack (NULL
+     * guard made that a no-op) while skipping fail_guest_tss entirely, i.e.
+     * it never came back for host_stack. Measured consequence: every failure
+     * of the 1-page guest_stack allocation leaked the 4-page
+     * SVM_HOST_STACK_PAGES block -- contiguous memory, the scarcest pool on a
+     * 12-core load that allocates 11 contiguous blocks per core.
+     *
+     * Swapping them makes each label release what the label above it failed
+     * to allocate: guest_stack, then host_stack, then hsave.
+     */
     if (vcpu->guest_stack) MmFreeContiguousMemory(vcpu->guest_stack);
+fail_guest_stack:
+    if (vcpu->host_stack) MmFreeContiguousMemory(vcpu->host_stack);
 fail_stack:
     MmFreeContiguousMemory(vcpu->hsave);
 fail_hsave:
@@ -846,8 +864,22 @@ int svm_core_enter_resident_current(uint32_t index) {
     svm_vcpu_t *vcpu = svm_core_get_vcpu(index);
     if (!vcpu) return STATUS_NOT_FOUND;
 
+    /*
+     * 9.783f: 'REFUSED' AND 'RAN' MUST NOT RETURN THE SAME VALUE.
+     *
+     * svm_resident_try_activate returns 0 when the vcpu is stuck in
+     * SVM_RESIDENT_STOPPING (the 9.147 condition: an earlier stop moved it to
+     * STOPPING while its loop had already left). This function then returned 0,
+     * and 0 is also what it returns after a normal run -- so multi_core.c:41
+     * recorded STATUS_SUCCESS for a core that never entered the guest, and the
+     * run reported N cores resident when N-1 were.
+     *
+     * A distinct code makes the caller's answer truthful. The loop below still
+     * returns 0 on the way out, so nothing that treats 0 as success changes
+     * meaning for the path that actually ran.
+     */
     if (!svm_resident_try_activate(vcpu))
-        return 0;
+        return STATUS_UNSUCCESSFUL;
 
     LOG_INFO("Resident loop starting on core %u", (unsigned)index);
     yghv_trace("resident start");

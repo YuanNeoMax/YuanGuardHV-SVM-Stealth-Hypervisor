@@ -84,6 +84,13 @@ NTSTATUS yghv_protect_test(void) {
     }
 
     v = svm_core_get_vcpu(0);
+    /* 9.783f: the accessor is DOCUMENTED to return NULL, and svm_core_cleanup()
+     * sets every g_vcpus[i] to NULL. Today every DriverEntry branch that runs
+     * cleanup also returns, so these tests are only reached with core 0 alive --
+     * but a single added `continue` upstream would turn that into a 0xD1 here
+     * instead of a reported failure. Refuse instead of dereferencing. */
+    if (v == NULL)
+        return STATUS_NOT_FOUND;
     v->regs.rdi = buf_va;
     v->regs.rcx = g_vmmcall_auth_cookie;
     v->vmcb->state.rip = (uint64_t)yghv_tramp_test_prot_write;
@@ -246,6 +253,13 @@ NTSTATUS yghv_hook_resident_test(void) {
     real_cr3 = g_protect.targets[0].cr3;
 
     v = svm_core_get_vcpu(0);
+    /* 9.783f: the accessor is DOCUMENTED to return NULL, and svm_core_cleanup()
+     * sets every g_vcpus[i] to NULL. Today every DriverEntry branch that runs
+     * cleanup also returns, so these tests are only reached with core 0 alive --
+     * but a single added `continue` upstream would turn that into a 0xD1 here
+     * instead of a reported failure. Refuse instead of dereferencing. */
+    if (v == NULL)
+        return STATUS_NOT_FOUND;
     v->regs.rsi = dummy;
     v->regs.rcx = g_vmmcall_auth_cookie;
     v->vmcb->state.cr3 = real_cr3;
@@ -489,6 +503,13 @@ NTSTATUS yghv_cpuid_stealth_test(void) {
     int ok = 1;
 
     v = svm_core_get_vcpu(0);
+    /* 9.783f: the accessor is DOCUMENTED to return NULL, and svm_core_cleanup()
+     * sets every g_vcpus[i] to NULL. Today every DriverEntry branch that runs
+     * cleanup also returns, so these tests are only reached with core 0 alive --
+     * but a single added `continue` upstream would turn that into a 0xD1 here
+     * instead of a reported failure. Refuse instead of dereferencing. */
+    if (v == NULL)
+        return STATUS_NOT_FOUND;
     v->regs.rcx = g_vmmcall_auth_cookie;
     v->regs.rax = 0;
     v->vmcb->state.rip = (uint64_t)yghv_tramp_test_cpuid_guest;
