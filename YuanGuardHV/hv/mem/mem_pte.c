@@ -5,9 +5,14 @@
  * Design rules taken from docs/archive/v0.4.2/KERNEL_API_CHECKLIST.md:
  *   - No locks here. The walk is pure arithmetic + reads so it is callable
  *     from the island (DISPATCH_LEVEL, GIF=0) and from IOCTL context alike.
- *   - No __try/__except. This build uses /EHs-c-, which generates NO handler
- *     at all (section 4 of the checklist) — the guard would be decorative.
- *     Every table read is validated by hand instead.
+ *   - No __try/__except HERE, because every table read is validated by hand
+ *     instead. NOT because the compiler cannot emit a handler: 9.783 measured
+ *     that __C_specific_handler IS imported by the linked image (llvm-objdump
+ *     -p, index 2917), so the old note here -- "/EHs-c- generates NO handler
+ *     at all" -- was a false statement about the artifact. What is true is
+ *     narrower: a __try whose function gets INLINED loses its handler, and the
+ *     `.map` is the test for that. The rule that survives is "validate by
+ *     hand", not "the handler cannot exist".
  *   - MmGetVirtualForPhysical is used ONLY for page-table pages (system
  *     pages). Section 3: it does not map user pages.
  */

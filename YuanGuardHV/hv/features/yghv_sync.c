@@ -187,9 +187,16 @@ static int yghv_sync_read_page(uint64_t gpa, void *dst, SIZE_T len) {
  *   1. A physical address is NOT unique across processes. Matching a slot's
  *      gpa against g_protect.targets to recover a target_va can return a VA
  *      belonging to a DIFFERENT process than the one we then attach to.
- *   2. The build uses /EHs-c-, so __try/__except generates NO handler at all
- *      (there is no __C_specific_handler in the binary). The guard was
- *      decorative: a fault inside it became a bugcheck instead of being caught.
+ *   2. This was recorded as "the build uses /EHs-c-, so __try/__except
+ *      generates NO handler at all (there is no __C_specific_handler in the
+ *      binary)". 9.783 MEASURED THAT CLAIM AND IT IS FALSE: the linked image
+ *      DOES import __C_specific_handler (llvm-objdump -p, import index 2917),
+ *      and the project's own `.map` test is what actually distinguishes an
+ *      emitting __try from an inlined one. The conclusion this paragraph was
+ *      built on still holds for a different reason -- the guard protects a
+ *      MOVAPS alignment fault the compiler had already decided not to emit a
+ *      handler for at that site -- but the stated mechanism was wrong, and a
+ *      wrong mechanism is what the next reader will design against.
  *   3. Attaching by hand means owning the EPROCESS lifetime, and the watchdog
  *      can free it concurrently.
  *

@@ -109,6 +109,10 @@ DECLSPEC_ALIGN(4096) static yghv_view_hot_region_t g_view_hot_pad;  /* separatio
 #define g_view_to_alt     (g_view_hot.s.to_alt)
 #define g_view_to_main    (g_view_hot.s.to_main)
 #define g_view_observers  (g_view_hot.s.obs)
+/* 9.783c: a claim marker that can never collide with a real frame (a valid
+ * observer cr3 is 4KB-aligned, so 1 is unreachable). Used only between the CAS
+ * that claims a slot and the store that publishes the real frame. */
+#define YGHV_VIEW_OBS_SENTINEL  ((uint64_t)1)
 
 _Static_assert(sizeof(yghv_view_hot_t) <= 4096, "view hot state fits a page");
 _Static_assert(sizeof(yghv_view_hot_region_t) == 4096, "view hot region is exactly one page");
@@ -271,6 +275,8 @@ int yghv_view_add_ex(uint64_t gpa, uint64_t real_spa, uint64_t decoy_spa, uint64
     int slot;
     int i;
     int reason = YGHV_VIEW_ADD_OK;
+    int claimed = 0;   /* 9.783c: this call published the slot, so refuse undoes it */
+    int claimedSlot = -1;  /* and WHICH slot, so refuse cannot touch another one */
 
     if (why)
         *why = YGHV_VIEW_ADD_OK;
@@ -336,6 +342,24 @@ claim:
     g_view_pages[slot].gpa       = page;
     g_view_pages[slot].real_spa  = real_spa & ~(uint64_t)0xFFFULL;
     g_view_pages[slot].decoy_spa = decoy_spa & ~(uint64_t)0xFFFULL;
+    /*
+     * 9.783c: REMEMBER THAT THIS CALL PUBLISHED THE SLOT, SO `refuse` CAN UNDO IT.
+     *
+     * The two remaps below are the only steps that can still fail, and they fail
+     * AFTER the slot is visible: active=1 and g_view_page_count were already
+     * incremented. Until now `goto refuse` left both alone, so a failed add left
+     * the table holding a page whose ALT leaf still pointed at the REAL frame --
+     * which makes yghv_view_pick_ncr3 keep handing observers the ALT table: the
+     * view is silently ineffective (they see the real page and no counter says
+     * so), the slot is consumed permanently, and 32 such failures leave
+     * YGHV_VIEW_ADD_FULL with no way back but a reboot.
+     *
+     * Only a slot claimed by THIS call may be rolled back. A re-split of an
+     * existing page arrives at `program` with `claimed` false and keeps its
+     * registration.
+     */
+    claimed = 1;
+    claimedSlot = slot;
     /* Publish AFTER the fields are filled  the island scans by count. */
     InterlockedExchange(&g_view_pages[slot].active, 1);
     InterlockedIncrement(&g_view_page_count);
@@ -363,6 +387,27 @@ program:
     return 1;
 
 refuse:
+    /*
+     * 9.783c: UNDO THE PUBLICATION THE FAILED REMAP LEFT BEHIND.
+     *
+     * A slot is published (active=1, count++) before the two remaps run, and both
+     * can fail -- g_npt_alt not ready, or the 2MB entry's split refused for want
+     * of a PT page. Leaving it published let yghv_view_pick_ncr3 treat a
+     * half-installed page as a working view (observers got the real frame) and
+     * burned a slot until the table was full.
+     *
+     * The MAIN leaf is restored to identity first: if only the ALT remap failed,
+     * MAIN already points at real_spa, which for the in-tree callers IS the
+     * identity frame -- but the manual path allows a foreign real frame, so put
+     * the page back rather than assume.
+     */
+    if (claimed && claimedSlot >= 0 && claimedSlot < YGHV_VIEW_MAX_PAGES) {
+        (void)yghv_protect_npt_remap(page, page, 0, NULL);
+        (void)yghv_protect_npt_remap(page, page, 1, NULL);
+        InterlockedExchange(&g_view_pages[claimedSlot].active, 0);
+        InterlockedDecrement(&g_view_page_count);
+        claimed = 0;
+    }
     InterlockedIncrement64(&g_view_fail);
     if (why)
         *why = (uint64_t)reason;
@@ -408,11 +453,31 @@ int yghv_view_add_observer_pid(uint64_t cr3, uint64_t pid) {
         }
     }
     for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
-        if (g_view_observers[i].cr3 == 0) {
+        /*
+         * 9.783c: CLAIM THE SLOT ATOMICALLY, THEN FILL IT.
+         *
+         * This was 'find an empty slot, write pid/dead, publish cr3', with the
+         * empty test and the publication separated by two field writes. Two
+         * concurrent observer registrations (an IOCTL has no request-level
+         * serialisation) could pass the test on the same index; the second then
+         * overwrote the first, g_view_obs_count was incremented twice for one
+         * slot, and the displaced observer silently never received the ALT view.
+         *
+         * YGHV_VIEW_OBS_SENTINEL is a value that can never be a real frame: a
+         * valid one is 4KB-aligned, so 1 is free. A CAS from 0 to the sentinel
+         * is the claim. Anyone who loses the race moves on to the next index
+         * instead of writing over the winner, and a reader that lands between the
+         * claim and the publish sees the sentinel -- which matches no
+         * guest_cr3 and is skipped, i.e. the slot is simply not an observer yet.
+         */
+        if ((uint64_t)InterlockedCompareExchange64(
+                (volatile LONG64 *)&g_view_observers[i].cr3,
+                (LONG64)YGHV_VIEW_OBS_SENTINEL, 0) == 0) {
             g_view_observers[i].pid  = pid;
             InterlockedExchange(&g_view_observers[i].dead, 0);
             /* Publish the frame LAST: it is the slot's validity stamp. */
-            g_view_observers[i].cr3  = pfn;
+            InterlockedExchange64((volatile LONG64 *)&g_view_observers[i].cr3,
+                                  (LONG64)pfn);
             InterlockedIncrement(&g_view_obs_count);
             return 1;
         }
@@ -432,7 +497,7 @@ int yghv_view_remove_observer(uint64_t cr3) {
     for (i = 0; i < YGHV_VIEW_MAX_OBSERVERS; i++) {
         if (g_view_observers[i].cr3 && g_view_observers[i].cr3 == pfn) {
             InterlockedExchange(&g_view_observers[i].dead, 1);
-            g_view_observers[i].cr3 = 0;
+            InterlockedExchange64((volatile LONG64 *)&g_view_observers[i].cr3, 0);
             g_view_observers[i].pid = 0;
             InterlockedDecrement(&g_view_obs_count);
             return 1;

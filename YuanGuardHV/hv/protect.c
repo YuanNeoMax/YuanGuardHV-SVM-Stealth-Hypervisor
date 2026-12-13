@@ -384,6 +384,10 @@ static volatile LONG g_fake_restores;
 static volatile LONG g_fake_last_reject; /* 1=mode 2=alt 0=ok */
 static volatile LONG g_fake_alt_active;  /* a core is running on the alt NPT */
 static PVOID yghv_protect_fake_scratch_for(uint64_t gpa);
+/* 9.783c: the scratch table and its per-slot release are defined next to
+ * scratch_for (further down), but fake_mode_set above them uses both. */
+static PVOID g_fake_scratch[YGHV_PROTECT_MAX_TARGETS][YGHV_PROTECT_MAX_PAGES];
+static void  yghv_protect_fake_scratch_release(uint32_t t, uint32_t i);
 void SvInvlpgaByVa(UINT64 gva, UINT32 asid);   /* 9.289: asm, 206-only */
 
 /* 9.299 (C line): the sync guard lives further down but arm_page_locked
@@ -569,6 +573,10 @@ NTSTATUS yghv_protect_init(void) {
 }
 
 void yghv_protect_cleanup(void) {
+    /* 9.783c: release the fake-mode scratch pages. They are referenced only by
+     * alt-NPT leaves, and the alt table is torn down in alt_cleanup below, so
+     * this is the last moment at which they are both unreferenced and known. */
+    yghv_protect_fake_scratch_release_all();
     uint32_t i, t;
     /* 9.299 (C line): join the guard thread FIRST — it dereferences page
      * snapshots and reads g_protect targets, so it must be gone before the
@@ -1263,11 +1271,23 @@ void yghv_protect_fake_mode_set(int on) {
             uint32_t i;
             for (i = 0; i < g_protect.targets[t].page_count; i++) {
                 uint64_t gpa = g_protect.targets[t].pages[i].gpa;
-                PVOID sc = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE,
-                                                 YGHV_TAG);
-                if (!sc)
-                    continue;
-                RtlZeroMemory(sc, HV_PAGE_SIZE);
+                PVOID sc;
+                /* 9.783c: one scratch per (target, page), reused across cycles so a
+                 * repeated enable does not replace the pointer and strand the old
+                 * page. */
+                if (t < YGHV_PROTECT_MAX_TARGETS && i < YGHV_PROTECT_MAX_PAGES &&
+                    g_fake_scratch[t][i] != NULL)
+                    sc = g_fake_scratch[t][i];
+                else {
+                    sc = ExAllocatePoolWithTag(NonPagedPool, HV_PAGE_SIZE,
+                                               YGHV_TAG);
+                    if (!sc)
+                        continue;
+                    RtlZeroMemory(sc, HV_PAGE_SIZE);
+                    if (t < YGHV_PROTECT_MAX_TARGETS &&
+                        i < YGHV_PROTECT_MAX_PAGES)
+                        g_fake_scratch[t][i] = sc;
+                }
                 if (npt_split_2mb_to_4kb(&g_npt_alt, gpa) == 0)
                     (void)npt_map_page(&g_npt_alt, gpa,
                         MmGetPhysicalAddress(sc).QuadPart,
@@ -1284,6 +1304,9 @@ void yghv_protect_fake_mode_set(int on) {
                 (void)npt_split_2mb_to_4kb(&g_npt_alt, gpa);
                 (void)npt_map_page(&g_npt_alt, gpa, gpa,
                     NPT_PERM_PRESENT | NPT_PERM_WRITABLE);
+                /* 9.783c: the identity leaf no longer references the scratch, so
+                 * the page can go back to the allocator. */
+                yghv_protect_fake_scratch_release(t, i);
             }
         }
         LOG_ERROR("protect fake mode: 0");
@@ -1328,6 +1351,37 @@ LONG yghv_protect_fake_alt_active(void) {
 
 UINT64 yghv_protect_fake_main_pa(void) {
     return g_npt.pml4_pa;
+}
+
+/*
+ * 9.783c: THE SCRATCH BUFFERS ARE REMEMBERED, SO THEY CAN BE FREED.
+ *
+ * Both allocation sites below took a 4KB page per armed page and pressed its
+ * PHYSICAL address into the alt NPT leaf, keeping no handle anywhere. Turning
+ * fake mode off restored identity mappings and never freed them, and turning it
+ * on again allocated a fresh set -- so every `fake mode on/off` cycle leaked
+ * 4KB x pages-iterated of nonpaged pool until reboot, while the alt leaves kept
+ * pointing into the abandoned frames.
+ *
+ * A flat table indexed by (target, page) is used rather than a field on
+ * yghv_protect_page_t: that struct is shared with the control plane and a new
+ * member would move every offset a caller or the .map gates rely on. Both loops
+ * that allocate iterate targets[]/pages[] in exactly this order, so the index is
+ * stable.
+ */
+static void yghv_protect_fake_scratch_release(uint32_t t, uint32_t i) {
+    if (t < YGHV_PROTECT_MAX_TARGETS && i < YGHV_PROTECT_MAX_PAGES &&
+        g_fake_scratch[t][i] != NULL) {
+        ExFreePoolWithTag(g_fake_scratch[t][i], YGHV_TAG);
+        g_fake_scratch[t][i] = NULL;
+    }
+}
+
+void yghv_protect_fake_scratch_release_all(void) {
+    uint32_t t, i;
+    for (t = 0; t < YGHV_PROTECT_MAX_TARGETS; t++)
+        for (i = 0; i < YGHV_PROTECT_MAX_PAGES; i++)
+            yghv_protect_fake_scratch_release(t, i);
 }
 
 /* scratch buffers handed to the alt NPT: one per armed page, allocated on

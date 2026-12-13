@@ -7160,6 +7160,29 @@ SvVirtualizeProcessor (
         {
             /* Agreed, and it IS the second pass: this is the reference shape. */
             InterlockedIncrement64(&g_yghv_hvEarlyReturns);
+            /*
+             * 9.783d: DO NOT FREE ANYTHING ON THIS PATH. THE 9.783c 'LEAK FIX'
+             * HERE WAS A BUG AND IT HUNG THE MACHINE.
+             *
+             * This branch is a guest->host RESUME, not a fresh call: the comment
+             * above 9.544 says so -- "if the guest ever resumes into this
+             * function, it now sees second pass and returns through the normal
+             * epilogue". The thread executing these lines IS the thread whose
+             * VMCB is live, and `vpData` is the VPD this core is running on.
+             *
+             * 9.783c treated the un-freed blocks as a leak (a reviewer's reading)
+             * and called SvFreePageAlingedPhysicalMemory(vpData) here. Measured
+             * consequence on the next load: the driver entered, logged
+             * `hv entry rc=0x0`, and the machine froze and was reset by the
+             * watchdog within a minute -- three times, with no bugcheck and no
+             * dump, because a core that is inside VMRUN cannot take a page fault
+             * to report anything. The VPD it was standing on had been returned to
+             * the pool.
+             *
+             * So the blocks stay allocated. They are not leaked in the sense the
+             * report assumed: this path is taken by a core that is joining an
+             * already-virtualized state, and the lifetime belongs to that core.
+             */
             status = STATUS_SUCCESS;
             goto Exit;
         }
@@ -7895,8 +7918,38 @@ SvDevirtualizeAllProcessors (
                                                   nullptr)));
     if (sharedVpData != nullptr)
     {
-        SvFreeContiguousMemory(sharedVpData->MsrPermissionsMap);
-        SvFreePageAlingedPhysicalMemory(sharedVpData);
+        /*
+         * 9.783c: DO NOT FREE THE MSRPM WHILE A CORE CAN STILL WALK IT.
+         *
+         * sharedVpData is returned by whichever core answered 'SSVM', and the
+         * code below freed MsrPermissionsMap immediately. But every VMCB still
+         * carries that page's physical address:
+         *
+         *     VpData->GuestVmcb.ControlArea.MsrpmBasePa = msrpmPa.QuadPart;
+         *
+         * (line 6658) and MSR_PROT stays enabled -- SvDevirtualizeProcessor
+         * sets ExitVm and resumes the guest to bare metal, it does not rewrite
+         * the control area. A core that is still inside VMRUN and takes an
+         * intercepted MSR access therefore has the CPU read MSR permission bits
+         * out of freed nonpaged pool.
+         *
+         * Measured today: no core answers in the shipped stub configuration
+         * (live vpd = 0xc, invmrun = 0), so this is latent rather than live --
+         * which is exactly why it must be closed by a test and not by luck. If
+         * a core is still in VMRUN the page is deliberately NOT freed: a leak
+         * on an unload that already went wrong is the smaller fault than a
+         * VMCB pointing at reused pool.
+         */
+        if (yghv_hv_invmrun_count() != 0)
+        {
+            yghv_trace_u64("devirt: shared vpd kept, cores in vmrun",
+                           (UINT64)yghv_hv_invmrun_count());
+        }
+        else
+        {
+            SvFreeContiguousMemory(sharedVpData->MsrPermissionsMap);
+            SvFreePageAlingedPhysicalMemory(sharedVpData);
+        }
     }
 }
 
@@ -8857,7 +8910,25 @@ YghvHvCoopUnload (
      * unload. Kept behind the same switch as the mode it serves, so the two can
      * never drift apart: arm one, arm both.
      */
-#if !(defined(YGHV_REAL_GUEST_PINNED) && YGHV_REAL_GUEST_PINNED)
+    /*
+     * 9.783c: THE CONDITION WAS NEGATED, SO 'COMPILED OUT' MEANT 'COMPILED IN'.
+     *
+     * It read `#if !(defined(YGHV_REAL_GUEST_PINNED) && YGHV_REAL_GUEST_PINNED)`,
+     * i.e. the walk was INCLUDED whenever the macro was absent -- the exact
+     * opposite of this comment and of the mode's own gate at the top of
+     * yghv_hv_real_guest_mode():
+     *
+     *     #if defined(YGHV_REAL_GUEST_PINNED) && YGHV_REAL_GUEST_PINNED
+     *     return 0;              // real-guest mode is OFF
+     *
+     * and build.bat never defines the macro, so every unload performed one
+     * MDL-based physical read (plus a write when SVME was set) per recorded
+     * core on a path the source calls dead. It is also what made the
+     * rejected-PA write in yghv_hv_force_devirtualize reachable in a default
+     * build at all -- that consumer is hardened now, and this makes the two
+     * switches agree so the path cannot come back unnoticed.
+     */
+#if defined(YGHV_REAL_GUEST_PINNED) && YGHV_REAL_GUEST_PINNED
     /*
      * 9.573: armed together with the mode, on the SAME switch, so the two can never
      * drift apart. With 9.573's keep-alive fix this should now find nothing to do

@@ -304,6 +304,9 @@ void yghv_protect_armed_mirror_stats(uint32_t *listed, uint32_t *cap,
 extern yghv_protect_state_t g_protect;
 /* 9.711: the sync guard lives in features/yghv_sync.c and takes this lock. */
 extern FAST_MUTEX g_protect_lock;
+/* 9.783c: free the per-page alt-NPT scratch buffers (fake mode). Called from
+ * yghv_protect_cleanup; exposed so the unload path can assert it ran. */
+void yghv_protect_fake_scratch_release_all(void);
 extern yghv_protect_hook_t g_protect_hooks[YGHV_PROTECT_MAX_HOOKS];
 
 #endif

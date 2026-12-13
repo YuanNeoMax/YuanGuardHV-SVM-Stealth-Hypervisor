@@ -5029,6 +5029,26 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
                 yghv_ut_mark_val(YGHV_UT_BP_UNLOAD, bp_frames);
                 yghv_protect_alt_cleanup();
                 yghv_ut_mark(YGHV_UT_ALT_CLEANUP);
+                /*
+                 * 9.783c: GIVE BACK THE FRAME SNAPSHOTS TOO.
+                 *
+                 * yghv_frame_release_all() existed with a header declaration and
+                 * NO CALLER: the only release was the per-slot `frame release`
+                 * IOCTL. A session that reserved slots and unloaded the driver
+                 * left up to 2MB of nonpaged pool (32 slots x 64KB) allocated for
+                 * the life of the boot, with the snapshot contents still sitting
+                 * in pool and nothing able to name them.
+                 *
+                 * It belongs here, next to bp_unload, because both free frames
+                 * that other paths may still reference, and this branch has
+                 * already established that no core is inside vmrun.
+                 */
+                {
+                    extern void yghv_frame_release_all(void);
+                    extern void yghv_trace(const char *msg);
+                    yghv_frame_release_all();
+                    yghv_trace("unload: frame snapshots released");
+                }
             }
             yghv_ut_mark(YGHV_UT_NPT_CLEANUP);
             npt_cleanup(&g_npt);

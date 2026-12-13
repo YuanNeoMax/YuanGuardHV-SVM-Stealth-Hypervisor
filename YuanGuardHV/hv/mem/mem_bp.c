@@ -1206,14 +1206,35 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
             return -11;
         }
 
-        used = (uint32_t)InterlockedCompareExchange(&g_dr_used, 0, 0);
-        for (s = 0; s < YGHV_BP_DR_SLOTS; s++) {
-            if (!(used & (1u << s)))
-                break;
-        }
-        if (s >= YGHV_BP_DR_SLOTS) {
-            InterlockedIncrement64(&g_bp_fail_drslot);
-            return -8;
+        /*
+         * 9.783c: CHOOSE AND CLAIM THE DR SLOT IN ONE ATOMIC STEP.
+         *
+         * This was a check-then-act: read g_dr_used, pick the first clear bit,
+         * and only set it much later with InterlockedOr. The control device has
+         * no per-request serialisation (only the remove lock), so two concurrent
+         * `mem-bp dr` calls could read the same word, both choose slot s, and
+         * both proceed. The second then overwrote g_dr_shadow[s] and the first
+         * breakpoint silently stopped firing -- no error code, `hits` simply never
+         * grew -- and removing either one cleared the bit for both.
+         *
+         * The loop below claims the bit with a compare-exchange against the value
+         * it read; if another caller took the same bit first, the exchange fails
+         * and this retries with the fresh word. Claiming here means the failure
+         * paths below must RELEASE it, which they now do.
+         */
+        for (;;) {
+            used = (uint32_t)InterlockedCompareExchange(&g_dr_used, 0, 0);
+            for (s = 0; s < YGHV_BP_DR_SLOTS; s++) {
+                if (!(used & (1u << s)))
+                    break;
+            }
+            if (s >= YGHV_BP_DR_SLOTS) {
+                InterlockedIncrement64(&g_bp_fail_drslot);
+                return -8;
+            }
+            if ((uint32_t)InterlockedCompareExchange(
+                    &g_dr_used, (LONG)(used | (1u << s)), (LONG)used) == used)
+                break;                      /* this call owns slot s now */
         }
 
         for (i = 0; i < YGHV_BP_MAX; i++) {
@@ -1240,11 +1261,14 @@ int yghv_bp_add_ex(uint64_t gpa, uint64_t va, uint64_t rip,
                 InterlockedExchange(&g_bp[claimed].active, 0);
                 /* YGHV-SHADOW-FREE: a DR slot never builds a shadow frame (9.674). */
                 RtlZeroMemory(&g_bp[claimed], sizeof(g_bp[claimed]));
+                /* 9.783c: the slot was claimed at the top of this branch -- release
+                 * it here too, or a failed read-back burns a DR slot for good. */
+                InterlockedAnd(&g_dr_used, (LONG)~(1u << s));
                 InterlockedIncrement64(&g_bp_fail_table);
                 return -11;
             }
 
-            InterlockedOr(&g_dr_used, (LONG)(1u << s));
+            /* 9.783c: the bit is already ours (claimed by the CAS above). */
             g_dr_shadow[s] = va;
 
             /* The entry is visible now, so recompute from the table and hand the

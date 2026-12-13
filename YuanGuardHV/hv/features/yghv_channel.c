@@ -608,6 +608,27 @@ int yghv_channel_selftest(uint64_t *out) {
 
     seq = ch_enqueue(pa, YGHV_CH_SELFTEST_MAGIC);
     out[1] = seq;
+    /*
+     * 9.783c: A REFUSED ENQUEUE LEAVES NOTHING REFERENCING THIS PAGE.
+     *
+     * ch_enqueue returns 0 when the drain thread is not up (g_ch_up == 0) or
+     * the ring is full. The `if (seq)` below then never runs, so `done` stays 0
+     * and the free further down -- gated on `done != 0` -- does not happen
+     * either: 4KB of MmAllocateContiguousMemory, the scarcest kind of pool there
+     * is, leaked on every call for as long as the channel is down. There is no
+     * counter for it, which is why it was invisible.
+     *
+     * Freeing here is safe precisely because the enqueue was refused: nothing
+     * holds `pa`. The `ok = 2` path below is different and deliberately keeps the
+     * page -- there the slot owns it and a late drain may still write it.
+     */
+    if (seq == 0) {
+        MmFreeContiguousMemory(page);
+        out[0] = 0;
+        out[6] = (uint64_t)InterlockedCompareExchange64(&g_ch.s.queued, 0, 0) - q0;
+        out[7] = (uint64_t)InterlockedCompareExchange64(&g_ch.s.drain_fail, 0, 0) - f0;
+        return 0;
+    }
     if (seq) {
         /*
          * 9.652: KeStallExecutionProcessor is NOT in this toolchain's import
