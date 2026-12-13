@@ -78,6 +78,22 @@
 是构建记录。技术内容全部保留在下面，按当时的迭代顺序排列；
 每一节的 Verification 块是**当时的快照**，不随之后的版本变化。
 
+> **关于 v0.4.1 / v0.4.2 / v0.4.3 的 tag 与 Release（2026-12-13 补记）**
+>
+> 这三个版本**各有独立的镜像**（`.release/` 里是三个不同的 SHA256），也曾各自打过 tag。
+> 2026-11-29 那次历史 squash 之后，它们指向的提交在 main 上不存在了，tag 随之删除，
+> Release 页也就没有这三个条目。**镜像文件本身仍然有效**，校验值与 `.sha256` 一致：
+>
+> | 版本 | 镜像 | SHA256（前 16 位）| 发布说明 |
+> |---|---|---|---|
+> | v0.4.1 | `yuanguard_hv_v0.4.1_20261108.sys` | `82ba3e70645b74b8` | `.release/notes-v0.4.1.md` |
+> | v0.4.2 | `yuanguard_hv_v0.4.2_20261108.sys` | `acbe2dc6ffab08ab` | `.release/notes-v0.4.2.md` |
+> | v0.4.3 | `yuanguard_hv_v0.4.3_20261114.sys` | `dfef3ce6546987a8` | `.release/notes-v0.4.3.md` |
+>
+> 不重建这三个 tag：一个 tag 必须指向一个提交，而它们的提交已经不在历史里；
+> 指向别的提交会让「这个版本对应哪份代码」变成一个假的可核对事实。
+> **要拿这三个版本的驱动，从 `.release/` 取文件，按上面的 SHA256 核对。**
+
 ### v0.4.16 — 线程隐藏
 
 #### Added
@@ -443,7 +459,7 @@ docs_check -> 57 md / 32 links / 78 records / 9 项
 ALL SOURCE CHECKS PASS     17 脚本 / 49 条 PASS（含 33 条自检）
 ALL MAP CHECKS PASS
 Build SUCCESS              bin/yuanguard_hv.sys
-镜像 SHA256                f3b88948110f2ab9d6f8aba160e3af66ffe2f0a7e66ffd8dbe2615f626a4f3cd
+镜像 SHA256                dfef3ce6546987a815c2dca2b4459b7409a897eb97a2ea7d622fa876ca4c8e8e
 导入符号                   99（全部 ntoskrnl.exe），新增 6 条已验证在列
 ```
 

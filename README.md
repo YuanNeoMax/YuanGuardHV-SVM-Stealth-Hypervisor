@@ -45,11 +45,38 @@
 虚拟化计数    : entries=12  early-returns=12  cores-marked=12  disagrees=0
 页写保护      : armed 页的用户态写入被拒（998 ERROR_NOACCESS），值不变
 注入          : alloc/write/thread/free 全链，线程真的跑起来（tid 有效、running）
+静态检查      : 47 个脚本 / 171 条 PASS / 120 条自检；门禁 191 PASS / FAIL 0
+镜像          : 314,752 字节  SHA256 9296DB9D…（9.783j）
 卸载          : 0.07 s，invmrun at unload = 0x0
 ```
 
 > 判据 `invmrun at unload = 0x0` 是唯一可信的「没坏」证据：
 > 被虚拟化的每个核都干净离开了 VMRUN，镜像可以安全 unmap。
+
+---
+
+## 自 v0.4.17 以来的变化（9.724 – 9.783j）
+
+55 个提交，其中 13 条是新能力、37 条是修复。挑出**会改变你看到的东西**的那几条：
+
+| 能力 | 命令 / 位置 | 状态 |
+|---|---|---|
+| **ETW 提供者写入** | `etw` | ✅ 上机通过。结构体布局来自反汇编 `EtwpValidateLoggerInfo` / `EtwpAcquireLoggerContext`，不是猜的 |
+| **`pt split` / `pt merge`** | `pt split` `pt merge` `pt canmerge` | ✅ 2MB ⇄ 4KB 双向，round-trip 自证 |
+| **原始 PTE 交付** | `pt bits` | ✅ 交出未解码的 64 位 entry，让第二个解码器有机会反驳第一个 |
+| **页面评级** | `guard-grade` | ✅ 只读 op，判断某页是否适合藏 |
+| **共享数据页守卫** | bit 62 标记 | ⚠️ 已实现但**故意不接线** —— 接上后 hide 整体失效 |
+| **物理页反查** | `pt rev <hex_pa>` | ✅ 给定物理页反查谁映射了它 |
+
+修复里最值得知道的三条（都用「改坏了会怎样」验证过）：
+
+1. **`hidepage` 此前从未真正生效**（9.766）：NPT 重映射后没有刷 TLB，隐藏页从未被看到过。
+2. **ETW 每次调用都被拒**（9.768）：`WNODE_HEADER.Guid` 是 GUID 不是偏移，12 字节字段错位。
+3. **注册表回调从未注册过**（9.772）：一个被锁文件的 `cp` 掩盖了注册失败。
+
+还有一处工程缺陷值得单独说：**构建脚本在编译失败时仍然报 BUILD SUCCESS** ——
+`Start-Process -PassThru` 的 `ExitCode` 可能是 `$null`，而 `exit $null` 等于 `exit 0`。
+现在改为「取不到退出码就去日志里找 `Build SUCCESS`」，两个方向都实测过。
 
 ---
 
@@ -434,14 +461,24 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 
 ## 文档索引
 
-**先读 [`docs/HANDOFF.md`](docs/HANDOFF.md)** —— 唯一的入口文档。根目录只剩两份：交接文档与路线图，其余都在 `archive/`。
+**发布树里只有三份文档**：本文件、`CHANGELOG.md`、以及 `tests/README.md`。
 
 | 文档 | 内容 |
 |---|---|
-| **[`docs/HANDOFF.md`](docs/HANDOFF.md)** | **★ 唯一入口** —— 当前状态 / 项目定位 / 活跃 P0 / 最近记录 / 历史归档指针 |
-| **[`docs/PLAN.md`](docs/PLAN.md)** | **★ 操作表** —— 418 条功能路线图（逐条状态 + 分阶段下一步 + 当前阻塞）|
+| **[`CHANGELOG.md`](CHANGELOG.md)** | 版本级变更摘要：两个版本之间发生了什么，含 Breaking 标注 |
+| **[`YuanGuardHV/tests/README.md`](YuanGuardHV/tests/README.md)** | 49 个静态检查器各自判什么、怎么给自己做变体验证（其中 47 个计入 PASS 条数，2 个 docs 检查器只判门）|
+| `README.md`（本文件） | 它是什么、怎么构建、怎么加载、怎么验证、边界在哪 |
+
+> **作者本地的 `docs/` 不在本仓库。** 那是一部工作笔记（逐条工程记录 9.1–9.783、418 条路线图、
+> 历史归档），回答的是「下一步做什么」，不是「这一版有什么」—— 所以它被 `.gitignore` 排除，
+> 也不作为发布物。需要版本级信息看 `CHANGELOG.md`；需要「为什么这么设计」看提交信息，
+> 每一条都写了当时的判据和否证过程。
+
+> 早期版本这里链接过 `docs/HANDOFF.md`、`docs/PLAN.md`、`docs/RELEASE_0.4.3.md`。
+> 前两个随 `docs/` 一起离开发布树，第三个文件本来就不存在 —— 三个链接在 GitHub 上都是 404，
+> 2026-12-13 一并改为文字说明。
 | **[`CHANGELOG.md`](CHANGELOG.md)** | 版本级变更摘要（两个版本之间发生了什么，含 Breaking 标注）|
-| `docs/archive/` | 历史：`handoff/` 逐条记录 9.617–9.690，`v0.4.2/` 9.1–9.616，`v0.4.3/` 能力面与问题清单，`reference/` 外部样本解剖 |
+| `CHANGELOG.md` 的 v0.4.1–v0.4.16 分节 | 十六次能力面迭代的逐条技术内容（不各占版本号）|
 ---
 
 
@@ -498,7 +535,8 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 
 | 版本 | 主题 | 关键数据 |
 |---|---|---|
-| **v0.4.3** | 进程/线程控制面接入（9.588–9.591，tag `bc2b417`）| 镜像 `f3b88948`；能力面由 v0.4.4–v0.4.16 逐条补齐 |
+| **v0.4.17** | 结构整理 + 全功能实机验证 + armed 页死锁修复（9.605–9.696） | 镜像 `e6091420`；42 道门禁 |
+| **v0.4.3** | 进程/线程控制面接入（9.588–9.591） | 镜像 `dfef3ce6`；能力面由 v0.4.4–v0.4.16 逐条补齐 |
 | v0.4.2 | P1-3 全部结案 + 错误码门 + 文档侧 5 处过期值 | 目标自写 10/10 存活；外来写 1/1 回滚 |
 | v0.4.1 | 配置不一致可见化 + 真 guest 下重测内存基准 | B 比 A 快 **1.8–2.4×**；真 guest 下 B 慢 13%（NPT 代价）|
 | v0.4.0 | 全核真 guest 成为默认 | 12 线程 **1.05×**、G25 **17/17**、卸载 0.07 s |
@@ -506,9 +544,7 @@ csc /nologo /optimize+ /out:tools\bench_core.exe tools\bench_core.cs
 | v0.2.0 | OS-as-guest 206 里程碑 | 页写保护全链 PASS |
 | v0.1.0 | 首个可用版本 | SVM + 多核 + 三种保护 |
 
-**完整摘要见 [`CHANGELOG.md`](CHANGELOG.md)**；当前状态见
-[`docs/RELEASE_0.4.3.md`](docs/RELEASE_0.4.3.md)，逐条工程记录（9.1–9.616）在
-[`docs/archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md`](docs/archive/v0.4.2/YUANMOD_HANDOFF_CURRENT.md)。
+**完整摘要见 [`CHANGELOG.md`](CHANGELOG.md)**。
 
 > ⚠️ **v0.4.0 含破坏性变更**：`RealGuestMode` 的语义从"启用"反转为"禁用"。
 > 详见[构建](#构建)一节的运行时开关表。
