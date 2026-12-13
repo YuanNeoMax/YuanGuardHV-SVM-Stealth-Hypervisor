@@ -1497,6 +1497,7 @@ void yghv_proc_stats2(uint64_t *out)
     out[2] = (uint64_t)(g_proc_notify_ex ? 1 : 0);
     out[3] = (uint64_t)(g_proc_notify_ready ? 1 : 0);
     out[4] = (uint64_t)g_proc_disguises;
+
 }
 
 
@@ -1567,6 +1568,14 @@ static struct {
 
 /* Two counters that make the failure mode observable instead of silent. */
 static volatile LONG64 g_thread_hide_attempts;
+
+/* 9.783j: read accessor. Incremented on every thread-hide attempt and never
+ * read, so "was thread hiding ever attempted, and how often" was unanswerable
+ * from any artifact. Cannot live in yghv_proc_stats2(): that function is defined
+ * above this declaration. Reported at unload from PASSIVE. */
+uint64_t yghv_proc_thread_hide_attempts(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_thread_hide_attempts, 0, 0);
+}
 static volatile LONG64 g_thread_hide_released;   /* exit callback put it back */
 
 /* Address of a field inside an object, without touching the field. */

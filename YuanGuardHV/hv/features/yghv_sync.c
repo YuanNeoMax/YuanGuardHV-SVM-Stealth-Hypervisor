@@ -57,6 +57,14 @@ static volatile LONG g_sync_polls;
 static volatile LONG g_sync_hits;
 static volatile LONG g_sync_refused;   /* 9.302: arm refused (slot table full) */
 static volatile LONG64 g_sync_resnaps; /* Phase 7: cooperative re-snapshots */
+
+/* 9.783j: read accessor. The counter was incremented on every cooperative
+ * re-snapshot and never read, so "how many re-snapshots actually happened"
+ * was unanswerable -- the number that says whether the Phase 7 path is live
+ * or dead code. Reported at unload from PASSIVE. */
+uint64_t yghv_sync_resnap_count(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_sync_resnaps, 0, 0);
+}
 static volatile LONG64 g_sync_cpu_100ns; /* 9.304: cumulative poll CPU time */
 static volatile LONG g_sync_ms = YGHV_SYNC_DEFAULT_MS;
 static HANDLE g_sync_thread;

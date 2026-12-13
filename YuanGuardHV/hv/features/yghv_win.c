@@ -62,7 +62,11 @@ static volatile LONG64 g_win_verify_fail;
 static volatile LONG64 g_win_no_gui;
 static volatile LONG64 g_win_init_ok;
 static volatile LONG64 g_win_last_affinity;
-static volatile LONG64 g_win_last_hwnd;
+/* 9.783j: g_win_last_hwnd was removed. It was written on every set/get and
+ * never read: the reply contract is YGHV_WIN_HDR_QWORDS = 8, and slots [6]/[7]
+ * now carry posts and last_affinity, which the client actually reads. Keeping a
+ * write-only copy of the hwnd would tell a future reader that the value is
+ * obtainable from stats when it is not -- the way to read it is win get. */
 static volatile LONG64 g_win_posts;
 
 /* --------------------------------------------------------------- resolve */
@@ -172,7 +176,6 @@ int yghv_win_set(uint64_t hwnd, uint32_t affinity)
 
     InterlockedIncrement64(&g_win_sets);
     InterlockedExchange64(&g_win_last_affinity, (LONG64)affinity);
-    InterlockedExchange64(&g_win_last_hwnd, (LONG64)hwnd);
 
     /* Read back. A set that silently did nothing (wrong hwnd, different
      * desktop, a policy layer eating the call) is indistinguishable from a

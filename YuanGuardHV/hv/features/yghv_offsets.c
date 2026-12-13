@@ -228,6 +228,28 @@ static volatile LONG64 g_probe_attempts;
  * number costs a boot per guess; these say WHICH test. */
 static volatile LONG64 g_probe_reason;
 
+/* 9.783j: accessors for the sweep results.
+ *
+ * 9.608 quotes "measured on this machine before the fix: derived_mask = 0x2FBD"
+ * and every one of these counters exists to answer which candidate won and
+ * why the others lost -- yet nothing ever read them. A reader trying to
+ * reproduce that measurement had no way to see the numbers it was made from.
+ * Reported at unload from PASSIVE.
+ *
+ * Placed AFTER every g_probe_* declaration: the first attempt put them beside
+ * g_probe_best_off and would not compile, because g_probe_attempts is declared
+ * further down.
+ */
+uint64_t yghv_probe_attempt_count(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_probe_attempts, 0, 0);
+}
+uint64_t yghv_probe_best_good_value(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_probe_best_good, 0, 0);
+}
+uint64_t yghv_probe_best_off_value(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_probe_best_off, 0, 0);
+}
+
 static __declspec(noinline) int yghv_probe_links(PEPROCESS sys, UINT16 pid_off, UINT16 name_off,
                            UINT16 *out_off, UINT32 *out_count)
 {

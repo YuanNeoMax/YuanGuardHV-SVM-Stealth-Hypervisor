@@ -5298,6 +5298,24 @@ after_vmrun_guard:;
         yghv_trace_u64("dr stale at unload", yghv_hv_dr_stale());
     }
 
+    {
+        /* 9.783j: three more counters that were incremented and never read.
+         * Each one answers a question this tree has already had to guess at:
+         * whether the Phase 7 re-snapshot path is live, and what the offset
+         * sweep actually measured. Reported once, from PASSIVE. */
+        extern uint64_t yghv_sync_resnap_count(void);
+        extern uint64_t yghv_probe_attempt_count(void);
+        extern uint64_t yghv_probe_best_good_value(void);
+        extern uint64_t yghv_probe_best_off_value(void);
+        extern uint64_t yghv_proc_thread_hide_attempts(void);
+        yghv_trace_u64("sync resnaps at unload", yghv_sync_resnap_count());
+        yghv_trace_u64("probe attempts at unload", yghv_probe_attempt_count());
+        yghv_trace_u64("probe best good at unload", yghv_probe_best_good_value());
+        yghv_trace_u64("probe best off at unload", yghv_probe_best_off_value());
+        yghv_trace_u64("thread hide attempts at unload",
+                       yghv_proc_thread_hide_attempts());
+    }
+
     /*
      * 9.760: THE REGISTRY MUST BE EMPTY BY NOW. SAY SO OUT LOUD.
      *
