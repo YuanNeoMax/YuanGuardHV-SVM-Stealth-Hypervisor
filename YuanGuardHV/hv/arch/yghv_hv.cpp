@@ -9041,6 +9041,19 @@ extern "C" ULONG yghv_hv_force_devirtualize(VOID)
     InterlockedExchange(&g_yghv_hvForceDevirtRounds,
                         InterlockedIncrement(&g_yghv_hvForceDevirtRounds));
     InterlockedExchangeAdd(&g_yghv_hvForceDevirtTouched, (LONG)touched);
+    /*
+     * 9.783i: THE COUNTERS ARE NOW REPORTED, NOT JUST INCREMENTED.
+     *
+     * The note at the call site promises that these numbers tell a dump reader
+     * which of the two mechanisms closed the gap -- the keep-alive wait or this
+     * forced walk. Nothing ever read them: both are file-static and were only
+     * incremented, so the promise could not be kept by looking at anything.
+     * Emitting them here costs one trace line per call, and this function runs
+     * once per unload at most.
+     */
+    yghv_trace_u64("force-devirt: rounds",
+                   (UINT64)InterlockedCompareExchange(&g_yghv_hvForceDevirtRounds, 0, 0));
+    yghv_trace_u64("force-devirt: touched", (UINT64)touched);
     return touched;
 }
 

@@ -661,9 +661,20 @@ int yghv_pe_fill_imports(PEPROCESS proc, uint64_t base, const yghv_pe_image_t *i
             src_rva = (orig_thunk ? orig_thunk : first_thunk) + t * 8u;
             dst_rva = first_thunk + t * 8u;
 
-            /* dst must be inside the image; src is checked too, because a
-             * hostile image can point it anywhere. */
+            /*
+             * 9.783i: THE COMMENT CLAIMED A CHECK THE CODE DID NOT MAKE.
+             *
+             * It said src is checked too, because a hostile image can point it
+             * anywhere -- and then only dst_rva was validated. src_rva is
+             * orig_thunk + t*8 with orig_thunk taken straight from the mapped
+             * headers, so it can point outside SizeOfImage; pe_read then reads
+             * whichever VA that is in the target process and the result is
+             * parsed as a hint or an ordinal. src == dst is the normal case when
+             * the image has no OriginalFirstThunk, which is why the dst test
+             * covered it only by coincidence.
+             */
             if (!pe_rva_ok(img, dst_rva, 8)) return YGHV_PE_E_BOUNDS;
+            if (!pe_rva_ok(img, src_rva, 8)) return YGHV_PE_E_BOUNDS;
 
             rc = pe_read(proc, base + src_rva, &entry, 8);
             if (rc != YGHV_PE_OK) return rc;
