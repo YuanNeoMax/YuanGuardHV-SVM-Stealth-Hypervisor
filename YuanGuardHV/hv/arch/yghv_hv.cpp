@@ -615,6 +615,38 @@ static_assert(sizeof(VIRTUAL_PROCESSOR_DATA) == KERNEL_STACK_SIZE + PAGE_SIZE * 
               "VIRTUAL_PROCESSOR_DATA Size Mismatch");
 
 /*
+ * 9.783e: THE SIZE ASSERT WAS NOT ENOUGH, AND 9.541 IS THE PROOF.
+ *
+ * The assert above pins the TOTAL. It cannot see the layout INSIDE, and the
+ * assembly addresses three things by literal offset:
+ *
+ *     arch/yghv_hv_x64.asm:341   cmp rax, 0FD0h        (HostStackLayout page offset)
+ *     arch/yghv_hv_x64.asm:132   [rcx - 5FD0h + 6110h] (VPD+0x6110 = HostExitRsp)
+ *     arch/yghv_hv_x64.asm:12    KTRAP_FRAME_SIZE equ 190h
+ *
+ * Every one of those is a copy of a C fact with nothing checking it. 9.541 added
+ * a member to this struct, the union rounded up by a whole page because
+ * HostStackLimit carries DECLSPEC_ALIGN(PAGE_SIZE), GuestVmcb/HostVmcb/
+ * HostStateArea each moved one page later -- and the size assert STILL PASSED,
+ * because KERNEL_STACK_SIZE + 3 pages was still the total. The machine died with
+ * 0x1E / C000001D and the note at 9.577 records that the assert was 'edited
+ * instead of read'.
+ *
+ * These three pin the offsets themselves, which is what the asm actually needs:
+ */
+static_assert(offsetof(VIRTUAL_PROCESSOR_DATA, GuestVmcb) == KERNEL_STACK_SIZE,
+              "GuestVmcb must start right after the host stack union (asm 0FD0h/5FD0h)");
+static_assert(offsetof(VIRTUAL_PROCESSOR_DATA, HostStackLayout.GuestVmcbPa) ==
+                  KERNEL_STACK_SIZE - (sizeof(PVOID) * 6),
+              "HostStackLayout.GuestVmcbPa must be at VPD+0x5FD0 (asm `[rsp]`)");
+static_assert(offsetof(VIRTUAL_PROCESSOR_DATA, GuestVmcb) +
+                  offsetof(VMCB, ControlArea) +
+                  offsetof(VMCB_CONTROL_AREA, HostExitRsp) == 0x6110,
+              "VPD+0x6110 must be GuestVmcb.ControlArea.HostExitRsp (asm 6110h)");
+static_assert(sizeof(KTRAP_FRAME) == 0x190,
+              "KTRAP_FRAME must be 0x190 bytes (asm KTRAP_FRAME_SIZE equ 190h)");
+
+/*
  * 9.368 (A2): THE INTERCEPT INVENTORY IS DERIVED FROM THE MASK.
  *
  * 9.366 listed nine intercept names by hand, right here, in a comment that said
