@@ -43,14 +43,28 @@ static uint64_t g_rc_last_reason;
 /* Per-CPU depth so a nested entry is counted rather than recursed into. */
 static volatile LONG g_rc_depth[64];
 
-static LONG yghv_rc_depth_inc(void) {
+/*
+ * 9.783i: THE DECREMENT MUST LAND ON THE SLOT THE INCREMENT TOOK.
+ *
+ * Both halves used to call KeGetCurrentProcessorNumber() independently. A
+ * registry POST callback runs at PASSIVE and can be preempted or migrated
+ * between the two calls, so the decrement could land on a DIFFERENT CPU's
+ * slot: the slot it left keeps a permanent count > 0, and from then on every
+ * request on that CPU hits the '> 1' branch at line 226 -- answering
+ * STATUS_SUCCESS while writing nothing. The command channel goes silently
+ * dead on one core, g_rc_reenters climbs, and every caller sees success.
+ *
+ * Returning the slot from inc and passing it back to dec removes the second
+ * CPU-number read, so the pair cannot straddle cores.
+ */
+static ULONG yghv_rc_depth_inc(LONG *depth) {
     ULONG cpu = KeGetCurrentProcessorNumber();
     if (cpu >= 64) cpu = 63;
-    return InterlockedIncrement(&g_rc_depth[cpu]);
+    *depth = InterlockedIncrement(&g_rc_depth[cpu]);
+    return cpu;
 }
 
-static void yghv_rc_depth_dec(void) {
-    ULONG cpu = KeGetCurrentProcessorNumber();
+static void yghv_rc_depth_dec(ULONG cpu) {
     if (cpu >= 64) cpu = 63;
     InterlockedDecrement(&g_rc_depth[cpu]);
 }
@@ -185,6 +199,12 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
     PREG_SET_VALUE_KEY_INFORMATION pre;
     YGHV_REGCHAN_REQ req;
     YGHV_REGCHAN_RSP rsp;
+    /* 9.783i: the slot the depth increment took, so the decrement uses the
+     * same one. Declared here rather than in the inner scope below because
+     * every exit path of this callback has to decrement.
+     */
+    ULONG rcSlot;
+    LONG  rcDepth = 0;
 
     UNREFERENCED_PARAMETER(ctx);
 
@@ -223,9 +243,11 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
             return STATUS_SUCCESS;
     }
 
-    if (yghv_rc_depth_inc() > 1) {
+    rcSlot = yghv_rc_depth_inc(&rcDepth);
+
+    if (rcDepth > 1) {
         InterlockedIncrement64((volatile LONG64 *)&g_rc_reenters);
-        yghv_rc_depth_dec();
+        yghv_rc_depth_dec(rcSlot);
         return STATUS_SUCCESS;
     }
 
@@ -233,7 +255,7 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
      * anything, so there is nothing to parse. */
     if (!NT_SUCCESS(post->Status)) {
         InterlockedIncrement64((volatile LONG64 *)&g_rc_rejects);
-        yghv_rc_depth_dec();
+        yghv_rc_depth_dec(rcSlot);
         return STATUS_SUCCESS;
     }
 
@@ -258,19 +280,19 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
             if (magic == YGHV_REGCHAN_MAGIC)
                 InterlockedIncrement64((volatile LONG64 *)&g_rc_rejects);
         }
-        yghv_rc_depth_dec();
+        yghv_rc_depth_dec(rcSlot);
         return STATUS_SUCCESS;
     }
 
     __try {
         RtlCopyMemory(&req, pre->Data, sizeof(req));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        yghv_rc_depth_dec();
+        yghv_rc_depth_dec(rcSlot);
         return STATUS_SUCCESS;
     }
 
     if (req.magic != YGHV_REGCHAN_MAGIC) {
-        yghv_rc_depth_dec();
+        yghv_rc_depth_dec(rcSlot);
         return STATUS_SUCCESS;
     }
 
@@ -288,7 +310,7 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
         InterlockedIncrement64((volatile LONG64 *)&g_rc_rejects);
         InterlockedExchange64((volatile LONG64 *)&g_rc_last_reason,
                               (LONG64)YGHV_REGCHAN_IRQL);
-        yghv_rc_depth_dec();
+        yghv_rc_depth_dec(rcSlot);
         return STATUS_SUCCESS;
     }
 
@@ -299,7 +321,7 @@ static NTSTATUS yghv_rc_callback(PVOID ctx, PVOID arg1, PVOID arg2) {
     if (yghv_rc_write_response(&rsp))
         InterlockedIncrement64((volatile LONG64 *)&g_rc_replies);
 
-    yghv_rc_depth_dec();
+    yghv_rc_depth_dec(rcSlot);
     return STATUS_SUCCESS;
 }
 

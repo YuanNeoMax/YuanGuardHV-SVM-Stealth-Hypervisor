@@ -193,7 +193,20 @@ int yghv_auth_check(uint64_t seq, uint32_t code,
      * a replay, smaller is a replay or a stale client; both are refused. This is
      * checked before the MAC because it is cheap and because a replayed command
      * carries a valid MAC and would otherwise pass. */
-    if (seq <= g_lastseq && g_lastseq != 0) {
+    /*
+     * 9.783i: REMEMBER WHAT WAS CHECKED AGAINST, SO THE ADVANCE CAN BE A CAS.
+     *
+     * The test below and the g_lastseq store at the end were separated by the MAC
+     * verification, and both were plain read/write. Two threads presenting the
+     * SAME sequence could both observe the old value, both verify a valid tag,
+     * and both be accepted -- the replay guard this code exists for, defeated by
+     * a race. The device channel and the CPUID channel share this key and this
+     * counter, so two callers really can arrive together.
+     */
+    {
+    uint64_t seqSeen = g_lastseq;
+
+    if (seq <= seqSeen && seqSeen != 0) {
         InterlockedIncrement64(&g_badseq);
         InterlockedIncrement64(&g_would);
         return (mode == YGHV_AUTH_ENFORCE) ? 0 : -1;
@@ -220,9 +233,18 @@ int yghv_auth_check(uint64_t seq, uint32_t code,
 
     /* Accepted: advance the counter only now, so a failed command cannot consume
      * a sequence number and desynchronise the client. */
-    g_lastseq = seq;
+    if ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&g_lastseq,
+                                               (LONG64)seq,
+                                               (LONG64)seqSeen) != seqSeen) {
+        /* Another thread moved the counter while this call was verifying: the
+         * same sequence was in flight twice, so this one is a replay. */
+        InterlockedIncrement64(&g_badseq);
+        InterlockedIncrement64(&g_would);
+        return (mode == YGHV_AUTH_ENFORCE) ? 0 : -1;
+    }
     InterlockedIncrement64(&g_accepted);
     return 1;
+    }
 }
 
 /* ============================================================================

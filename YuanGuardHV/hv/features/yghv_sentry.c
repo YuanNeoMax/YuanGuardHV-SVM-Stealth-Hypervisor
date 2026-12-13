@@ -34,6 +34,19 @@ typedef struct {
     volatile LONG64 exit_count;
     volatile LONG64 exit_worst;
     volatile LONG64 exit_total;
+    /* 9.783i: ONE TIMING SLOT PER CORE.
+     *
+     * begin/end used g_esc_last_a -- a single global -- to carry the start TSC.
+     * Two cores exiting at once overwrote each other: the second begin replaced
+     * the first one start, and whichever end ran next measured from the wrong
+     * origin. Every concurrent exit produced one wrong delta, worst-case was
+     * inflated to milliseconds, and g_exit_worst -- the number this project
+     * quotes as VMEXIT island cost -- stopped being true.
+     *
+     * The old comment here called a per-core slot overkill. It is not: begin and
+     * end run on the SAME core inside one exit (GIF=0, no migration), so the pair
+     * is exact and costs one indexed load per exit. */
+    volatile LONG64 exit_start[SVM_MAX_CORES];
 } yghv_sentry_hot_t;
 
 typedef union {
@@ -102,13 +115,19 @@ void yghv_sentry_escape(yghv_esc_kind_t kind, uint64_t detail, uint64_t a,
 /* ---------- 7.4 exit-latency self-measurement ---------- */
 
 void yghv_sentry_exit_begin(uint64_t tsc) {
-    /* Kept in a per-core slot is overkill here: the numbers we want are worst
-     * case and average, and both are order-of-magnitude questions. */
-    InterlockedExchange64(&g_esc_last_a, (LONG64)tsc);
+    /* 9.783i: per-core slot -- see the note on exit_start. */
+    ULONG c = KeGetCurrentProcessorNumber();
+    if (c >= SVM_MAX_CORES) c = SVM_MAX_CORES - 1;
+    InterlockedExchange64(&g_sentry_hot.s.exit_start[c], (LONG64)tsc);
 }
 
 void yghv_sentry_exit_end(uint64_t tsc) {
-    uint64_t start = (uint64_t)InterlockedCompareExchange64(&g_esc_last_a, 0, 0);
+    ULONG c = KeGetCurrentProcessorNumber();
+    uint64_t start;
+    if (c >= SVM_MAX_CORES) c = SVM_MAX_CORES - 1;
+    /* Read-and-clear this core slot, so a second end without a begin measures
+     * nothing rather than reusing a stale origin. */
+    start = (uint64_t)InterlockedExchange64(&g_sentry_hot.s.exit_start[c], 0);
     uint64_t delta;
 
     if (!start || tsc <= start)
