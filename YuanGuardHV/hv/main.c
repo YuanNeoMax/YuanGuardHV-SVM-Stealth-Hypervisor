@@ -5308,12 +5308,20 @@ after_vmrun_guard:;
         extern uint64_t yghv_probe_best_good_value(void);
         extern uint64_t yghv_probe_best_off_value(void);
         extern uint64_t yghv_proc_thread_hide_attempts(void);
+        extern uint64_t yghv_mem_engine_pte_reads(void);
+        extern uint64_t yghv_mem_engine_pte_writes(void);
+        extern uint64_t yghv_mem_engine_pte_fail(void);
+        extern uint64_t yghv_mem_engine_pte_wfail_bp(void);
         yghv_trace_u64("sync resnaps at unload", yghv_sync_resnap_count());
         yghv_trace_u64("probe attempts at unload", yghv_probe_attempt_count());
         yghv_trace_u64("probe best good at unload", yghv_probe_best_good_value());
         yghv_trace_u64("probe best off at unload", yghv_probe_best_off_value());
         yghv_trace_u64("thread hide attempts at unload",
                        yghv_proc_thread_hide_attempts());
+        yghv_trace_u64("mem pte reads at unload", yghv_mem_engine_pte_reads());
+        yghv_trace_u64("mem pte writes at unload", yghv_mem_engine_pte_writes());
+        yghv_trace_u64("mem pte fail at unload", yghv_mem_engine_pte_fail());
+        yghv_trace_u64("mem pte wfail-bp at unload", yghv_mem_engine_pte_wfail_bp());
     }
 
     /*

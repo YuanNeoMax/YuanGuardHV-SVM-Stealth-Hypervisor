@@ -35,6 +35,32 @@ static volatile LONG64 g_pte_reads, g_pte_writes, g_pte_fail;
 static volatile LONG64 g_fallbacks, g_auto_api, g_auto_pte;
 static volatile LONG64 g_pte_wfail_irql;
 static volatile LONG64 g_pte_wfail_bp;   /* Tier 4.4: refused, page is bp-armed */
+
+/*
+ * 9.783j: READ ACCESSORS. All four of these counters were incremented and never
+ * read by anything.
+ *
+ * They are not decoration: g_pte_wfail_bp exists because a write to a
+ * breakpoint-armed page took this machine down, and the counter is the only
+ * record that the refusal fired. g_pte_fail is the same for every other
+ * refusal in the engine. "The guest write was declined" and "the guest write
+ * never happened" look identical without them.
+ *
+ * Reported at unload from PASSIVE -- yghv_pa_write is reachable from VMEXIT
+ * paths, and 9.373 measured 0x139 for a trace call from one.
+ */
+uint64_t yghv_mem_engine_pte_reads(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_pte_reads, 0, 0);
+}
+uint64_t yghv_mem_engine_pte_writes(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_pte_writes, 0, 0);
+}
+uint64_t yghv_mem_engine_pte_fail(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_pte_fail, 0, 0);
+}
+uint64_t yghv_mem_engine_pte_wfail_bp(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_pte_wfail_bp, 0, 0);
+}
 static volatile LONG64 g_pte_wfail_walk;
 static volatile LONG64 g_pte_wfail_pa;
 
