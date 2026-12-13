@@ -188,54 +188,56 @@ tools/                        独立工具
 
 ## 功能里程碑
 
+分两层看：**工程里程碑**是走到今天的顺序（每一格都标了当时的判据），**能力面**是现在
+实际能发什么命令。两者不是一回事 —— 一个阶段做完了，它的能力可能还在扩张。
+
+### 工程里程碑
+
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| Phase 1 | 骨架 + 核心头文件（VMCB/SVM/NPT/控制面） | ✅ |
+| Phase 1 | 骨架 + 核心头文件（VMCB/SVM/NPT/控制面）| ✅ |
 | Phase 2a–2d | SVM init + VMRUN 单核 → 多核 DPC → 裸机回归 | ✅ |
-| Phase 3 v1 | 内存写保护 / 终止保护 / 句柄保护 / 常驻（v27–v31） | ✅ |
-| 真实目标 | Java/JNI 客户端、真实进程接入（`protect/unprotect/scan`） | ✅ |
-| **206-A/B** | vendored 上游 SimpleSvm 逐字进场 + coexist 全核虚拟化 + 512GB identity NPT + 在线卸载 | ✅ |
-| **206-C1–C5** | IOCTL 控制面可用 → 页写保护端到端 → 控制面加固 → 跨进程保护 → 实进程试点 | ✅ |
-| **206-C6** | 假写路线：六条 NPT 冲刷路径全部证伪（Zen3 硬件事实）→ 换设计为周期同步守卫 | ✅ |
-| **C 线（周期同步守卫）** | **不翻转 NPT 权限**，轮询快照比对 + 漂移回滚；延迟 92s → **2.3s**；64 页 @20 polls/s 仅 **0.38% 单核** | ✅ |
-| **Tier 1.5 内存基准** | `mem-bench`：Engine A vs B，实测 B 快 **3.7–4.0×** | ✅ |
-| **Tier 2.4 零拷贝窗口** | 4K NonPagedPool 共享页 + seqlock，guest/host 双向字节级验证 | ✅ |
-| **Tier 7.1 自我隐藏** | `npt-view`（UNMAP/DECOY/大页三判据）+ `sections` 段报告 + `.pdata` 段隐藏实测 + guard 表页 + 符号链接自恢复 | ✅ |
-| **性能：VMEXIT 削减** | 修复 `VMEXIT_VMMCALL` 不推进 RIP 的真 bug，退出率 **1418 万/秒 → 738/秒** | ✅ |
-| **全仓审查（9.474–9.496）** | 逐文件审查 33 个 `.c`；修 **21 个缺陷**；新增 5 个构建期检查器（每个都做过注入验证） | ✅ |
-| **★ 全核真 guest（9.573–9.574）** | 停止问题解决：**1.05× 吞吐 + 干净卸载**（`invmrun=0x0`） | ✅ |
-| **★ 全核真 guest 成为默认（9.577）** | 注册表清空即生效；G25 **17/17** | ✅ |
+| Phase 3 v1 | 内存写保护 / 终止保护 / 句柄保护 / 常驻（v27–v31）| ✅ |
+| 真实目标 | Java/JNI 客户端、真实进程接入（`protect/unprotect/scan`）| ✅ |
+| **206-A/B** | vendored 上游 SimpleSvm 进场 + coexist 全核虚拟化 + 512GB identity NPT + 在线卸载 | ✅ |
+| **206-C1–C5** | IOCTL 控制面 → 页写保护端到端 → 控制面加固 → 跨进程保护 → 实进程试点 | ✅ |
+| **206-C6** | 六条 NPT 冲刷路径全部证伪（Zen3 硬件事实）→ 换设计为周期同步守卫 | ✅ |
+| **C 线（周期同步守卫）** | 不翻转 NPT 权限，轮询快照比对 + 漂移回滚；延迟 92s → **2.3s** | ✅ |
+| **★ 全核真 guest（9.573–9.577）** | 停止问题解决并成为默认；**1.05× 吞吐**、G25 **17/17**、`invmrun=0x0` | ✅ |
+| **能力面扩张（9.588–9.696）** | 进程/线程控制、注入六条、页表分析、窗口、无痕通信、回调隐藏、令牌提权 | ✅ |
+| **结构整理（9.697–9.723）** | 历史 squash 为 5 个版本、`docs/` 离开发布树、armed 页死锁修复 | ✅ |
+| **同期能力面（9.724–9.773）** | ETW 落地、`pt split`/`merge`、原始 PTE、物理页反查 | ✅ |
+| **全树审查（9.783–9.783j）** | 只读审查 117 个源文件 → 按严重度修约 53 条 | ✅ |
 | 旧 B 路线 | 整机进 guest 的 APIC 虚拟化实验 | ⛔ 已由 206 通路取代 |
 
-### 全核真 guest 是怎么打通的（两个独立的根因）
+### 当前能力面（11 个家族，89 个 op define）
 
-七次蓝屏曾被归成一个原因（"结构上缺一个 host 执行流"）。**那个归因是错的。**
+总数取自构建门禁 `op_table_check` 的实测输出；明细按宏所在头文件归类，
+由 `grep -E "define YGHV_([A-Z0-9]+)_(OP|ACT)_"` 统计。**两张来源差 1 条**（门禁 89，
+按宏数 90），原因是门禁对别名（`YGHV_PROC_OP_MAX` 这类指向最后一个真 op 的名字）
+只计一次 —— 它在检查器注释里写明了「ALIASES COUNT AS CORRECT」。以 89 为准。
 
-**缺陷一（`0xD1`）**：`RtlCaptureContext` 把 guest RIP 设在 `SvVirtualizeProcessor` 内部，
-guest 走完 `return` 一路展开到 `Sv206CoreThread` 尾部执行 `terminateFn` ——
-**全程在 guest 里**。承载 VMRUN 帧的那张内核栈被调度器回收，帧变野指针。
+| 家族 | 形态 | 数 | 能做什么 |
+|---|---|---|---|
+| `PROC` | op | 18 | 快照 / 查询 / 保护级别 / 暂停恢复 / 终止 / 偏移诊断 / 特征码 / 线程 / 令牌 / 隐藏 / 句柄降权 / 降权统计 / 伪装 / 提权 / 线程隐藏 / 进程事件 / 令牌字段 |
+| `PT` | op | 14 | CR3 解码 / 树 / 映射 / 页列表 / 统计 / **反查** / **原始 PTE** / 自映射 / TLB 冲刷 / 影子差异 / **split** / **canmerge** / **merge** / **页面评级** |
+| `INTEG` | act | 12 | 内核完整性：IDT / MajorFunction / 自身 .text / ntoskrnl 可执行段 / LSTAR / int 2E 门 / CSTAR-STAR-SFMASK / 派发表指针 / notify 回调存在性 |
+| `INJECT` | op | 9 | 分配 / 写 / 释放 / 建线程 / APC / 统计 / **接管三条**（ctx / hijack / early）|
+| `CH` | op | 9 | CPUID 门铃通道：握手 / 取命令 / 回结果 / 状态等 |
+| `VPROBE` | act | 8 | NPT 视图探针：setup / status / source / teardown / obs-on / obs-off / force / abtest |
+| `MAP` | op | 6 | 注入深度六条：section / manual / reloc / import / tls / entry（定义在 `yghv_map.h`，与 `inject` 共用 IOCTL，派发进 `yghv_map.c`）|
+| `WIN` | op | 4 | 窗口防截图：SET / GET / STATS / POST |
+| `ETW` | op | 4 | QUERY / CLEAR / RESTORE / STATS |
+| `HIDE` | op | 4 | 安装 / 恢复 / 统计 / 计数 |
+| `APC` | op | 2 | RUN / STATS |
 
-```
-判据：桩模式 invmrun at unload = 0x0
-      真 guest invmrun at unload = 0x6   <- 六个孤儿帧
-```
-
-`0x6` 从来不是"停止信号太弱"，是**六个核的栈之记录已经不存在了**。
-修法：尾部改成 tick 循环，永不返回。
-
-**缺陷二（`0x101 CLOCK_WATCHDOG`）**：第一版 tick 循环是 `for(;;) { spin; vmmcall; }`，
-每个虚拟化核一个 100% 忙线程。6/12 时还剩 6 个逻辑核给 Windows 处理时钟；
-12/12 时一个不剩，watchdog 就响。
-
-```
-FAULTING_PROCESSOR: 4
-CLOCK_WATCHDOG_TIMEOUT_INTERRUPTS_DISABLED_nt!KiSystemCall64
-```
-
-修法：`KeDelayExecutionThread(KernelMode, FALSE, -1ms)` 让出处理器。**CPU 100% → 21–29%。**
+> 这张表我在写的时候数错过三次：`PROC` 数成 19（`TOKFIELDS` 重复算）、`inject` 数成 15
+> （把 `yghv_map.h` 的六条算进了 `control_ioctl.h`）、以及**整张表只加出 61**（漏了 `INTEG`、
+> `CH`、`VPROBE` 三个家族共 29 条 —— 它们的宏不在 `control_ioctl.h` 里）。
+> 最后这次是我拿「以门禁为准」想糊过去的时候发现对不上才去数的。
+> **硬编码的数字会这样错，而门禁每次构建都实测一次。**
 
 ---
-
 ## 已验证平台
 
 **只有下面这一台是真机验证过的。** 列出它是为了让读者能判断"我的机器像不像"，
