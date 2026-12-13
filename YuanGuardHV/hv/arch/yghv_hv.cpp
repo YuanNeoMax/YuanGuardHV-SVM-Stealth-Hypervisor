@@ -2659,6 +2659,36 @@ extern "C" LONG64 yghv_hv_kicked_cores(VOID)
     return InterlockedCompareExchange64(&g_yghv_hvKickedCores, 0, 0);
 }
 
+/*
+ * 9.783j: THE THREE #DB COUNTERS HAD NO READER EITHER.
+ *
+ * Same shape as the force-devirt counters fixed in this round: file-static,
+ * incremented in the #DB path, and never read by anything. g_DrHits says how
+ * many debug-register faults we consumed, g_DrInjected how many we reflected to
+ * the guest, g_DrStale how many DR6 bits had no matching entry (cleared + RF).
+ * Those three numbers are exactly how a reader tells "the guest never set a DR
+ * breakpoint" apart from "we swallowed it and told nobody".
+ *
+ * They cannot be printed where they are counted: that is the #DB exit at
+ * DISPATCH with GIF=0, and 9.373 measured 0x139 at 20 Hz for exactly that
+ * (a trace call from a VMEXIT path). So they are exposed here as accessors and
+ * reported once at unload, from PASSIVE, next to the hide-vpd readings.
+ */
+extern "C" UINT64 yghv_hv_dr_hits(VOID)
+{
+    return (UINT64)InterlockedCompareExchange64(&g_DrHits, 0, 0);
+}
+
+extern "C" UINT64 yghv_hv_dr_injected(VOID)
+{
+    return (UINT64)InterlockedCompareExchange64(&g_DrInjected, 0, 0);
+}
+
+extern "C" UINT64 yghv_hv_dr_stale(VOID)
+{
+    return (UINT64)InterlockedCompareExchange64(&g_DrStale, 0, 0);
+}
+
 extern "C" int yghv_hv_invmrun_count(VOID)
 {
     return (int)InterlockedCompareExchange(&g_inVmrunCount, 0, 0);

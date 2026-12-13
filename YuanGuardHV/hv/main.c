@@ -5286,6 +5286,18 @@ after_vmrun_guard:;
                        (UINT64)yghv_hv_vpd_count());
     }
 
+    {
+        /* 9.783j: the #DB counters, reported once from PASSIVE at unload.
+         * They cannot be printed where they are counted -- that is the #DB exit
+         * at DISPATCH with GIF=0, and 9.373 measured 0x139 for exactly that. */
+        extern UINT64 yghv_hv_dr_hits(void);
+        extern UINT64 yghv_hv_dr_injected(void);
+        extern UINT64 yghv_hv_dr_stale(void);
+        yghv_trace_u64("dr hits at unload", yghv_hv_dr_hits());
+        yghv_trace_u64("dr injected at unload", yghv_hv_dr_injected());
+        yghv_trace_u64("dr stale at unload", yghv_hv_dr_stale());
+    }
+
     /*
      * 9.760: THE REGISTRY MUST BE EMPTY BY NOW. SAY SO OUT LOUD.
      *
