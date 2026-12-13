@@ -310,7 +310,25 @@ void yghv_win_stats(uint64_t *out)
     out[3] = (uint64_t)InterlockedCompareExchange64(&g_win_verify_fail, 0, 0);
     out[4] = (uint64_t)InterlockedCompareExchange64(&g_win_no_gui, 0, 0);
     out[5] = (uint64_t)InterlockedCompareExchange64(&g_win_init_ok, 0, 0);
+    /*
+     * 9.783g: THE REPLY HAD TWO OVERWRITES, NOT ONE.
+     *
+     * It assigned out[6] twice (posts, then last_affinity) and out[7] twice
+     * (last_affinity, then last_hwnd), so of the three values only last_hwnd
+     * survived -- and the post counter could never be read by anyone.
+     *
+     * The layout is capped at YGHV_WIN_HDR_QWORDS = 8 by the dispatcher above
+     * (out_len check AND RtlZeroMemory(o, 8*8)), so there is no [8] to move
+     * hwnd into. The client reads offset 56 as last affinity and offset 64 as
+     * hwnd; the second of those is beyond what this reply writes, so it has
+     * always read zero. Keeping the two values that FIT and that the client
+     * actually reads at [7] is the honest eight-qword layout:
+     *   [6] posts   [7] last affinity
+     * hwnd is not reported: writing it would need a ninth qword this contract
+     * does not have, and inventing one here would put an unchecked store past
+     * the dispatcher's own zero-fill -- the exact shape this review exists to
+     * remove.
+     */
     out[6] = (uint64_t)InterlockedCompareExchange64(&g_win_posts, 0, 0);
-    out[6] = (uint64_t)InterlockedCompareExchange64(&g_win_last_affinity, 0, 0);
-    out[7] = (uint64_t)InterlockedCompareExchange64(&g_win_last_hwnd, 0, 0);
+    out[7] = (uint64_t)InterlockedCompareExchange64(&g_win_last_affinity, 0, 0);
 }

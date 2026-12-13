@@ -13,7 +13,7 @@
  *
  * WHAT THIS IS
  *   A counter on the invalidations WE issue. There are exactly two call sites in
- *   the tree today (protect.c:1210 INVLPGA, mem_selfmap.c:57 INVLPG), and both
+ *   the tree today (one INVLPGA in protect.c, one INVLPG in mem_selfmap.c), and
  *   are places where a stale translation means a wrong answer rather than a slow
  *   one. Recording them answers the question that matters when a mapping change
  *   does not take effect: did we actually invalidate, and with which ASID / VA?
