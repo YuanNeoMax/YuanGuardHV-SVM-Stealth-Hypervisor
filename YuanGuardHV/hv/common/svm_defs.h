@@ -43,6 +43,7 @@ typedef signed int         int32_t;
 /* SVM CPUID feature bits (CPUID 0x8000000A.EDX) */
 #define CPUID_NPT_FEATURE_NPT  (1 << 0)
 #define CPUID_NPT_FEATURE_FLUSHBYASID (1 << 6)
+#define CPUID_NPT_FEATURE_DECODEASSIST (1 << 7) /* ARCH-02b: 0x8000000A.EDX[7] */
 #define CPUID_NPT_FEATURE_AVIC  (1 << 13)
 #define CPUID_NPT_FEATURE_X2AVIC (1 << 18)
 

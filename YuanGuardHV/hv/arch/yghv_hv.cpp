@@ -9,6 +9,7 @@
  */
 #define POOL_NX_OPTIN   1
 #include "common/npt.h"
+#include "common/yghv_cr_decode.h"   /* ARCH-02b pure CR-write decode core */
 /* 9.375 (Tier 9.1): device-free control channel. Included here rather than via a
  * common header because this file has its own include scheme (see the note in
  * mem_bp.c: pulling <ntddk.h> in the wrong order redefines PEPROCESS). */
@@ -61,8 +62,26 @@ extern "C" void YghvHvWriteDr(UINT32 slot, UINT64 value);
  * Declared HERE, at the top, because the exit path needs the limit and the counter.
  */
 #define SVM206_MAX_THREADS 64
+/*
+ * DEF-06: per-core lifecycle state, shared between the creating thread
+ * (SvVirtualizeAllProcessors), the core thread (YghvHvCoreThread) and the
+ * core itself (SvVirtualizeProcessor). Indexed by processor index, which is
+ * also the bit position used for affinity.
+ */
+#define YGHV_CORE_ABSENT    0
+#define YGHV_CORE_CREATED   1
+#define YGHV_CORE_PREPARED  2
+#define YGHV_CORE_RUNNING   3
+#define YGHV_CORE_EXITED    4
+#define YGHV_CORE_FAILED    5
 static HANDLE g_yghv_hvCoreThreads[SVM206_MAX_THREADS] = { 0 };
+static PVOID g_yghv_hvCoreCtx[SVM206_MAX_THREADS] = { 0 };
+/* Current processor -> context of the thread that is running SvVirtualizeProcessor
+ * on it, so the state can live in ctx->State and never be indexed by a number
+ * that may differ from the loop index. */
+static PVOID g_yghv_hvCoreActiveCtx[SVM206_MAX_THREADS] = { 0 };
 static volatile LONG g_yghv_hvCoresStarted = 0;
+static void yghv_hv_core_state_cur(LONG state);
 /*
  * 9.555: the ASM half of the exit path needs to increment this.
  *
@@ -183,6 +202,11 @@ extern int yghv_guard_remap_bare(UINT64 gpa);
 extern int yghv_guard_reopen_bare(UINT64 gpa);
 /* 9.350: re-hide using the entry's recorded mechanism. */
 extern int yghv_guard_rehide_bare(UINT64 gpa);
+/* 2026-12-26: hide-module write redirect: a guest store to a hidden page is served
+ * by a private writable sink for one instruction; #DB zeroes the sink and puts
+ * the read-only zero-page leaf back. Island-safe (lock-free, no allocation). */
+extern int yghv_hide_write_fault_bare(UINT64 gpa);
+extern int yghv_hide_rehide_bare(UINT64 gpa);
 extern int yghv_guard_decoy_bare(UINT64 gpa);
 extern int yghv_guard_hiding_armed(void);
 extern int yghv_guard_decoy_ready(void);
@@ -379,6 +403,9 @@ extern "C" void yghv_hv_flush_deny_log(void) {
 // time is enough) AND the caller KeBugCheckEx's with the details, so the full
 // dump carries everything. Pure memory, island-safe.
 static volatile UINT64 g_yghv_hvFatal[4] = { 0 };
+/* ARCH-02b: written once in SvVirtualizeAllProcessors (PASSIVE) before any
+ * core thread starts; read-only on the VMEXIT path. Default 0 is fail-closed. */
+static volatile UINT8 g_yghv_hvDecodeAssistSupported = 0;
 static VOID HvRecordFatal(UINT64 exitcode, UINT64 rip, UINT64 extra) {
     g_yghv_hvFatal[0] = 0x3156433252505653ULL; /* 'SVPR2CV1' */
     g_yghv_hvFatal[1] = exitcode;
@@ -1082,47 +1109,83 @@ static volatile LONG64 g_DrStale = 0;          /* DR6 bit with no entry: cleared
  * addressable from the .asm. Nothing else about them changed, and the semantics
  * (request stays set until a fresh load) are unchanged from 9.412.
  */
-/* 9.435: how many times the guest's vmmcall was actually trapped. Zero would
- * mean the intercept bit is still not taking effect - a different fix from
- * "the bit works and the guest left". */
-static volatile LONG64 g_yghv_hvVmmcalls = 0;
-
 /*
- * 9.448: A PER-EXIT-CODE COUNTER TABLE, so "35 exit codes implemented" stops
- * being a claim about source text and becomes a reading.
- *
- * THE WINDOW IS 0x40..0x8D, NOT 0x60..0x8D, AND THAT IS A CORRECTION.
- *
- * The first version counted only 0x60..0x8D, which is the range the Misc1/Misc2
- * intercept bits address. Measured on the first run: `total exits = 803,776,070`
- * but `distinct observed = 0`. The counter was not broken - the window was. The
- * exits actually happening on a live Windows guest are CPUID (0x72, in range) and
- * #DB/#BP (0x41/0x43, EXCEPTION_BASE 0x40 + vector), plus NPF (0x400, its own
- * ring). The exception codes start at 0x40 and fell outside the window entirely,
- * so the one measurement that mattered read zero while 800 million exits
- * demonstrably happened.
- *
- * That is the same mistake 9.440 recorded in another form: a counter that cannot
- * observe the event it claims to count reads as "nothing happened".
+ * ARCH-02c: per-VCPU telemetry slots (fixed 64 slots; slot = VpData page hash).
+ * The four hot counters (total exits, per-code exits, vmmcalls, handler TSC)
+ * live in a slot chosen only from the VpData pointer: no KeGetCurrentProcessorNumber,
+ * no allocation, no VPD layout change. Different VpData pointers that hash to
+ * the same slot simply share it (counts merge); PASSIVE readers sum all 64
+ * slots, so totals/per-code values stay exact and no event is lost or doubled.
+ * Slots are 64B aligned and 704B apart to avoid false sharing; the readers use
+ * ordinary 64-bit aligned volatile loads (non-atomic across slots, monotonic
+ * and slightly lagging while exits are running -- an accepted diagnostic window).
  */
 #define YGHV_HV_EXITCODE_LO 0x40
 #define YGHV_HV_EXITCODE_HI 0x8d
-static volatile LONG64 g_yghv_hvExitByCode[YGHV_HV_EXITCODE_HI - YGHV_HV_EXITCODE_LO + 1] = { 0 };
+#define YGHV_HV_TELE_SLOTS   64u
+#define YGHV_HV_TELE_MASK    (YGHV_HV_TELE_SLOTS - 1u)
+#define YGHV_HV_TELE_CODES   (YGHV_HV_EXITCODE_HI - YGHV_HV_EXITCODE_LO + 1u) /* 78 */
+#define YGHV_HV_TELE_PAD     (704u - (sizeof(LONG64) * (4u + YGHV_HV_TELE_CODES))) /* 48 */
 
-static __forceinline void HvExitCount(UINT64 code)
+typedef struct DECLSPEC_ALIGN(64) _YGHV_HV_TELE_SLOT {
+    volatile LONG64 exits;                       /* offset 0 */
+    volatile LONG64 byCode[YGHV_HV_TELE_CODES];  /* offset 8..631 */
+    volatile LONG64 vmmcalls;                    /* offset 632 */
+    volatile LONG64 handlerTscTotal;              /* offset 640 */
+    volatile LONG64 handlerTscCount;              /* offset 648 */
+    UINT8           pad[YGHV_HV_TELE_PAD];        /* offset 656..703 */
+} YGHV_HV_TELE_SLOT;
+static_assert(sizeof(YGHV_HV_TELE_SLOT) == 704u, "tele slot stride");
+static_assert(sizeof(YGHV_HV_TELE_SLOT) % 64u == 0u, "tele slot 64B aligned");
+static_assert(offsetof(YGHV_HV_TELE_SLOT, byCode) % 8u == 0u, "tele byCode 8B aligned");
+
+DECLSPEC_ALIGN(64) static YGHV_HV_TELE_SLOT g_yghv_hvTele[YGHV_HV_TELE_SLOTS];
+
+/* Pure pointer-bit hash for the hot path (no call, no branch, no write).
+ * Do not replace with KeGetCurrentProcessorNumber(). */
+static __forceinline UINT32 HvTeleSlot(_In_ PVIRTUAL_PROCESSOR_DATA VpData)
+{
+    return (UINT32)(((UINT64)(UINT_PTR)VpData >> 12) & YGHV_HV_TELE_MASK);
+}
+
+/* Per-exit-code slot increment (hot path; same code window as before). */
+static __forceinline void HvExitCountSlot(_In_ UINT32 slot, _In_ UINT64 code)
 {
     if (code >= YGHV_HV_EXITCODE_LO && code <= YGHV_HV_EXITCODE_HI)
     {
-        InterlockedIncrement64(&g_yghv_hvExitByCode[code - YGHV_HV_EXITCODE_LO]);
+        InterlockedIncrement64(&g_yghv_hvTele[slot].byCode[code - YGHV_HV_EXITCODE_LO]);
     }
+}
+
+/* PASSIVE/read-side aggregation helpers: ordinary aligned 64-bit loads only. */
+static __forceinline UINT64 HvTeleLoad64(_In_ volatile LONG64 *p)
+{
+    return (UINT64)(*p);
+}
+static UINT64 HvTeleSumExits(VOID)
+{
+    UINT64 s = 0; UINT32 i;
+    for (i = 0; i < YGHV_HV_TELE_SLOTS; i++) s += HvTeleLoad64(&g_yghv_hvTele[i].exits);
+    return s;
+}
+static UINT64 HvTeleSumCode(UINT32 idx)
+{
+    UINT64 s = 0; UINT32 i;
+    for (i = 0; i < YGHV_HV_TELE_SLOTS; i++) s += HvTeleLoad64(&g_yghv_hvTele[i].byCode[idx]);
+    return s;
+}
+static UINT64 HvTeleSumVmmcalls(VOID)
+{
+    UINT64 s = 0; UINT32 i;
+    for (i = 0; i < YGHV_HV_TELE_SLOTS; i++) s += HvTeleLoad64(&g_yghv_hvTele[i].vmmcalls);
+    return s;
 }
 
 extern "C" LONG64 yghv_hv_exit_count_of(UINT64 code)
 {
     if (code < YGHV_HV_EXITCODE_LO || code > YGHV_HV_EXITCODE_HI)
         return -1;
-    return InterlockedCompareExchange64(
-        &g_yghv_hvExitByCode[code - YGHV_HV_EXITCODE_LO], 0, 0);
+    return (LONG64)HvTeleSumCode((UINT32)(code - YGHV_HV_EXITCODE_LO));
 }
 
 /*
@@ -1425,6 +1488,7 @@ static volatile LONG g_yghv_hvExtraMisc2 = 0;
  * here and nothing else in the VMCB.
  */
 #define SVM206_MAX_VPD 64
+static_assert(YGHV_HV_TELE_SLOTS == SVM206_MAX_VPD, "tele slots must match VPD table ceiling");
 static PVIRTUAL_PROCESSOR_DATA g_yghv_hvLiveVpd[SVM206_MAX_VPD] = { 0 };
 
 /*
@@ -1436,6 +1500,11 @@ static volatile LONG64 g_yghv_hvCoreVmcbPa[SVM206_MAX_VPD] = { 0 };
 static volatile LONG   g_yghv_hvCoreVmcbSet = 0;
 static volatile LONG   g_yghv_hvForceDevirtRounds = 0;
 static volatile LONG   g_yghv_hvForceDevirtTouched = 0;
+/* M3 F2: shared block owned by a FAILED SvVirtualizeAllProcessors() call.
+ * Set ONLY inside the failure Exit; this is nullptr on every healthy path.
+ * Whoever frees the block must clear this first, so a late rollback cannot
+ * free it again after SvDevirtualizeAllProcessors already did. */
+static PSHARED_VIRTUAL_PROCESSOR_DATA g_yghv_hvFailedSharedVp = nullptr;
 /* 9.577: resolved once; 1 means the registry asked for the stub path.
  * -1 = not read yet, so "absent key" is distinguishable from "key said 0". */
 static volatile LONG   g_yghv_hvRealGuestDisabled = -1;
@@ -1887,11 +1956,11 @@ extern "C" UINT32 yghv_hv_preset_host_m2(VOID) { return YGHV_HV_MISC2_HOST_INSN;
  */
 extern "C" LONG yghv_hv_exit_codes_observed(VOID)
 {
+    /* ARCH-02c: a code is observed if the sum across all 64 slots is non-zero. */
     LONG n = 0;
-
-    for (UINT32 i = 0; i <= (YGHV_HV_EXITCODE_HI - YGHV_HV_EXITCODE_LO); i++)
+    for (UINT32 i = 0; i < YGHV_HV_TELE_CODES; i++)
     {
-        if (InterlockedCompareExchange64(&g_yghv_hvExitByCode[i], 0, 0) != 0)
+        if (HvTeleSumCode(i) != 0)
             n += 1;
     }
     return n;
@@ -1900,18 +1969,18 @@ extern "C" LONG yghv_hv_exit_codes_observed(VOID)
 /*
  * 9.441: AN UNCONDITIONAL VMEXIT COUNTER - THE ONE INSTRUMENT THIS TREE LACKED.
  *
- * 9.440 established that three of the four readings the 9.434 causal chain rests
- * on are not measurements at all: g_yghv_hvVrLog only records protected-page write
- * NPFs (it stays empty on a machine with nothing armed, no matter how many exits
- * happen), the old stopped counter has no caller left (9.419 deleted the ASM check and the
- * C counter stayed behind, so it is identically zero), and g_resident_thread_count
- * is never written in 206-B (residents are not started).
+ * ARCH-02c: this instrument is now per-VCPU telemetry slots:
+ * g_yghv_hvTele[HvTeleSlot(VpData)].exits. A slot is chosen by the pure
+ * VpData pointer hash and collisions simply share a slot; the 9.440
+ * observations below are history of the old single-global implementation.
+ * The old g_yghv_hvVrLog / stopped-counter / resident-counter notes are
+ * history only; public readers aggregate all 64 slots (HvTeleSum*).
  *
  * So "is there a #VMEXIT at all" - the most basic question about a hypervisor -
  * had no instrument that could answer it. This is that instrument. It is
  * incremented as the FIRST statement of SvHandleVmExit, before any branch, so it
  * counts exits regardless of exit code, arming state, or which path the handler
- * takes afterwards.
+ * takes afterwards. (Readers stay PASSIVE and sum slots non-atomically.)
  *
  * What each reading will mean:
  *   exits == 0                        -> the guest never traps. Look at the VMCB
@@ -1922,7 +1991,9 @@ extern "C" LONG yghv_hv_exit_codes_observed(VOID)
  *                                        bug, and it lives in the exit path.
  *   exits climbing at MHz rates       -> VMEXIT storm (self-trapping guest).
  */
-extern "C" { volatile LONG64 g_yghv_hvExits = 0; }
+/* ARCH-02c: the total-exit counter now lives in each telemetry slot
+ * (g_yghv_hvTele[slot].exits); readers sum all 64 slots. The old global is
+ * deliberately removed so no second source of truth / stale reader can remain. */
 
 /*
  * 9.543: DOES ANYTHING REACH THE EARLY-RETURN PATH?
@@ -2449,24 +2520,35 @@ extern "C" ULONG yghv_hv_core_limit(ULONG available)
 /*
  * 9.521: HANDLER-COST INSTRUMENTATION.
  *
- * Two shared accumulators updated once per exit. The contention is real (~22,700
- * InterlockedAdd64 per second) but small next to what it measures, and the
- * measurement it produced (0.31us/exit = 0.7% of the machine) is what moved this
- * tree from "optimise the handler" to "optimise the core count".
- */
-extern "C" { volatile LONG64 g_yghv_hvHandlerTscTotal = 0; }
-extern "C" { volatile LONG64 g_yghv_hvHandlerTscCount = 0; }
+ * ARCH-02c: per-VCPU slot counters g_yghv_hvTele[slot].handlerTscTotal /
+ * .handlerTscCount, once per sampled exit; PASSIVE readers sum all 64 slots.
+ * Historical 9.521 data (~22,700 contended InterlockedAdd64/s; 0.31us/exit
+ * = 0.7% machine) measured the OLD two-global version; it moved this tree
+ * from "optimise the handler" to "optimise the core count". */
+/* ARCH-02c: handler TSC accumulators moved into g_yghv_hvTele[slot]; the old
+ * globals are removed (read/reset functions below aggregate per-slot fields). */
 
 extern "C" void yghv_hv_handler_tsc_read(UINT64 *total, UINT64 *count)
 {
-    *total = (UINT64)InterlockedCompareExchange64(&g_yghv_hvHandlerTscTotal, 0, 0);
-    *count = (UINT64)InterlockedCompareExchange64(&g_yghv_hvHandlerTscCount, 0, 0);
+    /* ARCH-02c: PASSIVE aggregation over per-VCPU slots (non-atomic snapshot;
+     * totals are monotonic and may lag by exits concurrent with this loop). */
+    UINT64 t = 0, c = 0;
+    for (UINT32 i = 0; i < YGHV_HV_TELE_SLOTS; i++) {
+        t += HvTeleLoad64(&g_yghv_hvTele[i].handlerTscTotal);
+        c += HvTeleLoad64(&g_yghv_hvTele[i].handlerTscCount);
+    }
+    *total = t;
+    *count = c;
 }
 
 extern "C" void yghv_hv_handler_tsc_reset(VOID)
 {
-    InterlockedExchange64(&g_yghv_hvHandlerTscTotal, 0);
-    InterlockedExchange64(&g_yghv_hvHandlerTscCount, 0);
+    /* ARCH-02c: PASSIVE per-slot clear (same not-stop-the-world semantics as
+     * the old two exchanges; active exits during the loop may still add). */
+    for (UINT32 i = 0; i < YGHV_HV_TELE_SLOTS; i++) {
+        InterlockedExchange64(&g_yghv_hvTele[i].handlerTscTotal, 0);
+        InterlockedExchange64(&g_yghv_hvTele[i].handlerTscCount, 0);
+    }
 }
 
 
@@ -2798,12 +2880,12 @@ extern "C" int yghv_hv_vmrun_stopped_count(VOID)
  * for any control-plane readout. Returns the raw value. */
 extern "C" LONG64 yghv_hv_exits_count(VOID)
 {
-    return InterlockedCompareExchange64(&g_yghv_hvExits, 0, 0);
+    return (LONG64)HvTeleSumExits();
 }
 
 extern "C" LONG64 yghv_hv_vmmcalls_count(VOID)
 {
-    return InterlockedCompareExchange64(&g_yghv_hvVmmcalls, 0, 0);
+    return (LONG64)HvTeleSumVmmcalls();
 }
 
 extern "C" int yghv_hv_bp_int3_intercept(UINT32 on)
@@ -4407,8 +4489,13 @@ SvHandleExceptionDb(
                  * yghv_guard_rehide_bare() reads the entry's recorded
                  * hide_mode and applies the matching mechanism.
                  */
-                if (yghv_guard_hiding_armed()) {
-                    (void)yghv_guard_rehide_bare(slot & ~7ULL);
+                if (yghv_guard_hiding_armed() &&
+                    yghv_guard_rehide_bare(slot & ~7ULL)) {
+                    /* guard-hidden page re-hidden with its recorded mode */
+                } else {
+                    /* 2026-12-26: hidepage-hidden page (NPF write redirect):
+                     * the sink was zeroed and the leaf put back by the call. */
+                    (void)yghv_hide_rehide_bare(slot & ~7ULL);
                 }
             } else if (slot & 2ULL) {
                 /*
@@ -4613,6 +4700,9 @@ SvHandleVmExit (
     GUEST_CONTEXT guestContext;
     KIRQL oldIrql;
     UINT64 s521_tsc0 = 0;   /* 9.521: LOCAL, so concurrent cores cannot collide */
+    /* ARCH-02c: telemetry slot is a pure hash of the VpData pointer; it is a
+     * function-local, never stored in VPD/VMCB and never derived from a CPU id. */
+    UINT32 teleSlot = HvTeleSlot(VpData);
 
     /*
      * 9.441: THE EXIT COUNTER, FIRST STATEMENT, NO BRANCH BEFORE IT.
@@ -4620,9 +4710,9 @@ SvHandleVmExit (
      * This is the only place in the tree that observes "a #VMEXIT happened".
      * Everything below it is conditional - exit-code switches, policy checks,
      * the ExitVm path - so a counter placed anywhere later would be measuring
-     * one of those instead. See the note at g_yghv_hvExits.
+     * one of those instead. ARCH-02c: the counter is per-slot (g_yghv_hvTele[slot].exits); the note above the old global explains the removal.
      */
-    InterlockedIncrement64(&g_yghv_hvExits);
+    InterlockedIncrement64(&g_yghv_hvTele[teleSlot].exits);
 
     /*
      * 9.752: THE HOST-RSP CHECK LIVES IN THE ASM, NOT HERE.
@@ -4660,7 +4750,7 @@ SvHandleVmExit (
      * NEW cases, so the codes the default build actually produces (CPUID, #DB)
      * would have read zero while the total counter read 800 million.
      */
-    HvExitCount(VpData->GuestVmcb.ControlArea.ExitCode);
+    HvExitCountSlot(teleSlot, VpData->GuestVmcb.ControlArea.ExitCode);
 
     /*
      * 9.637 (P1): the storm watchdog, right beside the census that feeds it.
@@ -5479,6 +5569,17 @@ tsc_policy_done:;
                  * GIF=0 - the shape that shows up as a starved core rather
                  * than as a bugcheck with a usable stack.
                  */
+                /* 2026-12-26: a page hidden by the hide module must NOT be healed:
+                 * healing made the hidden leaf a writable shared zero page (9.766
+                 * pollution). Serve the store from the module's private sink for
+                 * one instruction; #DB zeroes the sink and re-hides the page. */
+                if (yghv_hide_write_fault_bare(gpa)) {
+                    VpData->GuestVmcb.ControlArea.GuestPaOfGhcb =
+                        (gpa & ~(UINT64)0xFFFULL) | 4ULL;
+                    VpData->GuestVmcb.StateSaveArea.Rflags |= 0x100ULL; /* TF */
+                    VpData->GuestVmcb.ControlArea.TlbControl = 1;
+                    break;
+                }
                 yghv_protect_heal_page_bare(gpa);
                 VpData->GuestVmcb.ControlArea.TlbControl = 1;
                 break;
@@ -5519,23 +5620,32 @@ tsc_policy_done:;
         //
         {
             /* Which control register is being written: ExitCode 0x10+idx.
-               (APM: CR-write exits are 0x10+CR-index; ExitInfo1's
-               "general1" bits 3:0 echo the CR index too.) */
-            UINT32 crIdx = (UINT32)(VpData->GuestVmcb.ControlArea.ExitCode & 0xF);
+               ARCH-02b: pure core validates the write range; the switch still
+               routes only CR3/CR4, and unexpected indices retain the old else. */
+            const UINT64 exitCode = VpData->GuestVmcb.ControlArea.ExitCode;
+            const UINT64 exitInfo1 = VpData->GuestVmcb.ControlArea.ExitInfo1;
+            const yghv_cri_result_t ci = cr_index_from_exit_code(exitCode);
+            UINT32 crIdx = ci.ok ? (UINT32)ci.index : (UINT32)(exitCode & 0xF);
             UINT64 newCr = 0;
-            UINT32 rex = 0, rm = 0, ok = 0;
-            UINT64 rip = VpData->GuestVmcb.StateSaveArea.Rip;
+            const UINT64 rip = VpData->GuestVmcb.StateSaveArea.Rip;
             UINT64 curCr3 = VpData->HostStackLayout.Padding1;
             UINT8  ib[8] = { 0 };
-            UINT8 *inst = NULL;
+            UINT8 instLen = 0;
+            const uint8_t *inst = NULL;
+            yghv_crd_result_t d;
 
-            /* self-fetch: guest VA -> GPA (guest PT walk) -> SPA (identity NPT)
-               -> VA (direct map). Falls back to DecodeAssist bytes if present. */
+            /* Byte source: DecodeAssist first when its count is valid (1..15);
+             * otherwise the existing ARCH-01c self-fetch path (guest VA->GPA
+             * -> MmGetVirtualForPhysical). No inline opcode/REX decode here. */
             UINT8 n = VpData->GuestVmcb.ControlArea.NumOfBytesFetched;
             if (n > 0) {
-                for (UINT8 q = 0; q < 8 && q < n; q++)
-                    ib[q] = VpData->GuestVmcb.ControlArea.GuestInstructionBytes[q];
-                inst = ib;
+                if (n <= 15) {
+                    instLen = (UINT8)((n < 8u) ? n : 8u);
+                    for (UINT8 q = 0; q < instLen; q++)
+                        ib[q] = VpData->GuestVmcb.ControlArea.GuestInstructionBytes[q];
+                    inst = ib;
+                }
+                /* n > 15 is a corrupted count: no DA bytes and no self-fetch. */
             } else if (curCr3 != 0) {
                 UINT64 gpa = yghv_protect_guest_va_to_pa(curCr3, rip);
                 if (gpa) {
@@ -5543,46 +5653,48 @@ tsc_policy_done:;
                     pa.QuadPart = (LONGLONG)gpa;
                     PVOID va = MmGetVirtualForPhysical(pa);
                     if (va) {
-                        for (UINT8 q = 0; q < 8; q++)
-                            ib[q] = ((volatile UINT8 *)va)[q];
-                        inst = ib;
+                        /* ARCH-02b: read only within the 4KB page that the
+                         * old API returned; page-tail instructions are copied
+                         * up to the page boundary, never across an unverified
+                         * next page. range_ok validates the window arithmetic. */
+                        UINT64 va64 = (UINT64)(ULONG_PTR)va;
+                        UINT32 off = (UINT32)(va64 & 0xFFFULL);
+                        UINT32 take = (off <= (0x1000u - 8u)) ? 8u : (0x1000u - off);
+                        yghv_range_result_t rg =
+                            range_ok(va64, take, va64 - off, 0x1000ULL, 4096u, 0u);
+                        if (take > 0u && take <= sizeof(ib) && rg.ok) {
+                            for (UINT32 q = 0; q < take; q++)
+                                ib[q] = ((volatile UINT8 *)va)[q];
+                            inst = ib;
+                            instLen = (UINT8)take;
+                        }
                     }
                 }
             }
 
-            if (inst && inst[0] == 0x0F && inst[1] == 0x22) {
-                rm = inst[2] & 7;                        /* MOV cr3, rm */
-                ok = 1;
-            } else if (inst && (inst[0] & 0xF0) == 0x40 &&
-                       inst[1] == 0x0F && inst[2] == 0x22) {
-                rex = inst[0] & 0xF;
-                rm = (inst[3] & 7) | ((rex & 1) << 3);   /* REX.B extends rm */
-                ok = 1;
+            /* Single decode core: bytes (strict syntax, ModRM.reg must match
+             * ExitCode CR, REX.R=0, REX.B extends r/m) or canonical architectural
+             * ExitInfo1 fallback (bit63=1, bits[62:4]=0, bits[3:0]=0..15 GPR).
+             * The old partial bits[7:6]/bits[9:8] fallback is deleted. */
+            d = decode_cr_write_gpr(inst, instLen, exitCode, exitInfo1,
+                                    g_yghv_hvDecodeAssistSupported);
+            if (!d.ok) {
+                /* Fail-closed: no trusted source GPR -> NEVER write a guessed
+                 * Cr3/Cr4/Padding1/NCr3/TlbControl/Rip. Only record fatal and
+                 * bugcheck with the snapshot; do not use yghv_fail_degrade. */
+                HvRecordFatal(exitCode, rip, exitInfo1);
+                KeBugCheckEx(0xE2, 0x20603, exitCode, rip, exitInfo1);
+                return guestContext.ExitVm; /* not reached: KeBugCheckEx is terminal */
             }
-            if (ok && rm == 4) ok = 0;      /* RSP never sources a CR3 write */
-            if (ok) {
-                newCr = (&guestContext.VpRegs->R15)[15 - rm];
-            }
-            if (!ok) {
-                /* PRIMARY path (13:28 crash fix): EXITINFO1 bits[7:6] ALWAYS
-                 * carry the source GPR number for a CR write (hardware-filled,
-                 * APM "LMSW and MOV to/from CR"). The 0x20631 bugcheck proved
-                 * DecodeAssist/self-fetch can both miss (bit63=1: the task-gate
-                 * / extended form zeroes bit4 and keeps bits[7:6]=0 = RAX), so
-                 * trust the hardware field. bit63 additionally means "GPR is
-                 * one of R8-R15" — adjust the PUSHAQ index (R8..R15 sit
-                 * FIRST in GUEST_REGS). */
-                UINT64 e1 = VpData->GuestVmcb.ControlArea.ExitInfo1;
-                UINT32 gpr = (UINT32)((e1 >> 6) & 3ULL);
-                if (e1 & 0x8000000000000000ULL) {
-                    /* extended register: bits[9:8] give R8..R15 */
-                    gpr = 8 + (UINT32)((e1 >> 8) & 3ULL);
-                    newCr = (&guestContext.VpRegs->R15)[15 - gpr];
-                } else {
-                    /* gpr: 0=RAX 1=RCX 2=RDX 3=RBX (RSP/RBP are illegal here) */
-                    static UINT8 const regIdx[4] = { 15, 14, 13, 12 };
-                    newCr = (&guestContext.VpRegs->R15)[regIdx[gpr]];
-                }
+            if (d.gpr == 4u) {
+                /* PUSHAQ's Rsp slot is a -1 placeholder: guest RSP lives in SSA. */
+                newCr = VpData->GuestVmcb.StateSaveArea.Rsp;
+            } else if (d.gpr == 0u) {
+                /* Host RAX overwrites the PUSHAQ slot on VMEXIT: use guest SSA. */
+                newCr = VpData->GuestVmcb.StateSaveArea.Rax;
+            } else {
+                /* 15-gpr covers RCX..R15 (RCX,RDX,RBX,RBP,RSI,RDI,R8..R15). */
+                newCr = (&guestContext.VpRegs->R15)[15 - d.gpr];
             }
             if (crIdx == 3) {
                 /* CR3 write: update VMCB state (VMRUN loads it) + the
@@ -5824,7 +5936,7 @@ tsc_policy_done:;
      * YghvHvLeaveToHost increments g_yghv_hvCoresExitedAsm as the core leaves for good.
      */
     case VMEXIT_VMMCALL /* 0x81 */:
-        InterlockedIncrement64(&g_yghv_hvVmmcalls);
+        InterlockedIncrement64(&g_yghv_hvTele[teleSlot].vmmcalls);
 
         /*
          * 9.465: ADVANCE RIP - and this is the bug that made every "slow the stub
@@ -6397,8 +6509,8 @@ Exit:
         UINT64 d    = tsc1 - s521_tsc0;
         if (s521_tsc0 != 0 && d != 0 && d < 100000000ULL)
         {
-            InterlockedExchangeAdd64(&g_yghv_hvHandlerTscTotal, (LONG64)d);
-            InterlockedIncrement64(&g_yghv_hvHandlerTscCount);
+            InterlockedExchangeAdd64(&g_yghv_hvTele[teleSlot].handlerTscTotal, (LONG64)d);
+            InterlockedIncrement64(&g_yghv_hvTele[teleSlot].handlerTscCount);
         }
     }
 
@@ -7266,6 +7378,7 @@ SvVirtualizeProcessor (
         // within the guest should be intercepted, ie, triggers #VMEXIT.
         //
         SvPrepareForVirtualization(vpData, sharedVpData, contextRecord);
+        yghv_hv_core_state_cur(YGHV_CORE_PREPARED);
 
         /*
          * 9.544: SET THE FLAG BEFORE VMRUN - the same place the reference
@@ -7326,6 +7439,7 @@ SvVirtualizeProcessor (
         //
         // This function should never return to here.
         //
+        yghv_hv_core_state_cur(YGHV_CORE_RUNNING);
         YghvHvLaunchVm(&vpData->HostStackLayout.GuestVmcbPa);
         SV_DEBUG_BREAK();
 #pragma prefast(suppress : __WARNING_USE_OTHER_FUNCTION, "Unrecoverble path.")
@@ -7336,6 +7450,10 @@ SvVirtualizeProcessor (
     status = STATUS_SUCCESS;
 
 Exit:
+    if (!NT_SUCCESS(status))
+    {
+        yghv_hv_core_state_cur(YGHV_CORE_FAILED);
+    }
     if (contextRecord != nullptr)
     {
         ExFreePoolWithTag(contextRecord, 'MVSS');
@@ -8011,6 +8129,11 @@ SvDevirtualizeAllProcessors (
         {
             SvFreeContiguousMemory(sharedVpData->MsrPermissionsMap);
             SvFreePageAlingedPhysicalMemory(sharedVpData);
+            /* M3 F2: if this was the failed load's block, it is now freed;
+             * a later rollback must not free it a second time. On the normal
+             * path g_yghv_hvFailedSharedVp is always nullptr: no effect. */
+            if (g_yghv_hvFailedSharedVp == sharedVpData)
+                g_yghv_hvFailedSharedVp = nullptr;
         }
     }
 }
@@ -8305,7 +8428,23 @@ typedef struct _SV206_CORE_THREAD_CONTEXT
     PSHARED_VIRTUAL_PROCESSOR_DATA SharedVpData;
     ULONG CoreIndex;
     volatile LONG Status;
+    volatile LONG State;      /* DEF-06: ABSENT/CREATED/PREPARED/RUNNING/EXITED/FAILED */
 } SV206_CORE_THREAD_CONTEXT, *PSV206_CORE_THREAD_CONTEXT;
+
+/* DEF-06: record the current processor's core lifecycle state on the context of
+ * the thread that registered itself for this processor (YghvHvCoreThread, at
+ * entry, after setting affinity). Called only from SvVirtualizeProcessor /
+ * YghvHvCoreThread on the core itself. */
+static void yghv_hv_core_state_cur(LONG state)
+{
+    ULONG pcpu = KeGetCurrentProcessorNumber();
+    PSV206_CORE_THREAD_CONTEXT ctx;
+    if (pcpu >= SVM206_MAX_THREADS)
+        return;
+    ctx = static_cast<PSV206_CORE_THREAD_CONTEXT>(g_yghv_hvCoreActiveCtx[pcpu]);
+    if (ctx != nullptr)
+        InterlockedExchange(&ctx->State, state);
+}
 
 /*
  * 9.445: A NOINLINE WRAPPER, SO THE CALL INTO THE LOOP IS A REAL CALL.
@@ -8352,6 +8491,11 @@ static VOID YghvHvCoreThread(PVOID Context)
         static_cast<PSV206_CORE_THREAD_CONTEXT>(Context);
 
     KeSetSystemAffinityThread((KAFFINITY)(1ULL << ctx->CoreIndex));
+    {
+        ULONG pcpu = KeGetCurrentProcessorNumber();
+        if (pcpu < SVM206_MAX_THREADS)
+            g_yghv_hvCoreActiveCtx[pcpu] = ctx;
+    }
 
     /*
      * 9.445: ENTER THE LOOP DIRECTLY. NO TRAMPOLINE, NO CAPTURED STACK.
@@ -8368,7 +8512,65 @@ static VOID YghvHvCoreThread(PVOID Context)
      * It DOES return on the early-out path (hypervisor already installed) and on
      * allocation failure, so the status is recorded and the thread ends normally.
      */
+/* M3 fault injection: validate the opt-in scenario macros right where the
+ * hook is compiled. Unset (the default) removes this block and the hook below
+ * completely, leaving the shipping path unchanged. */
+#if defined(YGHV_FAULT_INJECT) && (YGHV_FAULT_INJECT != 0)
+#  if (YGHV_FAULT_INJECT < 1) || (YGHV_FAULT_INJECT > 4)
+#    error "YGHV_FAULT_INJECT must be 1..4 (or undefined)"
+#  endif
+#  if (YGHV_FAULT_INJECT >= 2)
+#    if !defined(YGHV_FAULT_INJECT_CORE)
+#      error "YGHV_FAULT_INJECT_CORE required for scenarios 2..4"
+#    endif
+#    if (YGHV_FAULT_INJECT_CORE < 1) || (YGHV_FAULT_INJECT_CORE >= SVM206_MAX_THREADS)
+#      error "YGHV_FAULT_INJECT_CORE out of range"
+#    endif
+#  endif
+#endif
+#if defined(YGHV_FAULT_INJECT) && ((YGHV_FAULT_INJECT == 2) || (YGHV_FAULT_INJECT == 3) || (YGHV_FAULT_INJECT == 4))
+    if (ctx->CoreIndex == YGHV_FAULT_INJECT_CORE)
+    {
+#if YGHV_FAULT_INJECT == 2
+        ctx->Status = STATUS_UNSUCCESSFUL;
+        InterlockedExchange(&ctx->State, YGHV_CORE_FAILED);
+        yghv_trace_u64("fi: core fail injected idx", (UINT64)ctx->CoreIndex);
+#elif YGHV_FAULT_INJECT == 3
+        {
+            LARGE_INTEGER fiDelay;
+
+            yghv_trace_u64("fi: barrier stall core idx", (UINT64)ctx->CoreIndex);
+            fiDelay.QuadPart = -10000;             /* 1 ms relative */
+            while (yghv_hv_vmrun_stop_pending() == 0)
+                KeDelayExecutionThread(KernelMode, FALSE, &fiDelay);
+            yghv_trace_u64("fi: barrier timeout released idx", (UINT64)ctx->CoreIndex);
+            ctx->Status = STATUS_UNSUCCESSFUL;
+            InterlockedExchange(&ctx->State, YGHV_CORE_FAILED);
+        }
+#elif YGHV_FAULT_INJECT == 4
+        ctx->Status = STATUS_UNSUCCESSFUL;
+        InterlockedExchange(&ctx->State, YGHV_CORE_FAILED);
+        yghv_trace_u64("fi: stop ack shortfall core idx", (UINT64)ctx->CoreIndex);
+#endif
+    }
+    else
+#endif
     ctx->Status = YghvHvVirtualizeC(ctx->SharedVpData);
+    yghv_trace_u64("hv core thread returned: idx", (UINT64)ctx->CoreIndex);
+    yghv_trace_u64("hv core thread returned: status", (UINT64)(ULONG)ctx->Status);
+    if (NT_SUCCESS((NTSTATUS)ctx->Status))
+    {
+        /* In real-guest mode (the default) a successful return means the core
+         * has finished virtualizing and the guest is now executing the resumed
+         * context: the core is RUNNING, not exited. Only the stub path returns
+         * here after a stop, which is a genuine exit. */
+        if (yghv_hv_real_guest_mode())
+            yghv_hv_core_state_cur(YGHV_CORE_RUNNING);
+        else
+            yghv_hv_core_state_cur(YGHV_CORE_EXITED);
+    }
+    else
+        yghv_hv_core_state_cur(YGHV_CORE_FAILED);
 
     /*
      * 9.551: ON THE REAL-GUEST PATH, GIVE THE STOP HANDSHAKE SOMETHING TO ANSWER.
@@ -8394,8 +8596,15 @@ static VOID YghvHvCoreThread(PVOID Context)
      *
      * Opt-in on the same flag that created the need: with RealGuestMode off, the
      * code below is the proven path byte-for-byte.
+     *
+     * M3 review fix: ONLY a successful virtualization may enter the tick loop.
+     * A core whose YghvHvVirtualizeC failed (status != success) never entered a
+     * guest, so ticking a vmmcall forever on it would leave the thread resident in
+     * the image and the stopped counter short of the created count, and the
+     * teardown would then run under a live core. A failed core falls through to
+     * the exited-counter increment and terminates like the stub path does.
      */
-    if (yghv_hv_real_guest_mode())
+    if (NT_SUCCESS((NTSTATUS)ctx->Status) && yghv_hv_real_guest_mode())
     {
         /*
          * 9.573: STAY ALIVE. THIS IS THE FIX FOR THE 0xD1, AND 9.551 WAS THE BUG.
@@ -8489,6 +8698,9 @@ static VOID YghvHvCoreThread(PVOID Context)
         }
     }
 
+#if defined(YGHV_FAULT_INJECT) && (YGHV_FAULT_INJECT == 4)
+    if (ctx->CoreIndex != YGHV_FAULT_INJECT_CORE)
+#endif
     InterlockedIncrement(&g_yghv_hvCoresExitedAsm);   /* 9.555: same object as the ASM inc */
 
     /*
@@ -8526,6 +8738,155 @@ static VOID YghvHvCoreThread(PVOID Context)
 
     @result     STATUS_SUCCESS on success; otherwise, an appropriate error code.
  */
+/*
+ * DEF-06: the single reclaimer for per-core thread handles and context blocks.
+ * Called only after the cores have been asked to stop and the stopped count was
+ * waited on (entry-failure path inside SvVirtualizeAllProcessors, or DriverUnload).
+ * Waits boundedly on each thread object; frees the ctx only after the wait
+ * returned STATUS_SUCCESS (a timeout is NOT success: STATUS_TIMEOUT is
+ * non-negative, so NT_SUCCESS must not be used here), otherwise leaves both in
+ * place (a leak is safer than a freed ctx read by a running thread). Returns the
+ * number of thread objects that were actually confirmed terminated and reaped;
+ * callers must not tear down below a still-live core. Idempotent: null slots
+ * are skipped.
+ */
+extern "C" ULONG yghv_hv_reap_core_threads(VOID)
+{
+    ULONG i;
+    ULONG reaped = 0;
+    ULONG unreaped = 0;
+
+    for (i = 0; i < SVM206_MAX_THREADS; i++)
+    {
+        HANDLE h = g_yghv_hvCoreThreads[i];
+        PVOID ctx = g_yghv_hvCoreCtx[i];
+        if (h != nullptr)
+        {
+            PVOID tObj = nullptr;
+            LARGE_INTEGER tmo;
+            tmo.QuadPart = -10000000;   /* 1 s, relative */
+            if (NT_SUCCESS(ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS,
+                                                      *PsThreadType, KernelMode,
+                                                      &tObj, NULL)))
+            {
+                NTSTATUS ws = KeWaitForSingleObject(tObj, Executive, KernelMode,
+                                                    FALSE, &tmo);
+                ObDereferenceObject(tObj);
+                if (ws == STATUS_SUCCESS)
+                {
+                    ZwClose(h);
+                    g_yghv_hvCoreThreads[i] = nullptr;
+                    if (ctx != nullptr)
+                    {
+                        ULONG a;
+                        for (a = 0; a < SVM206_MAX_THREADS; a++)
+                        {
+                            if (g_yghv_hvCoreActiveCtx[a] == ctx)
+                                g_yghv_hvCoreActiveCtx[a] = nullptr;
+                        }
+                        ExFreePoolWithTag(ctx, '2CvS');
+                        g_yghv_hvCoreCtx[i] = nullptr;
+                    }
+                    reaped += 1;
+                }
+                else
+                {
+                    unreaped += 1;   /* thread still alive: keep ctx and handle */
+                }
+            }
+            else
+            {
+                unreaped += 1;
+            }
+        }
+    }
+    yghv_trace_u64("hv core reap: threads reaped", reaped);
+    yghv_trace_u64("hv core reap: threads unreaped", unreaped);
+    return reaped;
+}
+
+/* DEF-06: number of core thread handles still owned (not yet confirmed
+ * terminated and reaped). Callers use this as a teardown gate: a non-zero
+ * answer means at least one created core thread is still alive, so shared
+ * data structures it can still reach must be retained, not freed. */
+extern "C" ULONG yghv_hv_live_core_threads(VOID)
+{
+    ULONG i;
+    ULONG live = 0;
+
+    for (i = 0; i < SVM206_MAX_THREADS; i++)
+    {
+        if (g_yghv_hvCoreThreads[i] != nullptr)
+            live += 1;
+    }
+    return live;
+}
+
+/* M3 F2: release what a FAILED SvVirtualizeAllProcessors() load left behind.
+ * Caller: yghv_entry_rollback() (main.c), ONLY after the reaper has confirmed
+ * every created core thread terminated (live == 0). Safe to call twice and on
+ * paths that already released everything (returns 0, prints 0 freed).
+ *
+ * Gate is deliberately NOT yghv_hv_vmrun_stopped_count(): FI-4's target core
+ * skips its stopped increment, so that count stays created-1 forever even
+ * after every thread is dead. The reaper's per-thread wait result is the only
+ * fact that proves no core thread can still reach VPD/shared/MSRPM.
+ * Must run at PASSIVE (ExFreePoolWithTag / MmFreeContiguousMemory). */
+extern "C" ULONG yghv_hv_release_failed_load_residuals(_Out_opt_ UINT64 *VmcbSlotsCleared)
+{
+    UINT64 slots = 0;
+    int before;
+    ULONG i, live = 0, freed, msrpmFreed = 0, sharedFreed = 0;
+    PSHARED_VIRTUAL_PROCESSOR_DATA s;
+
+    if (VmcbSlotsCleared != nullptr)
+        *VmcbSlotsCleared = 0;
+
+    /* Defense in depth: the caller already checked liveNow == 0 after the
+     * reaper. Re-check here directly on the handle table (static array in this
+     * TU, no call) so a future caller cannot bypass the rule. */
+    for (i = 0; i < SVM206_MAX_THREADS; i++)
+    {
+        if (g_yghv_hvCoreThreads[i] != nullptr)
+            live += 1;
+    }
+    if (live != 0)
+    {
+        yghv_trace_u64("pfail residual: refused, live core threads", (UINT64)live);
+        return 0;                       /* conservative retention; never free */
+    }
+
+    before = yghv_hv_vpd_count();
+    freed  = (ULONG)yghv_hv_free_residual_vpd(&slots);   /* gate 1: VPDs + VMCB PA slots */
+
+    /* gate 2: shared block LAST, after every VPD referencing it is gone.
+     * Take ownership and clear the static BEFORE freeing (idempotent on repeat). */
+    s = g_yghv_hvFailedSharedVp;
+    g_yghv_hvFailedSharedVp = nullptr;
+    if (s != nullptr)
+    {
+        if (s->MsrPermissionsMap != nullptr)
+        {
+            SvFreeContiguousMemory(s->MsrPermissionsMap);   /* MSRPM first */
+            s->MsrPermissionsMap = nullptr;
+            msrpmFreed = 1;
+        }
+        SvFreePageAlingedPhysicalMemory(s);                 /* then shared block */
+        sharedFreed = 1;
+    }
+
+    yghv_trace_u64("pfail residual: vpd before", (UINT64)before);
+    yghv_trace_u64("pfail residual: vpd freed", (UINT64)freed);
+    yghv_trace_u64("pfail residual: vmcb slots cleared", slots);
+    yghv_trace_u64("pfail residual: msrpm freed", (UINT64)msrpmFreed);
+    yghv_trace_u64("pfail residual: shared freed", (UINT64)sharedFreed);
+    yghv_trace_u64("pfail residual: live core threads", (UINT64)live);
+
+    if (VmcbSlotsCleared != nullptr)
+        *VmcbSlotsCleared = slots;
+    return freed;
+}
+
 _IRQL_requires_max_(APC_LEVEL)
 _IRQL_requires_min_(PASSIVE_LEVEL)
 _IRQL_requires_same_
@@ -8552,6 +8913,15 @@ SvVirtualizeAllProcessors (
         SvDebugPrint("SVM is not fully supported on this processor.\n");
         status = STATUS_HV_FEATURE_UNAVAILABLE;
         goto Exit;
+    }
+
+    /* ARCH-02b: cache CPUID 0x8000000A.EDX[7] DecodeAssist capability once,
+     * before any core thread exists. The hot CR path only reads the scalar. */
+    {
+        int cpuinfo[4];
+        __cpuid(cpuinfo, CPUID_SVM_FEATURES);
+        g_yghv_hvDecodeAssistSupported =
+            (UINT8)((cpuinfo[3] & CPUID_NPT_FEATURE_DECODEASSIST) ? 1u : 0u);
     }
 
     //
@@ -8608,6 +8978,14 @@ SvVirtualizeAllProcessors (
             numOfProcessors = SVM206_MAX_THREADS;
         }
 
+        /* DEF-06: fresh lifecycle records for this virtualization pass. */
+        for (ULONG k = 0; k < SVM206_MAX_THREADS; k++)
+        {
+            g_yghv_hvCoreThreads[k] = nullptr;
+            g_yghv_hvCoreCtx[k] = nullptr;
+            g_yghv_hvCoreActiveCtx[k] = nullptr;
+        }
+
         for (ULONG i = 0; i < numOfProcessors; i++)
         {
             PROCESSOR_NUMBER processorNumber;
@@ -8617,6 +8995,7 @@ SvVirtualizeAllProcessors (
             st = KeGetProcessorNumberFromIndex(i, &processorNumber);
             if (!NT_SUCCESS(st))
             {
+                numOfProcessorsCompleted = created;
                 status = st;
                 goto Exit;
             }
@@ -8634,6 +9013,7 @@ SvVirtualizeAllProcessors (
                                           '2CvS'));
             if (ctx == nullptr)
             {
+                numOfProcessorsCompleted = created;
                 status = STATUS_INSUFFICIENT_RESOURCES;
                 goto Exit;
             }
@@ -8641,6 +9021,8 @@ SvVirtualizeAllProcessors (
             ctx->SharedVpData = sharedVpData;
             ctx->CoreIndex = i;
             ctx->Status = (LONG)STATUS_PENDING;
+            ctx->State = YGHV_CORE_CREATED;
+            g_yghv_hvCoreCtx[i] = ctx;
 
             st = PsCreateSystemThread(&threadHandle,
                                       THREAD_ALL_ACCESS,
@@ -8652,6 +9034,8 @@ SvVirtualizeAllProcessors (
             if (!NT_SUCCESS(st))
             {
                 ExFreePoolWithTag(ctx, '2CvS');
+                g_yghv_hvCoreCtx[i] = nullptr;
+                numOfProcessorsCompleted = created;
                 status = st;
                 goto Exit;
             }
@@ -8672,12 +9056,76 @@ SvVirtualizeAllProcessors (
             status = STATUS_UNSUCCESSFUL;
             goto Exit;
         }
-        status = STATUS_SUCCESS;
+
+        /*
+         * DEF-06: STARTUP BARRIER. Thread creation is not virtualization.
+         * Wait until every created core has reached RUNNING (launch guard passed,
+         * about to enter VMRUN) or until one reports FAILED/EXITED or the bound
+         * expires. We are at PASSIVE here; KeDelayExecutionThread yields the
+         * current core so the thread pinned to it can run.
+         */
+        {
+            LARGE_INTEGER waitTick;
+            ULONG waits = 0;
+            ULONG ready = 0;
+            ULONG failed = 0;
+
+            waitTick.QuadPart = -10000;   /* 1 ms */
+            for (;;)
+            {
+                ULONG k;
+                ready = 0;
+                failed = 0;
+                for (k = 0; k < created; k++)
+                {
+                    PSV206_CORE_THREAD_CONTEXT kctx =
+                        static_cast<PSV206_CORE_THREAD_CONTEXT>(g_yghv_hvCoreCtx[k]);
+                    LONG s = (kctx != nullptr) ? InterlockedCompareExchange(&kctx->State, 0, 0) : YGHV_CORE_FAILED;
+                    if (s == YGHV_CORE_RUNNING)
+                        ready += 1;
+                    else if (s == YGHV_CORE_FAILED || s == YGHV_CORE_EXITED)
+                        failed += 1;
+                }
+                if (ready == created)
+                {
+                    status = STATUS_SUCCESS;
+                    break;
+                }
+                if (failed != 0)
+                {
+                    for (k = 0; k < created; k++)
+                    {
+                        PSV206_CORE_THREAD_CONTEXT dctx =
+                            static_cast<PSV206_CORE_THREAD_CONTEXT>(g_yghv_hvCoreCtx[k]);
+                        yghv_trace_u64("hv core barrier: state k", (UINT64)k);
+                        yghv_trace_u64("hv core barrier: state value", (UINT64)((dctx != nullptr) ? InterlockedCompareExchange(&dctx->State, 0, 0) : 0xFFFFFFFF));
+                    }
+                    status = STATUS_UNSUCCESSFUL;
+                    break;
+                }
+                if (waits >= 10000)
+                {
+                    status = STATUS_IO_TIMEOUT;
+                    break;
+                }
+                waits += 1;
+                KeDelayExecutionThread(KernelMode, FALSE, &waitTick);
+            }
+            yghv_trace_u64("hv core barrier: created", created);
+            yghv_trace_u64("hv core barrier: ready", ready);
+            yghv_trace_u64("hv core barrier: failed", failed);
+            yghv_trace_u64("hv core barrier: waits", waits);
+            if (!NT_SUCCESS(status))
+                goto Exit;
+        }
     }
 
 Exit:
     if (!NT_SUCCESS(status))
     {
+        /* M3 F2: record the shared block owned by this FAILED load. The
+         * success path never sets this. Cleared by whoever frees it. */
+        g_yghv_hvFailedSharedVp = sharedVpData;
         //
         // On failure, after successful allocation of shared data.
         //
@@ -8745,11 +9193,31 @@ Exit:
                     waited++;
                 }
                 yghv_trace_u64("pfail: cores asked to leave", (UINT64)waitFor);
-                yghv_trace_u64("pfail: cores reported stopped",
-                               (UINT64)yghv_hv_vmrun_stopped_count());
-                yghv_trace_u64("pfail: wait passes used", (UINT64)waited);
+                {
+                    ULONG stoppedNow = (ULONG)yghv_hv_vmrun_stopped_count();
+                    yghv_trace_u64("pfail: cores reported stopped", (UINT64)stoppedNow);
+                    yghv_trace_u64("pfail: wait passes used", (UINT64)waited);
+                    if (stoppedNow >= waitFor)
+                    {
+                        SvDevirtualizeAllProcessors();
+                        yghv_hv_reap_core_threads();
+                    }
+                    else
+                    {
+                        /* M3 review fix: never devirtualize, reap or free the
+                         * shared data while a created core has not reported
+                         * stopped. Retain VPDs, contexts and shared data; the
+                         * caller's rollback consults yghv_hv_live_core_threads()
+                         * and defers the rest of the teardown for the same reason.
+                         * A conservative retention on an already-failed load is the
+                         * smaller fault than freeing under a live core. */
+                        yghv_trace_u64("pfail: not all stopped, teardown deferred",
+                                       (UINT64)(waitFor - stoppedNow));
+                        yghv_trace_u64("pfail: live core threads",
+                                       (UINT64)yghv_hv_live_core_threads());
+                    }
+                }
             }
-            SvDevirtualizeAllProcessors();
         }
         else
         {
@@ -8764,6 +9232,7 @@ Exit:
                     SvFreeContiguousMemory(sharedVpData->MsrPermissionsMap);
                 }
                 SvFreePageAlingedPhysicalMemory(sharedVpData);
+                g_yghv_hvFailedSharedVp = nullptr;   /* freed here; rollback must not */
             }
         }
     }

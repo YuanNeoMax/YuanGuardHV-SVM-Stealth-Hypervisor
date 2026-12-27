@@ -249,7 +249,7 @@ static int yghv_win_post(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t 
  */
 NTSTATUS yghv_win_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
 {
-    const yghv_ioctl_win_req_t *req = (const yghv_ioctl_win_req_t *)in;
+    yghv_ioctl_win_req_t reqCopy; const yghv_ioctl_win_req_t *req = &reqCopy;
     UINT64 *o = (UINT64 *)out;
     int rc;
     uint32_t affinity = 0;
@@ -257,7 +257,7 @@ NTSTATUS yghv_win_dispatch(const void *in, void *out, ULONG out_len, ULONG *info
     if (!in || !out) return STATUS_INVALID_PARAMETER;
     if (out_len < YGHV_WIN_HDR_QWORDS * sizeof(UINT64)) return STATUS_BUFFER_TOO_SMALL;
 
-    RtlZeroMemory(o, YGHV_WIN_HDR_QWORDS * sizeof(UINT64));
+    RtlCopyMemory(&reqCopy, in, sizeof(reqCopy)); RtlZeroMemory(o, YGHV_WIN_HDR_QWORDS * sizeof(UINT64));
     *info = YGHV_WIN_HDR_QWORDS * sizeof(UINT64);
 
     switch (req->op) {

@@ -64,12 +64,20 @@
  * no handler for it, and the guest gets a #PF -- the page really is unreadable
  * AND unwritable except as zeroes. That is what "hidden" has to mean.
  */
-#define YGHV_HIDE_RO_FLAGS (NPT_4K_PAGE_FLAGS & ~NPT_PERM_WRITABLE)
+#define YGHV_HIDE_RO_FLAGS ((NPT_4K_PAGE_FLAGS & ~NPT_PERM_WRITABLE) | NPT_PERM_NX)
+/* 2026-12-26: frame bits of a raw NPT entry. ~0xFFF alone KEEPS bit 63 (NX),
+ * so a read-back entry (zero_spa | NX) never compared equal to zero_spa. */
+#define YGHV_HIDE_SPA_MASK 0x000FFFFFFFFFF000ULL
 
 static yghv_hide_rec_t g_hide_rec[YGHV_HIDE_MAX_PAGES];
 static volatile LONG   g_hide_count;
 static uint64_t        g_hide_zero_spa;
 static PVOID           g_hide_zero_va;
+/* 2026-12-26: private WRITABLE sink. A guest store to a hidden page is redirected
+ * here for one instruction (TF) and the sink is zeroed again by the #DB rehide;
+ * the shared zero frame is never made writable (9.766). */
+static uint64_t        g_hide_sink_spa;
+static PVOID           g_hide_sink_va;
 
 /*
  * 9.774: ONE LOCK FOR ALL OF THE MODULE STATE.
@@ -196,6 +204,27 @@ static int yghv_hide_zero_page_get(void) {
 
     g_hide_zero_va = va;
     g_hide_zero_spa = spa;
+
+    /* 2026-12-26: the writable sink used by the NPF write-fault redirect. */
+    {
+        PVOID sva = MmAllocateContiguousMemory(PAGE_SIZE, hi);
+        uint64_t sspa;
+        if (sva != NULL) {
+            RtlZeroMemory(sva, PAGE_SIZE);
+            sspa = (uint64_t)MmGetPhysicalAddress(sva).QuadPart & ~(uint64_t)0xFFFULL;
+        } else sspa = 0;
+        if (sva == NULL || sspa == 0) {
+            if (sva != NULL) MmFreeContiguousMemory(sva);
+            (void)yghv_view_disown_frame(g_hide_zero_spa);
+            MmFreeContiguousMemory(g_hide_zero_va);
+            g_hide_zero_va = NULL;
+            g_hide_zero_spa = 0;
+            InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+            return 0;
+        }
+        g_hide_sink_va = sva;
+        g_hide_sink_spa = sspa;
+    }
     return 1;
 }
 
@@ -230,11 +259,24 @@ static yghv_hide_rec_t *yghv_hide_free_slot(void) {
     return NULL;
 }
 
+/* 2026-12-26: the flag word to hand back to yghv_protect_npt_remap_flags for a
+ * raw entry recorded at hide time. The low 12 bits carry the attribute set;
+ * bit 63 (NX) is NOT in those 12 bits and used to be dropped on unhide, so a
+ * non-executable page came back executable. Keep NX too. */
+static uint64_t yghv_hide_entry_flags(uint64_t raw)
+{
+    uint64_t f = raw & 0xFFFULL;
+    if (f == 0)
+        f = NPT_4K_PAGE_FLAGS;
+    return f | (raw & NPT_PERM_NX);
+}
+
 static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64_t decoy_spa_hint,
                    uint64_t *why) {
     uint64_t page = gpa & ~(uint64_t)0xFFFULL;
     uint64_t orig_spa = 0;
     uint64_t orig_entry = 0;
+    uint64_t orig_alt_entry = 0;
     uint64_t zero_spa;
     yghv_hide_rec_t *rec;
 
@@ -405,18 +447,35 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
         InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
         return 0;
     }
+    /* 2026-12-26: split the alt table through the PASSIVE (alloc-origin) path
+     * as well. The island-safe path took one page from the shared reserve pool
+     * per hidden 2MB region and unhide never gave it back; this path allocates
+     * normally and merge returns it, so hiding consumes no reserve page. */
+    if (!yghv_protect_npt_split_4k_alt(page)) {
+        if (why) *why = YGHV_HIDE_SPLIT_FAIL;
+        InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
+        return 0;
+    }
 
     /* ---- 2. record what is there BEFORE changing it ---- */
     orig_entry = yghv_protect_npt_read_entry(page, 0);
-    orig_spa = orig_entry & ~(uint64_t)0xFFFULL;
+    orig_spa = orig_entry & YGHV_HIDE_SPA_MASK;
+    orig_alt_entry = yghv_protect_npt_read_entry(page, 1);
 
     rec->gpa = page;
     rec->pid = pid;   /* 9.767: who to give it back to when they exit */
     rec->orig_spa = orig_spa;
     rec->orig_entry = orig_entry;
+    rec->orig_alt_entry = orig_alt_entry;
+    /* 2026-12-26: publish BEFORE the leaves change. The #NPF write path asks
+     * this table whether the page is hidden; a store that slips in between
+     * the leaf switch and the old late publish used to fall into the heal
+     * path and turn the hidden leaf into a writable shared zero page. */
+    InterlockedExchange64((volatile LONG64 *)&rec->had_page, 1);
 
     /* ---- 3. main table ---- */
     if (!yghv_protect_npt_remap_flags(page, zero_spa, 0, YGHV_HIDE_RO_FLAGS)) {
+        InterlockedExchange64((volatile LONG64 *)&rec->had_page, 0);
         if (why) *why = YGHV_HIDE_MAIN_FAIL;
         InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
         return 0;
@@ -424,7 +483,8 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
 
     /* ---- 4. alt table; on failure put the main table back ---- */
     if (!yghv_protect_npt_remap_flags(page, zero_spa, 1, YGHV_HIDE_RO_FLAGS)) {
-        (void)yghv_protect_npt_remap(page, orig_spa, 0, NULL);
+        (void)yghv_protect_npt_remap_flags(page, orig_spa, 0, yghv_hide_entry_flags(orig_entry));
+        InterlockedExchange64((volatile LONG64 *)&rec->had_page, 0);
         if (why) *why = YGHV_HIDE_ALT_FAIL;
         InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
         return 0;
@@ -432,20 +492,22 @@ static int yghv_hide_page_locked(uint64_t gpa, uint64_t va, uint64_t pid, uint64
 
     /* ---- 5. read both back. The measurement, not the return code. ---- */
     {
-        uint64_t main_now = yghv_protect_npt_read_entry(page, 0) & ~(uint64_t)0xFFFULL;
-        uint64_t alt_now = yghv_protect_npt_read_entry(page, 1) & ~(uint64_t)0xFFFULL;
+        uint64_t main_now = yghv_protect_npt_read_entry(page, 0) & YGHV_HIDE_SPA_MASK;
+        uint64_t alt_now = yghv_protect_npt_read_entry(page, 1) & YGHV_HIDE_SPA_MASK;
 
         if (main_now != zero_spa || alt_now != zero_spa) {
-            (void)yghv_protect_npt_remap(page, orig_spa, 0, NULL);
-            (void)yghv_protect_npt_remap(page, orig_spa, 1, NULL);
+            yghv_trace_u64("hide verify failed main_now", main_now);
+            yghv_trace_u64("hide verify failed alt_now", alt_now);
+            yghv_trace_u64("hide verify failed zero_spa", zero_spa);
+            (void)yghv_protect_npt_remap_flags(page, orig_spa, 0, yghv_hide_entry_flags(orig_entry));
+            (void)yghv_protect_npt_remap_flags(page, orig_spa, 1, yghv_hide_entry_flags(orig_alt_entry));
+            InterlockedExchange64((volatile LONG64 *)&rec->had_page, 0);
             if (why) *why = YGHV_HIDE_VERIFY_FAIL;
             InterlockedIncrement64((volatile LONG64 *)&g_hide_failures);
             return 0;
         }
     }
 
-    /* Publish the slot only once both tables agree. */
-    InterlockedExchange64((volatile LONG64 *)&rec->had_page, 1);
     InterlockedIncrement(&g_hide_count);
     InterlockedIncrement64((volatile LONG64 *)&g_hide_installs);
     return 1;
@@ -478,23 +540,25 @@ static int yghv_unhide_page_locked(uint64_t gpa, uint64_t *why) {
      * function write them back.
      */
     {
-        uint64_t orig_flags = rec->orig_entry & 0xFFFULL;
-        if (orig_flags == 0)
-            orig_flags = NPT_4K_PAGE_FLAGS;
+        /* 2026-12-26: each table is restored from ITS OWN raw entry (the alt
+         * table was split from the same large page, so its leaf flag word can
+         * differ from main's); flags keep the recorded NX bit. */
+        uint64_t main_flags = yghv_hide_entry_flags(rec->orig_entry);
+        uint64_t alt_flags = yghv_hide_entry_flags(rec->orig_alt_entry);
 
-        if (!yghv_protect_npt_remap_flags(page, rec->orig_spa, 0, orig_flags)) {
+        if (!yghv_protect_npt_remap_flags(page, rec->orig_spa, 0, main_flags)) {
             if (why) *why = YGHV_HIDE_MAIN_FAIL;
             return 0;
         }
-        if (!yghv_protect_npt_remap_flags(page, rec->orig_spa, 1, orig_flags)) {
+        if (!yghv_protect_npt_remap_flags(page, rec->orig_spa, 1, alt_flags)) {
             if (why) *why = YGHV_HIDE_ALT_FAIL;
             return 0;
         }
     }
 
     {
-        uint64_t main_now = yghv_protect_npt_read_entry(page, 0) & ~(uint64_t)0xFFFULL;
-        uint64_t alt_now = yghv_protect_npt_read_entry(page, 1) & ~(uint64_t)0xFFFULL;
+        uint64_t main_now = yghv_protect_npt_read_entry(page, 0) & YGHV_HIDE_SPA_MASK;
+        uint64_t alt_now = yghv_protect_npt_read_entry(page, 1) & YGHV_HIDE_SPA_MASK;
         if (main_now != rec->orig_spa || alt_now != rec->orig_spa) {
             if (why) *why = YGHV_HIDE_VERIFY_FAIL;
             return 0;
@@ -504,6 +568,15 @@ static int yghv_unhide_page_locked(uint64_t gpa, uint64_t *why) {
     rec->had_page = 0;
     InterlockedDecrement(&g_hide_count);
     InterlockedIncrement64((volatile LONG64 *)&g_hide_restores);
+    /* 2026-12-26: give the split page table back once the page is restored.
+     * A hide splits the containing 2MB region in both tables; without the
+     * merge each hidden region permanently removed one PT page from the
+     * reserve pool (unload reported reserve pages left 0x1fe instead of
+     * 0x200). Merge is best-effort: a region that cannot merge right now
+     * (another page in it is referenced) simply stays split and its later
+     * merge/unload reclaims it. */
+    (void)yghv_protect_npt_try_merge_2mb(page, 0);
+    (void)yghv_protect_npt_try_merge_2mb(page, 1);
     return 1;
 }
 
@@ -605,6 +678,13 @@ void yghv_hide_release_all(void) {
                 MmFreeContiguousMemory(g_hide_zero_va);
             g_hide_zero_va = NULL;
             g_hide_zero_spa = 0;
+        }
+        /* 2026-12-26: the writable sink is referenced only during a one-instruction
+         * write redirect; nothing points at it here. */
+        if (g_hide_sink_va != NULL) {
+            MmFreeContiguousMemory(g_hide_sink_va);
+            g_hide_sink_va = NULL;
+            g_hide_sink_spa = 0;
         }
     } else {
         /* Leak on purpose, and make it visible. */
@@ -818,4 +898,60 @@ int yghv_unhide_page(uint64_t gpa, uint64_t *why) {
     ok = yghv_unhide_page_locked(gpa, why);
     ExReleaseResourceLite(&g_hide_lock);
     return ok;
+}
+
+/*
+ * 2026-12-26: ISLAND-SAFE (DISPATCH, GIF=0, lock-free) handlers for guest writes
+ * to a hidden page.
+ *
+ * What was wrong: the hidden leaf is read-only, so a guest store to it raised
+ * #NPF; the NPF handler did not know the page and its NONE+write fallback called
+ * yghv_protect_heal_page_bare(), which made the leaf PRESENT|WRITABLE while it
+ * still pointed at the SHARED zero frame. The store then landed in the zero
+ * page (9.766''s pollution) and the hidden page stopped being read-only: the
+ * next reader of any hidden page saw whatever was written there.
+ *
+ * The write is now served for exactly one instruction: the leaf is pointed at a
+ * private writable sink page, TF is set, and the #DB handler calls
+ * yghv_hide_rehide_bare() to zero the sink and put the read-only zero-page leaf
+ * back. Reads still return zeroes, stores are discarded, and the shared zero
+ * frame is never writable.
+ */
+int yghv_hide_write_fault_bare(uint64_t gpa)
+{
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    int i;
+
+    if (page == 0 || g_hide_sink_spa == 0)
+        return 0;
+    for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
+        if (InterlockedCompareExchange64((volatile LONG64 *)&g_hide_rec[i].had_page, 0, 0) != 0 &&
+            g_hide_rec[i].gpa == page) {
+            return yghv_protect_npt_map_bare(page, g_hide_sink_spa, NPT_4K_PAGE_FLAGS);
+        }
+    }
+    return 0;
+}
+
+int yghv_hide_rehide_bare(uint64_t gpa)
+{
+    uint64_t page = gpa & ~(uint64_t)0xFFFULL;
+    volatile uint64_t *sink;
+    uint32_t k;
+    int i;
+
+    if (page == 0 || g_hide_zero_spa == 0 || g_hide_sink_va == NULL)
+        return 0;
+    for (i = 0; i < YGHV_HIDE_MAX_PAGES; i++) {
+        if (InterlockedCompareExchange64((volatile LONG64 *)&g_hide_rec[i].had_page, 0, 0) != 0 &&
+            g_hide_rec[i].gpa == page) {
+            /* discard what the single store wrote into the sink */
+            sink = (volatile uint64_t *)g_hide_sink_va;
+            for (k = 0; k < PAGE_SIZE / sizeof(uint64_t); k++)
+                sink[k] = 0;
+            return yghv_protect_npt_map_bare(page, g_hide_zero_spa,
+                                            YGHV_HIDE_RO_FLAGS | (1ULL << 5) | (1ULL << 6));
+        }
+    }
+    return 0;
 }
