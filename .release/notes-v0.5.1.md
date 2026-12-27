@@ -1,10 +1,19 @@
-# YuanGuardHV v0.5.1 — 能力注册表、构建主线唯一化、NPT 代际回收加固与 VMEXIT 元数据表
+# YuanGuardHV v0.5.1 — M0–M5 架构改进与工程治理落地 + U-01..U-04 + M6 结构拆分
 
 > PATCH 版本：无 Breaking 变更，可直接从 v0.5.0 升级。
 
 ## 变更范围
 
-v0.5.0..v0.5.1（U-01..U-04 + M6 结构拆分 + 仓库卫生）。
+v0.5.0..v0.5.1（M0–M5 架构改进 + U-01..U-04 + M6 结构拆分 + 仓库卫生）。
+
+## M0–M5 — 架构改进与工程治理（首次随本版发布）
+
+- **M0 可信基线与工程门禁**：独立构建入口（compile-only / link / gates / sign / verify）、签名顺序、产物身份清单、`verify_artifact -DeployCheck`、`emit_current.ps1`。
+- **M1 协议与设备可用性修复**：DEF-01 设备发现统一（`YghvDevice\DeviceName`）、DEF-02 回复长度契约、DEF-03 Java unprotect、DEF-04 NO_DEVICE 清理。
+- **M2 设计门槛**：ARCH-01 NPT 所有权/回收模型 + ARCH-02 VMEXIT 上下文清单与纯 CR 解码（离线模型 + 反例）。
+- **M3 生命周期与就绪**：DEF-05 局部回滚（FI-1..FI-4 实机 PASS）、DEF-06 核心状态 + 启动屏障（created=12 ready=12 failed=0）、ARCH-03 owner/phase 台账（13 项，U-02 后 13→15）。
+- **M4 低层落地**：ARCH-01a reserve 代际空闲栈、ARCH-01b PT registry、ARCH-01c reader-epoch 延迟回收、ARCH-02a 岛内上下文、ARCH-02b 纯解码 + DECODEASSIST、ARCH-02c 每 VCPU 遥测（avg_ticks 1195.7 → 1108.3，改善 7.3%）。
+- **M5 服务/注册表/通道边界**：`command_metadata.json` 单一来源 + `arch04_metadata_check.ps1`；ARCH-04 M5 ETW/HIDE/APC typed shared services（`*_svc_exec`）；IOCTL 与 registry 鉴权各自定义；追加式能力位（U-03）。
 
 ## Added — 新能力
 

@@ -53,7 +53,18 @@
 
 ## 自 v0.5.0 以来的变化（v0.5.1）
 
-本次是 **PATCH 版本**（无 Breaking 变更）：协议能力位追加、构建主线唯一化、NPT 代际回收加固、VMEXIT 元数据表与门禁，以及一次行为不变的结构拆分（M6）。完整条目见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.5.1 节。
+本次是 **PATCH 版本**（无 Breaking 变更）：**M0–M5 架构改进与工程治理落地**、协议能力位追加、构建主线唯一化、NPT 代际回收加固、VMEXIT 元数据表与门禁，以及一次行为不变的结构拆分（M6）。完整条目见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.5.1 节。
+
+**M0–M5（首次随本版发布）**：
+
+| 里程碑 | 内容 |
+|---|---|
+| **M0** | 可信基线 + 独立构建入口（compile-only / link / gates / sign / verify）、产物身份清单、`verify_artifact -DeployCheck` |
+| **M1** | 协议与设备可用性：DEF-01 设备发现统一（`YghvDevice\DeviceName`）、DEF-02 回复长度契约、DEF-03 Java unprotect、DEF-04 NO_DEVICE 清理 |
+| **M2** | 设计门槛：ARCH-01 NPT 所有权/回收模型、ARCH-02 VMEXIT 上下文清单与纯 CR 解码（离线模型 + 反例） |
+| **M3** | 生命周期与就绪：DEF-05 局部回滚（FI-1..4 实机 PASS）、DEF-06 核心状态 + 启动屏障、ARCH-03 owner/phase 台账（13 项） |
+| **M4** | 低层落地：ARCH-01a 代际空闲栈、ARCH-01b PT registry、ARCH-01c reader-epoch 退休、ARCH-02a 岛内上下文、ARCH-02b 纯解码、ARCH-02c 每 VCPU 遥测 |
+| **M5** | 服务/注册表/通道边界：`command_metadata.json` 单一来源、ETW/HIDE/APC typed shared services（`*_svc_exec`）、各通道鉴权独立、追加式能力位 |
 
 | 项 | 位置 | 说明 |
 |---|---|---|

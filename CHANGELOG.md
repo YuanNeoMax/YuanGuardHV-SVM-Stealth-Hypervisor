@@ -19,9 +19,20 @@
 
 ---
 
-## v0.5.1 — 能力注册表、构建主线唯一化、NPT 代际回收加固与 VMEXIT 元数据表（U-01..U-04 + M6，PATCH）
+## v0.5.1 — M0–M5 架构改进与工程治理落地 + U-01..U-04 + M6 结构拆分（PATCH）
 
 > PATCH 版本：无 Breaking 变更，可直接从 v0.5.0 升级。
+
+### M0–M5 — 架构改进与工程治理（首次随本版发布）
+
+> 这一段是本仓库自 v0.5.0 之后、与 U-01..U-04 同批落地的 M0–M5 交付物：之前只存在于工作树与 `plans/architecture-improvement/` 里，本版第一次随发布进入 main。
+
+- **M0 可信基线与工程门禁**：构建拆成独立入口（compile-only / link / static gates / map gates / sign / verify）；签名顺序 `compile → link → gates → sign → verify → full-hash manifest → Build SUCCESS`；产物身份清单（提交、配置、工具链、模块列表、未签名/签名哈希）；`verify_artifact.ps1 -DeployCheck` 独立核对部署一致性；`emit_current.ps1` 生成 CURRENT。
+- **M1 协议与设备可用性修复**：**DEF-01** 设备发现统一 —— 驱动把随机设备名发布到 `YghvDevice\DeviceName`，PS 与 JNI 读同一来源（显式覆盖保留）；**DEF-02** 回复长度契约 —— VIEW op 9–16 在所有权交接处设置长度，客户端校验 returned（截断/零长度/陈旧缓冲判失败）；**DEF-03** Java `unprotect` 真正清理；**DEF-04** `YGHV_NO_DEVICE` 清理守卫按 initialized 状态执行。
+- **M2 设计门槛（离线模型 + 反例）**：ARCH-01 NPT 所有权与回收（状态机 FREE→RESERVED/PUBLISHING→READY→LEASED→RETIRED→FREE；reserve/registry/回收设计；`m4/reserve_model.py` 等模型能复现旧协议反例）；ARCH-02 VMEXIT 上下文清单与纯解码设计（CR 写解码、REX.B、DecodeAssist 有无、RSP 源拒绝、范围校验；`m2/cr_decode_model.py` 10/10）。
+- **M3 驱动生命周期与就绪状态**：**DEF-05** 统一失败出口局部回滚（受控失败注入 FI-1..FI-4 实机 PASS，`entry_failed` 回滚后 live=0）；**DEF-06** 核心状态 CREATED/PREPARED/RUNNING/EXITED/FAILED + 启动屏障（created=12 ready=12 failed=0）；**ARCH-03** owner/phase 资源台账（13 项回滚步骤，U-02 后 13→15）；NO_DEVICE 集成。
+- **M4 低层改造落地**：**ARCH-01a** reserve 代际标签无锁空闲栈（512 槽，gen-CAS 原子领取/归还）；**ARCH-01b** PT registry 与 PDE 写者所有权；**ARCH-01c** reader-epoch 延迟回收（`npt_retire_reclaim` PASSIVE-only）；**ARCH-02a** 岛内上下文原语（去掉 GIF=0 下的 MM 翻译调用，有界读取 + 缓存 PA）；**ARCH-02b** 纯 CR 解码核心（header-only `yghv_cr_decode.h`）与 DECODEASSIST 位；**ARCH-02c** 每 VCPU 遥测槽 + PASSIVE 聚合（实测 avg_ticks 1195.7 → 1108.3，改善 7.3%）。
+- **M5 服务、命令注册表与通道边界**：`plans/architecture-improvement/m5/command_metadata.json` 作为命令元数据单一来源（`arch04_metadata_check.ps1` 双向匹配）；**ARCH-04 M5** ETW / HIDE / APC typed shared services（`yghv_{etw,hide,apc}_service.c/.h`，IOCTL 与 registry 共用同一个 `*_svc_exec`）；通道鉴权各自定义（IOCTL = owner/CR3/SeDebug；registry = key 写 ACL，**不可**混用 IOCTL 鉴权）；协议版本保留既有数值、追加式能力位（U-03）。
 
 ### Added
 
