@@ -10,12 +10,50 @@
 > **注意本项目的版本号语义**：0.x 阶段，MINOR 版本可能包含**破坏性变更**
 > （运行时开关语义、默认配置）。每次有此类变更都会在下面明确标注 **Breaking**。
 
-> **标签只打在确有形态变化的节点上**：v0.1.0 / v0.2.0 / v0.3.0 / v0.4.0 / v0.4.17。
+> **标签只打在确有形态变化的节点上**：v0.1.0 / v0.2.0 / v0.3.0 / v0.4.0 / v0.4.17 / v0.5.0 / v0.5.1。
 > 中间十六次迭代（v0.4.1 – v0.4.16）的技术内容全部保留在本文里，但**不各占一个版本号** ——
 > 它们原先的十六个 tag 指向同样两个提交，那不是发布历史，是构建记录。
 
 > 每个小节 Verification 块里的脚本数 / PASS 数是**当时的快照**，不随之后的版本变化。
 > 那是历史记录，不是当前值。
+
+---
+
+## v0.5.1 — 能力注册表、构建主线唯一化、NPT 代际回收加固与 VMEXIT 元数据表（U-01..U-04 + M6，PATCH）
+
+> PATCH 版本：无 Breaking 变更，可直接从 v0.5.0 升级。
+
+### Added
+
+- **U-03 能力注册表（协议 v1.1，追加式）**：`YGHV_RC_PING` 保持 v1 契约 `out[0]=1`（协议版本）与 `out[1]=(uint64_t)YGHV_RC_APC_RUN + 1`（ops 数）**逐字不变**，追加 `out[2]` op 位图、`out[3]` 能力位图（ETW/HIDE/APC/GNPT/READER_EPOCH/TYPED_SVC）、`out[4]`/`out[5]` 位宽（64）。位定义在 `hv/common/yghv_capability.h`，每个能力位由编译期宏推导（`#if defined(...)`），另有「能力位 ⇄ op 位图」自洽断言。实机读数 `out=[0x1,0x6,0x3F,0x3F,0x40,0x40]`。
+- **U-03 客户端常量生成**：`plans/architecture-improvement/m5/gen_client_consts.py` 从 `command_metadata.json` + 头文件布局 + 适配器回复投影三层交叉校验，生成 `tools/yghv_client_consts.ps1` 与 `tools/yghv_client/YghvClientConsts.java`（各 117 常量）；`--check` 检测漂移、`--verify-clients` 19/19 组与现网客户端一致。
+- **U-01 构建主线唯一化**：`build.bat` 在三个变量为空时自动补齐 `206 / COEXIST=1 / GNPT=1`（无需 env）；非 206 目标在编译前 fail-closed（exit 1，提示 `YGHV_LEGACY_OPT_IN=1`）；旧路径保留为显式 legacy 实验目标。
+- **U-02 NPT 代际回收**：ARCH-01a/b/c（reserve 代际空闲栈、PT registry、reader-epoch 退休）；F-1 协议硬化 —— claim 成功后复检 `min_active`，不再静默则原子回滚到 RETIRING（属防御性硬化，当前源码路径不可达）。
+- **U-04 VMEXIT 测试元数据表**：`plans/.../m2/vmexit_route_table.json` 覆盖 `SvHandleVmExit` 全部 38 个 `case VMEXIT_*`（rip_class：ADVANCE 31 / INJECT 4 / HOLD 3）；**热路径仍是显式 switch，不做函数指针插件化**（按规划结论）。
+- **新门禁**：`build_default_check`、`npt_gen_reclaim_check`、`capability_registry_check`、`vmexit_route_meta_check`、`resource_ledger_check`、`arch04_metadata_check`、`etw/hide/apc_service_source_check`。
+
+### Changed
+
+- **M6 结构拆分（纯搬运，行为不变）**：`control/` 域（`control_protect.c`、`control_mem.c`）、`features/*_adapter.c`（7 个）、`protect_*.c`、`common/yghv_trace.c`；`main.c` 旧实验代码由 `YGHV_EXPERIMENT` 门控（默认 1，行为不变）。
+- `run_source_checks.ps1`：并行 + 结果缓存；`build.bat` 纳入缓存键（改它强制全量重跑）；缓存键扩展 `.psm1`。
+- `tools/Yghv.CScan.psm1`、`tools/Yghv.ProbeCommon.psm1`：共享 PowerShell 模块。
+- `tests/` 各检查器适配拆分后的文件布局（control/*.c、features/*_adapter.c）。
+
+### Fixed
+
+- **`irql_contract_check.ps1` 的 `$badMsg` 从未 throw**：间接调用违规只打印 `[irql] FAIL:` 仍 exit 0；现补 `throw $badMsg`（合成树实测：修前 exit 0 → 修后 exit 1）。
+- **`docs_check` 文档门**与计数口径（56 脚本 / 309 PASS / 225 自检）。
+- 客户端 DEF-01/02：设备名由驱动发布到 `YghvDevice\DeviceName`；回复长度契约在每个回复调用处校验。
+
+### Removed
+
+- **不规范的孤儿 tag `v0.4.1` / `v0.4.2` / `v0.4.3` 及其 GitHub Release**：它们指向 `backup/pre-rewrite-20261129-1231` 分支上的提交（不在 main 历史里），且 2026-12-13 的 Release 发布时间晚于 v0.5.0，导致 GitHub「Latest」错误显示为 v0.4.3。镜像文件仍在 `.release/` 归档（按 CHANGELOG 既有说明从文件取，不重建 tag）。
+- `yghvtest.etl`（8 KB ETW 测试捕获，9.773 误提交）移出仓库；`.release/notes-v0.4.{1,2,3}-rel.md` 三份草稿移出。
+
+### Verification
+
+- `run_source_checks.ps1`：ALL SOURCE CHECKS PASS，EXIT=0，[FAIL]=0，`scripts=56 passes=309 selftests=225`；`docs_check` / `eol_check` / `source_citation_check` 全 EXIT=0。
+- 镜像 `316095C3…`/340,352（`bin == C:\yghv_pa.sys == 备份`）；实机回归：load 3/3、ioctl_channels 18/18、registry_channels 10/10、pt 10/10、apc 10/10、unload 4/4、final 7/7；inject 16/18（2 项为已知 early op14 未采到）；hide 为偶发 flaky（已记录待跟踪）。
 
 ---
 
@@ -147,6 +185,8 @@ Build SUCCESS              0 FAIL / 194 PASS
 > 不重建这三个 tag：一个 tag 必须指向一个提交，而它们的提交已经不在历史里；
 > 指向别的提交会让「这个版本对应哪份代码」变成一个假的可核对事实。
 > **要拿这三个版本的驱动，从 `.release/` 取文件，按上面的 SHA256 核对。**
+
+> **2026-12-27（v0.5.1）补记**：2026-12-13 曾把这三个 tag 重新打到 ackup/pre-rewrite-20261129-1231 分支上的提交并发布 Release，使 GitHub 的 Latest 错误显示为 v0.4.3；这些 tag 与 Release 已随 v0.5.1 一并删除（tag 仍不重建，镜像仍从 .release/ 取）。
 
 ### v0.4.16 — 线程隐藏
 
