@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # unload_resource_check.ps1 -- 9.691
 #
 # WHY THIS EXISTS
@@ -56,54 +59,6 @@ $ErrorActionPreference = 'Stop'
 #   * It does not check that the release is CALLED on every path, only that it is
 #     reachable from DriverUnload.
 
-function Strip-Comments([string]$Text) {
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    $t = [regex]::Replace($t, '\bextern\b[^;{}]*;', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
-    return $t
-}
-
-function Get-Definitions([string[]]$texts) {
-    $defs = @{}
-    $where = @{}
-    for ($i = 0; $i -lt $texts.Count; $i++) {
-        $code = Strip-Comments $texts[$i]
-        foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
-            $name = $m.Groups[1].Value
-            if ($name -match '^(if|for|while|switch|return|else|sizeof)$') { continue }
-            if ($defs.ContainsKey($name)) { continue }
-            $start = $m.Index
-            $depth = 0
-            $end = -1
-            for ($k = $start; $k -lt $code.Length; $k++) {
-                if ($code[$k] -eq '{') { $depth++ }
-                elseif ($code[$k] -eq '}') { $depth--; if ($depth -eq 0) { $end = $k; break } }
-            }
-            if ($end -lt 0) { continue }
-            $defs[$name] = $code.Substring($start, $end - $start)
-            $where[$name] = $i
-        }
-    }
-    return @{ Defs = $defs; Where = $where }
-}
-
-function Get-Closure([hashtable]$defs, [string[]]$roots) {
-    $seen = @{}
-    $queue = New-Object 'System.Collections.Generic.Queue[string]'
-    foreach ($r in $roots) { if ($defs.ContainsKey($r) -and -not $seen.ContainsKey($r)) { $seen[$r] = $true; $queue.Enqueue($r) } }
-    while ($queue.Count -gt 0) {
-        $n = $queue.Dequeue()
-        foreach ($c in [regex]::Matches($defs[$n], '\b(\w+)\s*\(')) {
-            $callee = $c.Groups[1].Value
-            if ($seen.ContainsKey($callee)) { continue }
-            if (-not $defs.ContainsKey($callee)) { continue }
-            $seen[$callee] = $true
-            $queue.Enqueue($callee)
-        }
-    }
-    return $seen
-}
-
 $script:Family = @(
     @{ Kind = 'contiguous';     Alloc = 'MmAllocateContiguousMemory|MmAllocateContiguousNodeMemory'; Free = 'MmFreeContiguousMemory' },
     @{ Kind = 'pool';           Alloc = 'ExAllocatePoolWithTag|ExAllocatePool2|ExAllocatePoolWithQuotaTag|ExAllocatePool'; Free = 'ExFreePoolWithTag|ExFreePool' },
@@ -125,7 +80,7 @@ function Get-FamilyFor([string]$api) {
 function Get-Sites([string[]]$Raw, [string[]]$Names) {
     $sites = New-Object 'System.Collections.Generic.List[object]'
     for ($i = 0; $i -lt $Raw.Count; $i++) {
-        $codeLines = @((Strip-Comments $Raw[$i]) -split ([string][char]10))
+        $codeLines = @((Remove-YghvCComment $Raw[$i] -KeepLines -BlankExtern) -split ([string][char]10))
         $rawLines = @($Raw[$i] -split ([string][char]10))
         for ($li = 0; $li -lt $codeLines.Count; $li++) {
             $line = $codeLines[$li]
@@ -173,7 +128,7 @@ function Get-Sites([string[]]$Raw, [string[]]$Names) {
 function Get-Findings([hashtable]$Defs, [string[]]$Raw, [string[]]$Names) {
     $found = New-Object 'System.Collections.Generic.List[string]'
     $notes = New-Object 'System.Collections.Generic.List[string]'
-    $unload = Get-Closure $Defs @('DriverUnload')
+    $unload = Get-YghvCClosure $Defs @('DriverUnload')
 
     $sites = Get-Sites $Raw $Names
     $kept = 0
@@ -240,7 +195,7 @@ $selfCases = @(
 )
 $selfFailures = New-Object 'System.Collections.Generic.List[string]'
 foreach ($c in $selfCases) {
-    $pack = Get-Definitions $c.Texts
+    $pack = Get-YghvCDefinition $c.Texts -WithWhere
     $r = Get-Findings $pack.Defs $c.Texts @()
     $hit = $r.Findings.Count -gt 0
     if ($c.Expect) {
@@ -264,7 +219,7 @@ $files = @(Get-ChildItem -Path $hv -Recurse -Include *.c, *.cpp | ForEach-Object
 if ($files.Count -lt 10) { throw "unload_resource_check: only $($files.Count) source file(s) under $hv - wrong tree?" }
 $raw = @($files | ForEach-Object { Get-Content -LiteralPath $_ -Raw })
 $names = @($files | ForEach-Object { Split-Path -Leaf $_ })
-$pack = Get-Definitions $raw
+$pack = Get-YghvCDefinition $raw -WithWhere
 if (-not $pack.Defs.ContainsKey('DriverUnload')) { throw 'unload_resource_check: no DriverUnload definition found - refusing to report' }
 $result = Get-Findings $pack.Defs $raw $names
 if ($result.Unload -lt 20) { throw "unload_resource_check: the unload closure is only $($result.Unload) function(s) - DriverUnload is not being followed, refusing to report" }

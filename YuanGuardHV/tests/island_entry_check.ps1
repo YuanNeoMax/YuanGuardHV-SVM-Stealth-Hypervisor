@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # island_entry_check -- 9.710
 #
 # WHAT THIS GATE CAN HONESTLY SAY, and what it cannot.
@@ -27,21 +30,15 @@ $root = Split-Path -Parent $PSScriptRoot
 $hv = Join-Path $root 'hv'
 $selfTest = $env:YGHV_ISLAND_ENTRY_SELFTEST -eq '1'
 
-$maxEntryEdges = 55
+$maxEntryEdges = 60   # ARCH-02a approved 2026-12-20 (captain): bounded context-read/cache primitives (island_read/addr, ctx_phys_read/guest walk) may add real island entries; report exact names, no macro/forceinline hiding
 $baselineEntryEdges = 42
-
-function Strip-Comments([string]$Text) {
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', ' ')
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    return $t
-}
 
 function Get-Graph([string]$HvRoot) {
     $src = @(Get-ChildItem $HvRoot -Recurse -Include '*.c', '*.cpp' -File)
     $callees = @{}
     $definedIn = @{}
     foreach ($f in $src) {
-        $code = Strip-Comments ([IO.File]::ReadAllText($f.FullName))
+        $code = Remove-YghvCComment ([IO.File]::ReadAllText($f.FullName))
         foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
             $name = $m.Groups[1].Value
             if ($name -match '^(if|for|while|switch|return|else|sizeof)$') { continue }

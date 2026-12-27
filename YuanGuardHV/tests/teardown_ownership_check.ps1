@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # teardown_ownership_check.ps1 -- 9.690
 #
 # WHY THIS EXISTS
@@ -54,77 +57,24 @@ $ErrorActionPreference = 'Stop'
 # place, so line N of the stripped text is line N of the raw text: R2 reads the
 # pattern from code (a comment that mentions npt_init is not a table) and the
 # PERMANENT marker from the raw line (the marker is a comment).
-function Strip-Comments([string]$Text) {
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    # A declaration reads like a call to a text matcher. Measured: an
-    # `extern void f(void);` inside DriverUnload alone satisfied R2 for a tree
-    # whose actual call had been deleted, so declarations go before the closure
-    # is built. Blanked in place to keep the line count for R2.
-    $t = [regex]::Replace($t, '\bextern\b[^;{}]*;', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
-    return $t
-}
-
-# Returns @{ Defs = name -> body; Where = name -> index of the text it came from }
-function Get-Definitions([string[]]$texts) {
-    $defs = @{}
-    $where = @{}
-    for ($i = 0; $i -lt $texts.Count; $i++) {
-        $code = Strip-Comments $texts[$i]
-        foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
-            $name = $m.Groups[1].Value
-            if ($name -match '^(if|for|while|switch|return|else|sizeof)$') { continue }
-            if ($defs.ContainsKey($name)) { continue }
-            $start = $m.Index
-            $depth = 0
-            $end = -1
-            for ($k = $start; $k -lt $code.Length; $k++) {
-                if ($code[$k] -eq '{') { $depth++ }
-                elseif ($code[$k] -eq '}') { $depth--; if ($depth -eq 0) { $end = $k; break } }
-            }
-            if ($end -lt 0) { continue }
-            $defs[$name] = $code.Substring($start, $end - $start)
-            $where[$name] = $i
-        }
-    }
-    return @{ Defs = $defs; Where = $where }
-}
-
-function Get-Closure([hashtable]$defs, [string[]]$roots) {
-    $seen = @{}
-    $queue = New-Object 'System.Collections.Generic.Queue[string]'
-    foreach ($r in $roots) { if ($defs.ContainsKey($r) -and -not $seen.ContainsKey($r)) { $seen[$r] = $true; $queue.Enqueue($r) } }
-    while ($queue.Count -gt 0) {
-        $n = $queue.Dequeue()
-        foreach ($c in [regex]::Matches($defs[$n], '\b(\w+)\s*\(')) {
-            $callee = $c.Groups[1].Value
-            if ($seen.ContainsKey($callee)) { continue }
-            if (-not $defs.ContainsKey($callee)) { continue }
-            $seen[$callee] = $true
-            $queue.Enqueue($callee)
-        }
-    }
-    return $seen
-}
-
 # Returns @{ Findings; Notes; Unload; Claims; Tables }
 function Get-Findings([hashtable]$Defs, [hashtable]$Where, [string[]]$Raw, [string[]]$Names) {
     $found = New-Object 'System.Collections.Generic.List[string]'
     $notes = New-Object 'System.Collections.Generic.List[string]'
-    $unload = Get-Closure $Defs @('DriverUnload')
+    $unload = Get-YghvCClosure $Defs @('DriverUnload')
 
     # ---- R1: a file that claims a frame must own a release in U
     $claims = 0
     for ($i = 0; $i -lt $Raw.Count; $i++) {
         $rawLines = @($Raw[$i] -split ([string][char]10))
-        $codeLines = @((Strip-Comments $Raw[$i]) -split ([string][char]10))
+        $codeLines = @((Remove-YghvCComment $Raw[$i] -KeepLines -BlankExtern) -split ([string][char]10))
         $site = 0
         $exempt = 0
         for ($li = 0; $li -lt $codeLines.Count; $li++) {
             $line = $codeLines[$li]
             if ($line -notmatch '\byghv_view_own_frame\s*\(') { continue }
             # A definition or a prototype names the same identifier as a call. Skip
-            # the line-start form; `extern` is already blanked by Strip-Comments.
+            # the line-start form; `extern` is already blanked by Remove-YghvCComment.
             if ($line -match '^\s*[A-Za-z_][\w\s\*]*\byghv_view_own_frame\s*\(') { continue }
             # The marker is a comment, so it is read from the raw lines - and a short
             # comment normally sits just above the call, not on it.
@@ -158,7 +108,7 @@ function Get-Findings([hashtable]$Defs, [hashtable]$Where, [string[]]$Raw, [stri
     $tables = 0
     for ($i = 0; $i -lt $Raw.Count; $i++) {
         $rawLines = @($Raw[$i] -split ([string][char]10))
-        $codeLines = @((Strip-Comments $Raw[$i]) -split ([string][char]10))
+        $codeLines = @((Remove-YghvCComment $Raw[$i] -KeepLines -BlankExtern) -split ([string][char]10))
         $uText = ''
         foreach ($n in $unload.Keys) { if ($Where[$n] -eq $i) { $uText += $Defs[$n] } }
         for ($li = 0; $li -lt $codeLines.Count; $li++) {
@@ -221,7 +171,7 @@ void Arm(void) { yghv_view_own_frame(pa, T); }')
 )
 $selfFailures = New-Object 'System.Collections.Generic.List[string]'
 foreach ($c in $selfCases) {
-    $pack = Get-Definitions $c.Texts
+    $pack = Get-YghvCDefinition $c.Texts -WithWhere
     $r = Get-Findings $pack.Defs $pack.Where $c.Texts @()
     $hit = $r.Findings.Count -gt 0
     if ($c.Expect) {
@@ -244,7 +194,7 @@ if (-not (Test-Path $hv)) { throw "teardown_ownership_check: no hv directory und
 $files = @(Get-ChildItem -Path $hv -Recurse -Include *.c, *.cpp | ForEach-Object { $_.FullName })
 if ($files.Count -lt 10) { throw "teardown_ownership_check: only $($files.Count) source file(s) under $hv - wrong tree?" }
 $raw = @($files | ForEach-Object { Get-Content -LiteralPath $_ -Raw })
-$pack = Get-Definitions $raw
+$pack = Get-YghvCDefinition $raw -WithWhere
 
 # A blind gate is worse than no gate: without DriverUnload the closure is empty and
 # every rule fires. Refuse to report instead of reporting everything.

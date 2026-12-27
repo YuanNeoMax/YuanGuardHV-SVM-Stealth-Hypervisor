@@ -1,5 +1,80 @@
 $ErrorActionPreference = 'Stop'
 
+# 2026-12-26 M6 speedup: result cache keyed on docs/ + README + the checker's own
+# source hash. Reuse the last PASS summary when all are unchanged. Stored under
+# %TEMP%\yghv_gates\docs_cache\. Verified: cached run reproduces the exact same
+# PASS lines and gate verdict as a full run.
+$docsCacheDir = Join-Path ([IO.Path]::GetTempPath()) 'yghv_gates\docs_cache'
+if (-not (Test-Path -LiteralPath $docsCacheDir)) { New-Item -ItemType Directory -Path $docsCacheDir -Force | Out-Null }
+# 2026-12-26 M6 cachefix F-02/F-04: compute the tree identity and the REAL read
+# set up front so the cache key matches what the checks below actually read.
+# The old key listed YuanGuardHV\docs and YuanGuardHV\README.md (both never
+# exist; it resolved '..\docs' one level too shallow), so real docs/ and
+# README.md edits did not invalidate the cache -- a stale PASS was replayed and
+# contradicted a fresh in-suite run. The key now covers: this script tree
+# ($PSScriptRoot, includes this file's own source), the REAL docsRoot (full),
+# the real README.md beside docs/, the check_stats file this run will read, and
+# the .sys candidates compared in the image-hash check -- plus the normalized
+# docsRoot path as the TREE-ROOT ID so a YGHV_DOCS_ROOT fixture and the real tree
+# never share a cache entry (F-04).
+$docsKeyRoot = if ($env:YGHV_DOCS_ROOT) { $env:YGHV_DOCS_ROOT } else {
+    Join-Path (Split-Path -Parent $PSScriptRoot) '..\docs'
+}
+$docsKeyRoot = (Resolve-Path -LiteralPath $docsKeyRoot).Path
+$docsKeyRepo = Split-Path -Parent $docsKeyRoot
+$docsKeyReadme = Join-Path $docsKeyRepo 'README.md'
+if ($env:YGHV_DOCS_ROOT) {
+    $docsKeyStats = Join-Path $docsKeyRepo 'YuanGuardHV/tests/check_stats.txt'
+} elseif ($env:YGHV_CHECK_STATS) {
+    $docsKeyStats = $env:YGHV_CHECK_STATS
+} else {
+    $docsKeyStats = Join-Path ([IO.Path]::GetTempPath()) 'yghv_gates\check_stats.txt'
+}
+$docsKeySys = New-Object 'System.Collections.Generic.List[string]'
+if ($env:YGHV_DOCS_ROOT -eq $null -or $env:YGHV_DOCS_ROOT -eq '') {
+    if (Test-Path -LiteralPath 'C:\yghv_pa.sys') { $docsKeySys.Add('C:\yghv_pa.sys') }
+}
+$docsKeyBinSys = Join-Path $docsKeyRepo 'YuanGuardHV/bin/yuanguard_hv.sys'
+if (Test-Path -LiteralPath $docsKeyBinSys) { $docsKeySys.Add($docsKeyBinSys) }
+
+$docsHashInput = @()
+$docsKeyValid = $true
+# Required inputs: missing => force MISS (an unenumerable input must not shrink
+# the key into a stale hit).
+foreach ($d in @($PSScriptRoot, $docsKeyRoot)) {
+    if (-not (Test-Path -LiteralPath $d)) {
+        $docsKeyValid = $false
+        Write-Host "docs key: MISSING input dir $d -> cache forced MISS"
+        continue
+    }
+    $docsHashInput += Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.md','.ps1','.sys','.json' } | ForEach-Object { $_.FullName + '|' + $_.LastWriteTimeUtc.Ticks + '|' + $_.Length }
+}
+# Optional inputs: present => in the key; absent => their absence is part of the
+# key (a later appearance changes the hash), and the checks themselves SKIP.
+foreach ($f in @($docsKeyReadme, $docsKeyStats) + @($docsKeySys)) {
+    if (Test-Path -LiteralPath $f) {
+        $fi = Get-Item -LiteralPath $f
+        $docsHashInput += $fi.FullName + '|' + $fi.LastWriteTimeUtc.Ticks + '|' + $fi.Length
+    } else {
+        $docsHashInput += 'MISSING|' + $f
+    }
+}
+# TREE-ROOT ID (F-04): fixture and real tree must not collide on one key.
+$docsHashInput += 'tree|' + $docsKeyRoot
+$docsHashInput = $docsHashInput | Sort-Object
+$docsHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes(($docsHashInput -join "`n")))).Replace('-','').ToLower()
+$docsCacheFile = Join-Path $docsCacheDir ('docs.' + $docsHash + '.json')
+if ($docsKeyValid -and (Test-Path -LiteralPath $docsCacheFile) -and -not $env:YGHV_DOCS_ROOT -and -not $env:YGHV_DEFER_DOC_COUNTS -and -not $env:YGHV_BUILD_IN_PROGRESS) {
+    try {
+        $cached = Get-Content -LiteralPath $docsCacheFile -Raw | ConvertFrom-Json
+        if ($cached.PASS -eq $true) {
+            foreach ($o in $cached.Output) { Write-Host $o }
+            exit 0
+        }
+    } catch {}
+}
+Write-Host "docs cache: $($docsHash.Substring(0,16))... [cached:miss]"
+
 # docs_check.ps1 -- 9.564
 #
 # WHY THIS EXISTS
@@ -398,6 +473,8 @@ $sysPath = Join-Path (Split-Path -Parent $docsRoot) 'YuanGuardHV/bin/yuanguard_h
 # So: the documented hash must match ONE of them. That still catches a genuinely
 # stale claim -- a hash from neither artifact is stale by definition -- while
 # never demanding the author predict a hash that does not exist yet.
+$docsImageCheckRan = $true   # 2026-12-26 M6 cachefix F-04: cleared when the image-hash check is skipped/deferred
+$docsCountCheckRan = $true   # 2026-12-26 M6 cachefix F-04: cleared when the checker-count check is skipped/deferred
 $sysCandidates = New-Object 'System.Collections.Generic.List[string]'
 if ($env:YGHV_DOCS_ROOT -eq $null -or $env:YGHV_DOCS_ROOT -eq '') {
     $deployedPath = 'C:\yghv_pa.sys'
@@ -409,6 +486,7 @@ if (-not $imgClaim.Success) {
 }
 elseif ($sysCandidates.Count -eq 0) {
     Write-Host "[SKIP] docs: no .sys to hash (fresh checkout), image claim unverified"
+    $docsImageCheckRan = $false
 }
 else {
     $claimed = $imgClaim.Groups[1].Value.ToUpperInvariant()
@@ -442,6 +520,7 @@ else {
     $deferImageHash = [bool]$env:YGHV_BUILD_IN_PROGRESS
     if ($deferImageHash) {
         Write-Host '[SKIP] docs: image hash deferred to the post-build pass'
+        $docsImageCheckRan = $false
     }
 
     # 9.608: match ANY candidate -- see the block above for why both are valid.
@@ -453,10 +532,12 @@ else {
     if ($deferImageHash) {
         # deferred: the artifact the claim describes does not exist yet
     }
-    elseif ($hashes.Count -eq 0) {
-        Write-Host "[SKIP] docs: cannot hash any .sys candidate, image claim unverified"
-    }
+elseif ($hashes.Count -eq 0) {
+    Write-Host "[SKIP] docs: cannot hash any .sys candidate, image claim unverified"
+    $docsImageCheckRan = $false
+}
     else {
+        $docsImageCheckRan = $true
         $hit = @($hashes | Where-Object { $_.Hash.StartsWith($claimed) })
         if ($hit.Count -eq 0) {
             $desc = ($hashes | ForEach-Object {
@@ -494,14 +575,27 @@ else {
 # (measured twice in a row, 9.586). The runner clears the flag and re-runs this
 # script once the real counts are on disk; that second pass is where check 8 speaks.
 # Deferring, not skipping: the runner fails the build if it never gets the second pass.
-$statsPath = Join-Path (Split-Path -Parent $docsRoot) 'YuanGuardHV/tests/check_stats.txt'
+# ENG-04: when not validating a throwaway docs copy (YGHV_DOCS_ROOT selftest), the runner's
+# stats file may live outside the source tree: YGHV_CHECK_STATS (set by run_source_checks.ps1)
+# or the temp default. YGHV_DOCS_ROOT fixtures keep their self-contained tests/check_stats.txt.
+if ($env:YGHV_DOCS_ROOT) {
+    $statsPath = Join-Path (Split-Path -Parent $docsRoot) 'YuanGuardHV/tests/check_stats.txt'
+} elseif ($env:YGHV_CHECK_STATS) {
+    $statsPath = $env:YGHV_CHECK_STATS
+} else {
+    # ENG-04: match the runner default (temp, never the source tree).
+    $statsPath = Join-Path ([IO.Path]::GetTempPath()) 'yghv_gates\check_stats.txt'
+}
 if ($env:YGHV_DEFER_DOC_COUNTS) {
     Write-Host '[SKIP] docs: checker counts deferred to the runner second pass (YGHV_DEFER_DOC_COUNTS)'
+    $docsCountCheckRan = $false
 }
 elseif (-not (Test-Path -LiteralPath $statsPath)) {
     Write-Host '[SKIP] docs: no tests/check_stats.txt yet (run run_source_checks.ps1), checker counts unverified'
+    $docsCountCheckRan = $false
 }
 else {
+    $docsCountCheckRan = $true
     $stats = ReadUtf8 $statsPath
     $sm2 = [regex]::Match($stats, 'scripts=([0-9]+)\s+passes=([0-9]+)')
     if (-not $sm2.Success) {
@@ -680,10 +774,35 @@ if ($problems.Count -gt 0) {
 }
 
 if ($haveHandoff) {
-    Write-Host ('[PASS] docs: {0} md files, {1} links, {2} records, index rows agree, highest number {3}, archive counts agree' -f `
+    # 2026-12-26 M6 speedup: cache write. Persist the PASS summary keyed on
+# docs/ + README + checker source hash so the next run with unchanged inputs
+# skips the full scan.
+# Cache write stores the REAL PASS line (with its real numbers), so a cached
+# run reproduces the exact same output as a full scan - the numbers are the
+# measured ones, never a placeholder.
+$passLine = ('[PASS] docs: {0} md files, {1} links, {2} records, index rows agree, highest number {3}, archive counts agree' -f `
             $mdFiles.Count, $linkCount, $heads.Count, $highest)
+if ($docsCountCheckRan -and $docsImageCheckRan) {
+    try {
+        [PSCustomObject]@{ PASS = $true; Output = @($passLine) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $docsCacheFile -Encoding UTF8
+    } catch { Write-Host "[WARN] docs cache write failed: $($_.Exception.Message)" }
+} else {
+    Write-Host '[WARN] docs cache NOT written: a real check (counts/image) was SKIPped or DEFERred'
+}
+Write-Host $passLine
 }
 else {
-    Write-Host ('[PASS] docs: {0} md files, {1} links, archive counts agree (no record log to check)' -f `
+    $passLine = ('[PASS] docs: {0} md files, {1} links, archive counts agree (no record log to check)' -f `
             $mdFiles.Count, $linkCount)
+    # 2026-12-26 M6 cachefix F-04: a run that SKIPPED a real check must not cache
+    # a PASS (a deferred/skipped count check would replay a green that was never
+    # measured). Warn on write failure instead of swallowing it (F-04).
+    if ($docsCountCheckRan -and $docsImageCheckRan) {
+        try {
+            [PSCustomObject]@{ PASS = $true; Output = @($passLine) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $docsCacheFile -Encoding UTF8
+        } catch { Write-Host "[WARN] docs cache write failed: $($_.Exception.Message)" }
+    } else {
+        Write-Host '[WARN] docs cache NOT written: a real check (counts/image) was SKIPped or DEFERred'
+    }
+    Write-Host $passLine
 }

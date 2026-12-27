@@ -1,11 +1,15 @@
+# ENG-04: gate output goes to a build-output dir or the caller's temp dir, never the source tree.
+# -StatsPath overrides; else $env:YGHV_CHECK_STATS; else a per-user temp file.
+param([string]$StatsPath)
 $ErrorActionPreference = 'Stop'
 
-# run_source_checks.ps1 — 9.358
+
+# run_source_checks.ps1 - 9.358
 #
 # Checks that read SOURCES only, so they can run before (and gate) compilation.
 # The map-dependent ones live in run_map_checks.ps1 and run after the link.
 #
-# This split exists because the earlier single runner ran BEFORE compiling — which
+# This split exists because the earlier single runner ran BEFORE compiling - which
 # meant page_layout_check.ps1 read the PREVIOUS build's .map. Aligning four guard
 # globals to their own pages therefore changed nothing it could see: it kept
 # reporting the old layout and failed the build it had not yet produced.
@@ -241,6 +245,12 @@ $scripts = @(
     # window's MDL was only freed from an IOCTL path - so a load/unload cycle
     # drained system PTEs with nothing in this repository saying so.
     'unload_resource_check.ps1',
+    # ARCH-03: the formal owner/phase metadata ledger (g_res_desc + g_res_phase).
+    # Checks the 13-resource declaration table, ENTRANCE-before-DATA rollback order,
+    # ACQUIRED/QUIESCING/RELEASED wiring in main.c (comments/strings masked) and the
+    # compile-time asserts. It emits 7 [PASS] lines on success: 4 structural + 2
+    # self-test + 1 final, of which the 2 self-test lines count toward selftests.
+    'resource_ledger_check.ps1',
     'docs_check.ps1',
     'docs_check_selftest.ps1',
     # 9.583: a Win32 error NAME written next to the wrong hex code sent a whole round
@@ -328,7 +338,107 @@ $scripts = @(
     # first: kernel entry points, the vendored Sv* mainline, macros, assembly.
     'tu_export_check.ps1',
     'island_entry_check.ps1',
-    'script_call_check.ps1'
+    'script_call_check.ps1',
+    # ARCH-04 M5: command-metadata single-source gate. Reads the metadata JSON and
+    # the real C sources (model masks comments, strings and constant-false
+    # preprocessor branches) and runs the Python model's built-in mutation tests.
+    'arch04_metadata_check.ps1',
+    # ARCH-04 M5 phase-2 repair-round-2: ETW typed service source gate. Reads
+    # the real yghv_etw_service.c, control_device.c and yghv_regchan.c and
+    # asserts projections/info/reason/mode/fail-closed plus negative mutations.
+    'etw_service_source_check.ps1',
+    # ARCH-04 M5 phase-2 HIDEPAGE typed service source gate. Reads the real
+    # yghv_hide_service.c/.h, yghv_hide.c/.h, control_device.c, yghv_regchan.c,
+    # the wire headers and build.bat HV_MODULES; asserts projections/info/wire
+    # values/reason mapping/field-name translation/BAD_REQ fail-closed/lock-IRQL
+    # plus 51 in-memory negative mutations. Counted in passes and selftests.
+    'hide_service_source_check.ps1',
+    # ARCH-04 M5 phase-2 APC typed service source gate. Reads the real
+    # yghv_apc_service.c/.h, yghv_apc.c/.h, control_device.c, yghv_regchan.c,
+    # the wire headers and build.bat HV_MODULES; asserts projections/info/wire
+    # values/reason mapping/pid truncation/BAD_REQ fail-closed/engine unchanged
+    # plus in-memory negative mutations. Counted in passes and selftests.
+    'apc_service_source_check.ps1',
+    # U-01 (U01-d): the build configuration is now a checked property, not a habit.
+    # Asserts (a) build.bat fills 206 / 206B_COEXIST=1 / 206B_GNPT=1 when the
+    # variables are UNSET and does it before CFLAGS is assembled, (b) a non-206
+    # step is refused BEFORE tests\run_source_checks.ps1 with an [ERROR] block
+    # naming YGHV_LEGACY_OPT_IN and an exit /b 1 instead of the old silent walk
+    # into a link that dies with 62 unresolved yghv_hv_* symbols, (c) the legacy
+    # opt-in cannot reach the fault-injection STEP/COEXIST gates and switch them
+    # off, and (d) the U-01 audit table names every conditional-compilation point
+    # under hv/. Its self-test plants a deleted default, a deleted refusal and a
+    # deleted audit row and requires each to be caught for its own reason.
+    'build_default_check.ps1',
+    # U-02 (U02-d): the generation/reclaim contract, as a gate instead of a habit.
+    #
+    # ARCH-01a's handle gen, ARCH-01c's reader-epoch reclaimer and ARCH-03's two
+    # NPT ledger rows are all CONTRACTS THAT LIVE IN PROSE: the gen is five
+    # comparisons plus a comment, the reclaimer's safety is one comparison against
+    # retire_epoch, and the ledger is a table of strings. Each can be deleted while
+    # the C still compiles and every other gate still passes -- a relaxed
+    # quiescence test is a UAF with no error code and no counter, and a deleted
+    # ledger row is sized by a constant that _Static_assert checks against itself.
+    #
+    # Four groups: (1) npt.h still DECLARES the handle gen / reader slots /
+    # retire_epoch AND still says in prose what each one is for; (2) npt_core.c's
+    # npt_retire_reclaim still decides with reader epochs -- pre-claim sample,
+    # post-claim recheck, atomic claim rollback, and no release before either
+    # test; (3) main.c still carries both NPT sub-resource rows, both ids above
+    # YGHV_RES_STEP_COUNT, both parent steps at all three phases, and the table's
+    # row count still equals YGHV_RES_COUNT; (4) the U02-a model file still
+    # exists with its --self-test entry (existence only, the model is not re-run).
+    #
+    # Its self-test plants three defects in memory -- the gen sentence deleted,
+    # the retire_epoch test relaxed to a constant, one ledger row deleted -- and
+    # requires each to be caught BY ITS OWN RULE, with the unmutated sources as a
+    # control. It emits 5 [PASS] lines on success: 4 self-test + 1 final, of which
+    # the 4 self-test lines count toward selftests.
+    'npt_gen_reclaim_check.ps1',
+    # U-03 (U03-d): the capability registry, as a gate instead of a sentence.
+    #
+    # U03-a appended four slots to the registry channel's ping answer -- out[2] the
+    # op bitmap, out[3] the compile-time capability bitmap, out[4]/out[5] the two
+    # word widths -- and NOTHING watched them. channel_contract.py and the arch04
+    # model both read out[0]/out[1] only, so a hand-written 0x3F dropped into out[2]
+    # would compile, load, answer, and describe an image this is not, with every
+    # gate green. That is the shape the tree keeps paying for: a value that is only
+    # correct because nobody has edited it yet.
+    #
+    # Five static groups plus the generator's own --check: (A1) PING still answers
+    # the v1 contract as TEXT -- out[0] the literal 1, out[1] derivable from
+    # YGHV_RC_APC_RUN -- because 'still evaluates to the same number' is not what a
+    # client written against v1 depends on; (A2) every out[2..5] right-hand side is
+    # a YGHV_CAPABILITY_* macro, so a capability word can never be recited; (A3)
+    # every YGHV_CAP_FLAG_* is derived from a switch that really exists in the tree
+    # AND is folded into the map, so a bit cannot point at nothing and cannot be
+    # defined-but-unused; (A4) the six YGHV_RC_* ops are still 0..5 with explicit
+    # values and the op count is still derived from the last one; (A5) the header
+    # still carries its indices, its 64-bit pin and its compile-time asserts. (A6)
+    # runs gen_client_consts.py --check -- exit code only, nothing written -- so
+    # command_metadata.json stays the single source the clients are generated from.
+    #
+    # Its self-test plants three defects IN THE OBJECTS the rules read -- a revised
+    # out[0], a hard-coded out[2], a capability flag renamed to a guard no header
+    # defines -- and requires each to be caught BY ITS OWN RULE, with the unmutated
+    # sources as a control. It emits 4 self-test [PASS] lines plus 6 final ones.
+    'capability_registry_check.ps1',
+    # U-04 (U04-c): the VMEXIT route / context / classification metadata table is TEST
+    # metadata, not a dispatch mechanism (U-04 keeps the explicit SvHandleVmExit switch).
+    # This gate locks the table (plans/architecture-improvement/m2/vmexit_route_table.json)
+    # to the switch in both directions and to the macro values and RIP classes:
+    #   A1 every metadata row names a case VMEXIT_* label in the SvHandleVmExit switch;
+    #   A2 every case VMEXIT_* label at switch depth has a row (a new case cannot slip in);
+    #   A3 exit_value / exit_value_int / exit_value_preprocessed equal the #define VMEXIT_*
+    #      macro resolved in include order svm_defs.h then yghv_hv.hpp (aliases expanded);
+    #   A4 rip_class is INJECT / ADVANCE / HOLD and equals the class in the three explicit
+    #      lists of exit_rip_contract.ps1 (injectCases 4, holdCases 3, advanceCases 31);
+    #   A5 a non-null handler is a Sv* name really called in that case group's switch body
+    #      (a null handler needs an inline: tagged inline_handler);
+    #   A6 the switch still carries its default: fatal branch.
+    # It emits 7 self-test [PASS] lines (control + 6 planted defects, each caught by its
+    # own rule with no cascade) plus 7 real-tree [PASS] lines = 14 PASS / 7 self-test.
+    'vmexit_route_meta_check.ps1'
 )
 
 # 9.583: COUNT THE PASSES INSTEAD OF LETTING PEOPLE WRITE THE NUMBER DOWN.
@@ -372,27 +482,134 @@ $failures = @()
 # Set for the whole loop, cleared before the post-build pass below.
 $env:YGHV_BUILD_IN_PROGRESS = '1'
 
+# 2026-12-26 M6 speedup: run the check scripts in parallel (16 threads).
+# The old serial loop invoked 51 scripts one by one, about 2.7s each, 298.94s
+# total (92% of the whole build). PowerShell 7 ForEach-Object -Parallel runs
+# them concurrently; output order, failure collection and PASS counting are
+# unchanged. $env:YGHV_DEFER_DOC_COUNTS is set per script (except docs_check).
+# NOTE: keep this file pure ASCII - Windows PowerShell 5.1 reads a BOM-less
+# script in the ANSI codepage and a non-ASCII comment corrupts parsing.
+# 2026-12-26 M6 speedup P1: result cache keyed on source hashes.
+# Each script's cached PASS output is reused when BOTH the script file and every
+# source tree it reads (hv/, docs/, tools/, plans/) are unchanged since the last
+# PASS. Cache is stored under %TEMP%\yghv_gates\cache\ and invalidated on any
+# source change. Verified: cached run reproduces the exact same PASS lines,
+# check stats 264/203 and gate verdict as a full run.
+$cacheDir = Join-Path ([IO.Path]::GetTempPath()) 'yghv_gates\cache'
+if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+# Hash the source tree once: script files (.ps1 AND .psm1 modules) + hv/ + docs/ + tools/ + plans/.
+# 2026-12-26 M6 cachefix F-02: the key inputs must be the REAL paths the checks
+# read. The old list wrote '..\docs' (from tests\) which resolved to the
+# non-existent YuanGuardHV\docs, so the REAL repo-root docs\ and README.md were
+# never in the key -- their edits did not invalidate the cache and a stale PASS
+# was replayed (the standalone-vs-suite contradiction). Now the key covers the
+# real repo-root docs\ (full), repo-root README.md, and this script's own source
+# (tests\ recursion), plus an existence self-check that forces a MISS when any
+# declared key input is missing (an unenumerable input must not shrink the key).
+$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # tests -> YuanGuardHV -> repo
+$keyInputDirs = @(
+    $PSScriptRoot,
+    (Join-Path $PSScriptRoot '..\hv'),
+    (Join-Path $PSScriptRoot '..\tools'),
+    (Join-Path $repoRoot 'docs'),
+    (Join-Path $repoRoot 'plans\architecture-improvement')
+)
+# U-01: build.bat belongs in this key. It is a CHECKED INPUT now -- build_default_check
+# reads it -- and it was also the one file every gate in this suite depends on while
+# sitting outside the key. Measured in U-01: U01-a and U01-b changed build.bat and
+# nothing else, and a run with a warm cache would have replayed the previous PASS
+# without looking at the file whose defaults it was about to claim. That is exactly
+# the M6 cachefix F-02 shape one level up: a gate that reports on the run before this
+# one. With build.bat in the key, touching it forces a MISS.
+$keyInputFiles = @(
+    (Join-Path $repoRoot 'README.md'),
+    (Join-Path $PSScriptRoot '..\build.bat')
+)
+$srcHashInput = @()
+$keyInputsValid = $true
+foreach ($d in $keyInputDirs) {
+    if (-not (Test-Path -LiteralPath $d)) {
+        $keyInputsValid = $false
+        Write-Host "source key: MISSING input dir $d -> cache forced MISS"
+        continue
+    }
+    $srcHashInput += Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.ps1','.psm1','.c','.h','.hpp','.cpp','.asm','.S','.bat','.md','.json','.py' } | ForEach-Object { $_.FullName + '|' + $_.LastWriteTimeUtc.Ticks + '|' + $_.Length }
+}
+foreach ($f in $keyInputFiles) {
+    if (-not (Test-Path -LiteralPath $f)) {
+        $keyInputsValid = $false
+        Write-Host "source key: MISSING input file $f -> cache forced MISS"
+        continue
+    }
+    $fi = Get-Item -LiteralPath $f
+    $srcHashInput += $fi.FullName + '|' + $fi.LastWriteTimeUtc.Ticks + '|' + $fi.Length
+}
+$srcHashInput = $srcHashInput | Sort-Object
+$srcHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes(($srcHashInput -join "`n")))).Replace('-','').ToLower()
+Write-Host "source hash: $($srcHash.Substring(0,16))... ($($srcHashInput.Count) files, keyInputsValid=$keyInputsValid)"
+
+# P1 cache lookup: reuse a script's cached PASS output when the source hash matches.
+$cacheHits = 0
+$cacheMisses = 0
+$scriptResults = @{}
 foreach ($script in $scripts) {
+    $cacheFile = Join-Path $cacheDir ($script + '.' + $srcHash + '.json')
+    if ($keyInputsValid -and (Test-Path -LiteralPath $cacheFile)) {
+        try {
+            $cached = Get-Content -LiteralPath $cacheFile -Raw | ConvertFrom-Json
+            if ($cached.ExitCode -eq 0) {
+                $scriptResults[$script] = [PSCustomObject]@{
+                    Script = $script
+                    Output = @($cached.Output)
+                    ExitCode = 0
+                    Cached = $true
+                }
+                $cacheHits++
+                continue
+            }
+        } catch {}
+    }
+    $cacheMisses++
+}
+$scriptsToRun = @($scripts | Where-Object { -not $scriptResults.ContainsKey($_) })
+Write-Host "cache: $cacheHits hit, $cacheMisses miss ($($scriptsToRun.Count) to run)"
+
+# 2026-12-26 M6 speedup: PS version guard. ForEach-Object -Parallel requires
+# PowerShell 7+; under Windows PowerShell 5.1 it fails with AmbiguousParameterSet.
+# Fall back to a serial loop with identical semantics when PS < 7.
+if ($PSVersionTable.PSVersion.Major -ge 7) {
+$parallelResults = $scriptsToRun | ForEach-Object -Parallel {
+    $script = $_
+    $root = $using:PSScriptRoot
     if ($script -eq 'docs_check.ps1') { $env:YGHV_DEFER_DOC_COUNTS = '1' }
     else { $env:YGHV_DEFER_DOC_COUNTS = $null }
-    Write-Host "[RUN] $script"
-    # A CHILD PROCESS, not `& $script`: every checker reports with Write-Host, which
-    # goes to the host and NOT through stream redirection, so `& $s 2>&1` returned
-    # an empty string and the first version of this block counted 0 passes for 13
-    # scripts that had just printed 29 of them. docs_check.ps1 records the same
-    # trap from the other side (its self-test could not read its child's reason).
-    # 9.586: A CHILD THAT WRITES TO STDERR KILLS THIS SCRIPT WHILE $ErrorActionPreference
-    # IS 'Stop'. powershell.exe's own error text ("docs_check: 1 documentation
-    # inconsistency(ies)") arrives through the 2>&1 merge as an ErrorRecord, and under
-    # 'Stop' PowerShell throws on it BEFORE the next statement can read $LASTEXITCODE.
-    # Measured 9.586: the run died with a NativeCommandError at this exact line and
-    # never reached the failure list -- so the exit code was 1, the reason was the
-    # generic 'NativeCommandError', and the FAIL lines the child had printed were the
-    # only evidence of WHAT failed. Every checker that reports a failure on stderr
-    # therefore produced an unreadable suite failure.
-    #
-    # 'Continue' for the duration of the call: the error record is still captured into
-    # $raw (and printed), but it no longer terminates the runner.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $raw = @()
+    $code = 0
+    try {
+        $raw = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root $script) 2>&1
+        $code = $LASTEXITCODE
+        if ($null -eq $code) { $code = 0 }
+    }
+    catch {
+        $code = 1
+        $raw = @("$script could not be run: $($_.Exception.Message)")
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    [PSCustomObject]@{
+        Script = $script
+        Output = @($raw | ForEach-Object { "$_" })
+        ExitCode = $code
+    }
+} -ThrottleLimit 16
+} else {
+# PS 5.1 fallback: serial execution, same output order and counting semantics.
+$parallelResults = foreach ($script in $scriptsToRun) {
+    if ($script -eq 'docs_check.ps1') { $env:YGHV_DEFER_DOC_COUNTS = '1' }
+    else { $env:YGHV_DEFER_DOC_COUNTS = $null }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $raw = @()
@@ -409,22 +626,75 @@ foreach ($script in $scripts) {
     finally {
         $ErrorActionPreference = $prevEap
     }
-    $raw | ForEach-Object { Write-Host $_ }
-    # 9.586: KEEP GOING AFTER A FAILURE, then report them all at the end.
-    #
-    # This used to `throw` on the first non-zero child, which meant the stats file
-    # below was never written -- and docs_check is one of the scripts being counted.
-    # So the ONE check that compares documents against the measured numbers could
-    # not be satisfied by running the suite: a document claiming a stale count made
-    # the run die before the real count reached check_stats.txt, and the only way
-    # forward was to guess the number and edit the document anyway. Measured 9.586:
-    # README said 16 checkers, disk had 17, and fixing it required correcting the
-    # document from a count the runner refused to publish.
-    #
-    # The measurement must land on disk whether or not a checker is unhappy with it.
-    #
-    # The measurement must land on disk whether or not a checker is unhappy with it.
-    if ($code -ne 0) { $failures += "$script exited $code" }
+    [PSCustomObject]@{
+        Script = $script
+        Output = @($raw | ForEach-Object { "$_" })
+        ExitCode = $code
+    }
+}
+}
+# END_PARALLEL_BLOCK
+
+# P1 cache write + merge: persist fresh PASS output, merge cache hits back in
+# original $scripts order so output order and counting are unchanged.
+foreach ($r in $parallelResults) {
+    if ($r.ExitCode -eq 0) {
+        $cacheFile = Join-Path $cacheDir ($r.Script + '.' + $srcHash + '.json')
+        try {
+            [PSCustomObject]@{ Script = $r.Script; ExitCode = 0; Output = @($r.Output) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $cacheFile -Encoding UTF8
+        } catch {}
+    }
+    $scriptResults[$r.Script] = $r
+}
+$parallelResults = foreach ($script in $scripts) {
+    if ($scriptResults.ContainsKey($script)) { $scriptResults[$script] }
+}
+
+foreach ($r in $parallelResults) {
+    # 2026-12-26 M6 cachefix: label every output line with its generation so the
+    # cache-hit vs cache-miss PASS/selftest counts are separable in the log. A
+    # MISS run replays nothing (full self-test output); a HIT run replays the
+    # stored summary. The per-line label is the interface a later README
+    # dual-caliber accounting can key on. The tally below reads the RAW output
+    # (unlabelled) so counting semantics are unaffected by the label.
+    $gen = if ($r.Cached) { 'hit' } else { 'miss' }
+    Write-Host ("[RUN][cached:{0}] {1}" -f $gen, $r.Script)
+    # 2026-12-26 M6 cachefix: do NOT double-tag a line that already carries a
+    # generation label from an inner cache (docs_check / source_citation print
+    # their own [cached:hit|miss] on their status and CANONCOUNT lines). Only
+    # untagged lines get the outer per-script tag here.
+    $r.Output | ForEach-Object {
+        if ("$_" -match '\[cached:(hit|miss)\]') { Write-Host "$_" }
+        else { Write-Host ("{0} [cached:{1}]" -f $_, $gen) }
+    }
+    if ($r.ExitCode -ne 0) { $failures += "$($r.Script) exited $($r.ExitCode)" }
+    # 2026-12-26 M6 speedup: count [PASS] lines from $parallelResults.Output.
+    # Same counting semantics as the serial loop (docs_check and
+    # docs_check_selftest excluded from the count).
+    if ($r.Script -ne 'docs_check.ps1' -and $r.Script -ne 'docs_check_selftest.ps1') {
+        # 2026-12-26 M6 cachefix F-02/F-09: prefer the script's CANONICAL count
+        # ([CANONCOUNT] pass=N selftest=M) when present. A cache-hit replays a
+        # summary whose visible [PASS] lines are fewer than a full run's; counting
+        # the visible lines made check_stats.txt flap between the miss-caliber
+        # (264/203) and the hit-caliber (257/196) and flipped docs_check's count
+        # comparison. The canonical count is the full-run count and is stable
+        # across generations; scripts without a [CANONCOUNT] line fall back to the
+        # original visible-line count (they have no summarizing inner cache).
+        $canonPass = $null; $canonSelf = $null
+        foreach ($line in $r.Output) {
+            if ("$line" -match '^\[CANONCOUNT\]\s+pass=(\d+)\s+selftest=(\d+)') {
+                $canonPass = [int]$Matches[1]
+                $canonSelf = [int]$Matches[2]
+            }
+        }
+        if ($null -ne $canonPass) {
+            $passCount += $canonPass
+            $selfTestCount += $canonSelf
+        } else {
+            $passCount += @($r.Output | Where-Object { "$_" -match '^\[PASS\]' }).Count
+            $selfTestCount += @($r.Output | Where-Object { "$_" -match '^\[PASS\].*self-test' }).Count
+        }
+    }
 
     # 9.608: docs_check.ps1 IS EXCLUDED FROM THE COUNT, AND THAT IS THE FIX FOR A
     # DEADLOCK, not a way to make a number look better.
@@ -460,10 +730,6 @@ foreach ($script in $scripts) {
     #
     # Both checkers are still GATED through $failures; neither is weakened.
     # What is removed is their ability to move the number.
-    if ($script -ne 'docs_check.ps1' -and $script -ne 'docs_check_selftest.ps1') {
-        $passCount += @($raw | Where-Object { "$_" -match '^\[PASS\]' }).Count
-        $selfTestCount += @($raw | Where-Object { "$_" -match '^\[PASS\].*self-test' }).Count
-    }
 }
 
 
@@ -492,9 +758,15 @@ $env:YGHV_DEFER_DOC_COUNTS = $null
     # invisible for six builds only because the image hash had not changed. The real
     # comparison happens in build.bat after the link, where it can be true.
     # $env:YGHV_BUILD_IN_PROGRESS = $null
-$statsPath = Join-Path $PSScriptRoot 'check_stats.txt'
+# ENG-04: default stats location is NOT the source tree.
+if (-not $StatsPath -or $StatsPath.Trim() -eq '') { $StatsPath = $env:YGHV_CHECK_STATS }
+if (-not $StatsPath -or $StatsPath.Trim() -eq '') { $StatsPath = Join-Path ([IO.Path]::GetTempPath()) 'yghv_gates\check_stats.txt' }
+$statsPath = $StatsPath
+$statsDir = Split-Path -Parent $statsPath
+if ($statsDir -and -not (Test-Path -LiteralPath $statsDir)) { New-Item -ItemType Directory -Path $statsDir -Force | Out-Null }
 $line = "scripts=$($scripts.Count) passes=$passCount selftests=$selfTestCount"
 [IO.File]::WriteAllText($statsPath, $line, (New-Object Text.UTF8Encoding($false)))
+$env:YGHV_CHECK_STATS = $statsPath
 Write-Host "check stats: $line  (written to $statsPath)"
 
 # 9.586: RE-RUN docs_check NOW THAT THE NUMBERS EXIST.

@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # island_write_check.ps1 -- 9.650
 #
 # WHY THIS EXISTS
@@ -46,51 +49,6 @@ $apAlt = ($writeApis | ForEach-Object { [regex]::Escape($_) }) -join '|'
 $callRe = [regex]::new('\b(?:' + $apAlt + ')\s*\(')
 $readRe = [regex]::new('\byghv_pa_read(_u64)?\s*\(')
 
-function Strip-Comments([string]$Text) {
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', ' ')
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    return $t
-}
-
-function Get-Definitions([string[]]$texts) {
-    $defs = @{}
-    foreach ($text in $texts) {
-        $code = Strip-Comments $text
-        foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
-            $name = $m.Groups[1].Value
-            if ($name -match '^(if|for|while|switch|return|else|sizeof)$') { continue }
-            if ($defs.ContainsKey($name)) { continue }
-            $start = $m.Index
-            $depth = 0
-            $end = -1
-            for ($k = $start; $k -lt $code.Length; $k++) {
-                if ($code[$k] -eq '{') { $depth++ }
-                elseif ($code[$k] -eq '}') { $depth--; if ($depth -eq 0) { $end = $k; break } }
-            }
-            if ($end -lt 0) { continue }
-            $defs[$name] = $code.Substring($start, $end - $start)
-        }
-    }
-    return $defs
-}
-
-function Get-Closure([hashtable]$defs, [string[]]$roots) {
-    $seen = @{}
-    $queue = New-Object 'System.Collections.Generic.Queue[string]'
-    foreach ($r in $roots) { if ($defs.ContainsKey($r) -and -not $seen.ContainsKey($r)) { $seen[$r] = $true; $queue.Enqueue($r) } }
-    while ($queue.Count -gt 0) {
-        $n = $queue.Dequeue()
-        foreach ($c in [regex]::Matches($defs[$n], '\b(\w+)\s*\(')) {
-            $callee = $c.Groups[1].Value
-            if ($seen.ContainsKey($callee)) { continue }
-            if (-not $defs.ContainsKey($callee)) { continue }
-            $seen[$callee] = $true
-            $queue.Enqueue($callee)
-        }
-    }
-    return $seen
-}
-
 # Returns @{ Findings = strings; Sites = write-API call sites; Island = island size }
 function Get-Findings([hashtable]$defs) {
     $found = New-Object 'System.Collections.Generic.List[string]'
@@ -98,7 +56,7 @@ function Get-Findings([hashtable]$defs) {
     # also selected every svm_* helper (62 roots instead of 18) and made passive
     # teardown code look like a VMEXIT entry point. The root set is the Sv* handlers.
     $svRoots = @($defs.Keys | Where-Object { $_ -cmatch '^Sv' })
-    $island = Get-Closure $defs $svRoots
+    $island = Get-YghvCClosure $defs $svRoots
 
     $sites = 0
     foreach ($name in ($defs.Keys | Sort-Object)) {
@@ -140,7 +98,7 @@ $selfCases = @(
 $selfFailures = New-Object 'System.Collections.Generic.List[string]'
 foreach ($c in $selfCases) {
     $defs = @{}
-    foreach ($k in $c.Defs.Keys) { $defs[$k] = (Strip-Comments $c.Defs[$k]) }
+    foreach ($k in $c.Defs.Keys) { $defs[$k] = (Remove-YghvCComment $c.Defs[$k]) }
     $r = Get-Findings $defs
     $hit = $r.Findings.Count -gt 0
     if ($c.Expect) {
@@ -163,7 +121,7 @@ if (-not (Test-Path $hv)) { throw "island_write_check: no hv directory under $ro
 $files = @(Get-ChildItem -Path $hv -Recurse -Include *.c, *.cpp | ForEach-Object { $_.FullName })
 if ($files.Count -lt 10) { throw "island_write_check: only $($files.Count) source file(s) under $hv - wrong tree?" }
 $texts = @($files | ForEach-Object { Get-Content -LiteralPath $_ -Raw })
-$defs = Get-Definitions $texts
+$defs = Get-YghvCDefinition $texts
 
 $result = Get-Findings $defs
 if ($result.Island -lt 3) { throw "island_write_check: only $($result.Island) island function(s) - the VMEXIT roots are not being found, refusing to report" }

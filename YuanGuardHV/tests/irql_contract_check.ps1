@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # irql_contract_check.ps1 — 9.353
 #
 # WHY THIS CHECK EXISTS
@@ -59,19 +62,12 @@ if (-not $sources) {
 # in prose to be mistaken for a call.
 # ---------------------------------------------------------------------------
 
-function Strip-Comments {
-    param([string]$Text)
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', ' ')
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    return $t
-}
-
 $bodies = @{}
 $callees = @{}
 $definedIn = @{}
 
 foreach ($f in $sources) {
-    $code = Strip-Comments ([IO.File]::ReadAllText($f.FullName))
+    $code = Remove-YghvCComment ([IO.File]::ReadAllText($f.FullName))
 
     foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
         $name = $m.Groups[1].Value
@@ -259,7 +255,7 @@ if ($wrongMode.Count -gt 0) {
 $ptrTables = @{}
 $tableTypes = @{}   # table name -> struct type name (9.362, member mapping)
 foreach ($f in $sources) {
-    $code = Strip-Comments ([IO.File]::ReadAllText($f.FullName))
+    $code = Remove-YghvCComment ([IO.File]::ReadAllText($f.FullName))
     foreach ($m in [regex]::Matches($code, '(?m)^\s*(?:const\s+)?[\w_]+\s+(g_\w+)\s*=\s*\{([^}]*)\}')) {
         $tname = $m.Groups[1].Value
         $members = @()
@@ -300,7 +296,7 @@ foreach ($f in $sources) {
 # moves the map with it.
 $memberPos = @{}   # table -> @{ memberName = position }
 foreach ($f in $sources) {
-    $code = Strip-Comments ([IO.File]::ReadAllText($f.FullName))
+    $code = Remove-YghvCComment ([IO.File]::ReadAllText($f.FullName))
     # a struct whose fields include function pointers, and the table typed by it
     foreach ($d in [regex]::Matches($code, '(?m)typedef\s+struct\s*\{([^}]*)\}\s*(\w+)\s*;')) {
         $typeName = $d.Groups[2].Value
@@ -329,7 +325,7 @@ $namedMember = @{}   # table -> @{ memberName = targetFunction }
 $positionalTable = @()
 
 foreach ($f in $sources) {
-    $code = Strip-Comments ([IO.File]::ReadAllText($f.FullName))
+    $code = Remove-YghvCComment ([IO.File]::ReadAllText($f.FullName))
     foreach ($m in [regex]::Matches($code, '(?m)^\s*(?:const\s+)?[\w_]+\s+(g_\w+)\s*=\s*\{([^}]*)\}')) {
         $tname = $m.Groups[1].Value
         $body  = $m.Groups[2].Value
@@ -450,6 +446,10 @@ if ($badIndirect.Count -gt 0) {
               "target from the direct-call walk, so it is checked by reading the table " +
               "initialiser. These targets gate on KeAreAllApcsDisabled() or could not " +
               "be resolved at all."
+    # U-04 (U04-c) gate repair: this message was built and never thrown, so an island
+    # indirect call into a PASSIVE-gated target printed [irql] FAIL and still exited 0
+    # (last line [PASS], runner counted it green). Measured on the synth C tree.
+    throw $badMsg
 }
 
 if ($checkedIndirect -eq 0) {

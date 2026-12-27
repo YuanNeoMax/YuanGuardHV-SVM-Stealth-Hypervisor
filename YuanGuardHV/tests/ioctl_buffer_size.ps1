@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-# ioctl_buffer_size.ps1 — 9.483
+# ioctl_buffer_size.ps1 - 9.483
 #
 # WHY THIS EXISTS: three separate defects in this tree were the same shape - a
 # reply-size constant grew on the driver side and a client call site did not
@@ -91,9 +91,13 @@ function Get-RequiredBytes([string]$code) {
 # adaptive. A case that tests `out_len >= N * sizeof(UINT64)` as a gate is not.
 # ---------------------------------------------------------------------------
 # 9.705: control_device.c moved out of hv/ -- look it up instead of assuming a depth.
-$controldevicecPath = @(Get-ChildItem -Path (Join-Path $repoRoot 'hv') -Recurse -Filter "control_device.c" -File | Select-Object -First 1)
-if ($controldevicecPath.Count -eq 0) { throw "control_device.c not found under hv/" }
-$drvText = Get-Content $controldevicecPath.FullName -Raw
+# 2026-12-26 M6 split: handler definitions now live in multiple files under the
+# control/ directory, so the scan scope covers all control/*.c files (including
+# control_device.c). The case body / handler body detection logic is unchanged.
+$controlDir = [string]::Concat($repoRoot, '\hv\control')
+$controlPaths = @(Get-ChildItem -Path $controlDir -Filter "*.c" -File | Sort-Object Name)
+if ($controlPaths.Count -eq 0) { throw "no .c files found under hv/control/" }
+$drvText = ($controlPaths | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
 $adaptiveCodes = @{}
 #
 # 9.483c: SCAN BY LINES, NOT BY A LOOKAHEAD REGEX.
@@ -109,7 +113,8 @@ $adaptiveCodes = @{}
 # by sizeof(UINT64) inside a loop bound, the handler ADAPTS its reply to the
 # caller's buffer instead of gating on it.
 #
-$drvLines = Get-Content $controldevicecPath.FullName
+$drvLines = ($controlPaths | ForEach-Object { Get-Content $_.FullName }) -join "`n"
+$drvLines = $drvLines -split "`n"
 $caseStarts = @()
 for ($i = 0; $i -lt $drvLines.Count; $i++) {
     if ($drvLines[$i] -match '^\s+case\s+IOCTL_YGHV_([A-Z0-9_]+)\s*:') {
@@ -122,7 +127,7 @@ for ($i = 0; $i -lt $drvLines.Count; $i++) {
 $drvRaw = $drvLines -join "`n"
 function Get-HandlerBody([string] $caseName) {
     $fn = 'yghv_ctl_op_' + $caseName.ToLower()
-    $pat = '(?s)static\s+NTSTATUS\s+' + [regex]::Escape($fn) + '\s*\([^)]*\)\s*\{'
+    $pat = '(?s)(?:static\s+)?NTSTATUS\s+' + [regex]::Escape($fn) + '\s*\([^)]*\)\s*\{'
     $m = [regex]::Match($drvRaw, $pat)
     if (-not $m.Success) { return '' }
     $start = $m.Index
@@ -136,12 +141,12 @@ function Get-HandlerBody([string] $caseName) {
 for ($k = 0; $k -lt $caseStarts.Count; $k++) {
     $end = if ($k + 1 -lt $caseStarts.Count) { $caseStarts[$k + 1].Line } else { $drvLines.Count }
     $body = ($drvLines[$caseStarts[$k].Line..([Math]::Max($caseStarts[$k].Line, $end - 1))] -join "`n")
-    if ($body -match 'out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)') {
+    if ($body -match 'out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)' -or $body -match '\(\s*out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)\s*\)') {
         $adaptiveCodes[$caseStarts[$k].Name] = $true
         continue
     }
     $handler = Get-HandlerBody $caseStarts[$k].Name
-    if ($handler -and $handler -match 'out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)') {
+    if ($handler -and ($handler -match 'out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)' -or $handler -match '\(\s*out_len\s*/\s*sizeof\s*\(\s*UINT64\s*\)\s*\)')) {
         $adaptiveCodes[$caseStarts[$k].Name] = $true
     }
 }

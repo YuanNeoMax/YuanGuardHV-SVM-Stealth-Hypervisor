@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # teardown_pair_check.ps1 -- 9.689
 #
 # WHY THIS EXISTS
@@ -64,51 +67,6 @@ $families = @(
        Reg = '\bKeSetTimer(?:Ex)?\s*\(' ; Cancel = '\bKeCancelTimer\s*\(' }
 )
 
-function Strip-Comments([string]$Text) {
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', ' ')
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    return $t
-}
-
-function Get-Definitions([string[]]$texts) {
-    $defs = @{}
-    foreach ($text in $texts) {
-        $code = Strip-Comments $text
-        foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
-            $name = $m.Groups[1].Value
-            if ($name -match '^(if|for|while|switch|return|else|sizeof)$') { continue }
-            if ($defs.ContainsKey($name)) { continue }
-            $start = $m.Index
-            $depth = 0
-            $end = -1
-            for ($k = $start; $k -lt $code.Length; $k++) {
-                if ($code[$k] -eq '{') { $depth++ }
-                elseif ($code[$k] -eq '}') { $depth--; if ($depth -eq 0) { $end = $k; break } }
-            }
-            if ($end -lt 0) { continue }
-            $defs[$name] = $code.Substring($start, $end - $start)
-        }
-    }
-    return $defs
-}
-
-function Get-Closure([hashtable]$defs, [string[]]$roots) {
-    $seen = @{}
-    $queue = New-Object 'System.Collections.Generic.Queue[string]'
-    foreach ($r in $roots) { if ($defs.ContainsKey($r) -and -not $seen.ContainsKey($r)) { $seen[$r] = $true; $queue.Enqueue($r) } }
-    while ($queue.Count -gt 0) {
-        $n = $queue.Dequeue()
-        foreach ($c in [regex]::Matches($defs[$n], '\b(\w+)\s*\(')) {
-            $callee = $c.Groups[1].Value
-            if ($seen.ContainsKey($callee)) { continue }
-            if (-not $defs.ContainsKey($callee)) { continue }
-            $seen[$callee] = $true
-            $queue.Enqueue($callee)
-        }
-    }
-    return $seen
-}
-
 # The pairing key of one match: routine name plus its flavour when the API has one
 # ('name:Ex' vs 'name:'). Two spellings of the same registration are not the same
 # registration, and cancelling the wrong one fails silently at runtime.
@@ -124,7 +82,7 @@ function Get-Findings([hashtable]$defs) {
     $paired = New-Object 'System.Collections.Generic.List[string]'
     $sites = 0
     $fams = 0
-    $unload = Get-Closure $defs @('DriverUnload')
+    $unload = Get-YghvCClosure $defs @('DriverUnload')
     $uText = ''
     foreach ($n in $unload.Keys) { $uText += $defs[$n] }
 
@@ -172,7 +130,7 @@ function Get-Findings([hashtable]$defs) {
 # ------------------------------------------------------------ self-test
 function New-Defs([hashtable]$pairs) {
     $d = @{}
-    foreach ($k in $pairs.Keys) { $d[$k] = (Strip-Comments $pairs[$k]) }
+    foreach ($k in $pairs.Keys) { $d[$k] = (Remove-YghvCComment $pairs[$k]) }
     return $d
 }
 
@@ -259,7 +217,7 @@ if (-not (Test-Path $hv)) { throw "teardown_pair_check: no hv directory under $r
 $files = @(Get-ChildItem -Path $hv -Recurse -Include *.c, *.cpp | ForEach-Object { $_.FullName })
 if ($files.Count -lt 10) { throw "teardown_pair_check: only $($files.Count) source file(s) under $hv - wrong tree?" }
 $texts = @($files | ForEach-Object { Get-Content -LiteralPath $_ -Raw })
-$defs = Get-Definitions $texts
+$defs = Get-YghvCDefinition $texts
 
 # A blind gate is worse than no gate: if DriverUnload was not found, U is empty
 # and every family would look uncovered -- but a rule that reports everything is

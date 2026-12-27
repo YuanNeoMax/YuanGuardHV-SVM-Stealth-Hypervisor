@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared C-source scanners live in tools/Yghv.CScan.psm1.
+Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Yghv.CScan.psm1') -Force
+
 # passive_api_check.ps1 -- 9.649
 #
 # WHY THIS EXISTS
@@ -49,52 +52,6 @@ $passiveApis = @(
 $apAlt = ($passiveApis | ForEach-Object { [regex]::Escape($_) }) -join '|'
 $callRe = [regex]::new('\b(?:' + $apAlt + ')\s*\(')
 
-function Strip-Comments([string]$Text) {
-    $t = [regex]::Replace($Text, '/\*[\s\S]*?\*/', ' ')
-    $t = [regex]::Replace($t, '//[^\r\n]*', ' ')
-    return $t
-}
-
-# name -> body, for every top-level function definition in the given texts.
-function Get-Definitions([string[]]$texts) {
-    $defs = @{}
-    foreach ($text in $texts) {
-        $code = Strip-Comments $text
-        foreach ($m in [regex]::Matches($code, '(?m)^[\w\*\s]*?\b(\w+)\s*\([^;{]*?\)\s*\{')) {
-            $name = $m.Groups[1].Value
-            if ($name -match '^(if|for|while|switch|return|else|sizeof)$') { continue }
-            if ($defs.ContainsKey($name)) { continue }
-            $start = $m.Index
-            $depth = 0
-            $end = -1
-            for ($k = $start; $k -lt $code.Length; $k++) {
-                if ($code[$k] -eq '{') { $depth++ }
-                elseif ($code[$k] -eq '}') { $depth--; if ($depth -eq 0) { $end = $k; break } }
-            }
-            if ($end -lt 0) { continue }
-            $defs[$name] = $code.Substring($start, $end - $start)
-        }
-    }
-    return $defs
-}
-
-function Get-Closure([hashtable]$defs, [string[]]$roots) {
-    $seen = @{}
-    $queue = New-Object 'System.Collections.Generic.Queue[string]'
-    foreach ($r in $roots) { if ($defs.ContainsKey($r) -and -not $seen.ContainsKey($r)) { $seen[$r] = $true; $queue.Enqueue($r) } }
-    while ($queue.Count -gt 0) {
-        $n = $queue.Dequeue()
-        foreach ($c in [regex]::Matches($defs[$n], '\b(\w+)\s*\(')) {
-            $callee = $c.Groups[1].Value
-            if ($seen.ContainsKey($callee)) { continue }
-            if (-not $defs.ContainsKey($callee)) { continue }
-            $seen[$callee] = $true
-            $queue.Enqueue($callee)
-        }
-    }
-    return $seen
-}
-
 # Returns @{ Findings = list of strings; Sites = number of PASSIVE-only call sites }
 function Get-Findings([hashtable]$defs) {
     $found = New-Object 'System.Collections.Generic.List[string]'
@@ -103,14 +60,14 @@ function Get-Findings([hashtable]$defs) {
     # also selected every svm_* helper (62 roots instead of 18) and inflated the
     # island with passive teardown code. The root set is the Sv* handlers.
     $svRoots = @($defs.Keys | Where-Object { $_ -cmatch '^Sv' })
-    $island = Get-Closure $defs $svRoots
+    $island = Get-YghvCClosure $defs $svRoots
 
     # 9.700: the IOCTL handlers moved out of the dispatch switch into yghv_ctl_op_*,
     # so they are PASSIVE roots in their own right. Without this the walk finds no
     # root for anything the handlers call and reports it as unreachable -- the
     # failure mode is "the code moved, the gate's notion of a root did not".
     $passiveRoots = @($defs.Keys | Where-Object { $_ -cmatch '^(DriverEntry|DriverUnload|SvDriverUnload|yghv_control_dispatch_|yghv_ctl_op_)' })
-    $passiveReach = Get-Closure $defs $passiveRoots
+    $passiveReach = Get-YghvCClosure $defs $passiveRoots
 
     $sites = 0
     foreach ($name in ($defs.Keys | Sort-Object)) {
@@ -158,7 +115,7 @@ $selfFailures = New-Object 'System.Collections.Generic.List[string]'
 foreach ($c in $selfCases) {
     # the comment case goes through the same comment stripper the tree does
     $defs = @{}
-    foreach ($k in $c.Defs.Keys) { $defs[$k] = (Strip-Comments $c.Defs[$k]) }
+    foreach ($k in $c.Defs.Keys) { $defs[$k] = (Remove-YghvCComment $c.Defs[$k]) }
     $r = Get-Findings $defs
     $hit = $r.Findings.Count -gt 0
     if ($c.Expect) {
@@ -183,7 +140,7 @@ if (-not $files) { throw 'passive_api_check: no sources found' }
 
 $texts = @()
 foreach ($f in $files) { $texts += [IO.File]::ReadAllText($f.FullName) }
-$treeDefs = Get-Definitions $texts
+$treeDefs = Get-YghvCDefinition $texts
 if ($treeDefs.Count -lt 100) { throw ('passive_api_check: only {0} function definition(s) parsed -- the extractor is not seeing the tree' -f $treeDefs.Count) }
 
 $res = Get-Findings $treeDefs
