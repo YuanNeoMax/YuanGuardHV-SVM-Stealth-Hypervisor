@@ -2,7 +2,32 @@
 #include <windows.h>
 #include <stdlib.h>
 
-#define YGHV_DEVICE L"\\\\.\\YuanGuardHV"
+#define YGHV_DEVICE_FALLBACK L"\\\\.\\YuanGuardHV"
+#define YGHV_DISC_KEY L"SYSTEM\\CurrentControlSet\\Services\\YghvDevice"
+#define YGHV_DISC_VAL L"DeviceName"
+
+/* DEF-01: explicit override -> driver-published registry value -> static fallback. */
+static void resolve_device_path(WCHAR *out, DWORD cch) {
+    DWORD n;
+    HKEY hk;
+    DWORD type = 0, cb;
+    wcscpy_s(out, cch, YGHV_DEVICE_FALLBACK);
+    n = GetEnvironmentVariableW(L"YGHV_DEVICE_PATH", out, cch);
+    if (n > 0 && n < cch)
+        return;
+    wcscpy_s(out, cch, YGHV_DEVICE_FALLBACK);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, YGHV_DISC_KEY, 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS) {
+        WCHAR name[128];
+        cb = sizeof(name) - sizeof(WCHAR);
+        if (RegQueryValueExW(hk, YGHV_DISC_VAL, NULL, &type, (LPBYTE)name, &cb) == ERROR_SUCCESS &&
+            type == REG_SZ && cb >= sizeof(WCHAR)) {
+            name[cb / sizeof(WCHAR)] = 0;
+            if (name[0])
+                swprintf_s(out, cch, L"\\\\.\\%ls", name);
+        }
+        RegCloseKey(hk);
+    }
+}
 
 static DWORD ioctl_code(int fn) {
     return ((DWORD)0x5947 << 16) | ((DWORD)fn << 2);
@@ -45,9 +70,12 @@ Java_YghvCtl_enableSeDebug(JNIEnv *env, jclass cls) {
 
 JNIEXPORT jlong JNICALL
 Java_YghvCtl_openHandle(JNIEnv *env, jclass cls) {
-    HANDLE h = CreateFileW(YGHV_DEVICE, GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_EXISTING, 0, NULL);
+    WCHAR devpath[160];
+    HANDLE h;
+    resolve_device_path(devpath, (DWORD)(sizeof(devpath) / sizeof(WCHAR)));
+    h = CreateFileW(devpath, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, 0, NULL);
     (void)env;
     (void)cls;
     if (h == INVALID_HANDLE_VALUE || h == NULL)
@@ -70,9 +98,12 @@ Java_YghvCtl_lastError(JNIEnv *env, jclass cls) {
     return (jint)GetLastError();
 }
 
-JNIEXPORT jint JNICALL
-Java_YghvCtl_ioctl(JNIEnv *env, jclass cls, jlong handle, jint fn,
-                   jbyteArray in, jbyteArray out) {
+/* DEF-02: shared core. When returnedOut is non-null, *returnedOut receives the
+ * Win32 lpBytesReturned value so the Java layer can enforce the reply-length
+ * contract. On failure the output array is NOT written back (the partial
+ * buffer is untrusted), only the error code is returned. */
+static jint do_ioctl(JNIEnv *env, jlong handle, jint fn, jbyteArray in,
+                     jbyteArray out, DWORD *returnedOut) {
     BYTE *in_buf = NULL;
     BYTE *out_buf = NULL;
     DWORD in_len = 0;
@@ -80,7 +111,6 @@ Java_YghvCtl_ioctl(JNIEnv *env, jclass cls, jlong handle, jint fn,
     DWORD returned = 0;
     BOOL ok;
     DWORD err;
-    (void)cls;
 
     if (in) {
         in_buf = (BYTE *)(*env)->GetByteArrayElements(env, in, NULL);
@@ -98,8 +128,31 @@ Java_YghvCtl_ioctl(JNIEnv *env, jclass cls, jlong handle, jint fn,
     if (in)
         (*env)->ReleaseByteArrayElements(env, in, (jbyte *)in_buf, JNI_ABORT);
     if (out)
-        (*env)->ReleaseByteArrayElements(env, out, (jbyte *)out_buf, 0);
+        (*env)->ReleaseByteArrayElements(env, out, (jbyte *)out_buf, ok ? 0 : JNI_ABORT);
+    if (returnedOut)
+        *returnedOut = returned;
     return (jint)err;
+}
+
+JNIEXPORT jint JNICALL
+Java_YghvCtl_ioctl(JNIEnv *env, jclass cls, jlong handle, jint fn,
+                   jbyteArray in, jbyteArray out) {
+    (void)cls;
+    return do_ioctl(env, handle, fn, in, out, NULL);
+}
+
+JNIEXPORT jint JNICALL
+Java_YghvCtl_ioctlReturned(JNIEnv *env, jclass cls, jlong handle, jint fn,
+                           jbyteArray in, jbyteArray out, jintArray returnedOut) {
+    DWORD returned = 0;
+    jint err;
+    (void)cls;
+    err = do_ioctl(env, handle, fn, in, out, &returned);
+    if (returnedOut) {
+        jint v = (jint)returned;
+        (*env)->SetIntArrayRegion(env, returnedOut, 0, 1, &v);
+    }
+    return err;
 }
 
 JNIEXPORT jlongArray JNICALL

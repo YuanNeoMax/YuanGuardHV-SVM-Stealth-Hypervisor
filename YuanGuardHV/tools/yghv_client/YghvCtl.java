@@ -142,12 +142,51 @@ public class YghvCtl {
     private static native int lastError();
     private static native int enableSeDebug();
     private static native int ioctl(long handle, int fn, byte[] in, byte[] out);
+    /* DEF-02: same as ioctl but also reports Win32 lpBytesReturned via returnedOut[0]. */
+    private static native int ioctlReturned(long handle, int fn, byte[] in, byte[] out, int[] returnedOut);
     private static native long[] enumeratePages(int pid, int maxPages);
 
     private static long handle;
 
     private static int ctl(int fn) {
         return (0x5947 << 16) | (fn << 2);
+    }
+
+    /* DEF-02: enforce the reply-length contract on every reply-producing ioctl.
+     * Returns 0 on success, otherwise a nonzero error code (Win32 code, or
+     * ERROR_INVALID_DATA=13 for a protocol violation). When minReturned > 0 the
+     * reply must also be at least that long. returnedOut[0] receives the actual
+     * returned length on success (if non-null). */
+    private static final int ERR_PROTOCOL = 13; /* ERROR_INVALID_DATA */
+
+    private static int ioctlChecked(long handle, int fn, byte[] in, byte[] out,
+                                    int minReturned, int[] returnedOut) {
+        int[] ret = new int[1];
+        int err = ioctlReturned(handle, fn, in, out, ret);
+        if (err != 0) {
+            return err;
+        }
+        int returned = ret[0];
+        if (out != null && out.length > 0) {
+            if (returned == 0 || returned > out.length) {
+                return ERR_PROTOCOL;
+            }
+        }
+        if (minReturned > 0 && returned < minReturned) {
+            return ERR_PROTOCOL;
+        }
+        if (returnedOut != null && returnedOut.length > 0) {
+            returnedOut[0] = returned;
+        }
+        return 0;
+    }
+
+    private static int ioctlChecked(int fn, byte[] in, byte[] out, int minReturned) {
+        return ioctlChecked(handle, fn, in, out, minReturned, null);
+    }
+
+    private static int ioctlChecked(int fn, byte[] in, byte[] out, int minReturned, int[] returnedOut) {
+        return ioctlChecked(handle, fn, in, out, minReturned, returnedOut);
     }
 
     private static void fail(String what, int err) {
@@ -191,7 +230,7 @@ public class YghvCtl {
 
     private static long[] state() {
         byte[] out = new byte[12];
-        check(ioctl(handle, FN_GET_STATE, null, out), "GET_STATE");
+        check(ioctlChecked(FN_GET_STATE, null, out, 12), "GET_STATE");
         ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
         return new long[] {
                 Integer.toUnsignedLong(b.getInt()),
@@ -208,7 +247,7 @@ public class YghvCtl {
 
     private static void printTarget() {
         byte[] out = new byte[24];
-        check(ioctl(handle, FN_GET_TARGET, null, out), "GET_TARGET");
+        check(ioctlChecked(FN_GET_TARGET, null, out, 24), "GET_TARGET");
         ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
         long active = Integer.toUnsignedLong(b.getInt());
         long pid = Integer.toUnsignedLong(b.getInt());
@@ -226,12 +265,16 @@ public class YghvCtl {
         in.putInt(64);
         byte[] out = new byte[buf.length];
         System.arraycopy(buf, 0, out, 0, buf.length);
-        check(ioctl(handle, FN_GET_PAGES, out, out), "GET_PAGES");
+        int[] ret = new int[1];
+        check(ioctlChecked(FN_GET_PAGES, out, out, 8, ret), "GET_PAGES");
         ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
         b.getInt(); /* count */
         int returned = b.getInt();
+        if (returned < 0 || returned > 64 || 8 + returned * 24 > ret[0]) {
+            fail("GET_PAGES", ERR_PROTOCOL);
+        }
         System.out.printf("list-pages: returned=%d%n", returned);
-        int cap = Math.min(returned, 64); /* guard against over-large returned */
+        int cap = returned;
         for (int i = 0; i < cap; i++) {
             long gpa = b.getLong();
             long va = b.getLong();
@@ -249,10 +292,14 @@ public class YghvCtl {
         in.putInt(4);
         byte[] out = new byte[buf.length];
         System.arraycopy(buf, 0, out, 0, buf.length);
-        check(ioctl(handle, FN_GET_HOOKS, out, out), "GET_HOOKS");
+        int[] ret = new int[1];
+        check(ioctlChecked(FN_GET_HOOKS, out, out, 8, ret), "GET_HOOKS");
         ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
         b.getInt(); /* count */
         int returned = b.getInt();
+        if (returned < 0 || returned > 4 || 8 + returned * 24 > ret[0]) {
+            fail("GET_HOOKS", ERR_PROTOCOL);
+        }
         System.out.printf("list-hooks: returned=%d%n", returned);
         for (int i = 0; i < returned; i++) {
             long va = b.getLong();
@@ -271,10 +318,14 @@ public class YghvCtl {
         in.putInt(4);
         byte[] out = new byte[buf.length];
         System.arraycopy(buf, 0, out, 0, buf.length);
-        check(ioctl(handle, FN_GET_TARGETS, out, out), "GET_TARGETS");
+        int[] ret = new int[1];
+        check(ioctlChecked(FN_GET_TARGETS, out, out, 8, ret), "GET_TARGETS");
         ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
         b.getInt(); /* count */
         int returned = b.getInt();
+        if (returned < 0 || returned > 4 || 8 + returned * 24 > ret[0]) {
+            fail("GET_TARGETS", ERR_PROTOCOL);
+        }
         System.out.printf("list-targets: returned=%d%n", returned);
         for (int i = 0; i < returned; i++) {
             long active = Integer.toUnsignedLong(b.getInt());
@@ -296,8 +347,8 @@ public class YghvCtl {
     }
 
     private static void printConfig() {
-        byte[] out = new byte[8];
-        check(ioctl(handle, FN_GET_CONFIG, null, out), "GET_CONFIG");
+        byte[] out = new byte[16];
+        check(ioctlChecked(FN_GET_CONFIG, null, out, 16), "GET_CONFIG");
         ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
         long autoDisarm = Integer.toUnsignedLong(b.getInt());
         long denyStatus = Integer.toUnsignedLong(b.getInt());
@@ -309,11 +360,11 @@ public class YghvCtl {
         if (value > 1) {
             fail("SET_CONFIG auto_disarm", 87 /* ERROR_INVALID_PARAMETER */);
         }
-        byte[] cfg = new byte[8];
+        byte[] cfg = new byte[16];
         ByteBuffer b = ByteBuffer.wrap(cfg).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt((int) value);
-        byte[] cur = new byte[8];
-        check(ioctl(handle, FN_GET_CONFIG, null, cur), "GET_CONFIG");
+        byte[] cur = new byte[16];
+        check(ioctlChecked(FN_GET_CONFIG, null, cur, 16), "GET_CONFIG");
         b.putInt(ByteBuffer.wrap(cur).order(ByteOrder.LITTLE_ENDIAN).getInt(4));
         check(ioctl(handle, FN_SET_CONFIG, cfg, null), "SET_CONFIG");
         System.out.println("config: auto_disarm=" + value + " OK");
@@ -323,10 +374,10 @@ public class YghvCtl {
         if (value == 0) {
             fail("SET_CONFIG deny_status", 87);
         }
-        byte[] cfg = new byte[8];
+        byte[] cfg = new byte[16];
         ByteBuffer b = ByteBuffer.wrap(cfg).order(ByteOrder.LITTLE_ENDIAN);
-        byte[] cur = new byte[8];
-        check(ioctl(handle, FN_GET_CONFIG, null, cur), "GET_CONFIG");
+        byte[] cur = new byte[16];
+        check(ioctlChecked(FN_GET_CONFIG, null, cur, 16), "GET_CONFIG");
         b.putInt(ByteBuffer.wrap(cur).order(ByteOrder.LITTLE_ENDIAN).getInt(0));
         b.putInt((int) value);
         check(ioctl(handle, FN_SET_CONFIG, cfg, null), "SET_CONFIG");
@@ -436,12 +487,61 @@ public class YghvCtl {
         }
     }
 
+    private static int pagesReturned() {
+        int len = 4 + 4 + 64 * 24;
+        byte[] out = new byte[len];
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(64);
+        int[] ret = new int[1];
+        check(ioctlChecked(FN_GET_PAGES, out, out, 8, ret), "GET_PAGES");
+        int returned = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
+        if (returned < 0 || returned > 64 || 8 + returned * 24 > ret[0]) {
+            fail("GET_PAGES", ERR_PROTOCOL);
+        }
+        return returned;
+    }
+
+    private static boolean targetsClear() {
+        byte[] out = new byte[4 + 4 + 4 * 24];
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(4);
+        int[] ret = new int[1];
+        check(ioctlChecked(FN_GET_TARGETS, out, out, 8, ret), "GET_TARGETS");
+        ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        b.getInt(); /* count */
+        int returned = b.getInt();
+        if (returned < 0 || returned > 4 || 8 + returned * 24 > ret[0]) {
+            fail("GET_TARGETS", ERR_PROTOCOL);
+        }
+        for (int i = 0; i < returned; i++) {
+            long active = Integer.toUnsignedLong(b.getInt());
+            long pid = Integer.toUnsignedLong(b.getInt());
+            long pageCount = Integer.toUnsignedLong(b.getInt());
+            long hookCount = Integer.toUnsignedLong(b.getInt());
+            long cr3 = b.getLong();
+            if (active != 0 || pid != 0 || pageCount != 0 || cr3 != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* DEF-03: unprotect must actually clear (FN_CLEAR), not just stop and
+     * point the target slot at this process. clear() in the driver removes
+     * hooks and zeroes every target slot; afterwards assert no non-zero
+     * residual state/pages/target slots before printing OK. */
     private static void unprotect() {
-        long pid = ProcessHandle.current().pid();
-        ioctl(handle, FN_STOP_PROTECT, null, null);
-        setTarget(pid);
-        printState();
-        System.out.println("unprotect: OK");
+        check(ioctl(handle, FN_CLEAR, null, null), "unprotect/CLEAR");
+        long[] s = state();
+        if (s[0] != 0 || s[1] != 0 || s[2] != 0) {
+            fail(String.format("unprotect residual state active=%d pid=%d page_count=%d", s[0], s[1], s[2]), 1);
+        }
+        int pages = pagesReturned();
+        if (pages != 0) {
+            fail(String.format("unprotect residual pages=%d", pages), 1);
+        }
+        if (!targetsClear()) {
+            fail("unprotect residual target slot", 1);
+        }
+        System.out.println("unprotect: OK (active=0 pid=0 page_count=0, pages=0, target slots clear)");
     }
 
     private static void scan(long pid, int maxPages) {

@@ -49,6 +49,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared probe helpers live in Yghv.ProbeCommon.psm1.
+Import-Module (Join-Path $PSScriptRoot 'Yghv.ProbeCommon.psm1') -Force
+
 function Get-Sha256([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
@@ -59,28 +62,11 @@ function Get-LogSize {
     return (Get-Item -LiteralPath $LogPath).Length
 }
 
-function Get-DevicePath {
-    # The link name is randomised on every load; the log's last 'dev: link name'
-    # block is the only place it is written down.
-    $name = $null
-    $all = Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue
-    if (-not $all) { return $null }
-    for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        if ($all[$i] -match 'dev: link name') {
-            $stop = [Math]::Min($i + 6, $all.Count)
-            for ($j = $i; $j -lt $stop; $j++) {
-                if ($all[$j] -match '(YuanGuardHV_[0-9a-f]{8})') { return $Matches[1] }
-            }
-            return $null
-        }
-    }
-    return $null
-}
+# M6 (t9): shared helpers live in Yghv.ProbeCommon.psm1; one-line wrappers keep
+# the old names, the call sites and the printed output unchanged.
+function Get-DevicePath { Get-YghvDevicePath -LogPath $LogPath }
 
-function Show-Head([string]$Text) {
-    Write-Host ''
-    Write-Host ('=== ' + $Text)
-}
+function Show-Head([string]$Text) { Write-YghvProbeHead -Text $Text }
 
 $imgHash = Get-Sha256 $Image
 $tgtHash = Get-Sha256 $Target

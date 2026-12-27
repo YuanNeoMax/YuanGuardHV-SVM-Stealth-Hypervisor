@@ -428,7 +428,17 @@ try {
 # (ERROR_FILE_NOT_FOUND) -- the client was looking for a name that no longer
 # exists, and the failure looks exactly like 'the driver is not loaded'.
 # Override with:  $env:YGHV_DEVICE_PATH = '\\.\YuanGuardHV_ab12cd34'
-$devicePath = if ($env:YGHV_DEVICE_PATH) { $env:YGHV_DEVICE_PATH } else { '\\.\YuanGuardHV' }
+# DEF-01: explicit override -> driver-published registry value (same key as the driver) -> static fallback.
+$devicePath = $null
+if ($env:YGHV_DEVICE_PATH) {
+    $devicePath = $env:YGHV_DEVICE_PATH
+} else {
+    try {
+        $disc = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\YghvDevice' -Name 'DeviceName' -ErrorAction Stop).DeviceName
+        if ($disc) { $devicePath = '\\.\' + $disc }
+    } catch { }
+    if (-not $devicePath) { $devicePath = '\\.\YuanGuardHV' }
+}
 
 # 9.765: ONE hex parser, defined once, visible to every command.
 #
@@ -7748,10 +7758,11 @@ public static class YghvTokOracle {
             }
             if ($null -eq $Arg1) {
                 $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 2 0 0 0) -OutputLength 4096
+                # reply layout (yghv_win.c dispatch): [0]sets [1]gets [2]refused [3]verify_fail [4]no_gui [5]init_ok [6]posts [7]last_affinity
                 Write-Host ('win: sets={0} gets={1} refused={2} verify_fail={3} no_gui={4} init_ok={5}' -f `
-                    [BitConverter]::ToUInt64($r,8), [BitConverter]::ToUInt64($r,16), [BitConverter]::ToUInt64($r,24), `
-                    [BitConverter]::ToUInt64($r,32), [BitConverter]::ToUInt64($r,40), [BitConverter]::ToUInt64($r,48))
-                Write-Host ('win: last affinity=0x{0:X} hwnd=0x{1:X}' -f [BitConverter]::ToUInt64($r,56), [BitConverter]::ToUInt64($r,64))
+                    [BitConverter]::ToUInt64($r,0), [BitConverter]::ToUInt64($r,8), [BitConverter]::ToUInt64($r,16), `
+                    [BitConverter]::ToUInt64($r,24), [BitConverter]::ToUInt64($r,32), [BitConverter]::ToUInt64($r,40))
+                Write-Host ('win: posts={0} last_affinity=0x{1:X}' -f [BitConverter]::ToUInt64($r,48), [BitConverter]::ToUInt64($r,56))
                 return
             }
             $v = "$Arg1".ToLower()
@@ -7761,20 +7772,20 @@ public static class YghvTokOracle {
                 $a = 0x11
                 if ($null -ne $Arg3) { $a = ConvertTo-HexVa "$Arg3" }
                 $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 0 $h $a 0) -OutputLength 4096
-                if ([BitConverter]::ToUInt64($r,8) -ne 0) {
-                    throw ('win set failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,16))))
+                if ([BitConverter]::ToUInt64($r,0) -eq 0) {
+                    throw ('win set failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,8))))
                 }
-                Write-Host ('win: hwnd=0x{0:X} affinity=0x{1:X} applied and verified' -f $h, [BitConverter]::ToUInt64($r,24))
+                Write-Host ('win: hwnd=0x{0:X} affinity=0x{1:X} applied and verified' -f $h, [BitConverter]::ToUInt64($r,16))
                 return
             }
             if ($v -eq 'get') {
                 if ($null -eq $Arg2) { throw 'win get: usage: win get <hwnd-hex>' }
                 $h = ConvertTo-HexVa "$Arg2"
                 $r = Invoke-YghvIoctl -Code ([YghvCtlNative]::IoCtl(0x83B)) -InBytes (New-WinReq 1 $h 0 0) -OutputLength 4096
-                if ([BitConverter]::ToUInt64($r,8) -ne 0) {
-                    throw ('win get failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,16))))
+                if ([BitConverter]::ToUInt64($r,0) -eq 0) {
+                    throw ('win get failed: ' + (Get-WinErr ([BitConverter]::ToUInt64($r,8))))
                 }
-                Write-Host ('win: hwnd=0x{0:X} affinity=0x{1:X}' -f $h, [BitConverter]::ToUInt64($r,24))
+                Write-Host ('win: hwnd=0x{0:X} affinity=0x{1:X}' -f $h, [BitConverter]::ToUInt64($r,16))
                 return
             }
             throw 'win: usage: win | win set <hwnd> [affinity] | win get <hwnd>'

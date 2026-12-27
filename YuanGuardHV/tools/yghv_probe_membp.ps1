@@ -52,28 +52,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function Show-Head([string]$Text) {
-    Write-Host ''
-    Write-Host ('=== ' + $Text)
-}
+# M6 (t9): shared probe helpers live in Yghv.ProbeCommon.psm1.
+Import-Module (Join-Path $PSScriptRoot 'Yghv.ProbeCommon.psm1') -Force
 
-function Get-DevicePath {
-    # The link name is randomised on every load; the log's last 'dev: link name'
-    # block is the only place it is written down.
-    if (-not (Test-Path -LiteralPath $LogPath)) { return $null }
-    $all = Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue
-    if (-not $all) { return $null }
-    for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        if ($all[$i] -match 'dev: link name') {
-            $stop = [Math]::Min($i + 6, $all.Count)
-            for ($j = $i; $j -lt $stop; $j++) {
-                if ($all[$j] -match '(YuanGuardHV_[0-9a-f]{8})') { return $Matches[1] }
-            }
-            return $null
-        }
-    }
-    return $null
-}
+# M6 (t9): the shared helpers live in Yghv.ProbeCommon.psm1; one-line wrappers keep
+# the old names, the call sites and the printed output unchanged. Invoke-Client
+# stays local: a throwing client's error record names the caller's file and line.
+function Show-Head([string]$Text) { Write-YghvProbeHead -Text $Text }
+
+function Get-DevicePath { Get-YghvDevicePath -LogPath $LogPath }
 
 # One client call, captured. Each command is a separate process on purpose: a
 # client that throws must not take the runbook down, and the text it printed

@@ -115,8 +115,36 @@ function ConvertTo-YghvMemBytes {
     }
 }
 
+# DEF-02: pure reply-length contract check (no I/O), so it can be exercised offline.
+# Returns $null when acceptable, otherwise an error string. Rules:
+#  - returned > OutLen is a protocol error (never read past the buffer).
+#  - OutLen > 0 and returned == 0 is a zero-length reply -> error.
+#  - MinReturned > 0 and returned < MinReturned is truncation -> error.
+#  - otherwise the reply is valid (possibly a shorter valid prefix of the buffer).
+function Test-YghvReplyLength {
+    param([uint32]$Code, [uint32]$Returned, [uint32]$OutLen, [uint32]$MinReturned = 0)
+    if ($OutLen -gt 0) {
+        if ($Returned -gt $OutLen) {
+            return ("DeviceIoControl 0x{0:X8} protocol error: returned {1} > out_len {2}" -f $Code, $Returned, $OutLen)
+        }
+        if ($Returned -eq 0) {
+            return ("DeviceIoControl 0x{0:X8} zero-length reply (returned=0, out_len={1})" -f $Code, $OutLen)
+        }
+    }
+    if ($MinReturned -gt 0 -and $Returned -lt $MinReturned) {
+        return ("DeviceIoControl 0x{0:X8} truncated reply: returned {1} < required {2}" -f $Code, $Returned, $MinReturned)
+    }
+    return $null
+}
+
 function Invoke-YghvIoctl {
-    param([uint32]$Code, [byte[]]$InBytes = $null, [uint32]$OutputLength = 0)
+    # DEF-02: keep and validate the Win32 lpBytesReturned value.
+    #  - returned > OutputLength is a protocol error (never read past the buffer).
+    #  - returned == 0 on a reply request is a zero-length reply and fails.
+    #  - returned < MinReturned (when the caller declares a minimum) is truncation.
+    #  - otherwise the valid prefix is returned as before (callers reading the full
+    #    buffer should declare -MinReturned).
+    param([uint32]$Code, [byte[]]$InBytes = $null, [uint32]$OutputLength = 0, [uint32]$MinReturned = 0)
     if ($null -eq $InBytes) { $InBytes = New-Object byte[] 0 }
     $out = New-Object byte[] $OutputLength
     $returned = [uint32]0
@@ -127,6 +155,8 @@ function Invoke-YghvIoctl {
         throw ("DeviceIoControl 0x{0:X8} failed, Win32 error 0x{1:X8}" -f
             $Code, [Runtime.InteropServices.Marshal]::GetLastWin32Error())
     }
+    $lenErr = Test-YghvReplyLength -Code $Code -Returned $returned -OutLen $OutputLength -MinReturned $MinReturned
+    if ($lenErr) { throw $lenErr }
     return $out
 }
 

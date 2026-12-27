@@ -50,23 +50,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function Show-Head([string]$Text) { Write-Host ''; Write-Host ('=== ' + $Text) }
+# M6 (t9): shared probe helpers live in Yghv.ProbeCommon.psm1.
+Import-Module (Join-Path $PSScriptRoot 'Yghv.ProbeCommon.psm1') -Force
 
-function Get-DevicePath {
-    if (-not (Test-Path -LiteralPath $LogPath)) { return $null }
-    $all = Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue
-    if (-not $all) { return $null }
-    for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        if ($all[$i] -match 'dev: link name') {
-            $stop = [Math]::Min($i + 6, $all.Count)
-            for ($j = $i; $j -lt $stop; $j++) {
-                if ($all[$j] -match '(YuanGuardHV_[0-9a-f]{8})') { return $Matches[1] }
-            }
-            return $null
-        }
-    }
-    return $null
-}
+# M6 (t9): the shared helpers live in Yghv.ProbeCommon.psm1; one-line wrappers keep
+# the old names, the call sites and the printed output unchanged. Invoke-Client
+# stays local: a throwing client's error record names the caller's file and line.
+function Show-Head([string]$Text) { Write-YghvProbeHead -Text $Text }
+
+function Get-DevicePath { Get-YghvDevicePath -LogPath $LogPath }
 
 function Invoke-Client([string[]]$Names) {
     Write-Host ''
@@ -76,15 +68,9 @@ function Invoke-Client([string[]]$Names) {
     return $text
 }
 
-function Get-ReadBytes([string]$Text) {
-    $m = [regex]::Match($Text, 'value:\s*([0-9A-Fa-f ]+)')
-    if (-not $m.Success) { return $null }
-    return @($m.Groups[1].Value.Trim() -split '\s+' | Where-Object { $_ })
-}
+function Get-ReadBytes([string]$Text) { Get-YghvReadBytes -Text $Text }
 
-function ConvertTo-Hex([byte[]]$Bytes) {
-    return (($Bytes | ForEach-Object { '{0:X2}' -f $_ }) -join '')
-}
+function ConvertTo-Hex([byte[]]$Bytes) { ConvertTo-YghvHex -Bytes $Bytes }
 
 # ---------------------------------------------------------------------- state
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue

@@ -66,33 +66,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# M6 (t9): shared probe helpers live in Yghv.ProbeCommon.psm1.
+Import-Module (Join-Path $PSScriptRoot 'Yghv.ProbeCommon.psm1') -Force
+
 $CodeOff  = 0x000
 $FlagOff  = 0x100
 $PageSize = 0x1000
 $Magic    = [uint32]0x59474856   # "YGHV", little-endian once it lands in memory
 
-function Show-Head([string]$Text) {
-    Write-Host ''
-    Write-Host ('=== ' + $Text)
-}
+# M6 (t9): Show-Head / Get-DevicePath (and ConvertTo-Hex / Get-ReadBytes below) are
+# shared via Yghv.ProbeCommon.psm1. These one-line wrappers keep the old names,
+# the call sites and the printed output unchanged. Invoke-Client stays local: a
+# throwing client's error record names the caller's file and line.
+function Show-Head([string]$Text) { Write-YghvProbeHead -Text $Text }
 
-function Get-DevicePath {
-    # The link name is randomised on every load; the log is the only place it is
-    # written down. Same reader as probe9645 -- one shape, one place to fix it.
-    if (-not (Test-Path -LiteralPath $LogPath)) { return $null }
-    $all = Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue
-    if (-not $all) { return $null }
-    for ($i = $all.Count - 1; $i -ge 0; $i--) {
-        if ($all[$i] -match 'dev: link name') {
-            $stop = [Math]::Min($i + 6, $all.Count)
-            for ($j = $i; $j -lt $stop; $j++) {
-                if ($all[$j] -match '(YuanGuardHV_[0-9a-f]{8})') { return $Matches[1] }
-            }
-            return $null
-        }
-    }
-    return $null
-}
+function Get-DevicePath { Get-YghvDevicePath -LogPath $LogPath }
 
 function Invoke-Client([string[]]$Names) {
     Write-Host ''
@@ -118,17 +106,9 @@ function New-StampCode([uint64]$FlagVa) {
     return $b.ToArray()
 }
 
-function ConvertTo-Hex([byte[]]$Bytes) {
-    return (($Bytes | ForEach-Object { '{0:X2}' -f $_ }) -join '')
-}
+function ConvertTo-Hex([byte[]]$Bytes) { ConvertTo-YghvHex -Bytes $Bytes }
 
-function Get-ReadBytes([string]$Text) {
-    # mem-read prints one 'value:' line. Anything else means there is nothing to
-    # compare, which makes the leg SKIPPED and never a silent pass.
-    $m = [regex]::Match($Text, 'value:\s*([0-9A-Fa-f ]+)')
-    if (-not $m.Success) { return $null }
-    return @($m.Groups[1].Value.Trim() -split '\s+' | Where-Object { $_ })
-}
+function Get-ReadBytes([string]$Text) { Get-YghvReadBytes -Text $Text }
 
 function Get-Dword([string[]]$Bytes) {
     # mem-read prints bytes in address order; the dword is little-endian.
