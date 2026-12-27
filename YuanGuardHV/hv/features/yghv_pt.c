@@ -1380,6 +1380,10 @@ NTSTATUS yghv_pt_dispatch(const void *in, void *out, ULONG out_len, ULONG *info)
 
         alloc0 = yghv_npt_alloc_count();
         st = npt_merge_4kb_to_2mb(&g_npt, gpa, &failIdx, &detail);
+        /* ARCH-01c: PASSIVE-only reclaim around merge. Merge only retires the PT;
+         * this drains any retirement record whose reader epoch is now quiescent
+         * (including the one just retired if no reader holds its old VA). */
+        (void)npt_retire_reclaim(&g_npt);
         alloc1 = yghv_npt_alloc_count();
 
         o[5] = (uint64_t)failIdx;

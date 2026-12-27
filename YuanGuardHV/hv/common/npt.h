@@ -49,7 +49,34 @@ _Static_assert(sizeof(npt_entry_t) == 8, "NPT size");
  * region the registry does not know.
  */
 #define NPT_PT_REG_CAP 256
-typedef struct { uint64_t pa; npt_entry_t *va; } npt_pt_reg_t;
+#define YGHV_NPT_READER_SLOTS 256u   /* ARCH-01c fixed reader-epoch slots per manager */
+/* ARCH-01a reserve handle (defined here because an ARCH-01b registry slot
+ * records the reserve origin/handle for the later delayed-reclaim step).
+ * pa is precomputed at PASSIVE allocation time so the island split never calls
+ * MmGetPhysicalAddress; take fills it in, give_back still keys on idx/page/gen. */
+typedef struct _YGHV_NPT_RES_HANDLE {
+    npt_entry_t *page;
+    uint32_t idx;
+    uint64_t gen;
+    uint64_t pa;
+} YGHV_NPT_RES_HANDLE;
+/*
+ * ARCH-01b registry slot. ctl = (sequence << 3) | state, where state is
+ * EMPTY/RESERVED/READY/LEASED/RETIRING. All state transitions are 64-bit
+ * interlocked operations on ctl; pa/va/res_valid/res are written only by the
+ * RESERVED claim winner before the READY publish and read by lookup only from
+ * a stable READY/LEASED snapshot. pt_reg_count is an atomic high-water mark
+ * for stats, never a scan bound (all scans walk all NPT_PT_REG_CAP slots).
+ */
+typedef struct _YGHV_NPT_PT_REG {
+    volatile long long ctl;          /* 8 bytes; 64-bit interlocked ops via cast */
+    volatile unsigned long long pa;
+    npt_entry_t * volatile va;
+    volatile long res_valid;
+    YGHV_NPT_RES_HANDLE res;
+    volatile unsigned long long retire_epoch; /* ARCH-01c: old reader epoch while RETIRING/BROKEN */
+    volatile long long access;       /* bit63 merge GATE; low 63 bits active leaf-writer count */
+} npt_pt_reg_t;
 typedef struct {
     uint64_t pml4_pa;
     npt_entry_t *pml4_va;
@@ -57,8 +84,10 @@ typedef struct {
     uint64_t total_mapped_2mb_pages;
     npt_entry_t *pdpt_va[512];   /* PDPT page VA per PML4 index (p4<512) */
     npt_entry_t *pd_va[512];     /* PD page VA per PDPT index (p4==0) */
-    npt_pt_reg_t pt_reg[NPT_PT_REG_CAP];   /* split PT pages (pa -> va) */
-    uint32_t pt_reg_count;
+    npt_pt_reg_t pt_reg[NPT_PT_REG_CAP];   /* ARCH-01b atomic PT registry slots */
+    volatile long pt_reg_count;             /* atomic high-water mark for stats */
+    volatile long long reader_epoch;        /* ARCH-01c monotone reader generation (63-bit, no wrap) */
+    volatile long long reader_slots[YGHV_NPT_READER_SLOTS]; /* 0=free; else active epoch+1 */
 } npt_mgr_t;
 int npt_init(npt_mgr_t*m,uint64_t x); int npt_identity_map_range(npt_mgr_t*m,uint64_t s,uint64_t e);
 int npt_set_page_perm(npt_mgr_t*m,uint64_t g,uint64_t f); int npt_set_page_perm_range(npt_mgr_t*m,uint64_t g,uint64_t s,uint64_t f);
@@ -101,6 +130,11 @@ int npt_page_is_large(npt_mgr_t*m,uint64_t g);
  * "the page was pre-split at arm time" stops being an assumption. An empty pool
  * refuses and counts; the context is never tested, because a context test is the
  * thing that cannot be answered honestly at DISPATCH (irql_contract_check).
+ * M4 ARCH-01a: the pool is a generation-tagged lock-free free stack; take pops
+ * with a handle {page,idx,gen}, give_back validates/claims it, and island paths
+ * never allocate, wait, or free (an anomalous/full-stack return is RETIRED for
+ * PASSIVE reclaim). Signature, STATUS_INSUFFICIENT_RESOURCES refusal and the
+ * g_npt_split_refusals count are unchanged.
  */
 int npt_split_4k_safe(npt_mgr_t*m,uint64_t g);
 int npt_split_refusal_count(void);
@@ -113,12 +147,35 @@ int npt_split_refusal_count(void);
  */
 void npt_pt_reg_stats(npt_mgr_t *m, uint32_t *count_out, uint32_t *cap_out,
                       uint64_t *dropped_out, uint64_t *miss_out);
+/*
+ * ARCH-01c PASSIVE-only retirement reclaimer. Scans the manager's fixed reader
+ * slots and registry slots; only a RETIRING slot whose access==GATE and whose
+ * retire_epoch is older than every active reader epoch is claimed, then its PT
+ * is returned through ARCH-01a give_back (reserve origin) or freed once
+ * (alloc origin) and the slot is reset EMPTY. Never call from island/VMEXIT
+ * or at DISPATCH: it performs MmFreeContiguousMemory for alloc-origin pages and
+ * reserve give_back, and must only run when callers are at PASSIVE_LEVEL.
+ */
+int npt_retire_reclaim(npt_mgr_t *m);
+/*
+ * M4 ARCH-01a reserve observability (signatures unchanged from 9.677/9.678):
+ *   npt_reserve_free_count  approximate stack-depth gauge, NOT an ownership or
+ *                           emptiness authority (CAS and gauge update are
+ *                           separate; transiently off by one, possibly negative).
+ *                           Only topup's low-water heuristic and diagnostics use it.
+ *   npt_reserve_init/release PASSIVE only (load / post-cleanup unload+rollback).
+ *   npt_reserve_topup       PASSIVE only: single-flight; reclaims RETIRED pages,
+ *                           then below low-water allocates only EMPTY slots and
+ *                           pushes them. refill/busy_skip/refill_fail keep their
+ *                           counter meanings (refill = one low-water refill pass).
+ */
 int npt_reserve_free_count(void);
 void npt_reserve_init(void);
 void npt_reserve_release(void);
 /*
- * 9.678: refill the pool, from PASSIVE only. Called at the IOCTL entry, so it
- * stays outside the VMEXIT island (island_alloc_check enforces that).
+ * 9.678 / ARCH-01a: refill (and PASSIVE reclaim of RETIRED pages) from PASSIVE
+ * only. Called at the IOCTL entry, so it stays outside the VMEXIT island
+ * (island_alloc_check enforces that).
  */
 void npt_reserve_topup(void);
 int npt_reserve_refill_count(void);
