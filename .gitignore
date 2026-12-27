@@ -97,3 +97,19 @@ thirdparty/legacy/*.sys
 # 9.727: a build copies the root .asm sources next to build.bat; the linker uses
 # hv/*.S, so these are duplicates. Ignore the pattern rather than trusting a clean-up.
 YuanGuardHV/*.asm
+
+# 2026-12-27 v0.5.1 hygiene: the working directories below are session scratch, not deliverables.
+#   work/   -- golden baselines, live-test evidence, backups, build logs (hundreds of MB)
+#   .agent-teams/ -- multi-agent team state (durable runtime data)
+#   plans/  -- KEPT: the tests/ gates read plans/architecture-improvement/{m2,m5,reports}; only its
+#              bytecode and evidence logs are ignored below.
+/work/
+/.agent-teams/
+/.ptc-repl-*.js
+__pycache__/
+*.pyc
+plans/**/*.log
+
+# 2026-12-27 hygiene: an ETW test capture (8 KB) was committed by accident in 9.773.
+# It is a test OUTPUT, not a source: it stays out of the tree and out of the index.
+yghvtest.etl
