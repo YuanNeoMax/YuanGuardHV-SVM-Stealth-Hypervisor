@@ -17,5 +17,9 @@
 
 void yghv_trace(const char *msg);
 void yghv_trace_u64(const char *label, uint64_t v);
+/* 2026-12-26 M6 split: trace lifecycle lives in common/yghv_trace.c; main.c
+ * keeps calling init/close at the same call sites (DriverEntry/DriverUnload). */
+void yghv_trace_init(void);
+void yghv_trace_close(void);
 
 #endif

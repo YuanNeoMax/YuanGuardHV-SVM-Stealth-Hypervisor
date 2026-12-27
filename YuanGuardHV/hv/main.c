@@ -16,7 +16,13 @@
 #include "common/yghv_win.h"   /* 9.594: window capture suppression */ /* 9.592: injection primitives */
 #include "common/yghv_regchan.h"  /* 9.765: a command channel with no device object */
 #include "common/yghv_hide.h"     /* 9.765: page hiding must be undone at unload */
+#include "common/mem_island.h"   /* ARCH-02a/t35 direct-map context cache diagnostics */
 
+/* 2026-12-26 M6: 旧实验代码显式配置隔离。默认 1（保持原行为不变），
+ * 设 0 可剔除 r1 系列 / baremetal_step_test / v96-v102 诊断开关块。 */
+#ifndef YGHV_EXPERIMENT
+#define YGHV_EXPERIMENT 1
+#endif
 #define YGHV_R1_SKIP_NPT_TEST 0
 #define YGHV_R1_NPT_UNIT_TEST 1
 #define YGHV_RESIDENT_WORKLOAD_TEST 1
@@ -62,7 +68,7 @@ volatile BOOLEAN g_watchdog_stop = FALSE;
 HANDLE g_watchdog_thread = NULL;
 uint64_t g_guest_hb_va = 0;
 uint64_t g_guest_npt_va = 0;
-HANDLE g_trace_file = NULL;
+/* 2026-12-26 M6 split: g_trace_file moved to common/yghv_trace.c (single owner). */
 volatile LONG g_os_guest_test_active = 0;
 /*
  * 9.714: ten of the OS-as-guest flags, collected where they can be seen together.
@@ -288,12 +294,14 @@ fail:
    by DriverUnload so sc stop can join them before tearing down. */
 volatile BOOLEAN g_os_guest_stop_requested = FALSE;
 HANDLE g_os_guest_watchdog_thread = NULL;   /* resident watchdog (0xE2 guard) */
+#if YGHV_EXPERIMENT  /* 2026-12-26 M6: 旧实验代码显式配置隔离 */
 volatile BOOLEAN g_v96_apic_tpr_stress = FALSE;
 void *g_v96_apic_tpr_va = NULL;
 volatile BOOLEAN g_v97_hlt_intercept = FALSE;
 volatile BOOLEAN g_v98_apic_shadow = FALSE;
 void *g_v98_apic_shadow_va = NULL;
 uint64_t g_v98_apic_shadow_pa = 0;
+#endif /* YGHV_EXPERIMENT */
 void *g_v98_real_apic_va = NULL;
 volatile ULONG g_v98_last_tpr = 0;
 volatile ULONG g_v98_last_icrl = 0;
@@ -345,6 +353,7 @@ volatile BOOLEAN g_s204_ret_immediately = FALSE;
 volatile uint64_t g_s203_unexpected_exit = 0;
 volatile BOOLEAN g_os_resident_log_active = FALSE;
 volatile ULONG64 g_os_resident_exits = 0;
+#if YGHV_EXPERIMENT  /* 2026-12-26 M6: v100/v101/v102/r1 诊断开关 */
 volatile BOOLEAN g_v100_monitor_active = FALSE;
 volatile BOOLEAN g_v100_guest_entered = FALSE;
 volatile BOOLEAN g_v101_gp_intercept = FALSE;
@@ -358,6 +367,7 @@ volatile uint64_t g_v101_gp_gs_base = 0;
 volatile BOOLEAN g_v102_catchall = FALSE;
 volatile BOOLEAN g_r1_diag = FALSE;
 volatile ULONG g_r1_diag_count = 0;
+#endif /* YGHV_EXPERIMENT */
 volatile ULONG g_r1_entry_seq = 0;
 static KEVENT g_os_resident_stop_event;
 
@@ -385,90 +395,11 @@ DRIVER_INITIALIZE DriverEntry;
 DRIVER_UNLOAD DriverUnload;
 static void yghv_join_system_thread(HANDLE h);   /* defined near DriverUnload */
 
-static void yghv_trace_init(void) {
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    NTSTATUS st;
-
-    RtlInitUnicodeString(&name, L"\\SystemRoot\\yghv_progress.log");
-    InitializeObjectAttributes(&oa, &name,
-        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    st = ZwCreateFile(&g_trace_file, GENERIC_WRITE, &oa, &iosb, NULL,
-        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OVERWRITE_IF,
-        FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    if (!NT_SUCCESS(st))
-        LOG_ERROR("yghv_trace_init failed 0x%x", st);
-}
-
-void yghv_trace(const char *msg) {
-    IO_STATUS_BLOCK iosb;
-    size_t msg_len = 0;
-    char buf[256];
-
-    /*
-     * 9.490 CORRECTED: NO RUNTIME IRQL GATE HERE, AND THE CHECKER CAUGHT WHY.
-     *
-     * The first attempt guarded with KeGetCurrentIrql() > PASSIVE_LEVEL - which
-     * does not link on this toolchain (mem_engine.c 9.262: it lowers to
-     * `__readcr8`, not exported by the WDM km libs). The second attempt used the
-     * tree's usual substitute KeAreAllApcsDisabled() - and `irql_contract_check`
-     * rejected it with the right reason:
-     *
-     *     "yghv_trace is reachable from a VMEXIT root but gates on
-     *      KeAreAllApcsDisabled(); an NPF/VMEXIT handler runs at DISPATCH with
-     *      GIF=0, which IS all-APCs-disabled"
-     *
-     * So that gate would not have prevented a high-IRQL write - it would have
-     * silently disabled logging EVERYWHERE, because the legitimate callers are
-     * dispatch paths. Losing all trace output to avoid a bugcheck is not a trade,
-     * it is deleting the evidence.
-     *
-     * THE REAL CONTRACT: this function performs blocking I/O and MUST only be
-     * called at PASSIVE_LEVEL. That is a property of its CALLERS, and the honest
-     * way to enforce it is to keep the call sites auditable - which the
-     * irql_contract_check island set already does by refusing *_bare-style gates.
-     * A guard that cannot distinguish "dispatch at PASSIVE with APCs off" from
-     * "DISPATCH_LEVEL" cannot enforce this, so no guard is added.
-     *
-     * Every caller today writes from DriverEntry, DriverUnload, or a PASSIVE
-     * thread (verified by audit: no DPC/timer callback calls it).
-     */
-    if (!g_trace_file) return;
-    if (!NT_SUCCESS(RtlStringCchLengthA(msg, sizeof(buf) - 2, &msg_len))) return;
-    RtlCopyMemory(buf, msg, msg_len);
-    buf[msg_len] = '\r';
-    buf[msg_len + 1] = '\n';
-    ZwWriteFile(g_trace_file, NULL, NULL, NULL, &iosb, buf, (ULONG)(msg_len + 2), NULL, NULL);
-    /* Write-through: a hard freeze must leave the last milestone on disk. */
-    ZwFlushBuffersFile(g_trace_file, &iosb);
-}
-
-void yghv_trace_u64(const char *label, uint64_t v) {
-    static const char hex[] = "0123456789abcdef";
-    char buf[64];
-    size_t n = 0;
-    int i;
-    size_t max_label = sizeof(buf) - 20;   /* '=' + "0x" + 16 hex + NUL */
-    while (label[n] && n < max_label) {
-        buf[n] = label[n];
-        n++;
-    }
-    buf[n++] = '=';
-    buf[n++] = '0';
-    buf[n++] = 'x';
-    for (i = 15; i >= 0; i--)
-        buf[n++] = hex[(v >> (i * 4)) & 0xF];
-    buf[n] = 0;
-    yghv_trace(buf);
-}
-
-static void yghv_trace_close(void) {
-    if (g_trace_file) {
-        ZwClose(g_trace_file);
-        g_trace_file = NULL;
-    }
-}
+/* 2026-12-26 M6 split: trace/诊断辅助（yghv_trace_init / yghv_trace /
+ * yghv_trace_u64 / yghv_trace_close + g_trace_file）已整体移至
+ * common/yghv_trace.c（单一所有者），本文件仅保留调用点（DriverEntry /
+ * DriverUnload / 失败路径），签名与行为不变量见该文件头部注释与
+ * reports/ARCH-04-M5-device-20261226.md §9.7.1 调用图。 */
 
 static NTSTATUS yghv_npt_map_ram(npt_mgr_t *m) {
     PPHYSICAL_MEMORY_RANGE ranges;
@@ -490,6 +421,7 @@ static NTSTATUS yghv_npt_map_ram(npt_mgr_t *m) {
     return STATUS_SUCCESS;
 }
 
+#if YGHV_EXPERIMENT  /* 2026-12-26 M6: r1 exclude/unit-test 块 */
 #if YGHV_R1_EXCLUDE_PRIVATE
 static void yghv_exclude_hv_private(PDRIVER_OBJECT d) {
     ULONG i;
@@ -548,8 +480,10 @@ static NTSTATUS yghv_r1_exclude_check(void) {
     LOG_ERROR("r1 exclude check: PASS (vmcb/pml4 excluded, guest code mapped)");
     return STATUS_SUCCESS;
 }
+#endif /* YGHV_EXPERIMENT */
 #endif
 
+#if YGHV_EXPERIMENT  /* 2026-12-26 M6: r1 npt unit-test */
 static NTSTATUS yghv_r1_npt_unit_test(void) {
     void *buf = NULL;
     uint64_t test_pa, test_pa2;
@@ -655,6 +589,7 @@ done:
     if (buf) ExFreePoolWithTag(buf, YGHV_TAG);
     return st;
 }
+#endif /* YGHV_EXPERIMENT */
 
 static __declspec(noinline) void yghv_os_guest_main(void) {
     uint32_t a, b, c, d;
@@ -1878,6 +1813,7 @@ static NTSTATUS yghv_avic_install_eoi_idt(svm_vcpu_t *vcpu) {
     return STATUS_SUCCESS;
 }
 
+#if YGHV_EXPERIMENT  /* 2026-12-26 M6: baremetal_step_test */
 static NTSTATUS yghv_baremetal_step_test(int step) {
     svm_vcpu_t *v = svm_core_get_vcpu(0);
     void *npf_page = NULL;
@@ -4180,6 +4116,7 @@ static NTSTATUS yghv_baremetal_step_test(int step) {
     st = STATUS_SUCCESS;
     return st;
 }
+#endif /* YGHV_EXPERIMENT */
 
 #if YGHV_HOOK_RENDEZVOUS_TEST
 static VOID yghv_hook_rendezvous_thread(PVOID context) {
@@ -4537,6 +4474,35 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      * point in this function where the offsets are still valid.
      */
     /*
+     * ARCH-03 (command entrances last published, first closed): the registry
+     * channel callback and the control device are the two ways a request can
+     * enter this driver. Unregister the callback and remove the device BEFORE
+     * tearing down any subsystem they call into. This block used to sit near
+     * the end of unload (after protect/NPT/VCPU teardown), while its own
+     * comment claimed it had to go first.
+     */
+    {
+        extern void yghv_regchan_stop(void);
+        extern void yghv_regchan_stats(uint64_t *requests, uint64_t *handled,
+                                       uint64_t *replies, uint64_t *reenters,
+                                       uint64_t *rejects);
+        uint64_t rcReq = 0, rcHandled = 0, rcReplies = 0, rcReenter = 0, rcReject = 0;
+
+        yghv_regchan_stats(&rcReq, &rcHandled, &rcReplies, &rcReenter, &rcReject);
+        yghv_regchan_stop();
+
+        yghv_trace_u64("regchan requests", rcReq);
+        yghv_trace_u64("regchan handled", rcHandled);
+        yghv_trace_u64("regchan replies", rcReplies);
+        yghv_trace_u64("regchan reenters", rcReenter);
+        yghv_trace_u64("regchan rejects", rcReject);
+    }
+    /* Close the control device (waits for in-flight IRPs via remove lock).
+     * yghv_control_device_cleanup is idempotent through g_yghv_dev_inited and
+     * is a no-op under YGHV_NO_DEVICE. */
+    yghv_control_device_cleanup(d);
+
+    /*
      * 9.592: drain queued user APCs before the image goes away. A KAPC holds
      * non-paged pool and its kernel routine lives in THIS image; unloading
      * first turns a pending injection into a jump into freed memory. The wait
@@ -4545,6 +4511,8 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
      */
     yghv_inj_cleanup();
 
+    /* yghv_proc_cleanup unregisters process/thread/image callbacks; the regchan
+     * callback (already stopped at the top of unload) could otherwise reach them. */
     yghv_proc_cleanup();
 
     /*
@@ -4824,6 +4792,16 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
             yghv_ut_mark_val(56, (uint64_t)(ULONG)stopped);
             yghv_ut_mark_val(57, (uint64_t)waited);
             yghv_ut_mark_val(48, (uint64_t)(ULONG)stopped);
+            /* DEF-06: threads that were created own a ctx and a handle; now that
+             * the cores have reported stopped, wait on the thread objects, close
+             * the handles and free the contexts (bounded, leak-safe). */
+            {
+                extern ULONG yghv_hv_reap_core_threads(VOID);
+                extern ULONG yghv_hv_live_core_threads(VOID);
+                ULONG reapedAtUnload = yghv_hv_reap_core_threads();
+                yghv_trace_u64("hv unload: core threads reaped", (uint64_t)reapedAtUnload);
+                yghv_trace_u64("hv unload: live core threads left", (uint64_t)yghv_hv_live_core_threads());
+            }
         }
     }
     /* The mark after it is the one that matters: if the dump's last stamp is
@@ -4925,7 +4903,7 @@ void DriverUnload(struct _DRIVER_OBJECT *d) {
     svm_core_wait_all_stopped(g_vcpu_count);
     yghv_ut_mark_val(YGHV_UT_WAIT_RESIDENTS, (uint64_t)g_vcpu_count);
     yghv_ut_mark(YGHV_UT_CONTROL_CLEANUP);
-    yghv_control_device_cleanup(d);
+    /* Control device was closed at the top of unload (ARCH-03: entrances first). */
     /*
      * 9.487: RELEASE THE TIER 2.4 SHARED FRAME.
      *
@@ -5219,41 +5197,10 @@ after_vmrun_guard:;
     }
 
     /*
-     * 9.765: THE REGISTRY CHANNEL GOES FIRST, AND THE HIDDEN PAGES GO BACK.
-     *
-     * Order, and why it is this way:
-     *
-     *   1. Stop the registry channel BEFORE anything else is torn down. It is a
-     *      callback the kernel can invoke at any moment while it is registered,
-     *      and every one of its arms calls into features that are about to stop
-     *      existing. CmUnRegisterCallback waits for in-flight callbacks, so doing
-     *      it first is what makes the rest of this function safe to run.
-     *
-     *   2. Give every hidden page back, and only then release the zero frame.
-     *      An NPT leaf still pointing at the zero page after that frame is freed
-     *      is a live leaf into released memory -- the 0x1C7 mechanism -- reached
-     *      by the guest long after this driver is gone.
-     *
-     * Both are read out into the trace, because "the teardown ran" is a claim and
-     * three numbers are evidence: pages restored, pages still hidden, and whether
-     * the channel shut down cleanly.
+     * ARCH-03 (continued): the hidden pages go back before the zero frame is
+     * released. The registry channel callback was already unregistered at the
+     * top of unload (command entrances closed first).
      */
-    {
-        extern void yghv_regchan_stop(void);
-        extern void yghv_regchan_stats(uint64_t *requests, uint64_t *handled,
-                                       uint64_t *replies, uint64_t *reenters,
-                                       uint64_t *rejects);
-        uint64_t rcReq = 0, rcHandled = 0, rcReplies = 0, rcReenter = 0, rcReject = 0;
-
-        yghv_regchan_stats(&rcReq, &rcHandled, &rcReplies, &rcReenter, &rcReject);
-        yghv_regchan_stop();
-
-        yghv_trace_u64("regchan requests", rcReq);
-        yghv_trace_u64("regchan handled", rcHandled);
-        yghv_trace_u64("regchan replies", rcReplies);
-        yghv_trace_u64("regchan reenters", rcReenter);
-        yghv_trace_u64("regchan rejects", rcReject);
-    }
 
     {
         extern void yghv_hide_release_all(void);
@@ -5349,6 +5296,350 @@ after_vmrun_guard:;
     LOG_INFO("DriverUnload");
 }
 
+/*
+ * DEF-05 / ARCH-03: entry resource ledger (owner, phase, init, quiesce, fini, idempotency).
+ *
+ * DriverEntry used to repeat ad-hoc cleanup in ~20 return blocks and left resources
+ * acquired earlier (regchan callback, proc/notify callbacks, channel drain worker,
+ * control device, decoy frame, reserve pool) running when a later step failed.
+ * Every acquisition below records itself in this ledger; the single failure exit
+ * walks it in reverse acquisition order. Each fini is idempotent (its own flag is
+ * cleared, or the owning module carries a guard: yghv_control_device_cleanup uses
+ * g_yghv_dev_inited, shared by the default and YGHV_NO_DEVICE builds).
+ *
+ * Order on rollback: close command entrances and callbacks first (device, regchan,
+ * channel worker, proc/notify callbacks), then quiesce/free data structures
+ * (protect/alt, decoy, pages, NPT/reserve, SVM core), then close the trace file.
+ */
+typedef struct _YGHV_ENTRY_LEDGER {
+    BOOLEAN affinity_set;
+    BOOLEAN trace_open;
+    BOOLEAN proc_inited;
+    BOOLEAN hide_inited;
+    BOOLEAN regchan_started;
+    BOOLEAN protect_inited;
+    BOOLEAN channel_up;
+    BOOLEAN svm_core_inited;
+    BOOLEAN npt_inited;
+    BOOLEAN reserve_inited;
+    BOOLEAN decoy_inited;
+    BOOLEAN dev_inited;
+    BOOLEAN hv_notify_reg;
+} YGHV_ENTRY_LEDGER;
+
+static YGHV_ENTRY_LEDGER g_entry_ledger;
+
+/*
+ * ARCH-03: formal owner / phase metadata ledger for the 15 entry/data resources.
+ * The existing BOOLEAN g_entry_ledger flags remain the only rollback guards;
+ * this table and g_res_phase are instrumentation only (no locks: touched only
+ * by PASSIVE single-threaded DriverEntry and yghv_entry_rollback).
+ * Rollback order places all ENTRANCE resources before every DATA resource.
+ *
+ * U-02 (ARCH-03 13->15): the two NPT resources the ledger was missing are
+ * SUB-RESOURCES, not new rollback guards. The reserve pool (npt_reserve_init /
+ * npt_reserve_topup stop + RETIRING drain / npt_reserve_release) and the
+ * ARCH-01c reader-epoch slots (npt_reader_epoch_advance on merge /
+ * npt_retire_reclaim PASSIVE drain / npt_cleanup zeroes both) are torn down
+ * inside their parent's guarded block (reserve_inited order 9, npt_inited
+ * order 8), so they carry no g_entry_ledger boolean of their own: adding one
+ * would add a rollback step and change the runtime image. They are recorded
+ * as metadata rows with a parent id, and resource_ledger_check.ps1 verifies
+ * both the parent's phase wiring and the real definitions in npt_core.c.
+ */
+typedef enum _YGHV_RES_ID {
+    YGHV_RES_HV_NOTIFY_REG = 0,
+    YGHV_RES_REGCHAN = 1,
+    YGHV_RES_DEV = 2,
+    YGHV_RES_CHANNEL = 3,
+    YGHV_RES_PROC = 4,
+    YGHV_RES_PROTECT = 5,
+    YGHV_RES_DECOY = 6,
+    YGHV_RES_NPT = 7,
+    YGHV_RES_RESERVE = 8,
+    YGHV_RES_SVM_CORE = 9,
+    YGHV_RES_HIDE = 10,
+    YGHV_RES_TRACE = 11,
+    YGHV_RES_AFFINITY = 12,
+    YGHV_RES_NPT_RESERVE_POOL = 13,
+    YGHV_RES_NPT_READER_SLOTS = 14,
+    /*
+     * U-02: TWO COUNTS, ON PURPOSE.
+     *
+     * A STEP is a guarded branch in yghv_entry_rollback. Only a step can carry a
+     * phase, because only a step has an ACQUIRED call, a QUIESCING call and a
+     * RELEASED call to make. YGHV_RES_STEP_COUNT is that number (13) and
+     * g_res_phase[] is exactly that long -- unchanged by this task.
+     *
+     * A ROW is anything the ledger must describe. The two NPT rows are torn down
+     * INSIDE their parent's step -- the ARCH-01c reader-epoch slots and the
+     * retired-PT reclaim inside the npt_inited block, the reserve pool inside the
+     * reserve_inited block -- so they are rows without being steps. Giving them
+     * phase slots of their own would grow g_res_phase by two bytes, move the
+     * image, and create two fields that NOTHING ever writes: a phase field that
+     * is never set reads exactly like one that is always correct.
+     *
+     * Their phase ownership is recorded in the descriptor instead (parent +
+     * phase_owner), which is a claim a gate can check against npt_core.c. The
+     * ids sit AT OR ABOVE YGHV_RES_STEP_COUNT so yghv_res_set_phase() rejects them:
+     * a stray phase call on a sub-resource is impossible, not merely absent.
+     */
+    YGHV_RES_STEP_COUNT = 13,
+    YGHV_RES_COUNT = 15
+} YGHV_RES_ID;
+
+typedef enum _YGHV_RES_CLASS {
+    YGHV_RES_CLASS_ENTRANCE = 1,
+    YGHV_RES_CLASS_DATA = 2
+} YGHV_RES_CLASS;
+
+typedef enum _YGHV_RES_PHASE {
+    YGHV_RES_PHASE_UNACQUIRED = 0,
+    YGHV_RES_PHASE_ACQUIRED = 1,
+    YGHV_RES_PHASE_QUIESCING = 2,
+    YGHV_RES_PHASE_RELEASED = 3
+} YGHV_RES_PHASE;
+
+typedef struct _YGHV_RES_DESC {
+    const char *name;
+    const char *owner;
+    const char *init;
+    const char *quiesce;
+    const char *fini;
+    const char *idempotency;
+    UINT8 res_class;
+    UINT8 rollback_order;
+    /*
+     * U-02: PHASE OWNERSHIP, as two machine-checked links instead of a sentence.
+     *
+     * A resource torn down INSIDE another resource's guarded block has no rollback
+     * step of its own, so it must not own a g_res_phase entry either: that entry
+     * would never be written, and a phase field that is never set reads exactly
+     * like a phase field that is always right. `parent` names the resource whose
+     * guarded block tears this one down (YGHV_RES_PARENT_NONE for a top-level
+     * resource); `phase_owner` names the resource whose ACQUIRED/QUIESCING/
+     * RELEASED calls this one shares -- its own id when it drives them itself.
+     *
+     * Adding the two bytes changes nothing at run time: the whole table is
+     * compile-time metadata referenced only by sizeof(), so the linker drops it
+     * and the image is unchanged. 6 pointers + 4 bytes = 52, padded to 56 -- the
+     * layout assert below still holds, and it is what keeps this true.
+     */
+    UINT8 parent;
+    UINT8 phase_owner;
+} YGHV_RES_DESC;
+
+#define YGHV_RES_PARENT_NONE 0xFFu
+
+static const YGHV_RES_DESC g_res_desc[YGHV_RES_COUNT] = {
+    { "hv_notify_reg", "main.c", "PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify,FALSE)", "(none)", "PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify,TRUE)", "hv_notify_reg bit (only if registered); rollback clears FALSE", YGHV_RES_CLASS_ENTRANCE, 1, YGHV_RES_PARENT_NONE, YGHV_RES_HV_NOTIFY_REG },
+    { "regchan_started", "features/yghv_regchan.c", "yghv_regchan_start", "yghv_regchan_stop", "yghv_regchan_stop", "regchan_started bit; module g_rc_started", YGHV_RES_CLASS_ENTRANCE, 2, YGHV_RES_PARENT_NONE, YGHV_RES_REGCHAN },
+    { "dev_inited", "control/control_device.c", "yghv_control_device_init", "(none)", "yghv_control_device_cleanup", "dev_inited bit; module g_yghv_dev_inited", YGHV_RES_CLASS_ENTRANCE, 3, YGHV_RES_PARENT_NONE, YGHV_RES_DEV },
+    { "channel_up", "features/yghv_channel.c", "yghv_channel_init", "yghv_channel_stop", "yghv_channel_stop", "channel_up bit; module g_ch_up", YGHV_RES_CLASS_ENTRANCE, 4, YGHV_RES_PARENT_NONE, YGHV_RES_CHANNEL },
+    { "proc_inited", "features/yghv_proc.c + main.c", "yghv_proc_init", "yghv_proc_cleanup + yghv_proc_thread_notify_off", "yghv_proc_cleanup + yghv_proc_thread_notify_off", "proc_inited bit; module notify/lock guards", YGHV_RES_CLASS_ENTRANCE, 5, YGHV_RES_PARENT_NONE, YGHV_RES_PROC },
+    { "protect_inited", "protect.c", "yghv_protect_init", "yghv_protect_cleanup + yghv_bp_unload + yghv_protect_alt_cleanup", "yghv_protect_cleanup + yghv_bp_unload + yghv_protect_alt_cleanup", "protect_inited bit; alt g_npt_alt_ready", YGHV_RES_CLASS_DATA, 6, YGHV_RES_PARENT_NONE, YGHV_RES_PROTECT },
+    { "decoy_inited", "features/yghv_guard.c", "yghv_guard_decoy_init", "(none)", "yghv_guard_decoy_free", "decoy_inited bit; free null-checks", YGHV_RES_CLASS_DATA, 7, YGHV_RES_PARENT_NONE, YGHV_RES_DECOY },
+    { "npt_inited", "arch/npt_core.c", "npt_init", "npt_cleanup", "npt_cleanup", "npt_inited bit (set before init; cleanup safe on zero/partial)", YGHV_RES_CLASS_DATA, 8, YGHV_RES_PARENT_NONE, YGHV_RES_NPT },
+    { "reserve_inited", "arch/npt_core.c", "npt_reserve_init", "(none)", "npt_reserve_release", "reserve_inited bit", YGHV_RES_CLASS_DATA, 9, YGHV_RES_PARENT_NONE, YGHV_RES_RESERVE },
+    { "svm_core_inited", "arch/yghv_core.c", "svm_core_init", "svm_core_cleanup", "svm_core_cleanup", "svm_core_inited bit", YGHV_RES_CLASS_DATA, 10, YGHV_RES_PARENT_NONE, YGHV_RES_SVM_CORE },
+    { "hide_inited", "features/yghv_hide.c + main.c", "yghv_hide_init", "yghv_hide_release_all", "yghv_hide_teardown", "hide_inited bit; module g_hide_lock_ready", YGHV_RES_CLASS_DATA, 11, YGHV_RES_PARENT_NONE, YGHV_RES_HIDE },
+    { "trace_open", "main.c", "yghv_trace_init", "(none)", "yghv_trace_close", "trace_open bit", YGHV_RES_CLASS_DATA, 12, YGHV_RES_PARENT_NONE, YGHV_RES_TRACE },
+    { "affinity_set", "main.c", "KeSetSystemAffinityThread", "(none)", "KeRevertToUserAffinityThread", "affinity_set bit", YGHV_RES_CLASS_DATA, 13, YGHV_RES_PARENT_NONE, YGHV_RES_AFFINITY },
+    /* U-02 (ARCH-03 13->15): the ARCH-01a reserve free stack. Allocated once at PASSIVE load (npt_reserve_init, 512 pages), pushed back by idle-path topup below the low-water gauge, and drained at unload/rollback by npt_reserve_release after npt_cleanup took the TAKEN pages. There is no separate guard: the pool lives and dies inside the reserve_inited step, so its quiesce is the topup stop (topup_busy single-flight; no caller after unload begins) plus the RETIRING->EMPTY drain npt_reserve_release performs, and it shares that step's phases. */
+    { "npt_reserve_pool", "arch/npt_core.c", "npt_reserve_init", "npt_reserve_topup stop + npt_reserve_reclaim_retired (RETIRING drain)", "npt_reserve_release", "release is idempotent (2nd call sees EMPTY/TAKEN, frees nothing: slot state is re-read per slot); topup is single-flight and never frees a published page", YGHV_RES_CLASS_DATA, 9, YGHV_RES_RESERVE, YGHV_RES_RESERVE },
+    /* U-02: the ARCH-01c reader-epoch slots (256 x 64-bit in npt_mgr_t) plus the monotone reader_epoch they snapshot. Entered before any PDE/registry lookup, exited through InterlockedExchange64; the epoch advances once per 4KB->2MB merge (npt_reader_epoch_advance) and is what makes npt_retire_reclaim defer a RETIRING slot whose retire_epoch is newer than any active reader. Torn down by npt_cleanup's final RtlZeroMemory(m) (reader_epoch/reader_slots/access/ctl), i.e. inside the npt_inited step -- no guard of its own. */
+    { "npt_reader_slots", "arch/npt_core.c", "npt_cleanup RtlZeroMemory(m) (BSS zero at load)", "npt_reader_epoch_advance on merge + npt_retire_reclaim PASSIVE (epoch gates every free)", "npt_cleanup RtlZeroMemory(m)", "enter/exit are fixed-scan CAS on 256 slots, no wait; at slots-full or epoch-exhausted they fail closed (g_npt_reader_full/g_npt_reader_epoch_bad) rather than block", YGHV_RES_CLASS_DATA, 8, YGHV_RES_NPT, YGHV_RES_NPT },
+};
+
+/* BSS: all zero = UNACQUIRED. Values transition only 0->1->2->3. */
+static UINT8 g_res_phase[YGHV_RES_STEP_COUNT];
+
+static void yghv_res_set_phase(UINT32 id, UINT8 phase)
+{
+    if (id < YGHV_RES_STEP_COUNT)
+        g_res_phase[id] = phase;
+}
+
+_Static_assert(YGHV_RES_COUNT == 15, "ARCH-03 ledger describes 15 resources (13 rollback steps + 2 NPT sub-resources)");
+_Static_assert(YGHV_RES_STEP_COUNT == 13, "ARCH-03 ledger has 13 rollback steps");
+_Static_assert(sizeof(g_res_desc) / sizeof(g_res_desc[0]) == YGHV_RES_COUNT, "ARCH-03 descriptor table extent");
+_Static_assert(sizeof(g_res_phase) == YGHV_RES_STEP_COUNT, "ARCH-03 phase array extent: one byte per rollback STEP, not per row");
+_Static_assert(sizeof(YGHV_RES_DESC) == 56, "ARCH-03 descriptor layout (6 pointers + 2 bytes, 8-byte aligned)");
+
+static void yghv_entry_rollback(struct _DRIVER_OBJECT *d) {
+    extern void yghv_regchan_stop(void);
+    extern void yghv_channel_stop(void);
+    extern void yghv_protect_alt_cleanup(void);
+    extern void yghv_guard_decoy_free(void);
+    extern void yghv_hide_teardown(void);
+    extern ULONG yghv_hv_reap_core_threads(VOID);
+
+    /* 1. Close command entrances and callbacks first (last published, first closed). */
+    if (g_entry_ledger.hv_notify_reg) {
+        yghv_res_set_phase(YGHV_RES_HV_NOTIFY_REG, YGHV_RES_PHASE_QUIESCING);
+        (void)PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify, TRUE);
+        g_entry_ledger.hv_notify_reg = FALSE;
+        yghv_res_set_phase(YGHV_RES_HV_NOTIFY_REG, YGHV_RES_PHASE_RELEASED);
+    }
+    if (g_entry_ledger.regchan_started) {
+        yghv_res_set_phase(YGHV_RES_REGCHAN, YGHV_RES_PHASE_QUIESCING);
+        yghv_regchan_stop();
+        g_entry_ledger.regchan_started = FALSE;
+        yghv_res_set_phase(YGHV_RES_REGCHAN, YGHV_RES_PHASE_RELEASED);
+    }
+    if (g_entry_ledger.dev_inited) {
+        yghv_res_set_phase(YGHV_RES_DEV, YGHV_RES_PHASE_QUIESCING);
+        yghv_control_device_cleanup(d);
+        g_entry_ledger.dev_inited = FALSE;
+        yghv_res_set_phase(YGHV_RES_DEV, YGHV_RES_PHASE_RELEASED);
+    }
+    {
+        /* Mirror DriverUnload: an APC injection / vprobe armed before a later
+         * failure must be drained before the image goes away. Both are safe on
+         * a never-armed driver (zero-state loops). */
+        extern void yghv_inj_cleanup(void);
+        extern void yghv_vprobe_unload(void);
+        yghv_inj_cleanup();
+        yghv_vprobe_unload();
+    }
+    if (g_entry_ledger.channel_up) {
+        yghv_res_set_phase(YGHV_RES_CHANNEL, YGHV_RES_PHASE_QUIESCING);
+        yghv_channel_stop();
+        g_entry_ledger.channel_up = FALSE;
+        yghv_res_set_phase(YGHV_RES_CHANNEL, YGHV_RES_PHASE_RELEASED);
+    }
+    if (g_entry_ledger.proc_inited) {
+        yghv_res_set_phase(YGHV_RES_PROC, YGHV_RES_PHASE_QUIESCING);
+        yghv_proc_cleanup();
+        /* yghv_proc_cleanup only unregisters the process-notify callback and
+         * disables obguard. The load-image and create-thread notify routines are
+         * removed by yghv_proc_thread_notify_off(), which normal DriverUnload
+         * calls separately. Leaving them registered and returning failure from
+         * DriverEntry is the 0xCE measured at 2026-12-20 00:33
+         * (PspCallThreadNotifyRoutines -> unloaded yghv_proc_thread_notify). */
+        yghv_proc_thread_notify_off();
+        g_entry_ledger.proc_inited = FALSE;
+        yghv_res_set_phase(YGHV_RES_PROC, YGHV_RES_PHASE_RELEASED);
+    }
+    /* 2. Reap any core threads that were created before the failure. */
+    {
+        ULONG reapedNow = yghv_hv_reap_core_threads();
+        ULONG liveNow;
+        extern ULONG yghv_hv_live_core_threads(VOID);
+        liveNow = yghv_hv_live_core_threads();
+        yghv_trace_u64("entry rollback: core threads reaped", (uint64_t)reapedNow);
+        yghv_trace_u64("entry rollback: live core threads", (uint64_t)liveNow);
+        /* M3 review fix: the stopped-wait in SvVirtualizeAllProcessors and the
+         * bounded wait in the reaper can both time out. If ANY core thread is
+         * still owned (not confirmed terminated), do NOT free protect/NPT/VPD/
+         * pages beneath it: it may still execute driver code. Retaining memory
+         * on an already-failed entry is the conservative, leak-safe choice. */
+        if (liveNow != 0)
+        {
+            yghv_trace("entry rollback: teardown deferred, core threads still alive");
+            if (g_entry_ledger.trace_open) {
+                yghv_res_set_phase(YGHV_RES_TRACE, YGHV_RES_PHASE_QUIESCING);
+                yghv_trace_close();
+                g_entry_ledger.trace_open = FALSE;
+                yghv_res_set_phase(YGHV_RES_TRACE, YGHV_RES_PHASE_RELEASED);
+            }
+            if (g_entry_ledger.affinity_set) {
+                yghv_res_set_phase(YGHV_RES_AFFINITY, YGHV_RES_PHASE_QUIESCING);
+                KeRevertToUserAffinityThread();
+                g_entry_ledger.affinity_set = FALSE;
+                yghv_res_set_phase(YGHV_RES_AFFINITY, YGHV_RES_PHASE_RELEASED);
+            }
+            return;
+        }
+    }
+    /* 3. Quiesce/free the data structures. */
+    {
+        extern void yghv_share_down(void);
+        extern void yghv_bp_unload(uint64_t *frames_out, uint64_t *slots_out);
+        extern void yghv_frame_release_all(void);
+        yghv_share_down();
+        if (g_entry_ledger.protect_inited) {
+            yghv_res_set_phase(YGHV_RES_PROTECT, YGHV_RES_PHASE_QUIESCING);
+            yghv_protect_cleanup();
+            {
+                uint64_t bp_frames = 0, bp_slots = 0;
+                yghv_bp_unload(&bp_frames, &bp_slots);
+            }
+            yghv_protect_alt_cleanup();
+            g_entry_ledger.protect_inited = FALSE;
+            yghv_res_set_phase(YGHV_RES_PROTECT, YGHV_RES_PHASE_RELEASED);
+        }
+        if (g_entry_ledger.decoy_inited) {
+            yghv_res_set_phase(YGHV_RES_DECOY, YGHV_RES_PHASE_QUIESCING);
+            yghv_guard_decoy_free();
+            g_entry_ledger.decoy_inited = FALSE;
+            yghv_res_set_phase(YGHV_RES_DECOY, YGHV_RES_PHASE_RELEASED);
+        }
+        if (g_guest_code_page) {
+            MmFreeContiguousMemory(g_guest_code_page);
+            g_guest_code_page = NULL;
+        }
+        if (g_resident_workload_page) {
+            MmFreeContiguousMemory(g_resident_workload_page);
+            g_resident_workload_page = NULL;
+        }
+        yghv_frame_release_all();
+        if (g_entry_ledger.npt_inited) {
+            yghv_res_set_phase(YGHV_RES_NPT, YGHV_RES_PHASE_QUIESCING);
+            npt_cleanup(&g_npt);
+            g_entry_ledger.npt_inited = FALSE;
+            yghv_res_set_phase(YGHV_RES_NPT, YGHV_RES_PHASE_RELEASED);
+        }
+        if (g_entry_ledger.reserve_inited) {
+            yghv_res_set_phase(YGHV_RES_RESERVE, YGHV_RES_PHASE_QUIESCING);
+            npt_reserve_release();
+            g_entry_ledger.reserve_inited = FALSE;
+            yghv_res_set_phase(YGHV_RES_RESERVE, YGHV_RES_PHASE_RELEASED);
+        }
+        if (g_entry_ledger.svm_core_inited) {
+            yghv_res_set_phase(YGHV_RES_SVM_CORE, YGHV_RES_PHASE_QUIESCING);
+            svm_core_cleanup();
+            g_entry_ledger.svm_core_inited = FALSE;
+            yghv_res_set_phase(YGHV_RES_SVM_CORE, YGHV_RES_PHASE_RELEASED);
+        }
+        /* M3 F2: all core threads are confirmed dead (liveNow == 0 above) and the
+         * HSAVE MSRs are restored (svm_core_cleanup just ran). Release what the
+         * failed SvVirtualizeAllProcessors() load left: residual VPDs (incl. host
+         * stacks), then MSRPM, then the shared block. Idempotent; no-op for FI-1
+         * and for failures before YghvHvEntry. */
+        {
+            extern ULONG yghv_hv_release_failed_load_residuals(UINT64 *VmcbSlotsCleared);
+            UINT64 residualSlots = 0;
+            ULONG residualVpd = yghv_hv_release_failed_load_residuals(&residualSlots);
+            yghv_trace_u64("entry rollback: residual vpd freed", (UINT64)residualVpd);
+            yghv_trace_u64("entry rollback: residual slots cleared", residualSlots);
+        }
+        if (g_entry_ledger.hide_inited) {
+            extern void yghv_hide_release_all(void);
+            /* Mirror DriverUnload: give hidden pages back before destroying the
+             * EF; otherwise hide_rec still names hidden pages and the zero-page
+             * frame stays referenced after hide_teardown. */
+            yghv_res_set_phase(YGHV_RES_HIDE, YGHV_RES_PHASE_QUIESCING);
+            yghv_hide_release_all();
+            yghv_hide_teardown();
+            g_entry_ledger.hide_inited = FALSE;
+            yghv_res_set_phase(YGHV_RES_HIDE, YGHV_RES_PHASE_RELEASED);
+        }
+    }
+    if (g_entry_ledger.trace_open) {
+        yghv_res_set_phase(YGHV_RES_TRACE, YGHV_RES_PHASE_QUIESCING);
+        yghv_trace_close();
+        g_entry_ledger.trace_open = FALSE;
+        yghv_res_set_phase(YGHV_RES_TRACE, YGHV_RES_PHASE_RELEASED);
+    }
+    if (g_entry_ledger.affinity_set) {
+        yghv_res_set_phase(YGHV_RES_AFFINITY, YGHV_RES_PHASE_QUIESCING);
+        KeRevertToUserAffinityThread();
+        g_entry_ledger.affinity_set = FALSE;
+        yghv_res_set_phase(YGHV_RES_AFFINITY, YGHV_RES_PHASE_RELEASED);
+    }
+}
+
 NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     (void)d;(void)r;
     int sv;
@@ -5396,9 +5687,19 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     d->Flags |= DRVO_LEGACY_DRIVER;
     LOG_INFO("DriverEntry start");
 
+    RtlZeroMemory(&g_entry_ledger, sizeof(g_entry_ledger));
+    {
+        UINT32 ri;
+        for (ri = 0; ri < YGHV_RES_STEP_COUNT; ri++)
+            g_res_phase[ri] = (UINT8)YGHV_RES_PHASE_UNACQUIRED;
+    }
     KeSetSystemAffinityThread((KAFFINITY)1);
+    g_entry_ledger.affinity_set = TRUE;
+    yghv_res_set_phase(YGHV_RES_AFFINITY, YGHV_RES_PHASE_ACQUIRED);
     yghv_init_auth_cookie();
     yghv_trace_init();
+    g_entry_ledger.trace_open = TRUE;
+    yghv_res_set_phase(YGHV_RES_TRACE, YGHV_RES_PHASE_ACQUIRED);
     /*
      * 9.589: derive the EPROCESS/ETHREAD offsets before anything could want them.
      *
@@ -5457,6 +5758,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      */
     {
         int procOk = yghv_proc_init();
+        g_entry_ledger.proc_inited = TRUE;
+        yghv_res_set_phase(YGHV_RES_PROC, YGHV_RES_PHASE_ACQUIRED);
         LOG_INFO("proc: field probes %d of 3 ok (thread list, token, protection export)", procOk);
     }
     /* 9.304: hand the service's own registry path to the persistence layer
@@ -5467,55 +5770,33 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     }
 
     /*
-     * 9.765: THE SECOND COMMAND CHANNEL -- no device object, no symbolic link.
+     * ARCH-03 / M3 通道顺序：注册表通道回调不再在此处注册。
      *
-     * Registered here, after the offset derivations and before the control
-     * device is created, because:
-     *   - every arm of the callback reaches a feature that needs the derived
-     *     offsets (the APC path needs the thread-list pair), so registering
-     *     earlier would make a well-formed request answer "not available"
-     *     depending on timing;
-     *   - registering it before the device exists means the channel is usable
-     *     even if device creation fails, which is the whole point of having a
-     *     second way in.
+     * 9.765 的旧位置在 protect_init / channel_init / svm_core_init / npt_init
+     * 之前就把 CmRegisterCallbackEx 挂上去了：从那一刻起，注册表写入就能进入回调，
+     * 而回调臂所依赖的 offsets、protect、drain worker、VCPU/NPT 还没就绪，失败回滚
+     * 也只能去清理“理论上还没发布”的运行期对象。M3 复审把它列为“依赖就绪后发布”
+     * 不满足的验收项。
      *
-     * FAILURE IS NOT FATAL. A machine whose registry this driver cannot write
-     * (or a build where the callback registration is refused) keeps the device
-     * path and loses only the quieter one. The log says which happened, because
-     * "the channel is missing" and "the channel was never asked for" must not
-     * look the same.
+     * 现在：这里只做 yghv_hide_init()（它只是一把 ERESOURCE 的初始化，不对外发布入口）；
+     * regchan 的注册被移到 npt set ok 之后、控制设备与 YghvHvEntry 之前，统一登记进
+     * g_entry_ledger.regchan_started，失败时由 yghv_entry_rollback 注销。
+     *
+     * 注：如果上面的任一依赖初始化失败并 goto entry_failed，regchan 根本还没注册，
+     * 回滚自然也不会去注销它。
      */
-    {
-        /*
-         * 9.772: THE RESULT GOES TO THE TRACE FILE, NOT ONLY TO DbgPrint.
-         *
-         * LOG_ERROR in a release build reaches DbgPrint and stops there, so the
-         * first version wrote "channel NOT registered" into a place nothing
-         * reads. A registration that silently fails is worse than an absent one:
-         * the client writes a perfect request and gets nothing back, with no
-         * counter anywhere to say why.
-         */
-        /* 9.772: a plain string, so "did this block run at all" is answerable
-         * without depending on anything inside the channel. */
-        yghv_hide_init();   /* 9.774: before anything can reach the channel */
-        yghv_trace("regchan block entered");
-        int rcOk = yghv_regchan_start(d);
-        yghv_trace_u64("regchan start status", yghv_regchan_last_status());
-        yghv_trace_u64("regchan started", (uint64_t)(rcOk ? 1 : 0));
-        if (rcOk)
-            LOG_INFO("regchan: command channel registered");
-        else
-            LOG_ERROR("regchan: command channel NOT registered");
-    }
+    yghv_hide_init();   /* 9.774: before anything can reach the channel */
+    g_entry_ledger.hide_inited = TRUE;
+    yghv_res_set_phase(YGHV_RES_HIDE, YGHV_RES_PHASE_ACQUIRED);
 
     yghv_protect_set_registry_path(r);
     sv = yghv_protect_init();
     if (sv) {
         LOG_ERROR("yghv_protect_init failed 0x%x", sv);
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return sv;
+        goto entry_failed;
     }
+    g_entry_ledger.protect_inited = TRUE;
+    yghv_res_set_phase(YGHV_RES_PROTECT, YGHV_RES_PHASE_ACQUIRED);
     yghv_trace("entry");
     /*
      * 9.390: announce the unload-trace page's physical address at load.
@@ -5544,10 +5825,13 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
      */
     {
         extern int yghv_channel_init(void);
-        if (yghv_channel_init())
+        if (yghv_channel_init()) {
+            g_entry_ledger.channel_up = TRUE;
+            yghv_res_set_phase(YGHV_RES_CHANNEL, YGHV_RES_PHASE_ACQUIRED);
             LOG_INFO("channel: drain thread up (physical writes run at PASSIVE)");
-        else
+        } else {
             LOG_ERROR("channel: drain thread FAILED - channel writes will answer FAULT");
+        }
     }
     LOG_ERROR("driver entry pre");
 
@@ -5561,12 +5845,10 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     if (sv) {
         LOG_ERROR("svm_core_init failed 0x%x", sv);
         yghv_trace("fail svm_core_init");
-        yghv_trace_close();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        goto entry_failed;
     }
+    g_entry_ledger.svm_core_inited = TRUE;
+    yghv_res_set_phase(YGHV_RES_SVM_CORE, YGHV_RES_PHASE_ACQUIRED);
     LOG_INFO("svm_core_init ok");
     yghv_trace("svm_core_init ok");
     g_control_cr3 = g_vcpus[0]->vmcb->state.cr3;
@@ -5581,12 +5863,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = svm_alloc_vcpu(i, &g_vcpus[i]);
         if (sv) {
             LOG_ERROR("svm_alloc_vcpu core %u failed 0x%x", i, sv);
-            svm_core_cleanup();
-            if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-            g_guest_code_page = NULL;
-            yghv_trace_close();
-            KeRevertToUserAffinityThread();
-            return (NTSTATUS)sv;
+            goto entry_failed;
         }
         g_vcpu_count++;
     }
@@ -5599,37 +5876,80 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         g_vcpus[i]->vmcb->state.rip = g_guest_hb_va;
     }
 
+    g_entry_ledger.npt_inited = TRUE;   /* npt_cleanup is safe on a zeroed/partial table */
+    yghv_res_set_phase(YGHV_RES_NPT, YGHV_RES_PHASE_ACQUIRED);
     sv = npt_init(&g_npt, 0);
     if (!sv)
         sv = yghv_npt_map_ram(&g_npt);
     if (sv) {
         LOG_ERROR("npt_init/map_ram failed 0x%x", sv);
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        goto entry_failed;
     }
     LOG_INFO("npt_init ok");
     yghv_trace("npt_init ok");
     /* 9.677: the pool the island splits from. Filled here, once, at PASSIVE, so
      * no later split has to call the allocator with GIF=0. */
     npt_reserve_init();
+    g_entry_ledger.reserve_inited = TRUE;
+    yghv_res_set_phase(YGHV_RES_RESERVE, YGHV_RES_PHASE_ACQUIRED);
     yghv_trace_u64("npt: reserve pages", (uint64_t)npt_reserve_free_count());
+    /*
+     * ARCH-02a/t39 PASSIVE context-cache diagnostics only: direct-map base +
+     * host RAM ranges probed with two (VA,PA) pairs. The t39 rollback restored
+     * the ARCH-01c hot paths (CR self-fetch/NPF/protect walker) and no longer
+     * depends on this cache; failures are recorded with init_fail_stage/probes.
+     */
+    {
+        extern int yghv_ctx_dm_init(uint64_t, uint64_t, uint64_t, uint64_t);
+        /* The probe VAs must be direct-map aliases (base + pa), not arbitrary
+         * pool VAs. MmGetVirtualForPhysical is used HERE ONLY at PASSIVE init
+         * to obtain those aliases; the derived base is verified with two pairs. */
+        uint64_t probe_pa_a = g_npt.pml4_pa;
+        uint64_t probe_pa_b = (uint64_t)g_npt.pml4_va[0].pfn << 12;
+        PHYSICAL_ADDRESS pa_a, pa_b;
+        PVOID dm_va_a, dm_va_b;
+        pa_a.QuadPart = (LONGLONG)probe_pa_a;
+        pa_b.QuadPart = (LONGLONG)probe_pa_b;
+        dm_va_a = MmGetVirtualForPhysical(pa_a);
+        dm_va_b = MmGetVirtualForPhysical(pa_b);
+        int dm_rc = 0, dm_called = 0;
+        if (dm_va_a && dm_va_b) {
+            dm_called = 1;
+            dm_rc = yghv_ctx_dm_init((uint64_t)(ULONG_PTR)dm_va_a, probe_pa_a,
+                                     (uint64_t)(ULONG_PTR)dm_va_b, probe_pa_b);
+        }
+        /* t35: publish the outcome for field diagnosis (PASSIVE trace). */
+        {
+            yghv_island_stats_t is;
+            uint64_t dm_va_a_u = (uint64_t)(ULONG_PTR)dm_va_a;
+            uint64_t dm_va_b_u = (uint64_t)(ULONG_PTR)dm_va_b;
+            uint64_t base_a_diag = (dm_va_a_u & ~(uint64_t)0xFFFULL) - (probe_pa_a & ~(uint64_t)0xFFFULL);
+            uint64_t base_b_diag = (dm_va_b_u & ~(uint64_t)0xFFFULL) - (probe_pa_b & ~(uint64_t)0xFFFULL);
+            RtlZeroMemory(&is, sizeof(is));
+            yghv_island_stats_get(&is);
+            yghv_trace_u64("ctx dm called", (uint64_t)dm_called);
+            yghv_trace_u64("ctx dm init rc", (uint64_t)dm_rc);
+            yghv_trace_u64("ctx dm ready", (uint64_t)yghv_island_ready());
+            yghv_trace_u64("ctx dm base", is.base);
+            yghv_trace_u64("ctx dm ram ranges", is.ram_ranges);
+            yghv_trace_u64("ctx dm max phys", is.max_phys);
+            yghv_trace_u64("ctx dm init failures", is.init_failures);
+            yghv_trace_u64("ctx dm init fail stage", is.init_fail_stage);
+            yghv_trace_u64("ctx dm probe pa a", probe_pa_a);
+            yghv_trace_u64("ctx dm probe va a", dm_va_a_u);
+            yghv_trace_u64("ctx dm probe pa b", probe_pa_b);
+            yghv_trace_u64("ctx dm probe va b", dm_va_b_u);
+            yghv_trace_u64("ctx dm base a derived", base_a_diag);
+            yghv_trace_u64("ctx dm base b derived", base_b_diag);
+            yghv_trace_u64("ctx dm ctx refusals", is.ctx_refusals);
+        }
+    }
 
 #if YGHV_R1_NPT_UNIT_TEST
     sv = yghv_r1_npt_unit_test();
     if (sv) {
         LOG_ERROR("r1 npt unit test failed 0x%x", sv);
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return sv;
+        goto entry_failed;
     }
 #endif
 
@@ -5641,13 +5961,7 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     sv = yghv_r1_exclude_check();
     if (sv) {
         LOG_ERROR("r1 exclude check failed 0x%x", sv);
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return sv;
+        goto entry_failed;
     }
     yghv_trace("exclude check ok");
 #else
@@ -5690,6 +6004,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         yghv_guard_set_code_range((uint64_t)d->DriverStart,
                                   (uint64_t)d->DriverSize);
         (void)yghv_guard_decoy_init();
+        g_entry_ledger.decoy_inited = TRUE;
+        yghv_res_set_phase(YGHV_RES_DECOY, YGHV_RES_PHASE_ACQUIRED);
         yghv_trace("guard: code range + decoy registered");
     }
 
@@ -5699,17 +6015,34 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = svm_core_set_npt(i, g_npt.pml4_pa);
         if (sv) {
             LOG_ERROR("svm_core_set_npt core %u failed 0x%x", i, sv);
-            npt_cleanup(&g_npt);
-            svm_core_cleanup();
-            if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-            g_guest_code_page = NULL;
-            yghv_trace_close();
-            KeRevertToUserAffinityThread();
-            return (NTSTATUS)sv;
+            goto entry_failed;
         }
     }
     LOG_ERROR("NPT enabled for %u cores: pml4=0x%llx", online, g_npt.pml4_pa);
     yghv_trace("npt set ok");
+
+    /*
+     * ARCH-03 / M3 通道顺序：注册表通道（CmRegisterCallbackEx）在依赖就绪后发布。
+     * 到这里 offsets、proc、protect、channel drain worker、svm_core、VCPU/NPT 都已经
+     * 初始化完成（上面的任何失败都已经 goto entry_failed，回滚时本通道尚未注册）。
+     * 失败仍然非致命：注册不上就只少一条更安静的入口，设备通道照旧。
+     */
+    {
+        /* 9.772: a plain string, so "did this block run at all" is answerable
+         * without depending on anything inside the channel. */
+        yghv_trace("regchan block entered");
+        int rcOk = yghv_regchan_start(d);
+        if (rcOk)
+            g_entry_ledger.regchan_started = TRUE;
+        if (rcOk)
+            yghv_res_set_phase(YGHV_RES_REGCHAN, YGHV_RES_PHASE_ACQUIRED);
+        yghv_trace_u64("regchan start status", yghv_regchan_last_status());
+        yghv_trace_u64("regchan started", (uint64_t)(rcOk ? 1 : 0));
+        if (rcOk)
+            LOG_INFO("regchan: command channel registered");
+        else
+            LOG_ERROR("regchan: command channel NOT registered");
+    }
 
 #if YGHV_BAREMETAL_NO_RESIDENT
     /* Bare-metal smoke: this host hard-freezes on the first VMRUN, so validate
@@ -5724,27 +6057,15 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = yghv_hook_test();
     if (sv) {
         LOG_ERROR("bare-metal smoke: non-resident tests failed 0x%x", sv);
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return sv;
+        goto entry_failed;
     }
     sv = yghv_control_device_init(d);
     if (sv) {
         LOG_ERROR("bare-metal smoke: control device init failed 0x%x", sv);
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return sv;
+        goto entry_failed;
     }
+    g_entry_ledger.dev_inited = TRUE;
+    yghv_res_set_phase(YGHV_RES_DEV, YGHV_RES_PHASE_ACQUIRED);
     LOG_ERROR("bare-metal smoke: non-resident tests PASS, control device ready");
     KeRevertToUserAffinityThread();
     return STATUS_SUCCESS;
@@ -5788,15 +6109,10 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = yghv_control_device_init(d);
         if (sv) {
             LOG_ERROR("hv: control device init failed 0x%x", sv);
-            yghv_protect_cleanup();
-            npt_cleanup(&g_npt);
-            svm_core_cleanup();
-            if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-            g_guest_code_page = NULL;
-            yghv_trace_close();
-            KeRevertToUserAffinityThread();
-            return (NTSTATUS)sv;
+            goto entry_failed;
         }
+        g_entry_ledger.dev_inited = TRUE;
+        yghv_res_set_phase(YGHV_RES_DEV, YGHV_RES_PHASE_ACQUIRED);
         yghv_trace("hv coexist dispatch");
         /* 9.258 (206-C3): target-exit watchdog — on process teardown, disarm +
          * remove its protected pages (a dead target otherwise leaks armed NPT
@@ -5806,8 +6122,11 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
          * reopen_page_bare self-heal still bounds the leak damage. */
         sv = PsSetCreateProcessNotifyRoutine(yghv_hv_process_notify, FALSE);
         yghv_trace_u64("hv notify reg rc", (uint64_t)(NTSTATUS)sv);
-        if (sv)
-            sv = 0;
+        if (NT_SUCCESS(sv))
+            g_entry_ledger.hv_notify_reg = TRUE;
+        if (NT_SUCCESS(sv))
+            yghv_res_set_phase(YGHV_RES_HV_NOTIFY_REG, YGHV_RES_PHASE_ACQUIRED);
+        sv = 0;   /* non-fatal: reopen_page_bare self-heal bounds the leak */
 
         /*
          * 9.454 (Tier 7.1): THIS IS THE SITE THAT MATTERS, AND IT WAS MISSING.
@@ -5843,18 +6162,20 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         yghv_trace_u64("loader stealth rc",
                        (uint64_t)(NTSTATUS)yghv_loader_stealth(d, r));
 #endif
+#if defined(YGHV_FAULT_INJECT) && (YGHV_FAULT_INJECT == 1)
+        {
+            /* FI-1: device, proc notify, regchan and hv_notify are registered,
+             * no core thread exists yet. Fail through the one rollback exit. */
+            yghv_trace("fi: entry mid fail injected");
+            sv = STATUS_UNSUCCESSFUL;
+            goto entry_failed;
+        }
+#endif
 
         sv = YghvHvEntry(d, r);
         yghv_trace_u64("hv entry rc", (uint64_t)(NTSTATUS)sv);
         if (sv) {
-            yghv_protect_cleanup();
-            npt_cleanup(&g_npt);
-            svm_core_cleanup();
-            if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-            g_guest_code_page = NULL;
-            yghv_trace_close();
-            KeRevertToUserAffinityThread();
-            return (NTSTATUS)sv;
+            goto entry_failed;
         }
         /* upstream overwrote d->DriverUnload with its own half-teardown; keep
          * yghv's (which runs YghvHvCoopUnload first, then full yghv teardown). */
@@ -5871,13 +6192,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         (PHYSICAL_ADDRESS){ .QuadPart = -1 });
     if (!npt_test_buf) {
         LOG_ERROR("npt_test_buf allocation failed");
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_INSUFFICIENT_RESOURCES;
+        sv = STATUS_INSUFFICIENT_RESOURCES;
+        goto entry_failed;
     }
     RtlZeroMemory(npt_test_buf, HV_LARGE_PAGE_SIZE * 2);
     uint64_t buf_pa = MmGetPhysicalAddress(npt_test_buf).QuadPart;
@@ -5885,13 +6201,9 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     if (page_pa + HV_LARGE_PAGE_SIZE > buf_pa + HV_LARGE_PAGE_SIZE * 2) {
         LOG_ERROR("npt_test_buf has no aligned 2MB slot");
         MmFreeContiguousMemory(npt_test_buf);
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_INSUFFICIENT_RESOURCES;
+        npt_test_buf = NULL;
+        sv = STATUS_INSUFFICIENT_RESOURCES;
+        goto entry_failed;
     }
     uint64_t test_va = (uint64_t)npt_test_buf + (page_pa - buf_pa);
     g_npt_test_pa = page_pa;
@@ -5903,25 +6215,15 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     if (sv) {
         LOG_ERROR("npt_split test page failed 0x%x", sv);
         MmFreeContiguousMemory(npt_test_buf);
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        npt_test_buf = NULL;
+        goto entry_failed;
     }
     sv = npt_set_page_perm(&g_npt, page_pa, 0);
     if (sv) {
         LOG_ERROR("npt_set_page_perm failed 0x%x", sv);
         MmFreeContiguousMemory(npt_test_buf);
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        npt_test_buf = NULL;
+        goto entry_failed;
     }
     svm_vcpu_t *npt_vcpu = svm_core_get_vcpu(0);
     npt_vcpu->regs.rdi = test_va;
@@ -5953,56 +6255,32 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         LOG_ERROR("protect test failed");
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_UNSUCCESSFUL;
+        sv = STATUS_UNSUCCESSFUL;
+        goto entry_failed;
     }
 
     if (!NT_SUCCESS(yghv_hook_test())) {
         LOG_ERROR("protect hook test failed");
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_UNSUCCESSFUL;
+        sv = STATUS_UNSUCCESSFUL;
+        goto entry_failed;
     }
 
     if (!NT_SUCCESS(yghv_hook_resident_test())) {
         LOG_ERROR("protect hook resident test failed");
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_UNSUCCESSFUL;
+        sv = STATUS_UNSUCCESSFUL;
+        goto entry_failed;
     }
 
     if (!NT_SUCCESS(yghv_hook_boundary_test())) {
         LOG_ERROR("protect hook boundary test failed");
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_UNSUCCESSFUL;
+        sv = STATUS_UNSUCCESSFUL;
+        goto entry_failed;
     }
 
 #if YGHV_REAL_HOOK_TEST
@@ -6010,14 +6288,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         LOG_ERROR("real hook test failed");
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_UNSUCCESSFUL;
+        sv = STATUS_UNSUCCESSFUL;
+        goto entry_failed;
     }
 #endif
 
@@ -6025,14 +6297,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         LOG_ERROR("cpuid stealth test failed");
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_UNSUCCESSFUL;
+        sv = STATUS_UNSUCCESSFUL;
+        goto entry_failed;
     }
 
     /* Reset CPU0 to the heartbeat guest for the multi-core resident test. */
@@ -6048,14 +6314,9 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         svm_core_stop_all_residents();
         svm_core_wait_all_stopped(online);
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
+        npt_test_buf = NULL;
         g_npt_test_active = 0;
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        goto entry_failed;
     }
     yghv_trace("remote started");
     svm_core_wait_remote_ready(online);
@@ -6081,12 +6342,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         HV_PAGE_SIZE, (PHYSICAL_ADDRESS){ .QuadPart = 0xFFFFFFFF });
     if (!g_resident_workload_page) {
         LOG_ERROR("resident workload: page alloc failed");
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return STATUS_INSUFFICIENT_RESOURCES;
+        sv = STATUS_INSUFFICIENT_RESOURCES;
+        goto entry_failed;
     }
     RtlZeroMemory(g_resident_workload_page, HV_PAGE_SIZE);
     sv = yghv_protect_set_target((uint32_t)(ULONG_PTR)PsGetCurrentProcessId());
@@ -6096,33 +6353,17 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = yghv_protect_install_hook(0, (uint64_t)yghv_hook_test_dummy);
     if (sv) {
         LOG_ERROR("resident workload: setup failed 0x%x", sv);
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
-        g_resident_workload_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return sv;
+        goto entry_failed;
     }
 #endif
 
     sv = yghv_protect_start();
     if (sv) {
         LOG_ERROR("persistent protect start failed 0x%x", sv);
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
-        g_resident_workload_page = NULL;
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
         g_npt_test_active = 0;
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        goto entry_failed;
     }
     KeIpiGenericCall(svm_core_ipi_prepare_vcpu, 0);
     svm_core_prepare_vcpu_other(0);
@@ -6183,43 +6424,27 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
         sv = svm_core_set_npt(i, g_npt.pml4_pa);
         if (sv) {
             LOG_ERROR("persistent vcpu prepare core %u failed 0x%x", i, sv);
-            yghv_protect_cleanup();
-            npt_cleanup(&g_npt);
-            svm_core_cleanup();
-            if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
-            g_resident_workload_page = NULL;
             if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
             npt_test_buf = NULL;
             g_npt_test_active = 0;
-            if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-            g_guest_code_page = NULL;
-            yghv_trace_close();
-            KeRevertToUserAffinityThread();
-            return (NTSTATUS)sv;
+            goto entry_failed;
         }
     }
     sv = yghv_control_device_init(d);
-    if (!sv)
+    if (!sv) {
+        g_entry_ledger.dev_inited = TRUE;
+        yghv_res_set_phase(YGHV_RES_DEV, YGHV_RES_PHASE_ACQUIRED);
         sv = svm_core_start_persistent_residents(online);
+    }
     if (sv) {
         LOG_ERROR("persistent residents/control device start failed 0x%x", sv);
         svm_core_wait_remote_ready(online);
         svm_core_stop_all_residents();
         svm_core_wait_all_stopped(online);
-        yghv_control_device_cleanup(d);
-        yghv_protect_cleanup();
-        npt_cleanup(&g_npt);
-        svm_core_cleanup();
-        if (g_resident_workload_page) MmFreeContiguousMemory(g_resident_workload_page);
-        g_resident_workload_page = NULL;
         if (npt_test_buf) MmFreeContiguousMemory(npt_test_buf);
         npt_test_buf = NULL;
         g_npt_test_active = 0;
-        if (g_guest_code_page) MmFreeContiguousMemory(g_guest_code_page);
-        g_guest_code_page = NULL;
-        yghv_trace_close();
-        KeRevertToUserAffinityThread();
-        return (NTSTATUS)sv;
+        goto entry_failed;
     }
     svm_core_wait_remote_ready(online);
     {
@@ -6245,4 +6470,8 @@ NTSTATUS DriverEntry(struct _DRIVER_OBJECT*d,PUNICODE_STRING r){
     LOG_ERROR("persistent protect mode active: %u cores", online);
     KeRevertToUserAffinityThread();
     return STATUS_SUCCESS;
+
+entry_failed:
+    yghv_entry_rollback(d);
+    return sv;
 }

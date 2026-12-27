@@ -1,6 +1,20 @@
 #ifndef YGHV_CONTROL_IOCTL_H
 #define YGHV_CONTROL_IOCTL_H
 
+/*
+ * 2026-12-26 M6 拆分: yghv_ctl_req_t 请求上下文，原本只定义在 control_device.c，
+ * 迁移后 control_protect.c / control_mem.c 也需要该类型定义。
+ * 字段列表、buf 复用（METHOD_BUFFERED 输入输出共享同一缓冲区）语义保持不变。
+ */
+typedef struct {
+    void  *buf;
+    ULONG  in_len;
+    ULONG  out_len;
+    ULONG  info;      /* reply length; handlers write it, the tail reads it */
+    PIRP   irp;       /* only for IoGetRequestorProcess */
+    ULONG  code;      /* the CTL code, for handlers that accept a pair (mem read/write) */
+} yghv_ctl_req_t;
+
 #include <ntddk.h>
 
 #define YGHV_IOCTL_DEVICE_TYPE 0x5947
@@ -274,8 +288,8 @@ typedef struct {
  * Zero-length input -> read 4 qwords:
  *     [0] armed Misc1 mask
  *     [1] armed Misc2 mask
- *     [2] distinct exit codes observed so far (of 0x60..0x8D)
- *     [3] total exits counted (g_yghv_hvExits)
+ *     [2] distinct exit codes observed so far (of 0x40..0x8D)
+ *     [3] total exits counted (aggregated per-VCPU telemetry slots; yghv_hv_exits_count)
  *
  * 16-byte input {ULONG op, pad, ULONG m1, ULONG m2}:
  *     op 0 = read back (same as zero-length)
@@ -551,8 +565,8 @@ typedef struct {
  * not a measurement, and it became load-bearing the moment 9.514 changed the
  * stub and the exit rate rose 45x.
  *
- * The counters already existed (g_yghv_hvExitByCode over [0x40, 0x8D], reachable
- * via yghv_hv_exit_count_of). They had no command. This is that command.
+ * The counters now live in per-VCPU telemetry slots (0x40..0x8D, aggregated over
+ * 64 slots via yghv_hv_exit_count_of). They had no command. This is that command.
  *
  * Output: 2 header qwords, then ONE qword per code in [0x40, 0x8D]:
  *   [0] base code (0x40)   [1] number of entries that followed

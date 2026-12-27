@@ -219,6 +219,14 @@ int  yghv_protect_sync_is_guarded(uint64_t gpa);   /* Phase 7: guard query */
 UINT64 yghv_protect_fake_main_pa(void);
 /* Tier 4.6: change one page's NPT permission (PASSIVE only). */
 int yghv_protect_npt_split_4k(uint64_t gpa);
+/* 2026-12-26: split the ALT table through the PASSIVE (alloc-origin) path. */
+int yghv_protect_npt_split_4k_alt(uint64_t gpa);
+/* 2026-12-26: collapse a split region back to a 2MB entry and drain the retire
+ * record (returns the PT page / reserve handle). PASSIVE only; best effort. */
+int yghv_protect_npt_try_merge_2mb(uint64_t gpa, int use_alt);
+/* 2026-12-26: island-safe (DISPATCH, GIF=0) main-table leaf map with explicit
+ * flags -- used by the hide module's NPF/#DB write-redirect helpers. */
+int yghv_protect_npt_map_bare(uint64_t gpa, uint64_t spa, uint64_t flags);
 /* 9.329: read one NPT leaf entry back (verifies a change landed). */
 int yghv_protect_npt_get_entry(uint64_t gpa, uint64_t *entry);
 /* 9.633: the same read against either table (use_alt != 0 -> ALT). */

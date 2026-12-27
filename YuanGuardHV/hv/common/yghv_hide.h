@@ -110,6 +110,7 @@ typedef struct _YGHV_HIDE_REC {
     uint64_t had_page;   /* 1 = this slot is in use */
     uint64_t orig_spa;   /* what the main table pointed at before */
     uint64_t orig_entry; /* the raw entry before, for the record */
+    uint64_t orig_alt_entry; /* 2026-12-26: alt-table raw entry at hide time */
     /*
      * 9.767: WHOSE page it is, and why that is not bookkeeping.
      *
@@ -179,5 +180,14 @@ void yghv_hide_teardown(void);
 /* 9.767: give back every page hidden on behalf of this process. Called from the
  * process-exit notify path; returns how many pages were restored. */
 int yghv_hide_release_for_pid(uint64_t pid);
+
+/* 2026-12-26: island-safe (DISPATCH, GIF=0, lock-free) helpers for the #NPF and
+ * #DB paths. A guest WRITE to a hidden page must not heal the leaf back to the
+ * shared zero frame (writable): redirect the store to a private sink for one
+ * instruction (write_fault_bare) and let #DB zero the sink and put the
+ * read-only zero-page leaf back (rehide_bare). Reads stay zeroes; writes are
+ * discarded; the shared zero frame is never written. */
+int yghv_hide_write_fault_bare(uint64_t gpa);
+int yghv_hide_rehide_bare(uint64_t gpa);
 
 #endif /* YGHV_HIDE_H */
