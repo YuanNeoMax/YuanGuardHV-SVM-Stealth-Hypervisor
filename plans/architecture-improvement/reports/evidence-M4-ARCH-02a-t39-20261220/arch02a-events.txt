@@ -1,0 +1,4 @@
+2026-12-20 10:19:01 EventLog id=6005 事件日志服务已启动。
+2026-12-20 10:19:01 EventLog id=6009 Microsoft (R) Windows (R) 10.00. 19045 Multiprocessor Free。
+2026-12-20 10:19:01 EventLog id=6008 上一次系统的 10:14:46 在 ‎2026/‎12/‎20 上的关闭是意外的。
+2026-12-20 10:19:02 Microsoft-Windows-Winlogon id=7001 客户体验改善计划的用户登录通知

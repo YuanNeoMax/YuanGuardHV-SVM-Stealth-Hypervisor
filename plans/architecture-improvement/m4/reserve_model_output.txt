@@ -1,0 +1,173 @@
+== legacy old-protocol counterexample regression (m2/npt_model.py unchanged checker) ==
+[old] topup vs take: terminal outcomes=5 states=94 violations=1
+   COUNTEREXAMPLE: ['free(4) != non-empty slots(3)'] final slots= ('A', None, 'new@11-2', 'new@12-3') free= 4
+      T1(topup): topup: CAS busy 0->1
+      T2(take): take: free-- ->1, n=1
+      T1(topup): topup: have=free=1
+      T1(topup): topup: i=1
+      T1(topup): topup: slots[1]=new; free++ ->2
+      T1(topup): topup: next i=2
+      T1(topup): topup: slots[2]=new; free++ ->3
+      T1(topup): topup: next i=3
+      T1(topup): topup: slots[3]=new; free++ ->4
+      T1(topup): topup: loop end
+      T1(topup): topup: busy=0 (returns)
+      T2(take): take: n=1
+      T2(take): take: got slots[1]=new@10-1
+[old] give vs topup: terminal outcomes=5 states=51 violations=1
+   COUNTEREXAMPLE: ['free(4) != non-empty slots(3)'] final slots= ('A', 'B', 'new@20-2', None) free= 4
+      T2(topup): topup: CAS busy 0->1
+      T2(topup): topup: have=free=2
+      T1(give): give: free++ ->3, n=2
+      T1(give): give: slots[2]=X
+      T2(topup): topup: i=2
+      T2(topup): topup: slots[2]=new; free++ ->4
+      T2(topup): topup: loop end
+      T2(topup): topup: busy=0 (returns)
+[old] take vs take: terminal outcomes=2 states=25 violations=0
+[old] topup vs topup: terminal outcomes=2 states=39 violations=0
+[old] give vs take: terminal outcomes=4 states=22 violations=0
+== exhaustive small-CAP concurrent interleavings (candidate protocol) ==
+[exhaustive] take_vs_take(CAP=1): terminals=42 distinct_results=2 nodes=127 incomplete_depth=0 capped=False violations=0
+[exhaustive] take_vs_take(CAP=2): terminals=82 distinct_results=2 nodes=311 incomplete_depth=0 capped=False violations=0
+[exhaustive] take_x3_empty(CAP=2): terminals=41454 distinct_results=6 nodes=117787 incomplete_depth=0 capped=False violations=0
+[exhaustive] pop_vs_topup(CAP=2): terminals=80 distinct_results=2 nodes=301 incomplete_depth=0 capped=False violations=0
+[exhaustive] give_vs_topup(CAP=2): terminals=210 distinct_results=1 nodes=903 incomplete_depth=0 capped=False violations=0
+[exhaustive] give_vs_take(CAP=2): terminals=231 distinct_results=2 nodes=896 incomplete_depth=0 capped=False violations=0
+[exhaustive] double_give_same_handle(CAP=2): terminals=248 distinct_results=2 nodes=829 incomplete_depth=0 capped=False violations=0
+[exhaustive] retire_vs_reclaim(CAP=2): terminals=21 distinct_results=1 nodes=95 incomplete_depth=0 capped=False violations=0
+== sequential API contracts, empty pool, retired-full and release ==
+[contract] empty->None, unique pages, double/stale/bad handle rejected: PASS
+           counters: {"give_ok": 1, "give_rejected": 6, "take_empty": 1, "take_ok": 3}
+[contract] topup only EMPTY; skips FREE/TAKEN/RETIRED: PASS
+[contract] retired pending set full(CAP=3) then reclaim all: PASS
+[contract] release frees FREE+RETIRED, leaves TAKEN for cleanup, idempotent: PASS
+== directed head-tag ABA and tag-wrap fail-closed tests ==
+[ABA] old-head idx=1 tag=1 vs current idx=1 tag=3; CAS rejected=1, stale handle rejected, final gen=4: PASS
+[wrap] tag_max reached: take refused, give_back RETIRED, topup abort+freed, no head tag wrapped to 0: PASS
+== F1/F2 regression: stale giver validated, then return + re-take before its claim ==
+[F1-pre-fix legacy_state_only] G2(stale)=RETIRED, T=Handle(page='P0', idx=0, gen=4), slot0={'page': None, 'state': 'EMPTY', 'gen': 5, 'next': 15};
+    violations_before_reclaim=2: held handle Handle(page='P0', idx=0, gen=4) but slot state RETIRED
+    after reclaim: P0_freed=True while T still holds Handle(page='P0', idx=0, gen=4); violations=3 -> UAF reproduced
+[F1-fixed gen_cas] same schedule: G2(stale)=REJECTED, slot0 stays TAKEN(P0,gen=4) for T, pending=0, retired=0, T.give_back=OK, violations=0: PASS
+== random interleaving stress (CAP=3, rounds=2500, seed=20261220) ==
+[stress] rounds=2500 ops=4747 errors=0
+[stress] counters={"aba_rejections": 5, "anomalies": 0, "give_cas_retry": 19, "give_claim_mismatch": 107, "give_claims": 967, "give_freed_state": 0, "give_ok": 719, "give_reject_state": 212, "give_rejected": 625, "head_cas_ok": 1936, "reclaim_stale_bits": 0, "reclaimed": 248, "release_freed_free": 0, "release_freed_retired": 0, "release_left_taken": 0, "retired": 248, "tag_wrap_give_retire": 0, "tag_wrap_refusals": 0, "tag_wrap_topup_abort": 0, "take_cas_retry": 127, "take_empty": 1705, "take_ok": 969, "topup_cas_retry": 18, "topup_ok": 248, "topup_skipped": 0}
+[stress] overlap_rounds={"double_give": 321, "give_take": 693, "give_topup": 92, "reclaim": 233, "retire": 248, "take_topup": 165}
+== SUMMARY ==
+{
+  "contracts": {
+    "release_freed": [
+      "P0",
+      "P2"
+    ],
+    "release_left_taken": [
+      "P1"
+    ]
+  },
+  "directed": {
+    "aba_rejections": 1,
+    "tag_wrap_refusals": 1
+  },
+  "elapsed_sec": 2.035,
+  "exhaustive": [
+    {
+      "incomplete": 0,
+      "name": "take_vs_take(CAP=1)",
+      "nodes": 127,
+      "terminals": 42,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "take_vs_take(CAP=2)",
+      "nodes": 311,
+      "terminals": 82,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "take_x3_empty(CAP=2)",
+      "nodes": 117787,
+      "terminals": 41454,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "pop_vs_topup(CAP=2)",
+      "nodes": 301,
+      "terminals": 80,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "give_vs_topup(CAP=2)",
+      "nodes": 903,
+      "terminals": 210,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "give_vs_take(CAP=2)",
+      "nodes": 896,
+      "terminals": 231,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "double_give_same_handle(CAP=2)",
+      "nodes": 829,
+      "terminals": 248,
+      "violations": 0
+    },
+    {
+      "incomplete": 0,
+      "name": "retire_vs_reclaim(CAP=2)",
+      "nodes": 95,
+      "terminals": 21,
+      "violations": 0
+    }
+  ],
+  "f1_regression": {
+    "fixed": {
+      "g2_result": "REJECTED",
+      "give_claim_mismatch": 1,
+      "retired": 0,
+      "violations": 0
+    },
+    "legacy_reproduced": {
+      "g2_result": "RETIRED",
+      "uaf_page_freed_after_reclaim": true,
+      "violations_after_reclaim": 3,
+      "violations_before_reclaim": 2
+    }
+  },
+  "legacy_target_counterexamples": [
+    {
+      "case": "topup vs take",
+      "states": 94,
+      "terminal_outcomes": 5,
+      "violations": 1
+    },
+    {
+      "case": "give vs topup",
+      "states": 51,
+      "terminal_outcomes": 5,
+      "violations": 1
+    }
+  ],
+  "stress": {
+    "errors": 0,
+    "ops": 4747,
+    "overlap": {
+      "double_give": 321,
+      "give_take": 693,
+      "give_topup": 92,
+      "reclaim": 233,
+      "retire": 248,
+      "take_topup": 165
+    },
+    "rounds": 2500
+  }
+}
+RESULT: ALL CHECKS PASSED

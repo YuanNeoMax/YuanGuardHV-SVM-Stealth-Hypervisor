@@ -1,0 +1,120 @@
+== OLD protocol counterexamples (must be caught) ==
+[old] registry_slot_claim_race: terminals=78 outcomes=1 nodes=301 incomplete_depth=0 capped=False violations=36
+   COUNTEREXAMPLE results= [1, 1]  errors= ["both registrations returned success but active=['OPA2'] (lost/overwrite)"]
+      final slots= [{'pa': 'OPA2', 'va': 'OVA2'}, {'pa': 0, 'va': None}] count= 1 pde= ('L', 'B0')
+[old] pde_before_registry_reader_miss: terminals=105 outcomes=3 nodes=429 incomplete_depth=0 capped=False violations=60
+   COUNTEREXAMPLE results= [('OK', 'O1'), ('MISS', None)]  errors= ['reader observed PDE small but registry lookup MISS during split publication']
+      final slots= [{'pa': 'OPT1', 'va': 'OVA1'}, {'pa': 0, 'va': None}] count= 1 pde= ('S', 'O1')
+[old] same_pde_two_splits_no_serial: terminals=10430 outcomes=3 nodes=41879 incomplete_depth=0 capped=False violations=8260
+   COUNTEREXAMPLE results= [('OK', 'O1'), ('OK', 'O2')]  errors= ["both splits OK but orphan/overwritten registry [(0, 'OPT1'), (1, 'OPT2')], pde_pa=OPT2"]
+      final slots= [{'pa': 'OPT1', 'va': 'OVA1'}, {'pa': 'OPT2', 'va': 'OVA2'}] count= 2 pde= ('S', 'O2')
+[old] same_pde_two_merges_double_free: terminals=2732 outcomes=5 nodes=9439 incomplete_depth=0 capped=False violations=2400
+   COUNTEREXAMPLE results= [('OK', None), ('OK', None)]  errors= ['double free: double_free=1, free_events=2']
+      final slots= [{'pa': 0, 'va': None}, {'pa': 0, 'va': None}] count= 1 pde= ('L', 'B0')
+== NEW protocol exhaustive small-state interleavings ==
+[exhaustive] split_safe_vs_reader(large): terminals=52 outcomes=2 nodes=303 incomplete_depth=0 capped=False violations=0
+[exhaustive] split_safe_vs_split_safe(large): terminals=796 outcomes=4 nodes=2669 incomplete_depth=0 capped=False violations=0
+[exhaustive] split_safe_vs_split_alloc(large): terminals=796 outcomes=4 nodes=2669 incomplete_depth=0 capped=False violations=0
+[exhaustive] split_safe_vs_merge(from_small): terminals=77 outcomes=2 nodes=399 incomplete_depth=0 capped=False violations=0
+[exhaustive] split_safe_vs_merge(from_large): terminals=64 outcomes=3 nodes=395 incomplete_depth=0 capped=False violations=0
+[exhaustive] merge_vs_merge(small): terminals=9358 outcomes=2 nodes=38463 incomplete_depth=0 capped=False violations=0
+[exhaustive] merge_vs_reader(small): terminals=3755 outcomes=2 nodes=14423 incomplete_depth=0 capped=False violations=0
+== 01b boundary / 01c residual: reader holds VA while 01b merge frees PT ==
+[01c-residual] reader got VA=VA_RP0 from PT T1; merge(OK) then freed PT (status=freed, free_events=1); held VA is now dangling -> 01c must defer free
+   (this is the documented 01b boundary, not a new-protocol publication/lookup violation)
+== NEW protocol random interleaving stress (rounds=1500, seed=20261220) ==
+[stress] rounds=1500 ops=2987 errors=0
+[stress] counters={"anomalies": 0, "double_free": 0, "leaked_taken": 256, "leased_commit_lost": 0, "leased_commits": 414, "merge_already": 431, "merge_inv_fail": 0, "merge_invalid": 0, "merge_not_found": 0, "merge_ok": 413, "merge_retry": 0, "pt_freed": 413, "pt_miss": 0, "reader_miss": 0, "reader_nopt": 306, "reader_retry": 37, "reader_va": 325, "reg_aborts": 112, "reg_claims": 526, "reg_full": 0, "rolled_back": 112, "split_already": 929, "split_ok": 414, "split_ok_merged": 0, "split_refused_reg": 0, "split_refused_res": 169, "split_refused_retry": 0, "split_retry": 0}
+[stress] overlap={"merge_merge": 124, "merge_reader": 199, "split_merge": 429, "split_reader": 302, "split_split": 371}
+== SUMMARY ==
+{
+  "elapsed_sec": 2.559,
+  "new_exhaustive": [
+    {
+      "name": "split_safe_vs_reader(large)",
+      "nodes": 303,
+      "terminals": 52,
+      "violations": 0
+    },
+    {
+      "name": "split_safe_vs_split_safe(large)",
+      "nodes": 2669,
+      "terminals": 796,
+      "violations": 0
+    },
+    {
+      "name": "split_safe_vs_split_alloc(large)",
+      "nodes": 2669,
+      "terminals": 796,
+      "violations": 0
+    },
+    {
+      "name": "split_safe_vs_merge(from_small)",
+      "nodes": 399,
+      "terminals": 77,
+      "violations": 0
+    },
+    {
+      "name": "split_safe_vs_merge(from_large)",
+      "nodes": 395,
+      "terminals": 64,
+      "violations": 0
+    },
+    {
+      "name": "merge_vs_merge(small)",
+      "nodes": 38463,
+      "terminals": 9358,
+      "violations": 0
+    },
+    {
+      "name": "merge_vs_reader(small)",
+      "nodes": 14423,
+      "terminals": 3755,
+      "violations": 0
+    }
+  ],
+  "old_counterexamples": [
+    {
+      "name": "registry_slot_claim_race",
+      "nodes": 301,
+      "terminals": 78,
+      "violations": 36
+    },
+    {
+      "name": "pde_before_registry_reader_miss",
+      "nodes": 429,
+      "terminals": 105,
+      "violations": 60
+    },
+    {
+      "name": "same_pde_two_splits_no_serial",
+      "nodes": 41879,
+      "terminals": 10430,
+      "violations": 8260
+    },
+    {
+      "name": "same_pde_two_merges_double_free",
+      "nodes": 9439,
+      "terminals": 2732,
+      "violations": 2400
+    }
+  ],
+  "residual_01c": {
+    "freed_after_merge": true,
+    "ptid": "T1",
+    "reader_va": "VA_RP0"
+  },
+  "stress": {
+    "errors": 0,
+    "ops": 2987,
+    "overlap": {
+      "merge_merge": 124,
+      "merge_reader": 199,
+      "split_merge": 429,
+      "split_reader": 302,
+      "split_split": 371
+    },
+    "rounds": 1500
+  }
+}
+RESULT: ALL CHECKS PASSED

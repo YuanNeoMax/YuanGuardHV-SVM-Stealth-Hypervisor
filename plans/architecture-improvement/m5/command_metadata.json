@@ -1,0 +1,4000 @@
+{
+  "schema": "yghv.arch04.command-metadata.v1",
+  "channel": "command_metadata",
+  "single_source_of_truth": true,
+  "source_of_truth": {
+    "ioctl_wire_values": "YuanGuardHV/hv/common/control_ioctl.h",
+    "ioctl_dispatch_and_handlers": "YuanGuardHV/hv/control/control_device.c",
+    "registry_enum": "YuanGuardHV/hv/common/yghv_regchan.h",
+    "registry_dispatch": "YuanGuardHV/hv/features/yghv_regchan.c",
+    "external_ops_dispatch": [
+      "YuanGuardHV/hv/features/yghv_proc.c",
+      "YuanGuardHV/hv/features/yghv_inject.c",
+      "YuanGuardHV/hv/features/yghv_pt.c",
+      "YuanGuardHV/hv/features/yghv_win.c",
+      "YuanGuardHV/hv/common/yghv_map.h"
+    ]
+  },
+  "ioctl_encoding": {
+    "ctl_code_formula": "((DeviceType << 16) | (Access << 14) | (Function << 2) | Method)",
+    "device_type": "0x5947",
+    "method": "0",
+    "access": "0",
+    "full_ctl_base": "0x59470000"
+  },
+  "ioctl_families": [
+    {
+      "channel": "ioctl",
+      "family": "SET_TARGET",
+      "macro": "IOCTL_YGHV_SET_TARGET",
+      "code": 2048,
+      "code_hex": "0x800",
+      "ctl_code": "0x59472000",
+      "handler": "yghv_ctl_op_set_target",
+      "handler_line": 22,
+      "dispatch_line": 3216,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 22,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:22"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "ADD_PAGE",
+      "macro": "IOCTL_YGHV_ADD_PAGE",
+      "code": 2049,
+      "code_hex": "0x801",
+      "ctl_code": "0x59472004",
+      "handler": "yghv_ctl_op_add_page",
+      "handler_line": 37,
+      "dispatch_line": 3220,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一 + handler 取调用者 CR3（796-798）",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 37,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:37"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "REMOVE_PAGE",
+      "macro": "IOCTL_YGHV_REMOVE_PAGE",
+      "code": 2050,
+      "code_hex": "0x802",
+      "ctl_code": "0x59472008",
+      "handler": "yghv_ctl_op_remove_page",
+      "handler_line": 59,
+      "dispatch_line": 3224,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一 + handler 取调用者 CR3（818-820）",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 59,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:59"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "START_PROTECT",
+      "macro": "IOCTL_YGHV_START_PROTECT",
+      "code": 2051,
+      "code_hex": "0x803",
+      "ctl_code": "0x5947200C",
+      "handler": "yghv_ctl_op_start_protect",
+      "handler_line": 81,
+      "dispatch_line": 3228,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 81,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:81"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "STOP_PROTECT",
+      "macro": "IOCTL_YGHV_STOP_PROTECT",
+      "code": 2052,
+      "code_hex": "0x804",
+      "ctl_code": "0x59472010",
+      "handler": "yghv_ctl_op_stop_protect",
+      "handler_line": 94,
+      "dispatch_line": 3232,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 94,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:94"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_STATE",
+      "macro": "IOCTL_YGHV_GET_STATE",
+      "code": 2053,
+      "code_hex": "0x805",
+      "ctl_code": "0x59472014",
+      "handler": "yghv_ctl_op_get_state",
+      "handler_line": 107,
+      "dispatch_line": 3236,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 107,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:107"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_TARGET",
+      "macro": "IOCTL_YGHV_GET_TARGET",
+      "code": 2054,
+      "code_hex": "0x806",
+      "ctl_code": "0x59472018",
+      "handler": "yghv_ctl_op_get_target",
+      "handler_line": 28,
+      "dispatch_line": 3240,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 28,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:28"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_PAGES",
+      "macro": "IOCTL_YGHV_GET_PAGES",
+      "code": 2055,
+      "code_hex": "0x807",
+      "ctl_code": "0x5947201C",
+      "handler": "yghv_ctl_op_get_pages",
+      "handler_line": 131,
+      "dispatch_line": 3244,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 131,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:131"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_HOOKS",
+      "macro": "IOCTL_YGHV_GET_HOOKS",
+      "code": 2056,
+      "code_hex": "0x808",
+      "ctl_code": "0x59472020",
+      "handler": "yghv_ctl_op_get_hooks",
+      "handler_line": 176,
+      "dispatch_line": 3248,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 176,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:176"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "CLEAR",
+      "macro": "IOCTL_YGHV_CLEAR",
+      "code": 2057,
+      "code_hex": "0x809",
+      "ctl_code": "0x59472024",
+      "handler": "yghv_ctl_op_clear",
+      "handler_line": 245,
+      "dispatch_line": 3262,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 245,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:245"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SET_CONFIG",
+      "macro": "IOCTL_YGHV_SET_CONFIG",
+      "code": 2058,
+      "code_hex": "0x80A",
+      "ctl_code": "0x59472028",
+      "handler": "yghv_ctl_op_set_config",
+      "handler_line": 258,
+      "dispatch_line": 3266,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 258,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:258"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_CONFIG",
+      "macro": "IOCTL_YGHV_GET_CONFIG",
+      "code": 2059,
+      "code_hex": "0x80B",
+      "ctl_code": "0x5947202C",
+      "handler": "yghv_ctl_op_get_config",
+      "handler_line": 277,
+      "dispatch_line": 3270,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 277,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:277"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "INSTALL_HOOK",
+      "macro": "IOCTL_YGHV_INSTALL_HOOK",
+      "code": 2060,
+      "code_hex": "0x80C",
+      "ctl_code": "0x59472030",
+      "handler": "yghv_ctl_op_install_hook",
+      "handler_line": 297,
+      "dispatch_line": 3274,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一 + 若 caller_cr3 非保护目标则 yghv_protect_set_target(请求者 pid)（1073-1079）",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 297,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:297"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "REMOVE_HOOK",
+      "macro": "IOCTL_YGHV_REMOVE_HOOK",
+      "code": 2061,
+      "code_hex": "0x80D",
+      "ctl_code": "0x59472034",
+      "handler": "yghv_ctl_op_remove_hook",
+      "handler_line": 354,
+      "dispatch_line": 3278,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一 + !yghv_protect_is_target_cr3(caller_cr3) -> STATUS_ACCESS_DENIED（1127-1131）",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 354,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:354"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_TARGETS",
+      "macro": "IOCTL_YGHV_GET_TARGETS",
+      "code": 2062,
+      "code_hex": "0x80E",
+      "ctl_code": "0x59472038",
+      "handler": "yghv_ctl_op_get_targets",
+      "handler_line": 198,
+      "dispatch_line": 3252,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 198,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:198"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GET_LASTHIT",
+      "macro": "IOCTL_YGHV_GET_LASTHIT",
+      "code": 2063,
+      "code_hex": "0x80F",
+      "ctl_code": "0x5947203C",
+      "handler": "yghv_ctl_op_get_lasthit",
+      "handler_line": 221,
+      "dispatch_line": 3257,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)；仅 YGHV_BAREMETAL_STEP==206 编译（5473-5478）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一（dispatch 5392 对该 case 同样生效）",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 221,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:221"
+        }
+      ],
+      "conditional_compile": "#if defined(YGHV_BAREMETAL_STEP) && (YGHV_BAREMETAL_STEP == 206)"
+    },
+    {
+      "channel": "ioctl",
+      "family": "ADD_PAGE_FOR_PID",
+      "macro": "IOCTL_YGHV_ADD_PAGE_FOR_PID",
+      "code": 2064,
+      "code_hex": "0x810",
+      "ctl_code": "0x59472040",
+      "handler": "yghv_ctl_op_add_page_for_pid",
+      "handler_line": 387,
+      "dispatch_line": 3282,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一（按 pid 解析目标，不经 caller CR3；1145-1148 注释）",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 387,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:387"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "REMOVE_PAGE_FOR_PID",
+      "macro": "IOCTL_YGHV_REMOVE_PAGE_FOR_PID",
+      "code": 2065,
+      "code_hex": "0x811",
+      "ctl_code": "0x59472044",
+      "handler": "yghv_ctl_op_remove_page_for_pid",
+      "handler_line": 410,
+      "dispatch_line": 3286,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 410,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:410"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SET_FAKE_MODE",
+      "macro": "IOCTL_YGHV_SET_FAKE_MODE",
+      "code": 2066,
+      "code_hex": "0x812",
+      "ctl_code": "0x59472048",
+      "handler": "yghv_ctl_op_set_fake_mode",
+      "handler_line": 429,
+      "dispatch_line": 3290,
+      "selector": "if_len",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1191",
+          "name": "读诊断（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 441,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:441"
+        },
+        {
+          "key": "if_len:1198",
+          "name": "设置（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 448,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:448"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SET_FAKE_TLB",
+      "macro": "IOCTL_YGHV_SET_FAKE_TLB",
+      "code": 2067,
+      "code_hex": "0x813",
+      "ctl_code": "0x5947204C",
+      "handler": "yghv_ctl_op_set_fake_tlb",
+      "handler_line": 460,
+      "dispatch_line": 3294,
+      "selector": "if_len",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1221",
+          "name": "读诊断（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 471,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:471"
+        },
+        {
+          "key": "if_len:1229",
+          "name": "设置（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 479,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:479"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SET_SYNC",
+      "macro": "IOCTL_YGHV_SET_SYNC",
+      "code": 2068,
+      "code_hex": "0x814",
+      "ctl_code": "0x59472050",
+      "handler": "yghv_ctl_op_set_sync",
+      "handler_line": 491,
+      "dispatch_line": 3298,
+      "selector": "if_len",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1252",
+          "name": "读诊断（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 502,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:502"
+        },
+        {
+          "key": "if_len:1259",
+          "name": "设置（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 509,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:509"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "PTE_PROBE",
+      "macro": "IOCTL_YGHV_PTE_PROBE",
+      "code": 2069,
+      "code_hex": "0x815",
+      "ctl_code": "0x59472054",
+      "handler": "yghv_ctl_op_pte_probe",
+      "handler_line": 523,
+      "dispatch_line": 3302,
+      "selector": "if_len",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1289",
+          "name": "重置统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 539,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_protect.c:539"
+        },
+        {
+          "key": "if_len:1304",
+          "name": "页表翻译探测（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 554,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_protect.c:554"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_READ",
+      "macro": "IOCTL_YGHV_MEM_READ",
+      "code": 2070,
+      "code_hex": "0x816",
+      "ctl_code": "0x59472058",
+      "handler": "yghv_ctl_op_mem_write",
+      "handler_line": 70,
+      "dispatch_line": 3306,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 70,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_mem.c:70"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_WRITE",
+      "macro": "IOCTL_YGHV_MEM_WRITE",
+      "code": 2071,
+      "code_hex": "0x817",
+      "ctl_code": "0x5947205C",
+      "handler": "yghv_ctl_op_mem_write",
+      "handler_line": 70,
+      "dispatch_line": 3307,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 70,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_mem.c:70"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_ENGINE",
+      "macro": "IOCTL_YGHV_MEM_ENGINE",
+      "code": 2072,
+      "code_hex": "0x818",
+      "ctl_code": "0x59472060",
+      "handler": "yghv_ctl_op_mem_engine",
+      "handler_line": 199,
+      "dispatch_line": 3311,
+      "selector": "if_len",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1501",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 209,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:209"
+        },
+        {
+          "key": "if_len:1528",
+          "name": "设置引擎选择（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 236,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:236"
+        },
+        {
+          "key": "if_len:1537",
+          "name": "重置统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 245,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:245"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_SCAN",
+      "macro": "IOCTL_YGHV_MEM_SCAN",
+      "code": 2073,
+      "code_hex": "0x819",
+      "ctl_code": "0x59472064",
+      "handler": "yghv_ctl_op_mem_scan",
+      "handler_line": 350,
+      "dispatch_line": 3319,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 350,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:350"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SELFMAP",
+      "macro": "IOCTL_YGHV_SELFMAP",
+      "code": 2074,
+      "code_hex": "0x81A",
+      "ctl_code": "0x59472068",
+      "handler": "yghv_ctl_op_selfmap",
+      "handler_line": 442,
+      "dispatch_line": 3323,
+      "selector": "if_len_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1748",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 456,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:456"
+        },
+        {
+          "key": "op:1",
+          "name": "init",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 478,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:478"
+        },
+        {
+          "key": "op:0",
+          "name": "stop",
+          "op": 0,
+          "kind": "if_op",
+          "branch_line": 484,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:484"
+        },
+        {
+          "key": "op:2",
+          "name": "reset stats",
+          "op": 2,
+          "kind": "if_op",
+          "branch_line": 490,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:490"
+        },
+        {
+          "key": "fallback:1788",
+          "name": "其它 op",
+          "op": null,
+          "kind": "fallback",
+          "branch_line": 496,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_mem.c:496"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_COOP",
+      "macro": "IOCTL_YGHV_MEM_COOP",
+      "code": 2075,
+      "code_hex": "0x81B",
+      "ctl_code": "0x5947206C",
+      "handler": "yghv_ctl_op_mem_coop",
+      "handler_line": 2944,
+      "dispatch_line": 3449,
+      "selector": "if_len_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:4908",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 2955,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2955"
+        },
+        {
+          "key": "op:2",
+          "name": "reset stats",
+          "op": 2,
+          "kind": "if_op",
+          "branch_line": 2971,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2971"
+        },
+        {
+          "key": "fallback:4930",
+          "name": "其它 op",
+          "op": null,
+          "kind": "fallback",
+          "branch_line": 2977,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:2977"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_SCAN_REV",
+      "macro": "IOCTL_YGHV_MEM_SCAN_REV",
+      "code": 2076,
+      "code_hex": "0x81C",
+      "ctl_code": "0x59472070",
+      "handler": "yghv_ctl_op_mem_scan_rev",
+      "handler_line": 1381,
+      "dispatch_line": 3445,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 1381,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:1381"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "ISLAND",
+      "macro": "IOCTL_YGHV_ISLAND",
+      "code": 2077,
+      "code_hex": "0x81D",
+      "ctl_code": "0x59472074",
+      "handler": "yghv_ctl_op_island",
+      "handler_line": 2822,
+      "dispatch_line": 3441,
+      "selector": "if_len",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:4757",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 2834,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2834"
+        },
+        {
+          "key": "if_len:4774",
+          "name": "init 两个探针（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 2851,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2851"
+        },
+        {
+          "key": "if_len:4782",
+          "name": "island read probe（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 2859,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2859"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "VIEW",
+      "macro": "IOCTL_YGHV_VIEW",
+      "code": 2079,
+      "code_hex": "0x81F",
+      "ctl_code": "0x5947207C",
+      "handler": "yghv_ctl_op_view",
+      "handler_line": 1532,
+      "dispatch_line": 3401,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:3356",
+          "name": "读诊断（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 1543,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1543"
+        },
+        {
+          "key": "op:0",
+          "name": "0 init",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 1605,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1605",
+          "selector_line": 1605
+        },
+        {
+          "key": "op:1",
+          "name": "1 stop",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 1606,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1606",
+          "selector_line": 1606
+        },
+        {
+          "key": "op:2",
+          "name": "2 split/add_ex(a,b,c)",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 1618,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1618",
+          "selector_line": 1618
+        },
+        {
+          "key": "op:3",
+          "name": "3 remove(a)",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 1649,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1649",
+          "selector_line": 1649
+        },
+        {
+          "key": "op:4",
+          "name": "4 add_observer(a)",
+          "op": 4,
+          "kind": "switch_case",
+          "branch_line": 1650,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1650",
+          "selector_line": 1650
+        },
+        {
+          "key": "op:5",
+          "name": "5 remove_observer(a)",
+          "op": 5,
+          "kind": "switch_case",
+          "branch_line": 1651,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1651",
+          "selector_line": 1651
+        },
+        {
+          "key": "op:6",
+          "name": "6 pick(cr3)",
+          "op": 6,
+          "kind": "switch_case",
+          "branch_line": 1652,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_device.c:1652",
+          "selector_line": 1652
+        },
+        {
+          "key": "op:7",
+          "name": "7 diff(gpa)",
+          "op": 7,
+          "kind": "switch_case",
+          "branch_line": 1670,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1670",
+          "selector_line": 1670
+        },
+        {
+          "key": "op:8",
+          "name": "8 CID 探测",
+          "op": 8,
+          "kind": "switch_case",
+          "branch_line": 1695,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1695",
+          "selector_line": 1695
+        },
+        {
+          "key": "op:9",
+          "name": "9 vprobe",
+          "op": 9,
+          "kind": "switch_case",
+          "branch_line": 1744,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_device.c:1744",
+          "selector_line": 1744
+        },
+        {
+          "key": "op:10",
+          "name": "10 frame 归属",
+          "op": 10,
+          "kind": "switch_case",
+          "branch_line": 1770,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1770",
+          "selector_line": 1770
+        },
+        {
+          "key": "op:11",
+          "name": "11 observer_at",
+          "op": 11,
+          "kind": "switch_case",
+          "branch_line": 1801,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1801",
+          "selector_line": 1801
+        },
+        {
+          "key": "op:12",
+          "name": "12 storm stats",
+          "op": 12,
+          "kind": "switch_case",
+          "branch_line": 1824,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1824",
+          "selector_line": 1824
+        },
+        {
+          "key": "op:13",
+          "name": "13 storm 看门狗 arm/disarm",
+          "op": 13,
+          "kind": "switch_case",
+          "branch_line": 1842,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1842",
+          "selector_line": 1842
+        },
+        {
+          "key": "op:14",
+          "name": "14 channel stats/drain",
+          "op": 14,
+          "kind": "switch_case",
+          "branch_line": 1874,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1874",
+          "selector_line": 1874
+        },
+        {
+          "key": "op:15",
+          "name": "15 channel selftest",
+          "op": 15,
+          "kind": "switch_case",
+          "branch_line": 1910,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1910",
+          "selector_line": 1910
+        },
+        {
+          "key": "op:16",
+          "name": "16 integrity_op",
+          "op": 16,
+          "kind": "switch_case",
+          "branch_line": 1931,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_device.c:1931",
+          "selector_line": 1931
+        },
+        {
+          "key": "default",
+          "name": "default（未列 op）",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 1938,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:1938",
+          "covers_default": true,
+          "default_line": 1938
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "WATCH",
+      "macro": "IOCTL_YGHV_WATCH",
+      "code": 2080,
+      "code_hex": "0x820",
+      "ctl_code": "0x59472080",
+      "handler": "yghv_ctl_op_watch",
+      "handler_line": 1313,
+      "dispatch_line": 3393,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:3137",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 1324,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1324"
+        },
+        {
+          "key": "op:0",
+          "name": "0 add",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 1348,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1348",
+          "selector_line": 1348
+        },
+        {
+          "key": "op:1",
+          "name": "1 remove",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 1349,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1349",
+          "selector_line": 1349
+        },
+        {
+          "key": "op:2",
+          "name": "2 drain",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 1350,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1350",
+          "selector_line": 1350
+        },
+        {
+          "key": "op:3",
+          "name": "3 stats reset",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 1392,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1392",
+          "selector_line": 1392
+        },
+        {
+          "key": "op:4",
+          "name": "4 snapshot",
+          "op": 4,
+          "kind": "switch_case",
+          "branch_line": 1393,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1393",
+          "selector_line": 1393
+        },
+        {
+          "key": "default",
+          "name": "default",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 1455,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:1455",
+          "covers_default": true,
+          "default_line": 1455
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "TIME",
+      "macro": "IOCTL_YGHV_TIME",
+      "code": 2081,
+      "code_hex": "0x821",
+      "ctl_code": "0x59472084",
+      "handler": "yghv_ctl_op_time",
+      "handler_line": 1470,
+      "dispatch_line": 3397,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:3293",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 1480,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1480"
+        },
+        {
+          "key": "op:0",
+          "name": "0 track",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 1505,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1505",
+          "selector_line": 1505
+        },
+        {
+          "key": "op:1",
+          "name": "1 untrack",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 1506,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1506",
+          "selector_line": 1506
+        },
+        {
+          "key": "op:2",
+          "name": "2 snapshot",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 1507,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1507",
+          "selector_line": 1507
+        },
+        {
+          "key": "op:3",
+          "name": "3 goto",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 1508,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1508",
+          "selector_line": 1508
+        },
+        {
+          "key": "op:4",
+          "name": "4 current",
+          "op": 4,
+          "kind": "switch_case",
+          "branch_line": 1509,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1509",
+          "selector_line": 1509
+        },
+        {
+          "key": "default",
+          "name": "default",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 1510,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:1510",
+          "covers_default": true,
+          "default_line": 1510
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "CACHE",
+      "macro": "IOCTL_YGHV_CACHE",
+      "code": 2082,
+      "code_hex": "0x822",
+      "ctl_code": "0x59472088",
+      "handler": "yghv_ctl_op_cache",
+      "handler_line": 505,
+      "dispatch_line": 3327,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:1810",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 518,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:518"
+        },
+        {
+          "key": "op:0",
+          "name": "0 set",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 542,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:542",
+          "selector_line": 542
+        },
+        {
+          "key": "op:1",
+          "name": "1 set_alt",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 543,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:543",
+          "selector_line": 543
+        },
+        {
+          "key": "op:2",
+          "name": "2 reset",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 544,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:544",
+          "selector_line": 544
+        },
+        {
+          "key": "op:3",
+          "name": "3 verify",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 545,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:545",
+          "selector_line": 545
+        },
+        {
+          "key": "default",
+          "name": "default",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 561,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_mem.c:561",
+          "covers_default": true,
+          "default_line": 561
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SENTRY",
+      "macro": "IOCTL_YGHV_SENTRY",
+      "code": 2088,
+      "code_hex": "0x828",
+      "ctl_code": "0x594720A0",
+      "handler": "yghv_ctl_op_sentry",
+      "handler_line": 576,
+      "dispatch_line": 3349,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0（或未识别的 op / 条件不满足时的 fallback）读逃逸统计",
+          "op": 0,
+          "kind": "fallback",
+          "branch_line": 779,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:779"
+        },
+        {
+          "key": "op:1",
+          "name": "1 surface 列表",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 591,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:591"
+        },
+        {
+          "key": "op:2",
+          "name": "2 reset",
+          "op": 2,
+          "kind": "if_op",
+          "branch_line": 608,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:608"
+        },
+        {
+          "key": "op:3",
+          "name": "3 CPUID view stats",
+          "op": 3,
+          "kind": "if_op",
+          "branch_line": 629,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:629"
+        },
+        {
+          "key": "op:4",
+          "name": "4 CPUID view set",
+          "op": 4,
+          "kind": "if_op",
+          "branch_line": 640,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:640"
+        },
+        {
+          "key": "op:5",
+          "name": "5 TSC stats",
+          "op": 5,
+          "kind": "if_op",
+          "branch_line": 663,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:663"
+        },
+        {
+          "key": "op:6",
+          "name": "6 TSC offset set",
+          "op": 6,
+          "kind": "if_op",
+          "branch_line": 677,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:677"
+        },
+        {
+          "key": "op:7",
+          "name": "7 TSC freeze",
+          "op": 7,
+          "kind": "if_op",
+          "branch_line": 763,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:763"
+        },
+        {
+          "key": "op:8",
+          "name": "8 TSC probe",
+          "op": 8,
+          "kind": "if_op",
+          "branch_line": 751,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:751"
+        },
+        {
+          "key": "op:9",
+          "name": "9 #BP intercept get",
+          "op": 9,
+          "kind": "if_op",
+          "branch_line": 690,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:690"
+        },
+        {
+          "key": "op:10",
+          "name": "10 #BP intercept set",
+          "op": 10,
+          "kind": "if_op",
+          "branch_line": 715,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:715"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "AUTH",
+      "macro": "IOCTL_YGHV_AUTH",
+      "code": 2089,
+      "code_hex": "0x829",
+      "ctl_code": "0x594720A4",
+      "handler": "yghv_ctl_op_auth",
+      "handler_line": 2986,
+      "dispatch_line": 3453,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 stats",
+          "op": 0,
+          "kind": "if_op",
+          "branch_line": 3011,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:3011"
+        },
+        {
+          "key": "op:1",
+          "name": "1 set key",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 3035,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:3035"
+        },
+        {
+          "key": "op:2",
+          "name": "2 set mode",
+          "op": 2,
+          "kind": "if_op",
+          "branch_line": 3048,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:3048"
+        },
+        {
+          "key": "op:3",
+          "name": "3 reset stats",
+          "op": 3,
+          "kind": "if_op",
+          "branch_line": 3057,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:3057"
+        },
+        {
+          "key": "op:4",
+          "name": "4 sign",
+          "op": 4,
+          "kind": "if_op",
+          "branch_line": 3066,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_device.c:3066"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "PA",
+      "macro": "IOCTL_YGHV_PA",
+      "code": 2087,
+      "code_hex": "0x827",
+      "ctl_code": "0x5947209C",
+      "handler": "yghv_ctl_op_pa",
+      "handler_line": 805,
+      "dispatch_line": 3353,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)（注释2125：pa_write 用 MDL）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 read",
+          "op": 0,
+          "kind": "if_op",
+          "branch_line": 868,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:868"
+        },
+        {
+          "key": "op:1",
+          "name": "1 write u64",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 907,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:907"
+        },
+        {
+          "key": "op:2",
+          "name": "2 write bytes",
+          "op": 2,
+          "kind": "if_op",
+          "branch_line": 915,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:915"
+        },
+        {
+          "key": "op:5",
+          "name": "5 物理范围诊断",
+          "op": 5,
+          "kind": "if_op",
+          "branch_line": 831,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:831"
+        },
+        {
+          "key": "op:6",
+          "name": "6 is_our_page",
+          "op": 6,
+          "kind": "if_op",
+          "branch_line": 861,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:861"
+        },
+        {
+          "key": "op:7",
+          "name": "7 unload-trace 页",
+          "op": 7,
+          "kind": "if_op",
+          "branch_line": 851,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:851"
+        },
+        {
+          "key": "fallback:2239",
+          "name": "其它 op（3,4,>=8）",
+          "op": null,
+          "kind": "fallback",
+          "branch_line": 927,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_mem.c:927"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GUARD",
+      "macro": "IOCTL_YGHV_GUARD",
+      "code": 2086,
+      "code_hex": "0x826",
+      "ctl_code": "0x59472098",
+      "handler": "yghv_ctl_op_guard",
+      "handler_line": 770,
+      "dispatch_line": 3377,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:2593",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 780,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:780"
+        },
+        {
+          "key": "op:0",
+          "name": "0 add",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 824,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:824",
+          "selector_line": 824
+        },
+        {
+          "key": "op:1",
+          "name": "1 remove",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 840,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:840",
+          "selector_line": 840
+        },
+        {
+          "key": "op:2",
+          "name": "2 verify all",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 845,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:845",
+          "selector_line": 845
+        },
+        {
+          "key": "op:3",
+          "name": "3 list",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 850,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:850",
+          "selector_line": 850
+        },
+        {
+          "key": "op:4",
+          "name": "4 arm core",
+          "op": 4,
+          "kind": "switch_case",
+          "branch_line": 871,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:871",
+          "selector_line": 871
+        },
+        {
+          "key": "op:5",
+          "name": "5 uncovered",
+          "op": 5,
+          "kind": "switch_case",
+          "branch_line": 876,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:876",
+          "selector_line": 876
+        },
+        {
+          "key": "op:6",
+          "name": "6 hide core",
+          "op": 6,
+          "kind": "switch_case",
+          "branch_line": 895,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:895",
+          "selector_line": 895
+        },
+        {
+          "key": "op:7",
+          "name": "7 状态诊断",
+          "op": 7,
+          "kind": "switch_case",
+          "branch_line": 905,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:905",
+          "selector_line": 905
+        },
+        {
+          "key": "op:8",
+          "name": "8 隐藏不一致统计",
+          "op": 8,
+          "kind": "switch_case",
+          "branch_line": 938,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:938",
+          "selector_line": 938
+        },
+        {
+          "key": "default",
+          "name": "default",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 960,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:960",
+          "covers_default": true,
+          "default_line": 960
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "FAIL",
+      "macro": "IOCTL_YGHV_FAIL",
+      "code": 2085,
+      "code_hex": "0x825",
+      "ctl_code": "0x59472094",
+      "handler": "yghv_ctl_op_fail",
+      "handler_line": 975,
+      "dispatch_line": 3381,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 975,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:975"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "FRAME",
+      "macro": "IOCTL_YGHV_FRAME",
+      "code": 2084,
+      "code_hex": "0x824",
+      "ctl_code": "0x59472090",
+      "handler": "yghv_ctl_op_frame",
+      "handler_line": 1005,
+      "dispatch_line": 3385,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:2827",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 1014,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1014"
+        },
+        {
+          "key": "op:0",
+          "name": "0 reserve",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 1040,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1040",
+          "selector_line": 1040
+        },
+        {
+          "key": "op:1",
+          "name": "1 release",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 1046,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1046",
+          "selector_line": 1046
+        },
+        {
+          "key": "op:2",
+          "name": "2 read",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 1052,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1052",
+          "selector_line": 1052
+        },
+        {
+          "key": "op:3",
+          "name": "3 list",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 1087,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1087",
+          "selector_line": 1087
+        },
+        {
+          "key": "default",
+          "name": "default",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 1102,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:1102",
+          "covers_default": true,
+          "default_line": 1102
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "BP",
+      "macro": "IOCTL_YGHV_BP",
+      "code": 2083,
+      "code_hex": "0x823",
+      "ctl_code": "0x5947208C",
+      "handler": "yghv_ctl_op_bp",
+      "handler_line": 1117,
+      "dispatch_line": 3389,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "if_len:2943",
+          "name": "读统计（分支）",
+          "op": null,
+          "kind": "if_len",
+          "branch_line": 1130,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1130"
+        },
+        {
+          "key": "op:0",
+          "name": "0 add_ex",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 1235,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1235",
+          "selector_line": 1235
+        },
+        {
+          "key": "op:1",
+          "name": "1 remove",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 1252,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1252",
+          "selector_line": 1252
+        },
+        {
+          "key": "op:2",
+          "name": "2 drain",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 1268,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1268",
+          "selector_line": 1268
+        },
+        {
+          "key": "op:3",
+          "name": "3 clear_mode",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 1258,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:1258",
+          "selector_line": 1258
+        },
+        {
+          "key": "default",
+          "name": "default",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 1298,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:1298",
+          "covers_default": true,
+          "default_line": 1298
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "NPT_REMAP",
+      "macro": "IOCTL_YGHV_NPT_REMAP",
+      "code": 2078,
+      "code_hex": "0x81E",
+      "ctl_code": "0x59472078",
+      "handler": "yghv_ctl_op_npt_remap",
+      "handler_line": 2781,
+      "dispatch_line": 3437,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 2781,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2781"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "EXITMASK",
+      "macro": "IOCTL_YGHV_EXITMASK",
+      "code": 2090,
+      "code_hex": "0x82A",
+      "ctl_code": "0x594720A8",
+      "handler": "yghv_ctl_op_exitmask",
+      "handler_line": 1120,
+      "dispatch_line": 3373,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 / default（op 不在 1..6）readback",
+          "op": 0,
+          "kind": "switch_case_default",
+          "branch_line": 1190,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:1190",
+          "selector_line": 1190,
+          "covers_default": true,
+          "default_line": 1191
+        },
+        {
+          "key": "op:1",
+          "name": "1 set explicit mask",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 1162,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1162",
+          "selector_line": 1162
+        },
+        {
+          "key": "op:2",
+          "name": "2 clear back",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 1166,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1166",
+          "selector_line": 1166
+        },
+        {
+          "key": "op:3",
+          "name": "3 quiet preset",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 1170,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1170",
+          "selector_line": 1170
+        },
+        {
+          "key": "op:4",
+          "name": "4 full preset",
+          "op": 4,
+          "kind": "switch_case",
+          "branch_line": 1175,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1175",
+          "selector_line": 1175
+        },
+        {
+          "key": "op:5",
+          "name": "5 events preset",
+          "op": 5,
+          "kind": "switch_case",
+          "branch_line": 1180,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1180",
+          "selector_line": 1180
+        },
+        {
+          "key": "op:6",
+          "name": "6 host-insn preset",
+          "op": 6,
+          "kind": "switch_case",
+          "branch_line": 1185,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1185",
+          "selector_line": 1185
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "MEM_BENCH",
+      "macro": "IOCTL_YGHV_MEM_BENCH",
+      "code": 2091,
+      "code_hex": "0x82B",
+      "ctl_code": "0x594720AC",
+      "handler": "yghv_ctl_op_mem_bench",
+      "handler_line": 257,
+      "dispatch_line": 3315,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE-only（注释1560-1562：分配页缓冲与 MmCopyVirtualMemory）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 257,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:257"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "NPT_VIEW",
+      "macro": "IOCTL_YGHV_NPT_VIEW",
+      "code": 2092,
+      "code_hex": "0x82C",
+      "ctl_code": "0x594720B0",
+      "handler": "yghv_ctl_op_npt_view",
+      "handler_line": 2663,
+      "dispatch_line": 3433,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 2663,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2663"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SHARE",
+      "macro": "IOCTL_YGHV_SHARE",
+      "code": 2093,
+      "code_hex": "0x82D",
+      "ctl_code": "0x594720B4",
+      "handler": "yghv_ctl_op_share",
+      "handler_line": 2026,
+      "dispatch_line": 3409,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 init",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 2054,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2054",
+          "selector_line": 2054
+        },
+        {
+          "key": "op:1",
+          "name": "1 consume",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 2070,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:2070",
+          "selector_line": 2070
+        },
+        {
+          "key": "op:2",
+          "name": "2 publish",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 2058,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2058",
+          "selector_line": 2058
+        },
+        {
+          "key": "op:3",
+          "name": "3 reset 及 default（op>=4）",
+          "op": 3,
+          "kind": "switch_case_default",
+          "branch_line": 2071,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:2071",
+          "selector_line": 2071,
+          "covers_default": true,
+          "default_line": 2072
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "LINK_HIDE",
+      "macro": "IOCTL_YGHV_LINK_HIDE",
+      "code": 2094,
+      "code_hex": "0x82E",
+      "ctl_code": "0x594720B8",
+      "handler": "yghv_ctl_op_link_hide",
+      "handler_line": 1967,
+      "dispatch_line": 3405,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 读回（无输入或 op==0）",
+          "op": 0,
+          "kind": "implicit_default",
+          "branch_line": 1996,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:1996"
+        },
+        {
+          "key": "op:1",
+          "name": "1 摘链",
+          "op": 1,
+          "kind": "op_range",
+          "branch_line": 2000,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2000"
+        },
+        {
+          "key": "op:2",
+          "name": "2 恢复",
+          "op": 2,
+          "kind": "op_range",
+          "branch_line": 2000,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2000"
+        },
+        {
+          "key": "forwarded_other:3813",
+          "name": ">=3 其它 op（含无 out 情况）",
+          "op": null,
+          "kind": "forwarded_other",
+          "branch_line": 2000,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "control_device.c:2000"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SECTIONS",
+      "macro": "IOCTL_YGHV_SECTIONS",
+      "code": 2095,
+      "code_hex": "0x82F",
+      "ctl_code": "0x594720BC",
+      "handler": "yghv_ctl_op_sections",
+      "handler_line": 2342,
+      "dispatch_line": 3417,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 2342,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2342"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "PA_TO_SECTION",
+      "macro": "IOCTL_YGHV_PA_TO_SECTION",
+      "code": 2097,
+      "code_hex": "0x831",
+      "ctl_code": "0x594720C4",
+      "handler": "yghv_ctl_op_pa_to_section",
+      "handler_line": 1270,
+      "dispatch_line": 3421,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 1270,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:1270"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "NPT_RAW",
+      "macro": "IOCTL_YGHV_NPT_RAW",
+      "code": 2098,
+      "code_hex": "0x832",
+      "ctl_code": "0x594720C8",
+      "handler": "yghv_ctl_op_npt_raw",
+      "handler_line": 2530,
+      "dispatch_line": 3429,
+      "selector": "bit_branch",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE-only（头注释493；walks tables）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "bitmask_read:4529",
+          "name": "读（clr==0 / in_len<16）",
+          "op": null,
+          "kind": "bitmask_read",
+          "branch_line": 2606,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2606"
+        },
+        {
+          "key": "bitmask_clear:4517",
+          "name": "清 A/D（clr 含 bit5/bit6）",
+          "op": null,
+          "kind": "bitmask_clear",
+          "branch_line": 2594,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2595"
+        },
+        {
+          "key": "bitmask_flush:4574",
+          "name": "清 A/D + 同调用 flush TLB",
+          "op": null,
+          "kind": "bitmask_flush",
+          "branch_line": 2651,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2651"
+        },
+        {
+          "key": "bitmask_reject:4521",
+          "name": "拒绝的 clr 掩码（A/D、FLUSH 之外的位）",
+          "op": null,
+          "kind": "bitmask_reject",
+          "branch_line": 2598,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:2598"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "NPT_RAW_SCAN",
+      "macro": "IOCTL_YGHV_NPT_RAW_SCAN",
+      "code": 2099,
+      "code_hex": "0x833",
+      "ctl_code": "0x594720CC",
+      "handler": "yghv_ctl_op_npt_raw_scan",
+      "handler_line": 2444,
+      "dispatch_line": 3425,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE-only（注释539，walks tables）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 只读扫描",
+          "op": 0,
+          "kind": "else_branch",
+          "branch_line": 2515,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_device.c:2515"
+        },
+        {
+          "key": "op:1",
+          "name": "1 清除 A/D（批量）",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 2511,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2511"
+        },
+        {
+          "key": "fallback:4414",
+          "name": "其它 op",
+          "op": null,
+          "kind": "fallback",
+          "branch_line": 2491,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "control_device.c:2491"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "EXIT_CODES",
+      "macro": "IOCTL_YGHV_EXIT_CODES",
+      "code": 2100,
+      "code_hex": "0x834",
+      "ctl_code": "0x594720D0",
+      "handler": "yghv_ctl_op_exit_codes",
+      "handler_line": 1070,
+      "dispatch_line": 3369,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 1070,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:1070"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "HANDLER_COST",
+      "macro": "IOCTL_YGHV_HANDLER_COST",
+      "code": 2101,
+      "code_hex": "0x835",
+      "ctl_code": "0x594720D4",
+      "handler": "yghv_ctl_op_handler_cost",
+      "handler_line": 1022,
+      "dispatch_line": 3365,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)（头注释595）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 读 / 其它",
+          "op": 0,
+          "kind": "implicit_default",
+          "branch_line": 1051,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:1051"
+        },
+        {
+          "key": "op:1",
+          "name": "1 读后 reset",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 1060,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:1060"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "VIRT_COUNTS",
+      "macro": "IOCTL_YGHV_VIRT_COUNTS",
+      "code": 2102,
+      "code_hex": "0x836",
+      "ctl_code": "0x594720D8",
+      "handler": "yghv_ctl_op_virt_counts",
+      "handler_line": 983,
+      "dispatch_line": 3361,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 983,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:983"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "GUEST_START",
+      "macro": "IOCTL_YGHV_GUEST_START",
+      "code": 2103,
+      "code_hex": "0x837",
+      "ctl_code": "0x594720DC",
+      "handler": "yghv_ctl_op_guest_start",
+      "handler_line": 938,
+      "dispatch_line": 3357,
+      "selector": "if_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 读 / 其它",
+          "op": 0,
+          "kind": "implicit_default",
+          "branch_line": 966,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "control_mem.c:966"
+        },
+        {
+          "key": "op:1",
+          "name": "1 读后 reset",
+          "op": 1,
+          "kind": "if_op",
+          "branch_line": 974,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_mem.c:974"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "SECTION_HIDE",
+      "macro": "IOCTL_YGHV_SECTION_HIDE",
+      "code": 2096,
+      "code_hex": "0x830",
+      "ctl_code": "0x594720C0",
+      "handler": "yghv_ctl_op_section_hide",
+      "handler_line": 2128,
+      "dispatch_line": 3413,
+      "selector": "single",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "single",
+          "name": "—",
+          "op": null,
+          "kind": "single",
+          "branch_line": 2128,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "control_device.c:2128"
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "PROC",
+      "macro": "IOCTL_YGHV_PROC",
+      "code": 2104,
+      "code_hex": "0x838",
+      "ctl_code": "0x594720E0",
+      "handler": "yghv_ctl_op_proc",
+      "handler_line": 10,
+      "dispatch_line": 3471,
+      "selector": "external_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)（子 op 内上下文未读，未证实）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一；子 op 策略未读，未证实",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0（0x0）SNAPSHOT",
+          "op": 0,
+          "kind": "external_op",
+          "branch_line": 2332,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2332 (switch_case)",
+          "enum": "YGHV_PROC_OP_SNAPSHOT",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_snapshot"
+          ],
+          "handler_line": 2333
+        },
+        {
+          "key": "op:1",
+          "name": "1（0x1）QUERY",
+          "op": 1,
+          "kind": "external_op",
+          "branch_line": 2355,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2355 (switch_case)",
+          "enum": "YGHV_PROC_OP_QUERY",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_query"
+          ],
+          "handler_line": 2356
+        },
+        {
+          "key": "op:2",
+          "name": "2（0x2）PROT",
+          "op": 2,
+          "kind": "external_op",
+          "branch_line": 2367,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2367 (switch_case)",
+          "enum": "YGHV_PROC_OP_PROT",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_set_prot"
+          ],
+          "handler_line": 2368
+        },
+        {
+          "key": "op:3",
+          "name": "3（0x3）SUSPEND",
+          "op": 3,
+          "kind": "external_op",
+          "branch_line": 2371,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2371 (switch_case)",
+          "enum": "YGHV_PROC_OP_SUSPEND",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_suspend"
+          ],
+          "handler_line": 2372
+        },
+        {
+          "key": "op:4",
+          "name": "4（0x4）TERM",
+          "op": 4,
+          "kind": "external_op",
+          "branch_line": 2375,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2375 (switch_case)",
+          "enum": "YGHV_PROC_OP_TERM",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_term"
+          ],
+          "handler_line": 2376
+        },
+        {
+          "key": "op:5",
+          "name": "5（0x5）OFFSETS",
+          "op": 5,
+          "kind": "external_op",
+          "branch_line": 2379,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2379 (switch_case)",
+          "enum": "YGHV_PROC_OP_OFFSETS",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_offsets_stats"
+          ],
+          "handler_line": 2385
+        },
+        {
+          "key": "op:6",
+          "name": "6（0x6）SIG",
+          "op": 6,
+          "kind": "external_op",
+          "branch_line": 2425,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2425 (switch_case)",
+          "enum": "YGHV_PROC_OP_SIG",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_sig_stats"
+          ],
+          "handler_line": 2427
+        },
+        {
+          "key": "op:7",
+          "name": "7（0x7）THREADS",
+          "op": 7,
+          "kind": "external_op",
+          "branch_line": 2441,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2441 (switch_case)",
+          "enum": "YGHV_PROC_OP_THREADS",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_threads"
+          ],
+          "handler_line": 2442
+        },
+        {
+          "key": "op:8",
+          "name": "8（0x8）TOKEN",
+          "op": 8,
+          "kind": "external_op",
+          "branch_line": 2464,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2464 (switch_case)",
+          "enum": "YGHV_PROC_OP_TOKEN",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_token"
+          ],
+          "handler_line": 2483
+        },
+        {
+          "key": "op:9",
+          "name": "9（0x9）HIDE",
+          "op": 9,
+          "kind": "external_op",
+          "branch_line": 2486,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2486 (switch_case)",
+          "enum": "YGHV_PROC_OP_HIDE",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_hide"
+          ],
+          "handler_line": 2487
+        },
+        {
+          "key": "op:10",
+          "name": "10（0xa）GUARD",
+          "op": 10,
+          "kind": "external_op",
+          "branch_line": 2502,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2502 (switch_case)",
+          "enum": "YGHV_PROC_OP_GUARD",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_obguard_enable",
+            "yghv_obguard_last_status"
+          ],
+          "handler_line": 2533
+        },
+        {
+          "key": "op:11",
+          "name": "11（0xb）GUARD_STATS",
+          "op": 11,
+          "kind": "external_op",
+          "branch_line": 2555,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2555 (switch_case)",
+          "enum": "YGHV_PROC_OP_GUARD_STATS",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_stats2",
+            "yghv_obguard_stats"
+          ],
+          "handler_line": 2568
+        },
+        {
+          "key": "op:12",
+          "name": "12（0xc）DISGUISE",
+          "op": 12,
+          "kind": "external_op",
+          "branch_line": 2611,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2611 (switch_case)",
+          "enum": "YGHV_PROC_OP_DISGUISE",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_image_name"
+          ],
+          "handler_line": 2629
+        },
+        {
+          "key": "op:13",
+          "name": "13（0xd）ESCALATE",
+          "op": 13,
+          "kind": "external_op",
+          "branch_line": 2653,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2653 (switch_case)",
+          "enum": "YGHV_PROC_OP_ESCALATE",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_p_read64",
+            "yghv_p_write64"
+          ],
+          "handler_line": 2753
+        },
+        {
+          "key": "op:14",
+          "name": "14（0xe）HIDE_THREAD",
+          "op": 14,
+          "kind": "external_op",
+          "branch_line": 2589,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2589 (switch_case)",
+          "enum": "YGHV_PROC_OP_HIDE_THREAD",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_hide_thread"
+          ],
+          "handler_line": 2591
+        },
+        {
+          "key": "op:15",
+          "name": "15（0xf）NOTIFY",
+          "op": 15,
+          "kind": "external_op",
+          "branch_line": 2491,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2491 (switch_case)",
+          "enum": "YGHV_PROC_OP_NOTIFY",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_proc_notify_drain"
+          ],
+          "handler_line": 2493
+        },
+        {
+          "key": "op:16",
+          "name": "16（0x10）TOKFIELDS",
+          "op": 16,
+          "kind": "external_op",
+          "branch_line": 2818,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_proc.c:2818 (switch_case)",
+          "enum": "YGHV_PROC_OP_TOKFIELDS",
+          "dispatcher": "yghv_proc_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_p_read64"
+          ],
+          "handler_line": 2874
+        }
+      ],
+      "external_dispatcher": "yghv_proc_dispatch",
+      "dispatcher_line": 2260,
+      "dispatcher_source": "YuanGuardHV/hv/features/yghv_proc.c",
+      "range_gate": {
+        "name": "YGHV_PROC_OP_MAX",
+        "value": 16,
+        "line": 2284
+      }
+    },
+    {
+      "channel": "ioctl",
+      "family": "INJECT",
+      "macro": "IOCTL_YGHV_INJECT",
+      "code": 2105,
+      "code_hex": "0x839",
+      "ctl_code": "0x594720E4",
+      "handler": "yghv_ctl_op_inject",
+      "handler_line": 10,
+      "dispatch_line": 3475,
+      "selector": "external_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)（子 op 未读，未证实）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一；子 op 策略未读，未证实",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0（0x0）ALLOC",
+          "op": 0,
+          "kind": "external_op",
+          "branch_line": 1278,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1278 (switch_case)",
+          "enum": "YGHV_INJECT_OP_ALLOC",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_inj_alloc"
+          ],
+          "handler_line": 1281
+        },
+        {
+          "key": "op:1",
+          "name": "1（0x1）WRITE",
+          "op": 1,
+          "kind": "external_op",
+          "branch_line": 1148,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1148 (if_eq)",
+          "enum": "YGHV_INJECT_OP_WRITE",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "if_eq",
+          "handler_symbols": [
+            "yghv_inj_stage",
+            "yghv_inj_write"
+          ],
+          "handler_line": 1154
+        },
+        {
+          "key": "op:2",
+          "name": "2（0x2）FREE",
+          "op": 2,
+          "kind": "external_op",
+          "branch_line": 1288,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1288 (switch_case)",
+          "enum": "YGHV_INJECT_OP_FREE",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_inj_free"
+          ],
+          "handler_line": 1290
+        },
+        {
+          "key": "op:3",
+          "name": "3（0x3）THREAD",
+          "op": 3,
+          "kind": "external_op",
+          "branch_line": 1295,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1295 (switch_case)",
+          "enum": "YGHV_INJECT_OP_THREAD",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_inj_thread"
+          ],
+          "handler_line": 1297
+        },
+        {
+          "key": "op:4",
+          "name": "4（0x4）APC",
+          "op": 4,
+          "kind": "external_op",
+          "branch_line": 1304,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1304 (switch_case)",
+          "enum": "YGHV_INJECT_OP_APC",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_inj_apc"
+          ],
+          "handler_line": 1308
+        },
+        {
+          "key": "op:5",
+          "name": "5（0x5）STATS",
+          "op": 5,
+          "kind": "external_op",
+          "branch_line": 1255,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1255 (if_eq)",
+          "enum": "YGHV_INJECT_OP_STATS",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "if_eq",
+          "handler_symbols": [
+            "yghv_inj_stats",
+            "yghv_inj_frame_stats"
+          ],
+          "handler_line": 1260
+        },
+        {
+          "key": "op:12",
+          "name": "12（0xc）CTX",
+          "op": 12,
+          "kind": "external_op",
+          "branch_line": 1228,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1228 (guarded_switch_case)",
+          "enum": "YGHV_INJECT_OP_CTX",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "guarded_switch_case",
+          "guard_line": 1213,
+          "handler_symbols": [
+            "yghv_inj_ctx"
+          ],
+          "handler_line": 1229
+        },
+        {
+          "key": "op:13",
+          "name": "13（0xd）HIJACK",
+          "op": 13,
+          "kind": "external_op",
+          "branch_line": 1232,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1232 (guarded_switch_case)",
+          "enum": "YGHV_INJECT_OP_HIJACK",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "guarded_switch_case",
+          "guard_line": 1213,
+          "handler_symbols": [
+            "yghv_inj_hijack"
+          ],
+          "handler_line": 1233
+        },
+        {
+          "key": "op:14",
+          "name": "14（0xe）EARLY",
+          "op": 14,
+          "kind": "external_op",
+          "branch_line": 1236,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_inject.c:1236 (guarded_default)",
+          "enum": "YGHV_INJECT_OP_EARLY",
+          "dispatcher": "yghv_inject_dispatch",
+          "branch_kind": "guarded_default",
+          "guard_line": 1213,
+          "handler_symbols": [
+            "yghv_inj_early"
+          ],
+          "handler_line": 1237
+        }
+      ],
+      "external_dispatcher": "yghv_inject_dispatch",
+      "dispatcher_line": 1070,
+      "dispatcher_source": "YuanGuardHV/hv/features/yghv_inject.c",
+      "forwarded_other": {
+        "lo": 6,
+        "hi": 11,
+        "line": 1134,
+        "dispatcher": "yghv_map_dispatch",
+        "prefix": "YGHV_MAP_OP_"
+      }
+    },
+    {
+      "channel": "ioctl",
+      "family": "PT",
+      "macro": "IOCTL_YGHV_PT",
+      "code": 2106,
+      "code_hex": "0x83A",
+      "ctl_code": "0x594720E8",
+      "handler": "yghv_ctl_op_pt",
+      "handler_line": 10,
+      "dispatch_line": 3479,
+      "selector": "external_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)（子 op 未读，未证实）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一；子 op 策略未读，未证实",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0（0x0）CR3",
+          "op": 0,
+          "kind": "external_op",
+          "branch_line": 706,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:706 (switch_case)",
+          "enum": "YGHV_PT_OP_CR3",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of"
+          ],
+          "handler_line": 708
+        },
+        {
+          "key": "op:1",
+          "name": "1（0x1）TREE",
+          "op": 1,
+          "kind": "external_op",
+          "branch_line": 719,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:719 (switch_case)",
+          "enum": "YGHV_PT_OP_TREE",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of",
+            "yghv_pt_tree"
+          ],
+          "handler_line": 723
+        },
+        {
+          "key": "op:2",
+          "name": "2（0x2）MAP",
+          "op": 2,
+          "kind": "external_op",
+          "branch_line": 763,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:763 (switch_case)",
+          "enum": "YGHV_PT_OP_MAP",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of",
+            "yghv_pt_map"
+          ],
+          "handler_line": 766
+        },
+        {
+          "key": "op:3",
+          "name": "3（0x3）PAGES",
+          "op": 3,
+          "kind": "external_op",
+          "branch_line": 790,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:790 (switch_case)",
+          "enum": "YGHV_PT_OP_PAGES",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of",
+            "yghv_pt_pages"
+          ],
+          "handler_line": 796
+        },
+        {
+          "key": "op:4",
+          "name": "4（0x4）STATS",
+          "op": 4,
+          "kind": "external_op",
+          "branch_line": 1489,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:1489 (switch_case)",
+          "enum": "YGHV_PT_OP_STATS",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_stats",
+            "npt_pt_reg_stats"
+          ],
+          "handler_line": 1513
+        },
+        {
+          "key": "op:5",
+          "name": "5（0x5）REV",
+          "op": 5,
+          "kind": "external_op",
+          "branch_line": 825,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:825 (switch_case)",
+          "enum": "YGHV_PT_OP_REV",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_reverse"
+          ],
+          "handler_line": 842
+        },
+        {
+          "key": "op:6",
+          "name": "6（0x6）BITS",
+          "op": 6,
+          "kind": "external_op",
+          "branch_line": 856,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:856 (switch_case)",
+          "enum": "YGHV_PT_OP_BITS",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of",
+            "yghv_pte_walk"
+          ],
+          "handler_line": 885
+        },
+        {
+          "key": "op:7",
+          "name": "7（0x7）SELFMAP",
+          "op": 7,
+          "kind": "external_op",
+          "branch_line": 927,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:927 (switch_case)",
+          "enum": "YGHV_PT_OP_SELFMAP",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of",
+            "yghv_pte_read_entry"
+          ],
+          "handler_line": 952
+        },
+        {
+          "key": "op:8",
+          "name": "8（0x8）TLBF",
+          "op": 8,
+          "kind": "external_op",
+          "branch_line": 978,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:978 (switch_case)",
+          "enum": "YGHV_PT_OP_TLBF",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_tlb_stats"
+          ],
+          "handler_line": 980
+        },
+        {
+          "key": "op:9",
+          "name": "9（0x9）SHADOWDIFF",
+          "op": 9,
+          "kind": "external_op",
+          "branch_line": 985,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:985 (switch_case)",
+          "enum": "YGHV_PT_OP_SHADOWDIFF",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_bp_int3_armed",
+            "yghv_bp_int3_gpa",
+            "yghv_bp_shadow_pa_for_va",
+            "yghv_bp_int3_orig",
+            "yghv_pa_read"
+          ],
+          "handler_line": 1026
+        },
+        {
+          "key": "op:10",
+          "name": "10（0xa）SPLIT",
+          "op": 10,
+          "kind": "external_op",
+          "branch_line": 1087,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:1087 (switch_case)",
+          "enum": "YGHV_PT_OP_SPLIT",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "npt_get_entry",
+            "yghv_npt_alloc_count",
+            "npt_pt_reg_stats",
+            "yghv_protect_npt_split_4k"
+          ],
+          "handler_line": 1136
+        },
+        {
+          "key": "op:11",
+          "name": "11（0xb）CANMERGE",
+          "op": 11,
+          "kind": "external_op",
+          "branch_line": 1221,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:1221 (switch_case)",
+          "enum": "YGHV_PT_OP_CANMERGE",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "npt_get_entry",
+            "yghv_bp_is_armed",
+            "yghv_bp_owns_page",
+            "yghv_guard_is_hidden",
+            "yghv_view_is_owned"
+          ],
+          "handler_line": 1250
+        },
+        {
+          "key": "op:12",
+          "name": "12（0xc）MERGE",
+          "op": 12,
+          "kind": "external_op",
+          "branch_line": 1342,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:1342 (switch_case)",
+          "enum": "YGHV_PT_OP_MERGE",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "npt_page_is_large",
+            "yghv_npt_alloc_count",
+            "npt_merge_4kb_to_2mb",
+            "npt_retire_reclaim"
+          ],
+          "handler_line": 1367
+        },
+        {
+          "key": "op:13",
+          "name": "13（0xd）XGRADE",
+          "op": 13,
+          "kind": "external_op",
+          "branch_line": 1408,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_pt.c:1408 (switch_case)",
+          "enum": "YGHV_PT_OP_XGRADE",
+          "dispatcher": "yghv_pt_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_pt_cr3_of",
+            "yghv_pt_tree",
+            "yghv_xpage_image_owner",
+            "yghv_xpage_grade",
+            "yghv_xpage_last_stage"
+          ],
+          "handler_line": 1449
+        }
+      ],
+      "external_dispatcher": "yghv_pt_dispatch",
+      "dispatcher_line": 686,
+      "dispatcher_source": "YuanGuardHV/hv/features/yghv_pt.c"
+    },
+    {
+      "channel": "ioctl",
+      "family": "WIN",
+      "macro": "IOCTL_YGHV_WIN",
+      "code": 2107,
+      "code_hex": "0x83B",
+      "ctl_code": "0x594720EC",
+      "handler": "yghv_ctl_op_win",
+      "handler_line": 10,
+      "dispatch_line": 3344,
+      "selector": "external_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)；头注释要求调用线程拥有 GUI 状态（1466-1473）",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一；子 op 策略未读，未证实",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0（0x0）SET",
+          "op": 0,
+          "kind": "external_op",
+          "branch_line": 264,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_win.c:264 (switch_case)",
+          "enum": "YGHV_WIN_OP_SET",
+          "dispatcher": "yghv_win_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_win_set"
+          ],
+          "handler_line": 265
+        },
+        {
+          "key": "op:1",
+          "name": "1（0x1）GET",
+          "op": 1,
+          "kind": "external_op",
+          "branch_line": 275,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_win.c:275 (switch_case)",
+          "enum": "YGHV_WIN_OP_GET",
+          "dispatcher": "yghv_win_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_win_get"
+          ],
+          "handler_line": 276
+        },
+        {
+          "key": "op:2",
+          "name": "2（0x2）STATS",
+          "op": 2,
+          "kind": "external_op",
+          "branch_line": 286,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_win.c:286 (switch_case)",
+          "enum": "YGHV_WIN_OP_STATS",
+          "dispatcher": "yghv_win_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_win_stats"
+          ],
+          "handler_line": 287
+        },
+        {
+          "key": "op:3",
+          "name": "3（0x3）POST",
+          "op": 3,
+          "kind": "external_op",
+          "branch_line": 290,
+          "mutability": "unverified",
+          "verified": true,
+          "evidence": "YuanGuardHV/hv/features/yghv_win.c:290 (switch_case)",
+          "enum": "YGHV_WIN_OP_POST",
+          "dispatcher": "yghv_win_dispatch",
+          "branch_kind": "switch_case",
+          "handler_symbols": [
+            "yghv_win_post"
+          ],
+          "handler_line": 291
+        }
+      ],
+      "external_dispatcher": "yghv_win_dispatch",
+      "dispatcher_line": 250,
+      "dispatcher_source": "YuanGuardHV/hv/features/yghv_win.c"
+    },
+    {
+      "channel": "ioctl",
+      "family": "ETW",
+      "macro": "IOCTL_YGHV_ETW",
+      "code": 2108,
+      "code_hex": "0x83C",
+      "ctl_code": "0x594720F0",
+      "handler": "yghv_ctl_op_etw",
+      "handler_line": 12,
+      "dispatch_line": 3484,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 QUERY",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 26,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "features/yghv_etw_adapter.c:26",
+          "selector_line": 26
+        },
+        {
+          "key": "op:1",
+          "name": "1 CLEAR",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 40,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "features/yghv_etw_adapter.c:40",
+          "selector_line": 40
+        },
+        {
+          "key": "op:2",
+          "name": "2 RESTORE",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 41,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "features/yghv_etw_adapter.c:41",
+          "selector_line": 41
+        },
+        {
+          "key": "op:3",
+          "name": "3 STATS",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 61,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "features/yghv_etw_adapter.c:61",
+          "selector_line": 61
+        },
+        {
+          "key": "default",
+          "name": "其它",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 73,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "features/yghv_etw_adapter.c:73",
+          "default_line": 73
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "HIDEPAGE",
+      "macro": "IOCTL_YGHV_HIDEPAGE",
+      "code": 2109,
+      "code_hex": "0x83D",
+      "ctl_code": "0x594720F4",
+      "handler": "yghv_ctl_op_hidepage",
+      "handler_line": 12,
+      "dispatch_line": 3488,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 HIDE",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 26,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "features/yghv_hide_adapter.c:26",
+          "selector_line": 26
+        },
+        {
+          "key": "op:1",
+          "name": "1 UNHIDE",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 54,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "features/yghv_hide_adapter.c:54",
+          "selector_line": 54
+        },
+        {
+          "key": "op:2",
+          "name": "2 STATS",
+          "op": 2,
+          "kind": "switch_case",
+          "branch_line": 72,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "features/yghv_hide_adapter.c:72",
+          "selector_line": 72
+        },
+        {
+          "key": "op:3",
+          "name": "3 COUNT",
+          "op": 3,
+          "kind": "switch_case",
+          "branch_line": 87,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "features/yghv_hide_adapter.c:87",
+          "selector_line": 87
+        },
+        {
+          "key": "default",
+          "name": "其它",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 102,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "features/yghv_hide_adapter.c:102",
+          "default_line": 102
+        }
+      ]
+    },
+    {
+      "channel": "ioctl",
+      "family": "APC",
+      "macro": "IOCTL_YGHV_APC",
+      "code": 2110,
+      "code_hex": "0x83E",
+      "ctl_code": "0x594720F8",
+      "handler": "yghv_ctl_op_apc",
+      "handler_line": 12,
+      "dispatch_line": 3492,
+      "selector": "switch_op",
+      "context": "PASSIVE_IOCTL",
+      "context_detail": "PASSIVE(IOCTL)",
+      "auth": "AUTH_IOCTL",
+      "auth_detail": "统一",
+      "verified": true,
+      "ops": [
+        {
+          "key": "op:0",
+          "name": "0 RUN",
+          "op": 0,
+          "kind": "switch_case",
+          "branch_line": 25,
+          "mutability": "mutating",
+          "verified": true,
+          "evidence": "features/yghv_apc_adapter.c:25",
+          "selector_line": 25
+        },
+        {
+          "key": "op:1",
+          "name": "1 STATS",
+          "op": 1,
+          "kind": "switch_case",
+          "branch_line": 52,
+          "mutability": "read-only",
+          "verified": true,
+          "evidence": "features/yghv_apc_adapter.c:52",
+          "selector_line": 52
+        },
+        {
+          "key": "default",
+          "name": "其它",
+          "op": null,
+          "kind": "switch_default",
+          "branch_line": 68,
+          "mutability": "no-op",
+          "verified": true,
+          "evidence": "features/yghv_apc_adapter.c:68",
+          "default_line": 68
+        }
+      ]
+    }
+  ],
+  "registry": {
+    "channel": "registry",
+    "key": "\\Registry\\Machine\\Software\\YuanGuardHV",
+    "value_name": "cmd",
+    "reply_value_name": "rsp",
+    "magic": "0x59474331",
+    "request_size": 40,
+    "reply_size": 56,
+    "callback": {
+      "handler": "yghv_rc_callback",
+      "handler_line": 268,
+      "event": "RegNtPostSetValueKey",
+      "dispatcher": "yghv_rc_dispatch",
+      "reply_handler": "yghv_rc_write_response",
+      "context": "REGCHAN_POST",
+      "auth": "REGISTRY_KEY_WRITE_ACL"
+    },
+    "commands": [
+      {
+        "channel": "registry",
+        "cmd": "PING",
+        "enum": "YGHV_RC_PING",
+        "value": 0,
+        "handler": "yghv_rc_dispatch",
+        "handler_line": 113,
+        "dispatch_line": 118,
+        "context": "REGCHAN_POST",
+        "auth": "REGISTRY_KEY_WRITE_ACL",
+        "mutability": "read-only",
+        "verified": true,
+        "evidence": "yghv_regchan.c:118"
+      },
+      {
+        "channel": "registry",
+        "cmd": "ETW_QUERY",
+        "enum": "YGHV_RC_ETW_QUERY",
+        "value": 1,
+        "handler": "yghv_rc_dispatch",
+        "handler_line": 113,
+        "dispatch_line": 151,
+        "context": "REGCHAN_POST",
+        "auth": "REGISTRY_KEY_WRITE_ACL",
+        "mutability": "read-only",
+        "verified": true,
+        "evidence": "yghv_regchan.c:151"
+      },
+      {
+        "channel": "registry",
+        "cmd": "ETW_APPLY",
+        "enum": "YGHV_RC_ETW_APPLY",
+        "value": 2,
+        "handler": "yghv_rc_dispatch",
+        "handler_line": 113,
+        "dispatch_line": 167,
+        "context": "REGCHAN_POST",
+        "auth": "REGISTRY_KEY_WRITE_ACL",
+        "mutability": "mutating",
+        "verified": true,
+        "evidence": "yghv_regchan.c:167"
+      },
+      {
+        "channel": "registry",
+        "cmd": "HIDE_PAGE",
+        "enum": "YGHV_RC_HIDE_PAGE",
+        "value": 3,
+        "handler": "yghv_rc_dispatch",
+        "handler_line": 113,
+        "dispatch_line": 188,
+        "context": "REGCHAN_POST",
+        "auth": "REGISTRY_KEY_WRITE_ACL",
+        "mutability": "mutating",
+        "verified": true,
+        "evidence": "yghv_regchan.c:188"
+      },
+      {
+        "channel": "registry",
+        "cmd": "UNHIDE",
+        "enum": "YGHV_RC_UNHIDE",
+        "value": 4,
+        "handler": "yghv_rc_dispatch",
+        "handler_line": 113,
+        "dispatch_line": 211,
+        "context": "REGCHAN_POST",
+        "auth": "REGISTRY_KEY_WRITE_ACL",
+        "mutability": "mutating",
+        "verified": true,
+        "evidence": "yghv_regchan.c:211"
+      },
+      {
+        "channel": "registry",
+        "cmd": "APC_RUN",
+        "enum": "YGHV_RC_APC_RUN",
+        "value": 5,
+        "handler": "yghv_rc_dispatch",
+        "handler_line": 113,
+        "dispatch_line": 226,
+        "context": "REGCHAN_POST",
+        "auth": "REGISTRY_KEY_WRITE_ACL",
+        "mutability": "mutating",
+        "verified": true,
+        "evidence": "yghv_regchan.c:226"
+      }
+    ],
+    "dispatch_default": {
+      "handler": "yghv_rc_dispatch",
+      "branch_line": 251,
+      "reason": "YGHV_REGCHAN_BAD_OP",
+      "mutability": "no-op",
+      "verified": true
+    }
+  }
+}

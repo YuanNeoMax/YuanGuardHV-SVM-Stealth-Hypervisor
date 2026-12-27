@@ -1,0 +1,335 @@
+== OLD (01b) residual counterexamples (must be caught) ==
+[exhaustive] old_reader_vs_merge_direct_free_uaf: terminals=35 outcomes=2 nodes=120 incomplete_depth=0 capped=False violations=10
+   VIOLATION results= [('VA', 'O1'), ('OK', None)] errors= ['reader UAF: reader got VA then used freed PT']
+   VIOLATION results= [('VA', 'O1'), ('OK', None)] errors= ['reader UAF: reader got VA then used freed PT']
+   outcomes sample= [("('NO_PT', None)", "('OK', None)"), ("('VA', 'O1')", "('OK', None)")]
+[exhaustive] old_leaf_writer_vs_merge_lost_write: terminals=35 outcomes=4 nodes=110 incomplete_depth=0 capped=False violations=10
+   VIOLATION results= [('OK', 'O1'), ('OK', None)] errors= ['leaf write lost: merge validated pristine, writer remapped, collapse freed PT']
+   VIOLATION results= [('OK', 'O1'), ('OK', None)] errors= ['leaf write lost: merge validated pristine, writer remapped, collapse freed PT']
+   outcomes sample= [("('NO_PT', None)", "('OK', None)"), ("('OK', 'O1')", "('INVALID', None)"), ("('OK', 'O1')", "('OK', None)")]
+[exhaustive] old_merge_leaks_reserve_handle: terminals=1 outcomes=1 nodes=5 incomplete_depth=0 capped=False violations=1
+   VIOLATION results= [('OK', None)] errors= ["reserve handle leaked: PT freed directly but TAKEN=[RHandle(page='RP0', idx=0, gen=2, pa=1048576)]"]
+   outcomes sample= [("('OK', None)",)]
+== NEW protocol exhaustive interleavings ==
+[exhaustive] reader_vs_merge_vs_reclaim: terminals=17091 outcomes=4 nodes=55779 incomplete_depth=0 capped=False violations=0
+   outcomes sample= [("('NO_PT', None)", "('OK', None)", "('RECLAIMED', 0)"), ("('NO_PT', None)", "('OK', None)", "('RECLAIMED', 1)"), ("('VA', 'T1')", "('OK', None)", "('RECLAIMED', 0)")]
+[exhaustive] leaf_writer_vs_merge_vs_reclaim: terminals=10308 outcomes=6 nodes=33853 incomplete_depth=0 capped=False violations=0
+   outcomes sample= [("('BUSY', None)", "('OK', None)", "('RECLAIMED', 0)"), ("('BUSY', None)", "('OK', None)", "('RECLAIMED', 1)"), ("('NO_PT', None)", "('OK', None)", "('RECLAIMED', 0)")]
+[exhaustive] merge_vs_merge_vs_reclaim: terminals=4380 outcomes=12 nodes=14039 incomplete_depth=0 capped=False violations=0
+   outcomes sample= [("('ALREADY', None)", "('OK', None)", "('RECLAIMED', 0)"), ("('ALREADY', None)", "('OK', None)", "('RECLAIMED', 1)"), ("('BUSY', None)", "('OK', None)", "('RECLAIMED', 0)")]
+[exhaustive] merge_vs_split_vs_reclaim: terminals=1170 outcomes=4 nodes=4406 incomplete_depth=0 capped=False violations=0
+   outcomes sample= [("('OK', None)", "('ALREADY', None)", "('RECLAIMED', 0)"), ("('OK', None)", "('ALREADY', None)", "('RECLAIMED', 1)"), ("('OK', None)", "('OK', 'T2')", "('RECLAIMED', 0)")]
+== NEW protocol directed capacity/exhaustion/quarantine/cleanup checks ==
+[directed] queue/capacity full -> bounded split refusal -> reclaim restores EMPTY/PASS
+[directed] reserve capacity restored: handle idx=0 gen 2->4 PASS
+[directed] rejected give_back -> BROKEN quarantine, page not freed/reused, no double free/PASS
+[directed] reader slot full -> READER_FULL fail-closed; after exit next reader VA/PASS
+[directed] cleanup quiescent drains LEASED + RETIRING, reserve give_back + alloc free exactly once/PASS
+[directed] active reader epoch blocks reclaim (1 blocked); after exit reclaimed=1 give_back OK/PASS
+[stress] rounds=1500 ops=2980 errors=0
+[stress] counters={"alloc_freed": 75, "anomalies": 0, "cleanup_freed": 0, "cleanup_giveback": 0, "double_free": 0, "epoch_inc": 164, "give_ok": 89, "give_rejected": 0, "give_retired": 0, "lost_write": 0, "merge_already": 382, "merge_busy": 35, "merge_cas_fail": 0, "merge_gate_ok": 317, "merge_invalid": 153, "merge_ok": 164, "merge_retry": 0, "merge_stale": 7, "quarantine": 0, "reader_full": 0, "reader_miss": 0, "reader_nopt": 384, "reader_uaf": 0, "reader_va": 316, "reclaim_blocked_access": 0, "reclaim_blocked_reader": 0, "reclaimed": 164, "retired_pending": 0, "rolled_back": 6, "split_already": 181, "split_ok": 164, "split_refused_full": 2, "split_refused_res": 0, "split_retry": 0, "unsafe_free": 0, "writer_busy": 34, "writer_full": 0, "writer_ok": 247, "writer_stale": 0}
+[stress] overlap={"merge_reclaim": 167, "multi_merge": 98, "reader_leaf_writer": 164, "reader_merge": 181, "split_merge": 89, "writer_merge": 172}
+== SUMMARY ==
+{
+  "directed": {
+    "cleanup": {
+      "alloc_freed": 1,
+      "freed": 2,
+      "giveback": 1
+    },
+    "quarantine": {
+      "pt_free_events": 0,
+      "quarantine": 1
+    },
+    "queue_full": {
+      "give_ok": 1,
+      "reclaimed": 1,
+      "refused_full": 1
+    },
+    "reader_blocked_reclaim": {
+      "blocked": 1,
+      "reclaimed_after_exit": 1
+    },
+    "reader_full": {
+      "r1": "VA",
+      "reader_full": 1
+    },
+    "reserve_capacity": {
+      "h_initial_gen": 2,
+      "h_new_gen": 4
+    }
+  },
+  "elapsed_sec": 2.429,
+  "new_exhaustive": [
+    {
+      "name": "reader_vs_merge_vs_reclaim",
+      "nodes": 55779,
+      "outcomes": [
+        [
+          "('NO_PT', None)",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('NO_PT', None)",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('VA', 'T1')",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('VA', 'T1')",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ]
+      ],
+      "terminals": 17091,
+      "violations": 0
+    },
+    {
+      "name": "leaf_writer_vs_merge_vs_reclaim",
+      "nodes": 33853,
+      "outcomes": [
+        [
+          "('BUSY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('BUSY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('NO_PT', None)",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('NO_PT', None)",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('OK', 'T1')",
+          "('BUSY', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('OK', 'T1')",
+          "('INVALID', None)",
+          "('RECLAIMED', 0)"
+        ]
+      ],
+      "terminals": 10308,
+      "violations": 0
+    },
+    {
+      "name": "merge_vs_merge_vs_reclaim",
+      "nodes": 14039,
+      "outcomes": [
+        [
+          "('ALREADY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('ALREADY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('BUSY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('BUSY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('OK', None)",
+          "('ALREADY', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('OK', None)",
+          "('ALREADY', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('OK', None)",
+          "('BUSY', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('OK', None)",
+          "('BUSY', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('OK', None)",
+          "('RETRY', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('OK', None)",
+          "('RETRY', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('RETRY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('RETRY', None)",
+          "('OK', None)",
+          "('RECLAIMED', 1)"
+        ]
+      ],
+      "terminals": 4380,
+      "violations": 0
+    },
+    {
+      "name": "merge_vs_split_vs_reclaim",
+      "nodes": 4406,
+      "outcomes": [
+        [
+          "('OK', None)",
+          "('ALREADY', None)",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('OK', None)",
+          "('ALREADY', None)",
+          "('RECLAIMED', 1)"
+        ],
+        [
+          "('OK', None)",
+          "('OK', 'T2')",
+          "('RECLAIMED', 0)"
+        ],
+        [
+          "('OK', None)",
+          "('OK', 'T2')",
+          "('RECLAIMED', 1)"
+        ]
+      ],
+      "terminals": 1170,
+      "violations": 0
+    }
+  ],
+  "old_counterexamples": [
+    {
+      "name": "old_reader_vs_merge_direct_free_uaf",
+      "nodes": 120,
+      "outcomes": [
+        [
+          "('NO_PT', None)",
+          "('OK', None)"
+        ],
+        [
+          "('VA', 'O1')",
+          "('OK', None)"
+        ]
+      ],
+      "terminals": 35,
+      "violations": 10
+    },
+    {
+      "name": "old_leaf_writer_vs_merge_lost_write",
+      "nodes": 110,
+      "outcomes": [
+        [
+          "('NO_PT', None)",
+          "('OK', None)"
+        ],
+        [
+          "('OK', 'O1')",
+          "('INVALID', None)"
+        ],
+        [
+          "('OK', 'O1')",
+          "('OK', None)"
+        ],
+        [
+          "('STALE', None)",
+          "('OK', None)"
+        ]
+      ],
+      "terminals": 35,
+      "violations": 10
+    },
+    {
+      "name": "old_merge_leaks_reserve_handle",
+      "nodes": 5,
+      "outcomes": [
+        [
+          "('OK', None)"
+        ]
+      ],
+      "terminals": 1,
+      "violations": 1
+    }
+  ],
+  "stress": {
+    "counters": {
+      "alloc_freed": 75,
+      "anomalies": 0,
+      "cleanup_freed": 0,
+      "cleanup_giveback": 0,
+      "double_free": 0,
+      "epoch_inc": 164,
+      "give_ok": 89,
+      "give_rejected": 0,
+      "give_retired": 0,
+      "lost_write": 0,
+      "merge_already": 382,
+      "merge_busy": 35,
+      "merge_cas_fail": 0,
+      "merge_gate_ok": 317,
+      "merge_invalid": 153,
+      "merge_ok": 164,
+      "merge_retry": 0,
+      "merge_stale": 7,
+      "quarantine": 0,
+      "reader_full": 0,
+      "reader_miss": 0,
+      "reader_nopt": 384,
+      "reader_uaf": 0,
+      "reader_va": 316,
+      "reclaim_blocked_access": 0,
+      "reclaim_blocked_reader": 0,
+      "reclaimed": 164,
+      "retired_pending": 0,
+      "rolled_back": 6,
+      "split_already": 181,
+      "split_ok": 164,
+      "split_refused_full": 2,
+      "split_refused_res": 0,
+      "split_retry": 0,
+      "unsafe_free": 0,
+      "writer_busy": 34,
+      "writer_full": 0,
+      "writer_ok": 247,
+      "writer_stale": 0
+    },
+    "errors": 0,
+    "ops": 2980,
+    "overlap": {
+      "merge_reclaim": 167,
+      "multi_merge": 98,
+      "reader_leaf_writer": 164,
+      "reader_merge": 181,
+      "split_merge": 89,
+      "writer_merge": 172
+    },
+    "rounds": 1500
+  }
+}
+RESULT: ALL CHECKS PASSED

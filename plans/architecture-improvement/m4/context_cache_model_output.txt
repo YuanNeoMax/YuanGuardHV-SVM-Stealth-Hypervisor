@@ -1,0 +1,65 @@
+== bounded physical read corpus ==
+[PASS] valid 1 byte -> True ok 
+[PASS] valid 8 bytes aligned -> True ok 
+[PASS] valid 15 bytes at page interior -> True ok 
+[PASS] valid page end 8 bytes -> True ok 
+[PASS] valid len 16 max -> True ok 
+[PASS] len 0 reject -> False bad-length 
+[PASS] len 17 reject -> False bad-length 
+[PASS] zero PA reject -> False zero-pa 
+[PASS] PA + len 64bit wrap -> False pa-wrap 
+[PASS] outside RAM low -> False outside-ram 
+[PASS] outside RAM high -> False outside-ram 
+[PASS] cross RAM range boundary -> False outside-ram 
+[PASS] unaligned 8-byte PT read -> False bad-alignment 
+[PASS] cross page 0x1FFC+8 -> False cross-page 
+[PASS] cross page allowed flag (caller must split) -> True ok 
+[PASS] not-ready cache reject -> False not-ready 
+[PASS] empty direct-map base reject -> False not-ready 
+[PASS] low direct-map base reject -> False dm-wrap 
+[PASS] direct-map base+pa overflow -> False dm-wrap 
+CTX_READ_CORPUS pass=19 fail=0
+== guest page walk + cross-page fetch corpus ==
+[PASS] 4k/2MB/1GB walks, cross-page linear read, misaligned/out-of-RAM/not-ready reject
+GUEST_WALK_CORPUS pass=7 fail=0
+== OLD behavior counterexamples (must be caught) ==
+[old-counterexample] cache not ready, no DecodeAssist: old fetch calls MmGetVirtualForPhysical/reads OOB (mm_calls=1, oob_reads=1); new returns no bytes/reason=pt-read:not-ready -> CR hardware fallback R10
+[old-counterexample] guest PT PA 0x800000 outside RAM: old calls MmGetVirtualForPhysical and reads OOB; new rejects reason=pt-read:outside-ram
+[old-counterexample] NPT pdpt_va cache missing: old=mm_fallback; new=NULL-fail-closed
+OLD_COUNTEREXAMPLES caught=3/3
+== CR/NPF event ownership matrix ==
+[PASS] CR path: RIP=NRip only, no CR2/EventInj; NPF: decode success Cr2=gva/ec=e1 P/W/U, failure Cr2=0/ec=P0(0x2|0x4)
+[fuzz] rounds=5000 allowed=618 refused=4382 violations=0 mm_calls=0
+== SUMMARY ==
+{
+  "ctx_read_corpus": 19,
+  "event_matrix": 4,
+  "fuzz": {
+    "allowed": 618,
+    "refused": 4382,
+    "rounds": 5000,
+    "violations": 0
+  },
+  "guest_walk_corpus": 7,
+  "old_counterexamples": [
+    {
+      "new_fallback_gpr": "R10",
+      "new_reason": "pt-read:not-ready",
+      "old_mm_calls": 1,
+      "old_oob_reads": 1
+    },
+    {
+      "case": "guest_pt_pa_outside_ram",
+      "new_reason": "pt-read:outside-ram",
+      "old_mm_calls": 1,
+      "old_oob_reads": 1
+    },
+    {
+      "case": "npt_pdpt_cache_missing",
+      "new": "NULL-fail-closed",
+      "old": "mm_fallback"
+    }
+  ]
+}
+RESULT: ALL CHECKS PASSED
+
