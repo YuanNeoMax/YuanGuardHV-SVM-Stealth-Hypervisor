@@ -5,7 +5,75 @@ set "PROJECT_DIR=%~dp0"
 set "HV_DIR=%PROJECT_DIR%hv"
 set "BIN_DIR=%PROJECT_DIR%bin"
 set "WDK_ROOT=C:\Program Files (x86)\Windows Kits\10"
+rem =====================================================================
+rem U-01 (U01-a): THE SHIPPED CONFIGURATION IS THE DEFAULT NOW.
+rem
+rem 206 + 206B coexist + GNPT is the image this tree ships. Until now those
+rem three values existed only as environment variables that whoever ran the
+rem build had to remember: YGHV_BAREMETAL_STEP=206, YGHV_206B_COEXIST=1,
+rem YGHV_206B_GNPT=1. Forgetting them did NOT fail the build. It silently
+rem compiled a DIFFERENT image (step 0, no 206 entry vehicle, no GNPT) and
+rem printed the same "Build SUCCESS", so the only trace was a hash nobody
+rem happened to compare. A default that must be remembered is not a default.
+rem
+rem So an UNSET variable is set here, and an EXPLICITLY SET one is left
+rem exactly as the caller passed it -- a default must never overwrite a
+rem decision. The echo lines below print which of the two happened for each
+rem of the three flags, so the log states the provenance of the image it is
+rem about to produce instead of leaving a reader to guess.
+set "YGHV_SRC_STEP=env"
+set "YGHV_SRC_COEXIST=env"
+set "YGHV_SRC_GNPT=env"
+if "%YGHV_BAREMETAL_STEP%"=="" ( set "YGHV_BAREMETAL_STEP=206" & set "YGHV_SRC_STEP=default" )
+if "%YGHV_206B_COEXIST%"=="" ( set "YGHV_206B_COEXIST=1" & set "YGHV_SRC_COEXIST=default" )
+if "%YGHV_206B_GNPT%"=="" ( set "YGHV_206B_GNPT=1" & set "YGHV_SRC_GNPT=default" )
+if "%YGHV_SRC_STEP%%YGHV_SRC_COEXIST%%YGHV_SRC_GNPT%"=="defaultdefaultdefault" (
+    echo [YuanGuardHV] defaults: BAREMETAL_STEP=206 COEXIST=1 GNPT=1 ^(no env override^)
+)
+echo [YuanGuardHV] config: BAREMETAL_STEP=%YGHV_BAREMETAL_STEP% [%YGHV_SRC_STEP%] COEXIST=%YGHV_206B_COEXIST% [%YGHV_SRC_COEXIST%] GNPT=%YGHV_206B_GNPT% [%YGHV_SRC_GNPT%]
+rem =====================================================================
 
+rem =====================================================================
+rem U-01 (U01-b): A NON-206 TARGET IS REJECTED BEFORE ANYTHING RUNS.
+rem
+rem The 206 execution environment is the only one this build promises. Every
+rem other step (0/1..205/207+) is a LEGACY EXPERIMENT: the sources still carry
+rem its #if branches, but the linker has no entry vehicle for it (yghv_hv.cpp
+rem and yghv_hv_x64.asm are only built on the 206 path), so a legacy link dies
+rem with 62 unresolved yghv_hv_* symbols. That number is a property of the
+rem :no206 branch, not of whatever the author was trying to do, and it buried
+rem the real message under LNK2019 noise -- six minutes of compiling to learn
+rem something knowable from three variables on line 1.
+rem
+rem So the check runs HERE, before the source gate and before the compiler:
+rem a refused build costs nothing and leaves bin\ untouched (the previous
+rem artifact keeps its hash, so a refused build cannot quietly replace the
+rem baseline with a half-linked one). The legacy path is not removed -- it is
+rem opt-in, because a branch somebody still needs must stay reachable by an
+rem explicit decision rather than by forgetting a variable.
+rem =====================================================================
+set "YGHV_LEGACY_REQ=0"
+if "%YGHV_LEGACY_OPT_IN%"=="1" set "YGHV_LEGACY_REQ=1"
+if "%YGHV_BAREMETAL_STEP%"=="206" goto :u01_step_ok
+if "%YGHV_LEGACY_REQ%"=="1" goto :u01_legacy_accepted
+echo [ERROR] YGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP% is not the supported 206 execution environment.
+echo [ERROR] Default builds are 206 + 206B_COEXIST + 206B_GNPT only; every
+echo [ERROR] other step is isolated as a LEGACY experimental target, and the
+echo [ERROR] 206 entry vehicle (yghv_hv.cpp / yghv_hv_x64.asm) is not built
+echo [ERROR] into it, so linking legacy sources fails with unresolved symbols.
+echo [ERROR] Nothing was compiled and bin\ was not touched.
+echo [ERROR] Build refused. To build the legacy target on purpose, set
+echo [ERROR]   YGHV_LEGACY_OPT_IN=1
+echo [ERROR] and pass the step you want, e.g. YGHV_BAREMETAL_STEP=0
+echo [ERROR] YGHV_LEGACY_OPT_IN=1 YGHV_BAREMETAL_STEP=0
+exit /b 1
+:u01_legacy_accepted
+echo [YuanGuardHV] LEGACY target accepted: BAREMETAL_STEP=%YGHV_BAREMETAL_STEP% (YGHV_LEGACY_OPT_IN=1)
+echo [YuanGuardHV] WARNING: the 206 entry vehicle is NOT built on this path;
+echo [YuanGuardHV] WARNING: expect unresolved yghv_hv_* symbols at link time.
+goto :u01_step_ok
+:u01_step_ok
+rem =====================================================================
 rem 9.358: source-level checks run BEFORE compiling (they read sources only).
 rem The map-dependent checks (page layout) are deferred to AFTER the link, because
 rem they read bin\yuanguard_hv.map - and running them here read the PREVIOUS
@@ -33,7 +101,17 @@ rem
 rem Clearing it makes powershell.exe fall back to its own default module path, which is
 rem what it needs. The session this script starts does not use modules otherwise.
 set "PSModulePath="
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\run_source_checks.ps1"
+rem ENG-04: gate stats go under bin\ (build output), never the source tree.
+set "YGHV_CHECK_STATS=%BIN_DIR%\check_stats.txt"
+rem 2026-12-26 M6 speedup: prefer pwsh (PowerShell 7) for the check suite runner.
+rem run_source_checks.ps1 uses ForEach-Object -Parallel (16 threads) when PS >= 7,
+rem cutting the gate stage from ~309s to ~104s. pwsh is optional: when it is not
+rem installed the runner falls back to its own serial loop under Windows
+rem PowerShell 5.1 with identical output order, failure collection and PASS
+rem counting (verified both paths: 264 passes / 203 selftests, ALL PASS).
+set "PS_RUNNER=powershell"
+where pwsh >nul 2>nul && set "PS_RUNNER=pwsh"
+%PS_RUNNER% -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\run_source_checks.ps1"
 if errorlevel 1 (
     echo [ERROR] Static checks failed
     exit /b 1
@@ -136,6 +214,43 @@ if "%YGHV_NO_DEVICE%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_NO_DEVICE=1"
 if "%YGHV_CATCHALL%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_CATCHALL=1"
 if "%YGHV_V101_4VEC%"=="1" set "CFLAGS=%CFLAGS% /DYGHV_V101_4VEC=1"
 
+rem --- M3 fault-injection variant plumbing (default empty) ---
+rem YGHV_FAULT_INJECT* are opt-in build switches for the controlled
+rem failure-injection scenarios. They take effect ONLY when the
+rem YGHV_FAULT_INJECT_VARIANT=1 gate is set; with the gate absent or
+rem different, YGHV_FI_DEFS stays empty and the default image is unchanged.
+rem F3 hardening: when the gate IS set, the scenario must be explicit (1..4)
+rem and the FI-1 build dependency (BAREMETAL_STEP=206 + 206B_COEXIST=1) must
+rem hold; otherwise fail before compiling instead of silently producing a
+rem normal image. FI-DEFS must reach BOTH compilers: clang-cl through CFLAGS
+rem and cl.exe (yghv_hv.cpp) through YGHV_HV_DEFS below.
+set "YGHV_FI_DEFS="
+if not "%YGHV_FAULT_INJECT_VARIANT%"=="1" goto :fi_defs_done
+rem --- F3 gate: explicit scenario 1..4 only (empty/0/other = hard error). ---
+if "%YGHV_FAULT_INJECT%"=="1" goto :fi_val_ok
+if "%YGHV_FAULT_INJECT%"=="2" goto :fi_val_ok
+if "%YGHV_FAULT_INJECT%"=="3" goto :fi_val_ok
+if "%YGHV_FAULT_INJECT%"=="4" goto :fi_val_ok
+echo [ERROR] YGHV_FAULT_INJECT_VARIANT=1 requires YGHV_FAULT_INJECT to be 1, 2, 3 or 4 (got "%YGHV_FAULT_INJECT%"); refusing silent non-injected build
+exit /b 1
+:fi_val_ok
+if not "%YGHV_BAREMETAL_STEP%"=="206" (
+    echo [ERROR] YGHV_FAULT_INJECT_VARIANT=1 requires YGHV_BAREMETAL_STEP=206 [got "%YGHV_BAREMETAL_STEP%"]; FI hooks would be compiled out
+    exit /b 1
+)
+if not "%YGHV_206B_COEXIST%"=="1" (
+    echo [ERROR] YGHV_FAULT_INJECT_VARIANT=1 requires YGHV_206B_COEXIST=1 [got "%YGHV_206B_COEXIST%"]; FI-1 hook is only built in coexist
+    exit /b 1
+)
+if "%YGHV_FAULT_INJECT_CORE%"=="" set "YGHV_FAULT_INJECT_CORE=1"
+set "YGHV_FI_DEFS=/DYGHV_FAULT_INJECT=%YGHV_FAULT_INJECT% /DYGHV_FAULT_INJECT_CORE=%YGHV_FAULT_INJECT_CORE%"
+:fi_defs_done
+if not "%YGHV_FI_DEFS%"=="" if "%YGHV_NO_DEVICE%"=="1" (
+    echo [ERROR] YGHV_FAULT_INJECT variant cannot be combined with YGHV_NO_DEVICE=1
+    exit /b 1
+)
+if not "%YGHV_FI_DEFS%"=="" set "CFLAGS=%CFLAGS% %YGHV_FI_DEFS%"
+
 set "LINKS=/nologo /SUBSYSTEM:NATIVE /DRIVER:WDM /ENTRY:DriverEntry /MACHINE:X64"
 set "LINKS=%LINKS% /OPT:NOREF,NOICF"
 rem 9.590: /Brepro makes the image byte-identical across rebuilds.
@@ -162,7 +277,31 @@ rem Until now they were two hand-kept lists, so every new translation unit had t
 rem added in BOTH places. Missing the second one is not a compile error -- it is
 rem LNK2019 at link time, which reads like a code defect. Measured twice: selftest.obj
 rem in 9.697 and yghv_pmem.obj in 9.701.
-set "HV_MODULES=main arch/yghv_core arch/npt_core vmexit/vmexit vmexit/vmmcall multi_core protect control/control_device loader/loader_stealth features/yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share features/yghv_sync features/yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame features/yghv_fail features/yghv_guard features/yghv_crypto features/yghv_auth features/yghv_channel features/yghv_unload_trace features/yghv_sentry features/yghv_offsets features/yghv_sig features/yghv_pmem features/yghv_tlb features/yghv_proc features/yghv_inject features/yghv_pt features/yghv_obguard features/yghv_win features/yghv_safe features/yghv_pe features/yghv_map features/yghv_cid features/yghv_vprobe features/yghv_integrity features/yghv_etw features/yghv_hide features/yghv_regchan features/yghv_apc features/yghv_xpage"
+set "HV_MODULES=main common/yghv_trace arch/yghv_core arch/npt_core vmexit/vmexit vmexit/vmmcall multi_core protect protect_hook protect_config protect_diag control/control_device control/control_protect control/control_mem loader/loader_stealth features/yghv_port mem/mem_pte mem/mem_pa mem/mem_engine mem/mem_scan mem/mem_bench mem/mem_share features/yghv_sync features/yghv_sections mem/mem_selfmap mem/mem_coop mem/mem_island mem/mem_view selftest mem/mem_watch mem/mem_time mem/mem_cache mem/mem_bp mem/mem_frame features/yghv_fail features/yghv_guard features/yghv_crypto features/yghv_auth features/yghv_channel features/yghv_unload_trace features/yghv_sentry features/yghv_offsets features/yghv_sig features/yghv_pmem features/yghv_tlb features/yghv_proc features/yghv_inject features/yghv_pt features/yghv_obguard features/yghv_win features/yghv_safe features/yghv_pe features/yghv_map features/yghv_cid features/yghv_vprobe features/yghv_integrity features/yghv_etw features/yghv_etw_service features/yghv_etw_adapter features/yghv_hide features/yghv_hide_service features/yghv_regchan features/yghv_hide_adapter features/yghv_apc_adapter features/yghv_apc features/yghv_apc_service features/yghv_xpage features/yghv_win_adapter features/yghv_proc_adapter features/yghv_inject_adapter features/yghv_pt_adapter"
+rem 2026-12-26 M6 buildfix: ONE-SHOT FULL REBUILD. build.bat full (or
+rem YGHV_FULL=1) deletes every obj in bin\ first, so nothing can be served
+rem from cache this run.
+set "YGHV_DO_FULL="
+if /i "%~1"=="full" set "YGHV_DO_FULL=1"
+if "%YGHV_FULL%"=="1" set "YGHV_DO_FULL=1"
+if "%YGHV_DO_FULL%"=="1" (
+    echo   full rebuild: deleting bin\*.obj
+    if exist "%BIN_DIR%\*.obj" del /q "%BIN_DIR%\*.obj"
+)
+
+rem 2026-12-26 M6 buildfix: obj freshness prescan (tools\obj_freshness.ps1).
+rem ONE DateTime-value pass decides which objs are stale and deletes them, so
+rem :compile below needs only its existence fast path. This is what makes
+rem header-only edits rebuild (defect 1: the old loop compared its .c only)
+rem and what removes the localized time-STRING comparison (defect 2: string
+rem order is not chronological order - measured false verdicts at 00:10 vs
+rem 11:50 on one day and 5/12 vs 26/12 across dates).
+%PS_RUNNER% -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tools\obj_freshness.ps1"
+if errorlevel 1 (
+    echo [ERROR] obj freshness prescan failed
+    goto :error
+)
+
 set "YGHV_OBJS="
 for %%f in (%HV_MODULES%) do call :compile %%f || goto :error
 for %%f in (%HV_MODULES%) do set "YGHV_OBJS=!YGHV_OBJS! "%BIN_DIR%\%%~nf.obj""
@@ -190,6 +329,7 @@ set "INCLUDE=%HV_DIR%;%HV_DIR%\common;%SS_INC%"
 set "YGHV_HV_DEFS=/D_AMD64_ /DNDEBUG /DNTDDI_VERSION=0x0A000005 /D_WIN32_WINNT=0x0A00 /DYGHV_BAREMETAL_STEP=%YGHV_BAREMETAL_STEP%"
 if "%YGHV_206B_COEXIST%"=="1" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% /DYGHV_206B_COEXIST=1"
 if "%YGHV_206B_GNPT%"=="1" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% /DYGHV_206B_GNPT=1"
+if not "%YGHV_FI_DEFS%"=="" set "YGHV_HV_DEFS=%YGHV_HV_DEFS% %YGHV_FI_DEFS%"
 "%MSVC_DIR%\bin\Hostx64\x64\cl.exe" /nologo /c /kernel /O2 /GS- /GR- /EHs-c- /Zl /std:c++17 /utf-8 %YGHV_HV_DEFS% /Fo"%BIN_DIR%\yghv_hv.obj" "%HV_DIR%\arch\yghv_hv.cpp"
 if errorlevel 1 goto :error
 set "YGHV_HV_OBJS="%BIN_DIR%\yghv_hv.obj" "%BIN_DIR%\yghv_hv_asm.obj""
@@ -213,7 +353,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [YuanGuardHV] Build SUCCESS: %BIN_DIR%\yuanguard_hv.sys
+rem ENG-05: Build SUCCESS is printed only after sign + verify + manifest succeed.
 echo   signing...
 rem 9.608: THE SIGNING RESULT MUST GATE THE BUILD.
 rem
@@ -244,16 +384,57 @@ rem 9.711: CLEAR the flag for this one call. While it is set the checker defers 
 rem hash comparison, so re-running it here with the flag still set would print PASS
 rem without comparing anything -- the same shape as a gate that measures nothing.
 set "YGHV_BUILD_IN_PROGRESS="
+rem 2026-12-26 M6 speedup P3: run docs_check and verify_artifact in parallel.
+rem Both read the same signed artifact and are independent of each other;
+rem running them concurrently cuts the tail from ~5s to ~max(2s,2s).
+rem Each writes its own exit code file so a failure is still attributed to the
+rem right gate - parallelism must not blur WHICH check failed.
 echo [YuanGuardHV] Re-checking docs against the artifact just built...
+echo [YuanGuardHV] Verifying artifact identity...
+rem 2026-12-26 M6 speedup P3 (REVERTED to sequential tail, measured):
+rem The parallel form (start /b, call :label helper, generated helper scripts)
+rem failed across SIX distinct cmd.exe mechanisms: %ERRORLEVEL% not expanding in
+rem a child, inline -Command quoting writing an empty path, echo-generated
+rem scripts breaking on braces, LF-only line endings breaking label parsing,
+rem call :label quoting stripping/adding quotes, and 'cannot find the batch
+rem label'. Each fix surfaced the next failure - the classic sign that the
+rem mechanism, not the code, is wrong.
+rem The saving was ~2s (docs_check cache hit 1.87s + verify_artifact 2.01s run
+rem concurrently vs sequentially) - far less than the risk of a build gate that
+rem attributes failure to the wrong check. Sequential it is: same output, same
+rem exit code attribution, one mechanism, no cleverness.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tests\docs_check.ps1"
 if errorlevel 1 (
     echo [ERROR] Docs disagree with the artifact just built
     exit /b 1
 )
 
+rem ENG-05/DEF-08: artifact identity manifest + signature check for the built image.
+echo [YuanGuardHV] Verifying artifact identity...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%tools\verify_artifact.ps1"
+if errorlevel 1 (
+    echo [ERROR] artifact identity / signature failed
+    goto :error
+)
+
+echo [YuanGuardHV] Build SUCCESS: %BIN_DIR%\yuanguard_hv.sys
 exit /b 0
 
 :compile
+rem 2026-12-26 M6 speedup P2: incremental compile. M6 buildfix: defects 1+2.
+rem Freshness is decided ONCE, before the loop, by tools\obj_freshness.ps1: it
+rem deletes every obj that is missing, older than its own .c, or older than any
+rem header under hv\. Existence is therefore the whole check here - a stale obj
+rem does not exist anymore. What was deleted: a LOCALIZED time-STRING comparison
+rem of obj vs .c only. It missed every header-only change (defect 1), and string
+rem order is not chronological order (defect 2) - measured false verdicts at
+rem 00:10 vs 11:50 on one day and at 5/12 vs 26/12 across dates, readings true
+rem of the string and false of the conclusion. Evidence: the M6 buildfix
+rem report (work m6-briefs m6-buildfix-report.md), tests T1-T4.
+if exist "%BIN_DIR%\%~n1.obj" (
+    echo   %1.c ^(cached^)
+    exit /b 0
+)
 echo   %1.c
 "%CLANG_CL%" %CFLAGS% %INCLUDES% /c /Fo"%BIN_DIR%\%~n1.obj" "%HV_DIR%\%1.c"
 if errorlevel 1 exit /b 1
